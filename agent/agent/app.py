@@ -12,6 +12,7 @@ import os
 
 import requests
 from flask import Flask, g, jsonify, request
+from flask_cors import CORS
 from sqlalchemy import inspect
 
 from .chat_agent import build_messages
@@ -71,6 +72,10 @@ def create_app(
     }
     db.init_app(app)
 
+    # CORS 只放行前端开发服务器（部署时 nginx 同源反代，无需 CORS）；
+    # 非白名单来源不返回 CORS 头，不开凭据、不开通配
+    CORS(app, origins=["http://localhost:5173", "http://127.0.0.1:5173"])
+
     # 启动自检：库必须已由 Alembic 迁移（alembic_version 表存在）
     with app.app_context():
         with db.engine.connect() as conn:
@@ -82,7 +87,8 @@ def create_app(
 
     @app.before_request
     def _require_token():
-        if request.path == "/health":
+        # 预检请求不带 Authorization，交给 flask-cors 应答，不按缺令牌处理
+        if request.path == "/health" or request.method == "OPTIONS":
             return None
         header = request.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
