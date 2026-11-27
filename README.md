@@ -1,17 +1,22 @@
-# mcp-demo：Flask MCP 服务端 + 调用方
+# mcp-demo：Flask MCP 服务端 + 调用方 + AI agent + 前端
 
-单仓库内的三个后端子项目与一个 Vue 前端，项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
+单仓库内的三个后端子项目与一个 Vue 前端（项目四），项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
-| `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单类工具 | 8001 |
+| `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
 | `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
-| `agent/` | 项目三：AI agent 服务（日常聊天，DeepSeek） | 8003 |
-| `frontend/` | Vue 3 前端（详见 `frontend/README.md`） | 5173 |
+| `agent/` | 项目三：AI agent 服务（日常聊天 + 简历助手，DeepSeek） | 8003 |
+| `frontend/` | 项目四：Vue 3 前端（详见 `frontend/README.md`） | 5173 |
 
 ```
-前端 / 脚本 ──带用户的 access token──▶ 项目二 ──MCP（Streamable HTTP）──▶ 项目一 /mcp
-                                      （Flask）                          验令牌 → 识别用户 → 执行工具
+浏览器（项目四）/ 脚本
+   │  /api/auth/* 直达项目一（登录后其余 /api 走项目三）
+   ▼
+项目三 agent ──JWT 透传鉴权（GET /api/auth/me）──▶ 项目一 /mcp
+   │                                              ▲
+   └── 工具调用 POST /api/tools/<name>/call ──▶ 项目二 ──MCP（Streamable HTTP）──┘
+                                                  验令牌 → 识别用户 → 执行工具
 ```
 
 ## 认证方案
@@ -61,6 +66,14 @@ uv run python -m flask --app agent.wsgi run --port 8003
 
 数据库连接串由环境变量 `DATABASE_URL` 给出，默认连本机 5432 的 `mcp_demo` 库；
 agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
+
+### 项目三（agent）说明
+
+- **鉴权是透传的**：agent 自己不签发令牌，每个请求带上 `Authorization: Bearer <access_token>`，
+  由 agent 去项目一 `GET /api/auth/me` 换取用户信息，因此浏览器端把项目一的令牌直接用于 8003 即可。
+- **工具调用经项目二**：简历的保存/列表/取详情/删除都经项目二 `POST /api/tools/<name>/call`
+  转发到项目一，agent 不直连项目一的 `/mcp`。
+- **DeepSeek Key**：`DEEPSEEK_API_KEY` 未设置时 agent 启动即失败（fail fast）。
 
 ## 依赖与 requirements.txt
 
@@ -137,6 +150,10 @@ MCP 工具：
 | `list_orders` | `status`（可选），`limit`（可选） | 普通用户只看到自己的，管理员看到所有 |
 | `query_order` | `order_id` | 只能查自己的（管理员除外） |
 | `add` | `a`，`b` | 两数相加 |
+| `save_resume` | `title`，`content` | 保存简历（Markdown 正文），同标题即更新，按用户隔离 |
+| `list_resumes` | `limit`（可选） | 当前用户的简历列表（不含正文） |
+| `get_resume` | `resume_id` | 取简历全文，只能取自己的（管理员除外） |
+| `delete_resume` | `resume_id` | 删除简历，只能删自己的（管理员除外） |
 
 项目二：
 
@@ -148,6 +165,22 @@ MCP 工具：
 
 出错时的约定：未带令牌或令牌失效返回 401；连不上项目一或项目一返回协议错误返回 502；
 工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
+
+项目三（agent，所有接口除 `/health` 外都要求 `Authorization: Bearer <access_token>`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/chat` | 日常聊天，请求体 `{message}` 或 `{session_id, message}`；返回 `{session_id, reply}` |
+| GET | `/api/chat/<session_id>/messages` | 聊天历史，`[{role, content, created_at}, …]` |
+| POST | `/api/resume/chat` | 简历助手（可触发 `save_resume` / `list_resumes` 工具），请求体同聊天 |
+| GET | `/api/resume/chat/<session_id>/messages` | 简历会话历史，形状同聊天历史（只存最终问答） |
+| GET | `/api/resume/list` | 当前用户简历列表，`?limit=<n>` 可选；返回 `{"success": true, "data": […]}` |
+| GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
+| DELETE | `/api/resume/<id>` | 删除简历 |
+| GET | `/health` | 健康检查（免鉴权） |
+
+出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；
+访问他人的会话一律 404（不区分"不存在"与"非本人"）。
 
 ## 新增一个工具
 
@@ -184,6 +217,8 @@ def remark_order(order_id: int, note: str) -> dict:
 | `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 | `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | 三 | 无（必填） | DeepSeek API Key，不填 agent 启动即失败 |
+| `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
+| `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
 
 ## 测试
 
@@ -193,7 +228,10 @@ uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 
 86 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为、集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
-以及 agent 服务的应用、聊天端点、DeepSeek 封装与 PostgreSQL 存储用例。
+以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
+外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
+项目一 + 项目二真跑在随机端口，agent 用 Flask test client，DeepSeek 用假实现，
+覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。
 每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 ## 目录结构
@@ -227,18 +265,23 @@ mcp-demo/
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
 │   └── agent/
-│       ├── app.py           agent 应用入口（JWT 透传鉴权 + DeepSeek 聊天端点）
+│       ├── app.py           agent 应用入口（JWT 透传鉴权 + 聊天/简历端点）
 │       ├── chat_agent.py    日常聊天 agent（多轮上下文 + 会话隔离）
+│       ├── resume_agent.py  简历 agent（DeepSeek 工具调用循环，经项目二执行工具）
+│       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
+│       ├── mcp_tools.py     项目二 REST 工具代理（call_mcp_tool）
 │       ├── history.py       会话与消息存储（PostgreSQL）
 │       ├── models.py        agent 的 ORM 模型
 │       ├── alembic.ini      项目三自己的 Alembic 配置
 │       └── alembic/         项目三迁移环境与版本文件
 ├── frontend/                Vue 3 前端（Vite + Pinia + vue-router，详见 frontend/README.md）
 │   ├── Dockerfile           nginx 托管静态产物 + 反向代理（整套应用的唯一入口）
-│   └── nginx/               nginx 配置模板与启动检查脚本
+│   ├── nginx/               nginx 配置模板与启动检查脚本
+│   └── src/                 页面（登录/聊天/简历工作台）、Pinia store、API 封装
 ├── deploy/                  docker-compose.yml（全套服务）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
+├── docs/                    设计文档与开发计划
 ├── pyproject.toml           workspace 定义与 dev 依赖
 ├── uv.lock
 └── README.md
@@ -286,5 +329,8 @@ docker compose down -v     # 连数据卷一起删（清空全部数据）
   需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
 - 项目二每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
+- 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
+  由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
+  （替换点在 `agent/agent/deepseek.py`）。
 - **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/mcp_demo.db` 里的数据不会
   被带走，需要保留时请自行导出重放。
