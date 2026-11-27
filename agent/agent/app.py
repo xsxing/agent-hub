@@ -15,12 +15,13 @@ from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from sqlalchemy import inspect
 
-from . import mcp_tools
+from . import mcp_tools, resume_agent
 from .chat_agent import build_messages
 from .deepseek import DeepseekError, _default_deepseek
 from .extensions import db
 from .history import append_message, create_session, get_session_row, list_messages
 from .mcp_tools import ToolAuthError, ToolProxyError
+from .resume_agent import SYSTEM_PROMPT
 
 # 环境变量默认值（见全局约束）
 DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
@@ -192,6 +193,49 @@ def create_app(
         if ok:
             return jsonify({"success": True, "data": payload})
         return jsonify({"success": False, "error": payload})
+
+    @app.get("/api/resume/chat/<session_id>/messages")
+    def resume_chat_messages(session_id: str):
+        if _owned_session(session_id, "resume") is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        rows = list_messages(session_id)
+        return jsonify(
+            [
+                {
+                    "role": row["role"],
+                    "content": row["content"],
+                    "created_at": row["created_at"].isoformat(),
+                }
+                for row in rows
+            ]
+        )
+
+    @app.post("/api/resume/chat")
+    def resume_chat():
+        """简历 agent：校验与存储同 /api/chat，LLM 换成带工具循环的 resume_agent.run。"""
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
+        message = body.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return jsonify({"error": "invalid_request", "message": "message 必须是非空字符串"}), 400
+        session_id = body.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
+
+        if session_id is None:
+            session_id = create_session(g.user["id"], "resume")
+        elif _owned_session(session_id, "resume") is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+
+        history_rows = list_messages(session_id)
+        append_message(session_id, "user", message)
+        messages = build_messages(history_rows, message, system_prompt=SYSTEM_PROMPT)
+        reply = resume_agent.run(
+            messages, request.headers["Authorization"][len("Bearer "):],
+            app.config["MCP_CLIENT_URL"], app.config["DEEPSEEK"])
+        append_message(session_id, "assistant", reply)
+        return jsonify({"session_id": session_id, "reply": reply})
 
     @app.get("/api/resume/list")
     def resume_list():
