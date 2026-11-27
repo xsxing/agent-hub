@@ -1,0 +1,32 @@
+# 项目二（mcp-client）镜像：调用 MCP 的一方（Flask REST 服务）
+# 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
+# uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
+#   cd mcp-client && docker build -t mcp-demo-client:dev .
+#   deploy/ 下：docker compose build client
+FROM python:3.14-slim
+
+# 独立虚拟环境（不在镜像里装 uv，直接 pip 安装带哈希锁定的依赖）
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# 先只拷依赖清单，利用层缓存：requirements.txt 不变时安装不重跑
+COPY mcp-client/requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv \
+    && pip install --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+# 再拷入子项目代码（WORKDIR /app → 容器内布局 /app/mcp_client/）
+COPY mcp-client/mcp_client/ /app/mcp_client/
+
+# 非 root 运行
+RUN useradd --create-home --uid 1000 demo \
+    && chown -R demo:demo /app
+USER demo
+
+EXPOSE 8000
+
+CMD ["gunicorn", "--workers", "2", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "mcp_client.wsgi:app"]

@@ -184,6 +184,42 @@ mcp-demo/
 └── README.md
 ```
 
+## Docker Compose 部署
+
+整套应用（PostgreSQL + 三个后端 + 前端）用 `deploy/` 下的一条命令起：
+
+```bash
+cd deploy
+cp .env.example .env      # 填好 JWT_SECRET 和 DEEPSEEK_API_KEY（密钥不入库）
+docker compose up -d --build
+```
+
+然后访问 `http://localhost:8080`（前端，整套应用的唯一入口）。
+
+服务组成：
+
+| 服务 | 说明 | 宿主机端口 |
+|---|---|---|
+| `db` | PostgreSQL 17，两个库：`mcp_demo`（项目一）、`mcp_demo_agent`（项目三） | 127.0.0.1:5432 |
+| `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
+| `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
+| `client` | 项目二：调用 MCP 的一方 | 不开放 |
+| `agent` | 项目三：AI agent 服务 | 不开放 |
+| `web` | 前端：nginx 托管静态产物并反向代理 `/api` | 8080 |
+
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*` 由 nginx 转给
+`server`，其余 `/api` 转给 `agent`。数据放在命名卷 `db-data` 里，首次初始化时
+`deploy/postgres/init/` 下的脚本会建出 `mcp_demo_agent` 库。
+
+常用操作（都在 `deploy/` 下执行）：
+
+```bash
+docker compose up -d db    # 只起数据库（跑测试用）
+docker compose logs -f web # 看日志
+docker compose down        # 停止并删除容器（数据卷保留）
+docker compose down -v     # 连数据卷一起删（清空全部数据）
+```
+
 ## 已知限制
 
 - `/mcp` 是无状态、只提供 tools 的服务端：不支持服务端主动推送（SSE 长连接）、进度通知、resources、prompts。

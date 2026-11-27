@@ -1,0 +1,33 @@
+# 项目三（agent）镜像：AI agent 服务（Flask + DeepSeek）
+# 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
+# uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
+#   cd agent && docker build -t mcp-demo-agent:dev .
+#   deploy/ 下：docker compose build agent
+FROM python:3.14-slim
+
+# 独立虚拟环境（不在镜像里装 uv，直接 pip 安装带哈希锁定的依赖）
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# 先只拷依赖清单，利用层缓存：requirements.txt 不变时安装不重跑
+COPY agent/requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv \
+    && pip install --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+# 再拷入子项目代码（WORKDIR /app → 容器内布局 /app/agent/）
+COPY agent/agent/ /app/agent/
+
+# 非 root 运行
+RUN useradd --create-home --uid 1000 demo \
+    && chown -R demo:demo /app
+USER demo
+
+EXPOSE 8000
+
+# DEEPSEEK_API_KEY 由应用自身在启动时校验（无 Key fail fast），这里直接透传即可
+CMD ["gunicorn", "--workers", "2", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "agent.wsgi:app"]
