@@ -36,36 +36,110 @@
 
 ## 快速开始
 
-需要 Python 3.11+ 与 Docker（PostgreSQL 由 `deploy/docker-compose.yml` 的 `db` 服务提供）。
+两种启动方式任选其一；两种方式的**首次配置**相同（见本节末尾）。
+
+### 方式 A：Docker Compose（推荐，一条命令）
+
+需要 Docker。PostgreSQL、三个后端、前端都由 `deploy/docker-compose.yml` 编排。
 
 ```bash
-uv sync                                                # 依赖由 uv workspace 管理（根 pyproject.toml + uv.lock）
-cd deploy && cp .env.example .env && docker compose up -d db && cd ..
-uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head   # 项目一建表（应用启动不再建表）
-uv run alembic -c agent/agent/alembic.ini upgrade head             # 项目三建表（跑 agent 需要先迁移）
-
-export JWT_SECRET=$(uv run python -c "import secrets; print(secrets.token_hex(32))")
+cd deploy
+cp .env.example .env      # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
+docker compose up -d --build
 ```
 
+打开 `http://localhost:8080`（nginx 唯一入口）。
+
+- 启动顺序：`db` → 一次性 `migrate-server` / `migrate-agent`（自动执行 Alembic）→
+  `server` / `client` / `agent` → `web`。
+- **依赖或迁移有变化时必须加 `--build`**（例如 `requirements.txt` / Dockerfile 变更），
+  否则旧镜像里可能缺新包。
+- 服务组成、日志、停止方式见下方「Docker Compose 部署」。
+- 模型配置优先在 `/settings` 页面完成；`DEEPSEEK_API_KEY` 只是未配置时的环境变量回退。
+
+### 方式 B：本地三进程 + 前端
+
+需要 Python 3.11+、Node.js、Docker（只用它跑 `db`）。
+
 ```bash
-# 终端 1：项目一
-uv run gunicorn -w 4 -b 0.0.0.0:8001 mcp_server.wsgi:app
+# 1) 依赖
+uv sync
+cd frontend && npm install && cd ..
 
-# 终端 2：项目二
-uv run gunicorn -w 4 -b 0.0.0.0:8002 mcp_client.wsgi:app
+# 2) 只起数据库
+cd deploy && docker compose up -d db && cd ..
 
-# 终端 3：项目三（agent，需要 DEEPSEEK_API_KEY 与已迁移的 agent 库）
-DEEPSEEK_API_KEY=<你的 Key> AGENT_DATABASE_URL=postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent \
-    uv run gunicorn -w 4 -b 0.0.0.0:8003 agent.wsgi:app
+# 3) 迁移（新库、拉代码后、升级后都要执行）
+uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head
+uv run alembic -c agent/agent/alembic.ini upgrade head
+```
 
-# 没有 gunicorn（Windows）时用 Flask 自带服务器：
+**4) 准备一份固定的本地环境文件（只生成一次，不要每次重新生成）**：
+
+```bash
+if [ ! -f .env.local ]; then
+  cat > .env.local <<EOF
+JWT_SECRET=$(uv run python -c 'import secrets; print(secrets.token_hex(32))')
+AGENT_DATABASE_URL=postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent
+# DEEPSEEK_API_KEY=sk-...   # 可选：不在 /settings 配置时的回退 Key
+EOF
+  chmod 600 .env.local
+  grep -qxF '.env.local' .gitignore || printf '\n.env.local\n' >> .gitignore
+fi
+```
+
+> **`JWT_SECRET` 必须固定**：模型配置里的 API Key 用它派生 Fernet 密钥加密；换掉后旧 Key 解不开，
+> 需要去 `/settings` 重填一次 Key。三个服务里只有**项目一**需要它；项目二/agent 不读。
+> `if [ ! -f .env.local ]` 保证只在首次生成，不会覆盖已有值。
+> **如果已经保存过模型配置**，请把当前在用的 `JWT_SECRET` 写进 `.env.local`（不要重新生成）；
+> 若已经换了，去 `/settings` 重填一次 Key 即可。
+
+三个终端（项目一 / agent 先 source 同一份 `.env.local`；项目二不读它，直接起）：
+
+```bash
+# 终端 1：项目一（读 JWT_SECRET）
+set -a; source .env.local; set +a
+uv run gunicorn -w 4 -b 0.0.0.0:8001 \
+  --access-logfile - --error-logfile - mcp_server.wsgi:app
+
+# 终端 2：项目二（默认 MCP_SERVER_URL 指向 127.0.0.1:8001/mcp）
+uv run gunicorn -w 4 -b 0.0.0.0:8002 \
+  --access-logfile - --error-logfile - mcp_client.wsgi:app
+
+# 终端 3：agent（读 AGENT_DATABASE_URL；Key 可在 /settings 配）
+set -a; source .env.local; set +a
+uv run gunicorn -w 4 -b 0.0.0.0:8003 \
+  --access-logfile - --error-logfile - agent.wsgi:app
+```
+
+前端（另开终端）：
+
+```bash
+cd frontend
+npm run dev        # http://localhost:5173
+# 从别的机器/容器访问时：
+# npm run dev -- --host 0.0.0.0 --port 5173
+```
+
+没有 gunicorn（Windows）时用 Flask 自带服务器：
+
+```bash
+set -a; source .env.local; set +a
 uv run python -m flask --app mcp_server.wsgi run --port 8001
 uv run python -m flask --app mcp_client.wsgi run --port 8002
 uv run python -m flask --app agent.wsgi run --port 8003
 ```
 
-数据库连接串由环境变量 `DATABASE_URL` 给出，默认连本机 5432 的 `mcp_demo` 库；
-agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
+数据库连接串：项目一 `DATABASE_URL`（默认连本机 `mcp_demo`），agent `AGENT_DATABASE_URL`
+（默认 `mcp_demo_agent`）。
+
+### 首次配置（两种方式相同）
+
+1. 注册**第一个用户** → 自动成为管理员。
+2. 顶栏进 `/settings`：选供应商（DeepSeek / GLM / 自定义）→ 地址自动带出 →
+   填 API Key → **测试连接并拉取模型** → 选模型 → 保存。
+3. GLM 不支持思考等级（页面自动隐藏）；供应商 `/models` 不可用时用内置清单兜底。
+4. 换供应商后保存必须重新填 Key（旧 Key 通常对新供应商无效）。
 
 ### 项目三（agent）说明
 
@@ -268,7 +342,7 @@ def remark_order(order_id: int, note: str) -> dict:
 
 | 变量 | 项目 | 默认值 | 说明 |
 |---|---|---|---|
-| `JWT_SECRET` | 一 | 无（随机生成） | 签名密钥，至少 32 字节。多进程部署必须显式设置，否则各进程互不认可令牌；**轮换后需在 `/settings` 重存模型配置的 Key**（Key 的加密密钥由它派生） |
+| `JWT_SECRET` | 一 | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
 | `DATABASE_URL` | 一 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo` | SQLAlchemy 连接串 |
 | `MCP_PATH` | 一 | `/mcp` | MCP 端点路径 |
 | `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
@@ -280,14 +354,19 @@ def remark_order(order_id: int, note: str) -> dict:
 | `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
 | `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
 
+> 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
+> `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
+> 一次性生成、不要每次重新生成，原因见「快速开始 · 方式 B」。
+
 ## 测试
 
 ```bash
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-180 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取与会话覆盖、工具注册、
-MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归与生产配置路径回归）、集成测试
+219 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
+MCP 客户端的代理环境隔离）、集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
@@ -352,6 +431,8 @@ mcp-demo/
 
 ## Docker Compose 部署
 
+> 一键启动见「快速开始 · 方式 A」；本节是服务组成与运维细节。
+
 整套应用（PostgreSQL + 三个后端 + 前端）用 `deploy/` 下的一条命令起：
 
 ```bash
@@ -361,6 +442,10 @@ docker compose up -d --build
 ```
 
 然后访问 `http://localhost:8080`（前端，整套应用的唯一入口）。
+
+- 首次启动会自动执行两个库的 Alembic 迁移（`migrate-server` / `migrate-agent`）。
+- `requirements.txt`、Dockerfile 或依赖有变化时必须加 `--build`，否则旧镜像可能缺新包。
+- 注册第一个用户（管理员）后，进 `/settings` 配置模型供应商与 API Key。
 
 服务组成：
 
@@ -383,10 +468,10 @@ docker compose up -d --build
 常用操作（都在 `deploy/` 下执行）：
 
 ```bash
-docker compose up -d db    # 只起数据库（跑测试用）
-docker compose logs -f web # 看日志
-docker compose down        # 停止并删除容器（数据卷保留）
-docker compose down -v     # 连数据卷一起删（清空全部数据）
+docker compose up -d db                        # 只起数据库（本地开发/跑测试用）
+docker compose logs -f server client agent web # 看日志（gunicorn 默认不带 access log）
+docker compose down                            # 停止并删除容器（数据卷保留）
+docker compose down -v                         # 连数据卷一起删（清空全部数据）
 ```
 
 ## 已知限制
