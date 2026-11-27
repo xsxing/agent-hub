@@ -62,7 +62,8 @@ Agent 服务（项目三，Flask，端口 8003）
 
 - Python 3.11+（SQLAlchemy 2.1 的最低要求），技术栈：Flask + PostgreSQL（Flask-SQLAlchemy 3.1 / SQLAlchemy 2.1，驱动 psycopg 3）。
 - 依赖用 uv 管理（2026-11-27 修订）：uv workspace——仓库根 `pyproject.toml` + `uv.lock`，每个子项目一份 `pyproject.toml`，
-  不再有 requirements*.txt；开发用 `uv sync`，容器镜像从锁文件安装。
+  不再有手写的 requirements 文件；开发用 `uv sync`。每个后端子项目保留一份从 `uv.lock` 导出的 `requirements.txt`
+  （带精确版本与哈希，`scripts/requirements.sh` 一键重新导出），只给 Docker 构建用，镜像里不装 uv。
   （2026-11-27 修订：存储由 SQLite 改为 PostgreSQL，项目一的接口与行为不变。）
 - 部署用 Docker Compose（2026-11-27 修订）：`deploy/docker-compose.yml` 统一管理数据库与全部应用服务，nginx 是唯一入口。
 - DeepSeek 走 OpenAI 兼容协议（`https://api.deepseek.com`，模型 `deepseek-chat`），
@@ -99,6 +100,7 @@ mcp-demo/
 ├── mcp-server/               项目一：MCP 服务端 + 用户系统（Flask，端口 8001）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明（uv workspace 成员）
+│   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
 │   └── mcp_server/           Python 包
 │       ├── app.py / auth.py / mcp_endpoint.py / orders.py
 │       ├── extensions.py     db = SQLAlchemy() 实例
@@ -109,10 +111,12 @@ mcp-demo/
 ├── mcp-client/               项目二：调用 MCP 的一方（Flask，端口 8002）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明
+│   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
 │   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）
 ├── agent/                    项目三：agent 服务（Flask，端口 8003）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明
+│   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
 │   └── agent/                Python 包
 │       ├── app.py            应用入口：路由、CORS、错误处理
 │       ├── wsgi.py           gunicorn 入口
@@ -140,6 +144,7 @@ mcp-demo/
 │       └── components/       MessageBubble.vue（消息气泡）、ResumePreview.vue（Markdown 预览）
 ├── deploy/                   部署：docker-compose.yml、.env.example、postgres 初始化脚本
 ├── pyproject.toml            uv workspace 根（成员、开发依赖组）
+├── scripts/requirements.sh  从 uv.lock 导出各子项目的 requirements.txt
 ├── uv.lock                   全部依赖的锁定版本
 ├── tests/                    全部测试（含跨服务集成测试），mock DeepSeek + 项目二
 ├── docs/superpowers/         设计文档与实施计划
@@ -237,7 +242,8 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 | agent | 项目三（gunicorn + agent.wsgi:app，容器内 8000） | 不对外开放 |
 | web | nginx：托管前端静态产物 + 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
 
-- 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录。
+- 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录，
+  依赖用该子项目目录下由 uv.lock 导出的 `requirements.txt` 安装（`pip install --require-hashes`），镜像里不装 uv。
 - 前端镜像由 `frontend/Dockerfile` + `frontend/nginx.conf` 构建（node 构建静态产物 → nginx 托管），反向代理的上游地址
   通过环境变量 `UPSTREAM_SERVER` / `UPSTREAM_AGENT` 注入。
 - **nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
