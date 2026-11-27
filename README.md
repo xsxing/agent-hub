@@ -73,7 +73,44 @@ agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
   由 agent 去项目一 `GET /api/auth/me` 换取用户信息，因此浏览器端把项目一的令牌直接用于 8003 即可。
 - **工具调用经项目二**：简历的保存/列表/取详情/删除都经项目二 `POST /api/tools/<name>/call`
   转发到项目一，agent 不直连项目一的 `/mcp`。
-- **DeepSeek Key**：`DEEPSEEK_API_KEY` 未设置时 agent 启动即失败（fail fast）。
+- **模型配置**：优先用 `/settings` 保存的全局配置（存项目一的库，单份）；未配置时回退
+  环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按"全局配置 + 会话覆盖"解析
+  （经项目二转发、5 秒内存缓存），保存后即时生效，无需重启。
+- **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，
+  提示去 `/settings` 配置（这是"运行期可配"后的语义变化）。
+
+## 用户管理与模型配置（/users、/settings）
+
+顶栏在 `user.role === "admin"` 时显示"设置"和"用户"入口；非管理员访问由路由守卫送回 `/chat`。
+
+**`/settings`（管理员）**——全局模型配置，单份存 PostgreSQL：
+
+- Base URL（OpenAI 兼容协议根地址）、API Key（只写不读：页面只回显脱敏值，留空保存 = 沿用旧 Key）
+- "测试连接并拉取模型"：用填写的 Key 请求 `{base_url}/models`；成功后才能从下拉框选模型，
+  **未填 Key 时按钮禁用**（供应商返回的 `effort.supported_levels` 会一并带出）
+- 思考等级：默认 / low / high / max
+- 保存成功即对所有用户与新建会话生效
+
+> 截图位：`docs/screenshots/settings.png`（待补）
+
+**`/users`（管理员）**——用户列表、角色切换（user/admin）、删除用户（二次确认）。
+不能改/删自己，且系统至少保留一个管理员。
+
+> 截图位：`docs/screenshots/users.png`（待补）
+
+**会话级覆盖**：聊天页与简历页头部有"模型 / 思考"两个下拉（仅在全局配置已保存时显示）。
+改动只写当前会话的覆盖（`PATCH .../model-config`），其他会话与全局配置不受影响；
+"新建会话"回到全局值；尚未发消息（没有会话）时控件禁用。
+
+**Key 的存储与回退**：
+
+- API Key 用 Fernet 加密落库，密钥从 `JWT_SECRET` 的 SHA-256 派生；任何接口都不回传明文，
+  管理页只显示前 4 位 + `****`。
+- 从未在页面保存过配置（或配置缺 Key）时，agent 回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。
+- **轮换 `JWT_SECRET` 后旧 Key 解不开**：配置按"未设置"处理并回退环境变量，需要在 `/settings`
+  重新保存一次 API Key（服务日志会提示解密失败）。
+- `/api/model-config/current` 含明文 Key，只供 agent 经项目二内部读取；浏览器入口只暴露
+  `/api/model-config/options`（不含 Key）。
 
 ## 依赖与 requirements.txt
 
@@ -140,6 +177,14 @@ MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求
 | POST | `/api/auth/logout` | 撤销 refresh token |
 | GET | `/api/auth/me` | 当前用户信息 |
 | POST | `/mcp` | MCP 端点（JSON-RPC） |
+| GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
+| PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
+| DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
+| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏） |
+| POST | `/api/admin/model-config` | 管理员：保存配置；`api_key` 空 = 保持旧值 |
+| POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表 |
+| GET | `/api/model-config/options` | 登录用户：模型/思考等级选项（不含 Key） |
+| GET | `/api/model-config/current` | 内部：agent 经项目二读取生效配置（含明文 Key，不从浏览器入口暴露） |
 | GET | `/health` | 健康检查 |
 
 MCP 工具：
@@ -177,6 +222,8 @@ MCP 工具：
 | GET | `/api/resume/list` | 当前用户简历列表，`?limit=<n>` 可选；返回 `{"success": true, "data": […]}` |
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
+| GET / PATCH | `/api/chat/<session_id>/model-config` | 聊天会话的模型/思考等级覆盖（null = 用全局） |
+| GET / PATCH | `/api/resume/chat/<session_id>/model-config` | 简历会话的模型/思考等级覆盖 |
 | GET | `/health` | 健康检查（免鉴权） |
 
 出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；
@@ -209,14 +256,14 @@ def remark_order(order_id: int, note: str) -> dict:
 
 | 变量 | 项目 | 默认值 | 说明 |
 |---|---|---|---|
-| `JWT_SECRET` | 一 | 无（随机生成） | 签名密钥，至少 32 字节。多进程部署必须显式设置，否则各进程互不认可令牌 |
+| `JWT_SECRET` | 一 | 无（随机生成） | 签名密钥，至少 32 字节。多进程部署必须显式设置，否则各进程互不认可令牌；**轮换后需在 `/settings` 重存模型配置的 Key**（Key 的加密密钥由它派生） |
 | `DATABASE_URL` | 一 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo` | SQLAlchemy 连接串 |
 | `MCP_PATH` | 一 | `/mcp` | MCP 端点路径 |
 | `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
 | `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.mcp_demo_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 | `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent` | agent 库的 SQLAlchemy 连接串 |
-| `DEEPSEEK_API_KEY` | 三 | 无（必填） | DeepSeek API Key，不填 agent 启动即失败 |
+| `DEEPSEEK_API_KEY` | 三 | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
 | `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
 | `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
 
@@ -226,13 +273,16 @@ def remark_order(order_id: int, note: str) -> dict:
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-137 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归）、集成测试
+180 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取与会话覆盖、工具注册、
+MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归与生产配置路径回归）、集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
 项目一 + 项目二真跑在随机端口，agent 用 Flask test client，DeepSeek 用假实现，
 覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。
-每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
+`tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖"全局配置 → 会话覆盖 → LLM 调用"
+的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库
+（conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 ## 目录结构
 
@@ -293,7 +343,7 @@ mcp-demo/
 
 ```bash
 cd deploy
-cp .env.example .env      # 填好 JWT_SECRET 和 DEEPSEEK_API_KEY（密钥不入库）
+cp .env.example .env      # 至少填好 JWT_SECRET（密钥不入库）；DEEPSEEK_API_KEY 可选，也可启动后在 /settings 配置
 docker compose up -d --build
 ```
 
@@ -310,9 +360,11 @@ docker compose up -d --build
 | `agent` | 项目三：AI agent 服务 | 不开放 |
 | `web` | 前端：nginx 托管静态产物并反向代理 `/api` | 8080 |
 
-后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*` 由 nginx 转给
-`server`，其余 `/api` 转给 `agent`。数据放在命名卷 `db-data` 里，首次初始化时
-`deploy/postgres/init/` 下的脚本会建出 `mcp_demo_agent` 库。
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
+与 `/api/model-config/options` 由 nginx 转给 `server`，其余 `/api` 转给 `agent`。
+`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
+数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
+`mcp_demo_agent` 库。
 
 常用操作（都在 `deploy/` 下执行）：
 

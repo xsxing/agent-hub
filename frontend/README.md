@@ -20,13 +20,16 @@ npm run build      # 产物输出到 dist/
 前端请求一律使用相对路径（同源），不写死主机和端口：
 
 - **开发时**：由 Vite dev server 代理（规则见 `vite.config.js`）——
-  - `/api/auth` → `http://127.0.0.1:8001`（项目一认证服务，`mcp-server/`）
+  - `/api/auth`、`/api/admin` → `http://127.0.0.1:8001`（项目一：认证 + 用户/模型配置管理）
+  - `/api/model-config/options` → `http://127.0.0.1:8001`（登录用户可读的模型选项，不含 Key）
   - 其余 `/api` → `http://127.0.0.1:8003`（项目三 agent 服务，`agent/`，聊天/简历接口）
 - **部署时**：由 nginx 按相同规则反向代理（见 `nginx/default.conf.template`，
-  由 `Dockerfile` 打进镜像，Task 11 提供）。
+  由 `Dockerfile` 打进镜像）。含明文 Key 的 `/api/model-config/current` 只在后端内部链路使用，
+  不从浏览器入口暴露。
 
 后端服务在同仓库的三个子项目里，启动命令见仓库根 README 的快速开始一节（8001 / 8002 / 8003）；
-其中 8003 需要设置 `DEEPSEEK_API_KEY`。三个服务全部就绪后，`npm run dev` 即可完整联调。
+8003 的模型 Key 可在 `/settings` 页面配置，也可用 `DEEPSEEK_API_KEY` 回退。
+三个服务全部就绪后，`npm run dev` 即可完整联调。
 
 ## Docker 镜像（nginx 唯一入口）
 
@@ -68,6 +71,19 @@ LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长�
 - 刷新失败或重放仍 401：清空登录态并跳转 `/login`（不会循环）。
 - 登出时会同时清除会话 key（`mcp_chat_session`、`mcp_resume_session`），避免换账号后串用历史会话。
 
+## 管理员页面与会话模型切换
+
+- `/settings`（管理员）：全局模型配置（Base URL / API Key（只写不读、脱敏占位）/ 模型下拉 /
+  思考等级），"测试连接并拉取模型"在填写 Key 后才可用；保存后所有会话立即生效。
+  截图位：`docs/screenshots/settings.png`（待补）。
+- `/users`（管理员）：用户列表、角色切换、删除（confirm）；不能改/删自己，至少保留一个管理员。
+  截图位：`docs/screenshots/users.png`（待补）。
+- 聊天页 / 简历页头部：全局配置已保存时显示"模型 / 思考"下拉。改动只写当前会话的覆盖
+  （`PATCH .../model-config`），其他会话与全局配置不受影响；"新建会话"回到全局值。
+  拉取到的完整模型列表存 Pinia（`stores/model.js`），刷新后回落到 `/api/model-config/options`
+  的已配置模型。
+- 顶栏按 `user.role === "admin"` 显示入口；路由守卫 `meta.admin` 拦截非管理员。
+
 ## 手动验收清单
 
 ### 建议动作按钮（[开发]/[部署] 均可）
@@ -90,6 +106,17 @@ LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长�
 - [ ] 注册新用户 → 自动登录 → 跳转 `/chat`
 - [ ] 刷新页面后仍保持登录（token 持久化生效）
 - [ ] 登出后回到 `/login`，再刷新仍保持登出
+
+### 管理员：/settings、/users 与会话切换
+
+- [ ] 管理员顶栏出现"设置 / 用户"；普通用户看不到，直接访问 `/settings` 被送回 `/chat`
+- [ ] `/settings`：Key 为空时"测试连接"禁用；填正确 Key 后拉取到模型，下拉可选
+- [ ] `/settings`：错误 Key 显示中文错误，模型列表不更新
+- [ ] `/settings`：保存后提示成功；刷新页面 Key 只显示脱敏值（前 4 位 + `****`）
+- [ ] `/users`：改角色/删除有确认与错误回显；不能操作自己
+- [ ] 聊天：发出第一条消息后可切换模型/思考；该会话后续调用使用新值，其他会话不受影响
+- [ ] 聊天：新建会话后控件回到"全局"
+- [ ] 简历页的会话级切换同样生效
 
 ### 1. 401 处理不循环（token 失效只刷新一次，失败落地登录页）
 
