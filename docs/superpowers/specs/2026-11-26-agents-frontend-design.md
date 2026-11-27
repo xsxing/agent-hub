@@ -3,7 +3,7 @@
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
 修订：2026-11-27 仓库布局调整：`mcp-demo` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
-修订：2026-11-27 数据库全部改用 PostgreSQL（SQLAlchemy ORM + Alembic 管理结构），应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
+修订：2026-11-27 数据库全部改用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic 管理结构），依赖改用 uv 管理，应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
 
@@ -60,7 +60,9 @@ Agent 服务（项目三，Flask，端口 8003）
 
 ## 约束
 
-- Python 3.10+，与现有两个项目同一套技术栈：Flask + PostgreSQL（SQLAlchemy 2.0 ORM，驱动 psycopg 3）。
+- Python 3.11+（SQLAlchemy 2.1 的最低要求），技术栈：Flask + PostgreSQL（Flask-SQLAlchemy 3.1 / SQLAlchemy 2.1，驱动 psycopg 3）。
+- 依赖用 uv 管理（2026-11-27 修订）：uv workspace——仓库根 `pyproject.toml` + `uv.lock`，每个子项目一份 `pyproject.toml`，
+  不再有 requirements*.txt；开发用 `uv sync`，容器镜像从锁文件安装。
   （2026-11-27 修订：存储由 SQLite 改为 PostgreSQL，项目一的接口与行为不变。）
 - 部署用 Docker Compose（2026-11-27 修订）：`deploy/docker-compose.yml` 统一管理数据库与全部应用服务，nginx 是唯一入口。
 - DeepSeek 走 OpenAI 兼容协议（`https://api.deepseek.com`，模型 `deepseek-chat`），
@@ -70,9 +72,9 @@ Agent 服务（项目三，Flask，端口 8003）
 - 前端 Vue 3 + Vite，是仓库里的独立子项目 `frontend/`，独立构建部署，产物由 nginx 托管。
 - 仓库布局（2026-11-27 修订）：`/mnt/d/work/mcp-demo` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
   所有测试集中在仓库根的 `tests/`（含跨服务集成测试）。
-- 应用代码用 ORM（2026-11-27 修订）：SQLAlchemy 2.0 声明式模型 + 表达式 API，不写原生 SQL。
+- 应用代码用 ORM（2026-11-27 修订）：Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db.Model` 声明式模型 + 表达式 API，不写原生 SQL。
 - 数据库结构用 Alembic 管理（2026-11-27 修订）：项目一、项目三各有一套迁移
-  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），`target_metadata` 指向各自的 `Base.metadata`，应用启动时不建表。
+  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），`target_metadata` 指向各自的 `db.metadata`，应用启动时不建表。
 - 聊天消息/简历内容在 DeepSeek 与项目三之间传输属于第三方 API 调用，文档中注明数据出境到 DeepSeek。
 
 ## 备选方案（已讨论后选定 A）
@@ -96,18 +98,21 @@ Agent 服务（项目三，Flask，端口 8003）
 mcp-demo/
 ├── mcp-server/               项目一：MCP 服务端 + 用户系统（Flask，端口 8001）
 │   ├── Dockerfile
+│   ├── pyproject.toml       子项目依赖声明（uv workspace 成员）
 │   └── mcp_server/           Python 包
-│       ├── app.py / auth.py / db.py / mcp_endpoint.py / orders.py
-│       ├── models.py         SQLAlchemy 模型：User、RefreshToken、Order
+│       ├── app.py / auth.py / mcp_endpoint.py / orders.py
+│       ├── extensions.py     db = SQLAlchemy() 实例
+│       ├── models.py         模型：User、RefreshToken、Order
 │       ├── resumes.py        简历工具（本次新增）
 │       ├── alembic.ini       项目一数据库的 Alembic 配置
-│       ├── alembic/          迁移脚本（env.py、script.py.mako、versions/）
-│       └── requirements.txt  Flask, PyJWT, bcrypt, SQLAlchemy, psycopg, alembic, gunicorn
+│       └── alembic/          迁移脚本（env.py、script.py.mako、versions/）
 ├── mcp-client/               项目二：调用 MCP 的一方（Flask，端口 8002）
 │   ├── Dockerfile
-│   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）+ requirements.txt
+│   ├── pyproject.toml       子项目依赖声明
+│   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）
 ├── agent/                    项目三：agent 服务（Flask，端口 8003）
 │   ├── Dockerfile
+│   ├── pyproject.toml       子项目依赖声明
 │   └── agent/                Python 包
 │       ├── app.py            应用入口：路由、CORS、错误处理
 │       ├── wsgi.py           gunicorn 入口
@@ -116,10 +121,10 @@ mcp-demo/
 │       ├── resume_agent.py   简历 agent：工具调用（经项目二 REST）
 │       ├── mcp_tools.py      项目二 REST 的工具代理（调 /api/tools/<name>/call）
 │       ├── history.py        会话与消息存储（PostgreSQL，项目三自己的库 mcp_demo_agent）
-│       ├── models.py         SQLAlchemy 模型：ChatSession、Message
+│       ├── extensions.py     db = SQLAlchemy() 实例
+│       ├── models.py         模型：ChatSession、Message
 │       ├── alembic.ini       项目三数据库的 Alembic 配置
-│       ├── alembic/          迁移脚本
-│       └── requirements.txt  flask, openai, requests, SQLAlchemy, psycopg, alembic, gunicorn
+│       └── alembic/          迁移脚本
 ├── frontend/                 前端应用（Vue 3 + Vite）
 │   ├── Dockerfile            node 构建静态产物 → nginx 托管 + 反向代理
 │   ├── nginx.conf            反向代理规则（与 vite dev 代理一致）
@@ -134,6 +139,8 @@ mcp-demo/
 │       ├── views/            LoginView.vue（登录/注册）、ChatView.vue（聊天）、ResumeView.vue（简历）
 │       └── components/       MessageBubble.vue（消息气泡）、ResumePreview.vue（Markdown 预览）
 ├── deploy/                   部署：docker-compose.yml、.env.example、postgres 初始化脚本
+├── pyproject.toml            uv workspace 根（成员、开发依赖组）
+├── uv.lock                   全部依赖的锁定版本
 ├── tests/                    全部测试（含跨服务集成测试），mock DeepSeek + 项目二
 ├── docs/superpowers/         设计文档与实施计划
 └── README.md
@@ -207,10 +214,12 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 - 两个库：`mcp_demo` 给项目一（users、refresh_tokens、orders、resumes），`mcp_demo_agent` 给项目三（sessions、messages）。
   项目三不碰项目一的库，反过来也一样。
 - 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
-- **ORM**：应用代码一律用 SQLAlchemy 2.0——声明式模型（`mcp-server/mcp_server/models.py`、`agent/agent/models.py`）加表达式 API
+- **ORM**：应用代码一律用 Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db = SQLAlchemy()`、模型继承 `db.Model`
+  （`mcp-server/mcp_server/models.py`、`agent/agent/models.py`）、会话 `db.session`（每个请求一个，随应用上下文结束关闭），
+  查询一律走表达式 API（`select()` / `db.session.execute()` / `db.session.add()` 等），不写原生 SQL。
   （`select()` / `session.execute()` / `session.add()` 等），不写原生 SQL。每个请求一个 `Session`，随请求关闭。
 - 结构由 **Alembic** 管理，项目一、项目三各一套迁移
-  只连自己的库；`target_metadata` 指向各自的 `Base.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。升级命令（仓库根目录执行）：
+  只连自己的库；`target_metadata` 指向各自的 `db.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。升级命令（仓库根目录执行）：
   `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`、`alembic -c agent/agent/alembic.ini upgrade head`。
 - 应用启动时**不再建表**，只检查 `alembic_version` 表是否存在，不存在就报错退出并提示先执行升级命令（fail fast）。
 - 项目一的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移，仓库里不残留 SQLite。
