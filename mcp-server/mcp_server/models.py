@@ -1,0 +1,70 @@
+"""ORM 模型：列与约束与原存储层等价，建表由 Alembic 迁移管理。"""
+
+import datetime as dt
+
+from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .extensions import db
+
+
+class User(db.Model):
+    """用户：第一个注册的是管理员（见 auth.create_user）。"""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    username: Mapped[str] = mapped_column(String(255), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(32), server_default="user")
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "username": self.username,
+            "role": self.role,
+            "created_at": self.created_at,
+        }
+
+
+class RefreshToken(db.Model):
+    """refresh token 只存 SHA-256 哈希，每用一次就轮换。"""
+
+    __tablename__ = "refresh_tokens"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"))
+    expires_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True))
+
+    def as_dict(self) -> dict:
+        return {
+            "token_hash": self.token_hash,
+            "user_id": self.user_id,
+            "expires_at": self.expires_at,
+        }
+
+
+class Order(db.Model):
+    """订单：归属用户，普通用户只看得到自己的。"""
+
+    __tablename__ = "orders"
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    owner_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"))
+    amount: Mapped[float] = mapped_column(Numeric(12, 2))
+    status: Mapped[str] = mapped_column(String(32), server_default="pending")
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "owner_id": self.owner_id,
+            "amount": self.amount,
+            "status": self.status,
+            "created_at": self.created_at,
+        }

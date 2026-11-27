@@ -1,11 +1,11 @@
 # mcp-demo：Flask MCP 服务端 + 调用方
 
-两个独立的 Flask 项目，项目二通过 MCP 协议调用项目一。
+单仓库内的两个后端子项目，项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
-| `mcp_server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单类工具 | 8001 |
-| `mcp_client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
+| `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单类工具 | 8001 |
+| `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
 
 ```
 前端 / 脚本 ──带用户的 access token──▶ 项目二 ──MCP（Streamable HTTP）──▶ 项目一 /mcp
@@ -29,28 +29,36 @@
 
 ## 快速开始
 
-需要 Python 3.10+。以下命令都在本目录执行。
+需要 Python 3.11+ 与 Docker（PostgreSQL 由 `deploy/docker-compose.yml` 的 `db` 服务提供）。
 
 ```bash
-python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements-dev.txt                    # 只跑其中一个项目时装它自己的 requirements.txt
+uv sync                                                # 依赖由 uv workspace 管理（根 pyproject.toml + uv.lock）
+cd deploy && cp .env.example .env && docker compose up -d db && cd ..
+uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head   # 建表（应用启动不再建表）
 
-export JWT_SECRET=$(python -c "import secrets; print(secrets.token_hex(32))")
+export JWT_SECRET=$(uv run python -c "import secrets; print(secrets.token_hex(32))")
 ```
 
 ```bash
 # 终端 1：项目一
-gunicorn -w 4 -b 0.0.0.0:8001 mcp_server.wsgi:app
+uv run gunicorn -w 4 -b 0.0.0.0:8001 mcp_server.wsgi:app
 
 # 终端 2：项目二
-gunicorn -w 4 -b 0.0.0.0:8002 mcp_client.wsgi:app
+uv run gunicorn -w 4 -b 0.0.0.0:8002 mcp_client.wsgi:app
 
 # 没有 gunicorn（Windows）时用 Flask 自带服务器：
-python -m flask --app mcp_server.wsgi run --port 8001
-python -m flask --app mcp_client.wsgi run --port 8002
+uv run python -m flask --app mcp_server.wsgi run --port 8001
+uv run python -m flask --app mcp_client.wsgi run --port 8002
 ```
 
-SQLite 数据库默认建在 `instance/mcp_demo.db`，首次启动自动建表。
+数据库连接串由环境变量 `DATABASE_URL` 给出，默认连本机 5432 的 `mcp_demo` 库。
+
+## 依赖与 requirements.txt
+
+- 开发环境一律 `uv sync`（uv workspace：根 `pyproject.toml` 声明成员与 dev 依赖，`uv.lock` 锁定全部版本）。
+- 各子项目目录下的 `requirements.txt` 由 `scripts/requirements.sh` 从 `uv.lock` 导出，
+  带精确版本与哈希，**只给 Docker 构建用**（`pip install --require-hashes -r requirements.txt`，镜像里不装 uv）。
+  依赖一变就重新运行脚本并一起提交，不要手改这两个文件。
 
 ## 使用方式
 
@@ -68,14 +76,16 @@ curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
 
 ### 2. 命令行（项目二）
 
+`uv sync` 已把两个子项目以可编辑方式装进 `.venv`，命令行可直接执行：
+
 ```bash
-python -m mcp_client.call register alice          # 注册
-python -m mcp_client.call login alice             # 登录，令牌存在 ~/.mcp_demo_credentials.json
-python -m mcp_client.call tools                   # 列出工具
-python -m mcp_client.call call create_order amount=99.5 status=paid
-python -m mcp_client.call call query_order order_id=1
-python -m mcp_client.call call list_orders --json '{"status": "paid"}'
-python -m mcp_client.call logout
+uv run python -m mcp_client.call register alice          # 注册
+uv run python -m mcp_client.call login alice             # 登录，令牌存在 ~/.mcp_demo_credentials.json
+uv run python -m mcp_client.call tools                   # 列出工具
+uv run python -m mcp_client.call call create_order amount=99.5 status=paid
+uv run python -m mcp_client.call call query_order order_id=1
+uv run python -m mcp_client.call call list_orders --json '{"status": "paid"}'
+uv run python -m mcp_client.call logout
 ```
 
 access token 过期后会自动用 refresh token 续期。`--server` 指定项目一的 MCP 地址。
@@ -132,7 +142,7 @@ MCP 工具：
 
 ## 新增一个工具
 
-在 `mcp_server/orders.py` 里照着写一个带类型注解的函数即可，入参 schema 会自动生成：
+在 `mcp-server/mcp_server/orders.py` 里照着写一个带类型注解的函数即可，入参 schema 会自动生成：
 
 ```python
 @tool(description="给订单备注")
@@ -143,44 +153,68 @@ def remark_order(order_id: int, note: str) -> dict:
 参数类型支持 `int`、`float`、`bool`、`str`、`list`、`dict`。在函数里用 `current_user()` 取当前用户，
 抛 `ToolError` 表示业务失败。有默认值的参数是可选参数。
 
+## 数据库
+
+- PostgreSQL 17，由 `deploy/docker-compose.yml` 的 `db` 服务提供（`127.0.0.1:5432`，数据放命名卷）。
+  项目一用 `mcp_demo` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
+  `mcp_demo_agent` 库（给后续的 agent 子项目）。
+- 表结构由 Alembic 管理（`mcp-server/mcp_server/alembic.ini` + `alembic/`），应用启动不再建表，
+  只检查 `alembic_version` 表存在，没有就报错退出，提示先执行迁移。
+- 改了模型后用 `uv run alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"`
+  生成迁移，人工检查后提交；连接串可用 `-x url=…` 覆盖（其次 `DATABASE_URL` 环境变量，最后默认值）。
+
 ## 环境变量
 
 | 变量 | 项目 | 默认值 | 说明 |
 |---|---|---|---|
 | `JWT_SECRET` | 一 | 无（随机生成） | 签名密钥，至少 32 字节。多进程部署必须显式设置，否则各进程互不认可令牌 |
-| `DATABASE` | 一 | `instance/mcp_demo.db` | SQLite 文件路径 |
+| `DATABASE_URL` | 一 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo` | SQLAlchemy 连接串 |
 | `MCP_PATH` | 一 | `/mcp` | MCP 端点路径 |
 | `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
 | `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.mcp_demo_credentials.json` | 命令行保存令牌的文件 |
+| `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 
 ## 测试
 
 ```bash
-python -m pytest
+uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
 38 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为，以及集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用）。
+每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 ## 目录结构
 
 ```
 mcp-demo/
-├── mcp_server/              项目一
-│   ├── app.py               应用入口：配置、注册蓝图、初始化数据库
-│   ├── wsgi.py              gunicorn 入口
-│   ├── auth.py              用户系统、JWT 签发与校验、/api/auth/*
-│   ├── db.py                SQLite 建表与连接管理
-│   ├── mcp_endpoint.py      /mcp：Streamable HTTP 传输层（JSON-RPC）
-│   ├── tools.py             工具注册表
-│   └── orders.py            订单工具
-├── mcp_client/              项目二
-│   ├── app.py               REST 服务：校验令牌格式后转发
-│   ├── wsgi.py              gunicorn 入口
-│   ├── client.py            MCP 客户端封装（基于官方 mcp SDK）
-│   └── call.py              命令行
-├── tests/
-├── requirements-dev.txt     两个项目的依赖 + pytest
+├── mcp-server/              项目一（uv workspace 成员）
+│   ├── pyproject.toml
+│   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
+│   └── mcp_server/
+│       ├── app.py           应用入口：配置、注册蓝图、连接数据库并自检
+│       ├── wsgi.py          gunicorn 入口
+│       ├── auth.py          用户系统、JWT 签发与校验、/api/auth/*
+│       ├── extensions.py    Flask-SQLAlchemy 实例（db）
+│       ├── models.py        ORM 模型（users / refresh_tokens / orders）
+│       ├── alembic.ini      Alembic 配置（script_location 用 %(here)s 定位）
+│       ├── alembic/         迁移环境与版本文件
+│       ├── mcp_endpoint.py  /mcp：Streamable HTTP 传输层（JSON-RPC）
+│       ├── tools.py         工具注册表
+│       └── orders.py        订单工具
+├── mcp-client/              项目二（uv workspace 成员）
+│   ├── pyproject.toml
+│   ├── requirements.txt     同上，导出产物
+│   └── mcp_client/
+│       ├── app.py           REST 服务：校验令牌格式后转发
+│       ├── wsgi.py          gunicorn 入口
+│       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
+│       └── call.py          命令行
+├── deploy/                  docker-compose.yml（本阶段只有 db 服务）、.env.example、postgres 初始化脚本
+├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
+├── tests/                   全部测试（uv workspace 下统一放在仓库根）
+├── pyproject.toml           workspace 定义与 dev 依赖
+├── uv.lock
 └── README.md
 ```
 
@@ -190,4 +224,6 @@ mcp-demo/
   需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
 - 项目二每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
-- SQLite 适合单机小规模；多机部署换成正式数据库，并把 access token 换成 RS256 签名以便多个服务校验。
+- **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/mcp_demo.db` 里的数据不会
+  被带走，需要保留时请自行导出重放。
+- agent 子项目与完整 Compose 部署（nginx 唯一入口等）在后续任务中落地，README 暂不展开。

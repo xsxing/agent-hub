@@ -1,9 +1,10 @@
 """工具注册表：用 @tool 装饰普通函数，根据类型注解自动生成入参 schema。"""
 
+import datetime as dt
 import inspect
 import json
 import logging
-import sqlite3
+from decimal import Decimal
 from typing import Any, get_origin, get_type_hints
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,15 @@ def _to_text(value) -> str:
     if isinstance(value, str):
         return value
 
-    def row_to_dict(item):
-        if isinstance(item, sqlite3.Row):  # 查询结果行
-            return dict(item)
+    def serialize(item):
+        if isinstance(item, dt.datetime):  # 时间统一输出 UTC 的 "YYYY-MM-DD HH:MM:SS"
+            moment = item if item.tzinfo is None else item.astimezone(dt.timezone.utc)
+            return moment.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(item, Decimal):  # 数值列（如订单金额）按数字输出，不带引号
+            return float(item)
         raise TypeError(f"工具返回值无法转成 JSON: {type(item).__name__}")
 
-    return json.dumps(value, ensure_ascii=False, indent=2, default=row_to_dict)
+    return json.dumps(value, ensure_ascii=False, indent=2, default=serialize)
 
 
 def call_tool(name: str, arguments: dict) -> tuple[str, bool]:
