@@ -9,6 +9,7 @@
 import threading
 
 import pytest
+import requests
 from werkzeug.serving import make_server
 
 from agent import mcp_tools
@@ -111,6 +112,44 @@ def test_call_mcp_tool_bad_token(second_server):
         call_mcp_tool("list_orders", {}, "garbage", second_server)
 
 
+# —— 防御性解析：项目二回 2xx 但响应体不是可用的 JSON 对象 ——
+#
+# 真实项目二永远用 jsonify 回 JSON 对象，下面三类响应只能来自行为异常的
+# 中间层（如把请求重定向到 HTML 页的反向代理），真实链路构造不出来，
+# 所以这里 stub 掉 call_mcp_tool 依赖的 requests.post，单测防御分支。
+# 按全局约束，凡是不是可用的项目二响应都必须归一为 ToolProxyError
+# （app 层转 502 mcp_unavailable），而不是裸的 JSONDecodeError /
+# AttributeError 漏成未文档化的 500。
+
+
+@pytest.fixture
+def fake_p2_post(monkeypatch):
+    """把 agent.mcp_tools 用的 requests.post 换成返回预设假 Response 的实现。"""
+    def _install(text, status_code=200, content_type="application/json"):
+        response = requests.Response()
+        response.status_code = status_code
+        response.encoding = "utf-8"
+        response._content = text.encode("utf-8")
+        response.headers["Content-Type"] = content_type
+        monkeypatch.setattr(
+            mcp_tools.requests, "post",
+            lambda url, json=None, headers=None, timeout=None: response)
+        return response
+    return _install
+
+
+@pytest.mark.parametrize("text, content_type", [
+    ("<html>网关错误</html>", "text/html"),  # 非 JSON：如中间层重定向到 HTML 页
+    ("[]", "application/json"),  # 合法 JSON 但不是对象
+    ('"x"', "application/json"),  # 合法 JSON 但不是对象
+], ids=["non-json-body", "json-array", "json-string"])
+def test_call_mcp_tool_unusable_body_raises_toolproxyerror(fake_p2_post, text, content_type):
+    """2xx 但响应体不可用：抛 ToolProxyError，而非裸 JSONDecodeError / AttributeError。"""
+    fake_p2_post(text, content_type=content_type)
+    with pytest.raises(ToolProxyError):
+        call_mcp_tool("list_orders", {}, "token", "http://127.0.0.1:1")
+
+
 # —— resume_tool_definitions：给 DeepSeek 的 tools 参数 ——
 
 
@@ -203,4 +242,15 @@ def test_resume_endpoint_401_mapping(agent_app_with_p2, token, monkeypatch):
     assert response.status_code == 401
     body = response.get_json()
     assert body["error"] == "unauthorized"
+    assert body["message"]
+
+
+def test_resume_list_p2_garbage_body_502(agent_app_with_p2, token, fake_p2_post):
+    """项目二回 2xx 但响应体不是 JSON 对象：经 errorhandler 转 502 mcp_unavailable。"""
+    fake_p2_post("<html>网关错误</html>", content_type="text/html")
+    response = agent_app_with_p2.test_client().get(
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 502
+    body = response.get_json()
+    assert body["error"] == "mcp_unavailable"
     assert body["message"]
