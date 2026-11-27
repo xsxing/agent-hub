@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp-server",
     "mcp-client",
+    "mcp-agent",
 ]
 
 [dependency-groups]
@@ -20,9 +21,11 @@ package = false
 [tool.uv.sources]
 mcp-server = { workspace = true }
 mcp-client = { workspace = true }
+mcp-agent = { workspace = true }
 
 [tool.uv.workspace]
 members = [
     "mcp-server",
     "mcp-client",
+    "agent",
 ]
