@@ -41,6 +41,9 @@ async function onLogout() {
         <router-link to="/resume" class="nav-link" :class="{ active: route.path === '/resume' }">
           简历工作台
         </router-link>
+        <router-link v-if="isAdmin" to="/settings" class="nav-link" :class="{ active: route.path === '/settings' }">
+          设置
+        </router-link>
         <router-link v-if="isAdmin" to="/users" class="nav-link" :class="{ active: route.path === '/users' }">
           用户
         </router-link>
