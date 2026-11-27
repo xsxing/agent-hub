@@ -95,13 +95,15 @@ export function useConversation({ storageKey, send, fetchMessages }) {
 
   /**
    * 发送一条消息。stale id（404）时清 key 清历史，不带 session_id 重试一次。
-   * 期间发生 clear()/startNew() 的话，迟到的响应直接丢弃（不写界面、不写存储）。
+   * 期间发生用户侧 clear()/startNew() 的话，迟到的响应直接丢弃（不写界面、不写存储）。
+   * 内部 404 恢复的 clear() 属于本条消息自己的处理流程：重试令牌（retryToken）
+   * 在 clear() 后重新签发，使后续守卫区分"我自己清的"（继续）与"用户清的"（丢弃）。
    * @param {string} text
    */
   async function sendUserMessage(text) {
     const trimmed = text.trim();
     if (!trimmed || sending.value) return;
-    const gen = generation;
+    let gen = generation;
     errorMessage.value = "";
     sending.value = true;
     messages.value.push({ role: "user", content: trimmed });
@@ -110,10 +112,12 @@ export function useConversation({ storageKey, send, fetchMessages }) {
       try {
         data = await send(sessionId.value, trimmed);
       } catch (error) {
-        if (gen !== generation) return; // 期间被清空：丢弃
+        if (gen !== generation) return; // 期间被用户清空：丢弃
         if (!isNotFound(error) || !sessionId.value) throw error;
-        // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）
+        // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）。
+        // 这是本条消息自己的恢复动作——重新捕获代次，让重试不被自己的 clear() 拦下。
         clear();
+        gen = generation;
         messages.value.push({ role: "user", content: trimmed });
         data = await send("", trimmed);
       }
@@ -122,7 +126,7 @@ export function useConversation({ storageKey, send, fetchMessages }) {
       storeId(data.session_id);
       messages.value.push({ role: "assistant", content: data.reply });
     } catch (error) {
-      if (gen !== generation) return; // 期间被清空：错误也一并丢弃
+      if (gen !== generation) return; // 期间被用户清空：错误也一并丢弃
       // 发送失败：把乐观插入的用户气泡撤掉，错误就地展示
       if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === "user") {
         messages.value.pop();

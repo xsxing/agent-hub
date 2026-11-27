@@ -41,6 +41,10 @@ const listLoading = ref(false);
 const openingId = ref(""); // 正在打开的简历 id
 const deletingId = ref(""); // 正在删除的简历 id
 
+// 打开简历序列（getResume → startNew → 注入首条消息）期间整体置忙：
+// 输入框与发送禁用，避免交错场景（取详情期间手动发送 / 打开期间再点击）静默丢消息
+const busy = computed(() => sending.value || !!openingId.value);
+
 // 当前打开的简历（用于预览种子与"删除后重置工作台"判断）
 const openResume = ref(null); // {id, title, content}
 const openError = ref("");
@@ -100,6 +104,10 @@ async function sendResumeMessage(text) {
 /**
  * 打开一份简历：取全文 → 新建会话 → 首条消息走同一条发送路径。
  * 预览立即用简历全文做种子（openResume）。
+ * busy（= sending || openingId）保证整个序列互斥：
+ * - 点击时若有发送进行中，按钮已禁用 + 入口守卫，不会与手动发送交错；
+ * - 取详情期间输入框与发送禁用，startNew() 清空不会打断任何请求；
+ * - 注入的首条消息一定被发出，不会静默丢弃。
  */
 async function openResumeItem(item) {
   if (openingId.value || sending.value) return;
@@ -119,8 +127,8 @@ async function openResumeItem(item) {
     }
     openResume.value = { id: detail.id, title: detail.title, content: detail.content };
     // 新会话：清掉旧对话（含存储 key）。
-    // 代次机制保证：取详情期间用户发过消息的话，clear() 会让那条
-    // 进行中的发送作废，这里的新会话从干净状态开始。
+    // busy 已保证进入这里时没有进行中的手动发送（sending=false）；
+    // 取详情期间输入与发送都被禁用，clear() 不会与任何发送交错。
     startNew();
     // 首条消息与用户手动输入走完全相同的路径（乐观气泡 → 发送 → 回复）
     const first = `这是我的简历《${detail.title}》，以下是内容，请基于它继续优化：\n\n${detail.content}`;
@@ -160,9 +168,9 @@ async function doDelete(item) {
   }
 }
 
-/** 删除按钮禁用条件：删除进行中，或正在删除的对象是当前打开的简历（其重置要避开进行中的发送） */
+/** 删除按钮禁用条件：整体置忙（发送/打开进行中），或删除进行中 */
 function deleteDisabled(item) {
-  return !!deletingId.value || (!!openResume.value && openResume.value.id === item.id && sending.value);
+  return busy.value || !!deletingId.value;
 }
 
 function fmtDate(value) {
@@ -188,7 +196,7 @@ onMounted(() => {
         <button
           type="button"
           class="btn btn-secondary btn-new"
-          :disabled="sending"
+          :disabled="busy"
           @click="startNew"
         >
           新建会话
@@ -209,7 +217,7 @@ onMounted(() => {
           <button
             type="button"
             class="resume-open"
-            :disabled="!!openingId"
+            :disabled="busy"
             @click="openResumeItem(item)"
           >
             <span class="resume-title">{{ item.title }}</span>
@@ -259,13 +267,13 @@ onMounted(() => {
           v-model="draft"
           rows="2"
           placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-          :disabled="sending"
+          :disabled="busy"
           @keydown="onKeydown"
         ></textarea>
         <button
           type="button"
           class="btn btn-primary btn-send"
-          :disabled="sending || !draft.trim()"
+          :disabled="busy || !draft.trim()"
           @click="submit"
         >
           {{ sending ? "发送中…" : "发送" }}
