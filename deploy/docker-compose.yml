@@ -19,9 +19,9 @@ services:
       # 只绑定本机回环，供宿主机上的开发/测试用（pytest conftest）
       - "127.0.0.1:5432:5432"
     volumes:
+      - db-data:/var/lib/postgresql/data
       # 首次初始化数据卷时执行：创建 mcp_demo_agent 库（01-create-agent-db.sql 由仓库提供）
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
-      - db-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mcp_demo} -d ${POSTGRES_DB:-mcp_demo}"]
       interval: 5s

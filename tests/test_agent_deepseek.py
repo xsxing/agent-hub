@@ -107,6 +107,20 @@ def test_invalid_arguments_json_raises_api_error(monkeypatch):
     assert info.value.kind == "api"
 
 
+def test_empty_choices_raises_api_error(monkeypatch):
+    """200 但 choices 为空时按 API 层错误处理，不抛裸 IndexError。"""
+    client = DeepseekClient(api_key="fake")
+
+    response = _Response(_Message(content="", tool_calls=None))
+    response.choices = []
+    monkeypatch.setattr(
+        client._client.chat.completions, "create", lambda **_: response
+    )
+    with pytest.raises(DeepseekError) as info:
+        client.chat([{"role": "user", "content": "hi"}])
+    assert info.value.kind == "api"
+
+
 @pytest.mark.parametrize("exc_kind", ["auth", "network", "httpx", "api"])
 def test_exceptions_are_classified(monkeypatch, exc_kind):
     client = DeepseekClient(api_key="fake")

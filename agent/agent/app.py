@@ -2,18 +2,27 @@
 
 自己不签发令牌：请求头 Authorization: Bearer <access_token> 原样转发给
 项目一 /api/auth/me 验证并取用户信息，无效则 401，项目一不可达则 502。
+
+数据库：PostgreSQL（项目三自己的库），Flask-SQLAlchemy 接管连接与会话，
+表结构由 Alembic 管理（agent/agent/alembic/）——启动时只检查
+alembic_version 表存在，不存在即 fail fast（提示先执行迁移）。
 """
 
 import os
 
 import requests
 from flask import Flask, g, jsonify, request
+from sqlalchemy import inspect
 
-from .deepseek import _default_deepseek
+from .chat_agent import build_messages
+from .deepseek import DeepseekError, _default_deepseek
+from .extensions import db
+from .history import append_message, create_session, get_session_row, list_messages
 
 # 环境变量默认值（见全局约束）
 DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
 DEFAULT_AUTH_SERVER_URL = "http://127.0.0.1:8001"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent"
 
 
 class AuthError(Exception):
@@ -52,6 +61,25 @@ def create_app(
     # None 时用真 DeepSeek（无 API Key 则在这里 fail fast）
     app.config["DEEPSEEK"] = deepseek or _default_deepseek().chat
 
+    # 项目三自己的库；表结构由 Alembic 管理，这里只连接不建表
+    app.config["SQLALCHEMY_DATABASE_URI"] = (
+        os.environ.get("AGENT_DATABASE_URL") or DEFAULT_DATABASE_URL
+    )
+    # 会话时区固定为 UTC，TIMESTAMPTZ 列的读写不受服务器时区影响
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "connect_args": {"options": "-c timezone=utc"}
+    }
+    db.init_app(app)
+
+    # 启动自检：库必须已由 Alembic 迁移（alembic_version 表存在）
+    with app.app_context():
+        with db.engine.connect() as conn:
+            if not inspect(conn).has_table("alembic_version"):
+                raise RuntimeError(
+                    "agent 数据库尚未初始化：请先执行 "
+                    "alembic -c agent/agent/alembic.ini upgrade head"
+                )
+
     @app.before_request
     def _require_token():
         if request.path == "/health":
@@ -68,8 +96,66 @@ def create_app(
             return jsonify({"error": "auth_unavailable"}), 502
         return None
 
+    @app.errorhandler(DeepseekError)
+    def _deepseek_failed(e: DeepseekError):
+        """DeepSeek 调用失败统一转 502，不向客户端泄漏内部异常细节。"""
+        return jsonify({"error": "llm_unavailable", "message": "AI 服务暂时不可用，请稍后再试"}), 502
+
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
+
+    def _owned_session(session_id: str, kind: str) -> dict | None:
+        """查属于当前用户的指定种类会话；不存在/非本人/种类不符统一返回 None。
+
+        三种情况返回同一个 404，不区分原因，避免泄漏会话的存在性与归属。
+        聊天与简历端点共用（kind 分别传 "chat" / "resume"）。
+        """
+        row = get_session_row(session_id)
+        if row is None or row["user_id"] != g.user["id"] or row["kind"] != kind:
+            return None
+        return row
+
+    @app.post("/api/chat")
+    def chat():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
+        message = body.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return jsonify({"error": "invalid_request", "message": "message 必须是非空字符串"}), 400
+        session_id = body.get("session_id")
+        if session_id is not None and not isinstance(session_id, str):
+            return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
+
+        if session_id is None:
+            session_id = create_session(g.user["id"], "chat")
+        elif _owned_session(session_id, "chat") is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+
+        # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
+        # 若先写入再取，同一条 user 消息会进上下文两次
+        history_rows = list_messages(session_id)
+        append_message(session_id, "user", message)
+        messages = build_messages(history_rows, message)
+        content, _tool_calls = app.config["DEEPSEEK"](messages)
+        append_message(session_id, "assistant", content)
+        return jsonify({"session_id": session_id, "reply": content})
+
+    @app.get("/api/chat/<session_id>/messages")
+    def chat_messages(session_id: str):
+        if _owned_session(session_id, "chat") is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        rows = list_messages(session_id)
+        return jsonify(
+            [
+                {
+                    "role": row["role"],
+                    "content": row["content"],
+                    "created_at": row["created_at"].isoformat(),
+                }
+                for row in rows
+            ]
+        )
 
     return app
