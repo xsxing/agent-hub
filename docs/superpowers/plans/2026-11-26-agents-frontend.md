@@ -17,7 +17,7 @@
 - 项目三调工具必须走项目二 REST `/api/tools/<name>/call`，不直连项目一 /mcp。
 - 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
 - （2026-11-27 修订）数据库全部用 PostgreSQL（psycopg 3；镜像 `postgres:17`，由 compose 的 `db` 服务提供）。两个库：`mcp_demo` 给项目一，`mcp_demo_agent` 给项目三。连接串：项目一 `DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`）。
-- （2026-11-27 修订）部署：后端仓库根目录 `docker-compose.yml` 统一管理 `db`、`server`（8001）、`client`（8002）、`agent`（8003）、`web`（8080）五个服务；前端镜像由前端仓库的 `Dockerfile` + `nginx.conf` 构建，compose 以 `../mcp-demo-frontend` 为构建上下文。密钥放不入库的 `.env`。
+- （2026-11-27 修订）部署：后端仓库根目录 `docker-compose.yml` 统一管理 `db`、`server`、`client`、`agent`、`web` 五个服务；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由前端仓库的 `Dockerfile` + `nginx.conf` 构建，compose 以 `../mcp-demo-frontend` 为构建上下文。密钥放不入库的 `.env`。
 - agent 服务端口 8003；前端 dev 端口 5173。
 - 错误约定：无/失效令牌 401；项目一/项目二不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
 - 会话归属用户，A 用户访问 B 用户的会话/简历返回 404（不泄漏存在性）。
@@ -648,10 +648,10 @@ git commit -m "docs: 前端手动验收清单"
 **Interfaces:**
 - Consumes: 全部前序任务的成品；compose 的 `db` 服务。
 - Produces: `docker compose up -d --build` 一条命令起全套：
-  - `server`：宿主机 8001 → 容器 8000；环境变量 `DATABASE_URL`、`JWT_SECRET`（来自 `.env`，未设置则拒绝启动，给中文提示）。
-  - `client`：宿主机 8002 → 容器 8000；`MCP_SERVER_URL=http://server:8000/mcp`；`depends_on: server`（healthy）。
-  - `agent`：宿主机 8003 → 容器 8000；`MCP_CLIENT_URL=http://client:8000`、`AUTH_SERVER_URL=http://server:8000`、`AGENT_DATABASE_URL`、`DEEPSEEK_API_KEY`（来自 `.env`）；`depends_on: db`（healthy）、`client`（healthy）。
-  - `web`：宿主机 8080 → 容器 80；`depends_on: server`、`agent`（healthy）。
+  - `server`：容器内 8000，不对宿主机开放端口；环境变量 `DATABASE_URL`、`JWT_SECRET`（来自 `.env`，未设置则拒绝启动，给中文提示）。
+  - `client`：容器内 8000，不对宿主机开放端口；`MCP_SERVER_URL=http://server:8000/mcp`；`depends_on: server`（healthy）。
+  - `agent`：容器内 8000，不对宿主机开放端口；`MCP_CLIENT_URL=http://client:8000`、`AUTH_SERVER_URL=http://server:8000`、`AGENT_DATABASE_URL`、`DEEPSEEK_API_KEY`（来自 `.env`）；`depends_on: db`（healthy）、`client`（healthy）。
+  - `web`：nginx，宿主机 8080 → 容器 80，是整套应用的唯一入口；`depends_on: server`、`agent`（healthy）。只有 `web`（8080）和 `db`（`127.0.0.1:5432`）发布端口。
   - 三个 Flask 服务各带 `/health` healthcheck；`.dockerignore` 排除 `.venv`、`node_modules`、`.git`、`.superpowers`、`instance`、测试与文档。
   - README 新增“Docker Compose 部署”一节（`cp .env.example .env` → 填 `DEEPSEEK_API_KEY` / `JWT_SECRET` → `docker compose up -d --build` → 访问 `http://localhost:8080`）；前端 `README.md` 补镜像构建说明。
 
@@ -670,8 +670,10 @@ Expected: 五个服务全部 `Up (healthy)`（`docker compose ps`）。
 - [ ] **Step 3: 接口冒烟（controller 另用真实 DeepSeek Key 做浏览器端到端验收）**
 
 ```bash
-curl -s localhost:8001/health && curl -s localhost:8002/health && curl -s localhost:8003/health
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/        # 200
+for p in server client agent; do docker compose exec $p python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"; done
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/auth/me      # 401（经 nginx 到达项目一，反向代理通了）
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/resume/list    # 401（经 nginx 到达项目三）
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/        # 200（前端页面）
 ```
 
 - [ ] **Step 4: Commit**

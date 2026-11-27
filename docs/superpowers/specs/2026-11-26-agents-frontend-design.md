@@ -16,7 +16,7 @@ mcp-demo 目前是"项目一（MCP 服务端 + 用户系统）+ 项目二（MCP 
 - **LLM 供应商：DeepSeek**（deepseek-chat），API Key 通过环境变量 `DEEPSEEK_API_KEY` 提供。
 - **简历交互：两者都支持**——可以先粘贴已有素材一次成稿，也可以对话式补充修改。
 - **产出形式：Markdown + 在线预览**（前端渲染，不写 Word/PDF 导出）。
-- **简历存储：作为 MCP 工具入库**（项目一注册 save_resume / list_resumes 等工具，存 SQLite，按用户隔离）。
+- **简历存储：作为 MCP 工具入库**（项目一注册 save_resume / list_resumes 等工具，存 PostgreSQL，按用户隔离）。
 - **前端：独立 Vue 项目**（项目四），不做 Flask 托管的单页 HTML。
   （2026-11-27 修订：前后端是两个项目——后端 `mcp-demo`、前端 `mcp-demo-frontend`，目录平级、各自独立的 git 仓库。）
 
@@ -44,7 +44,7 @@ Agent 服务（项目三，Flask，端口 8003）
 - 登录用户能在网页上跟 chat agent 闲聊，多轮上下文连贯。
 - 登录用户能让 resume agent 帮忙生成简历：粘贴素材一次成稿，或对话式收集，
   生成结果以 Markdown 展示并左右分栏实时预览渲染效果。
-- 生成的简历入库（项目一 SQLite），用户可以查看自己的简历列表、打开历史简历继续编辑。
+- 生成的简历入库（项目一 PostgreSQL），用户可以查看自己的简历列表、打开历史简历继续编辑。
 - 保持现有项目一、项目二的接口不变；新功能全部加在新目录里，老代码只做必要的小改动。
 
 ## 非目标 / 反目标
@@ -203,14 +203,16 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 | 服务 | 内容 | 宿主机端口 |
 |---|---|---|
 | db | postgres:17，数据放命名卷 | 5432 |
-| server | 项目一（gunicorn + mcp_server.wsgi:app） | 8001 |
-| client | 项目二（gunicorn + mcp_client.wsgi:app） | 8002 |
-| agent | 项目三（gunicorn + agent.wsgi:app） | 8003 |
-| web | 前端静态产物 + nginx 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
+| server | 项目一（gunicorn + mcp_server.wsgi:app，容器内 8000） | 不对外开放 |
+| client | 项目二（gunicorn + mcp_client.wsgi:app，容器内 8000） | 不对外开放 |
+| agent | 项目三（gunicorn + agent.wsgi:app，容器内 8000） | 不对外开放 |
+| web | nginx：托管前端静态产物 + 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
 
 前端镜像由前端仓库自己的 `Dockerfile` + `nginx.conf` 构建，compose 以 `../mcp-demo-frontend` 为构建上下文引用它：
 前端仓库可以独立构建，而“一条命令起全套”在后端仓库执行（`docker compose up -d --build`）。
 密钥（`DEEPSEEK_API_KEY`、`JWT_SECRET`、数据库密码）放后端仓库的 `.env`（不入库，提供 `.env.example`）。
+**nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
+不向宿主机开放端口（因此部署形态下不依赖 CORS）。`db` 仅绑定在宿主机 `127.0.0.1:5432`，供本地开发与测试使用。
 本地开发方式不变（venv 起三个 Flask 服务 + `npm run dev`），两种方式共用同一个 db 容器。
 前端请求一律用相对路径（同源），不写死主机和端口，所以 dev 代理与 nginx 反向代理可以互换。
 
