@@ -15,9 +15,11 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 from werkzeug.serving import make_server
 
+from agent.app import create_app as _agent_create_app
 from mcp_server.app import create_app
 from mcp_server.extensions import db
 from mcp_server.models import User
@@ -27,6 +29,8 @@ PASSWORD = "password123"
 # 连到始终存在的 postgres 维护库，专门用来建库/删库
 TEST_DATABASE_URL = "postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres"
 SERVER_INI = "mcp-server/mcp_server/alembic.ini"
+# agent 子项目自己的 Alembic 配置（相对仓库根执行）
+AGENT_INI = "agent/agent/alembic.ini"
 
 
 def _install_get_db_shim() -> None:
@@ -109,9 +113,10 @@ def database_url(monkeypatch):
 
 @pytest.fixture
 def agent_database_url():
-    """项目三用例库（后续任务使用）：本任务只负责建出独立空库、用完删除。"""
+    """项目三（agent）用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
     name = "test_" + secrets.token_hex(6)
     url = _create_database(name)
+    alembic_upgrade(url, AGENT_INI)
     yield url
     _drop_database(name)
 
@@ -159,3 +164,36 @@ def live_server(app):
     yield f"http://127.0.0.1:{server.port}"
     server.shutdown()
     thread.join()
+
+
+@pytest.fixture
+def agent_db(agent_database_url):
+    """绑定到用例库（独立引擎）的 SQLAlchemy Session，供 history 单元测试使用。"""
+    engine = create_engine(agent_database_url)
+    session = Session(bind=engine)
+    yield session
+    session.close()
+    engine.dispose()
+
+
+@pytest.fixture
+def agent_deepseek():
+    """注入 create_app 的 deepseek callable，默认 None（真 DeepSeek）。
+
+    需要假 LLM 的测试文件定义同名 fixture 覆盖即可（如 tests/test_agent_chat.py）。
+    """
+    return None
+
+
+@pytest.fixture
+def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_deepseek):
+    """复用 conftest.live_server（项目一真跑起来）做鉴权后端；库用已迁移的用例库。"""
+    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    return _agent_create_app(deepseek=agent_deepseek)
+
+
+@pytest.fixture
+def agent_client(agent_app):
+    return agent_app.test_client()
