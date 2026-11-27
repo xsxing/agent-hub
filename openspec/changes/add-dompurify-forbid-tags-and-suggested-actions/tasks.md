@@ -13,4 +13,4 @@
 ## 3. 验证与文档
 
 - [x] 3.1 后端聚焦测试 + 全量 `uv run pytest -q` 全绿（当前 137 + 新增）；前端 `npm run build`；真实栈手工验收：生成简历 → 出现"保存/换排版/润色"按钮 → 点击"保存" → 出现"求职信/定制"按钮 → 手工输入后按钮消失；README 手动验收清单追加对应条目。（全量 147 passed；build 无警告；真实栈浏览器验收见下）
-- [ ] 3.2 README 已知限制补一句：LLM 输出中的图片/表单标签会被前端移除（DOMPurify FORBID_TAGS）。
+- [x] 3.2 README 已知限制补一句：LLM 输出中的图片/表单标签会被前端移除（DOMPurify FORBID_TAGS）。
