@@ -5,7 +5,7 @@
 
 import json
 
-from flask import Blueprint, Response, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
 from .auth import AuthError, user_from_access_token
 from .tools import TOOLS, call_tool
@@ -68,6 +68,8 @@ def _require_login():
             raise AuthError("缺少 Authorization: Bearer <access_token>")
         g.user = user_from_access_token(header[len("Bearer "):].strip())
     except AuthError as e:
+        # 记一条：令牌无效时终端/日志能看到，而不是只有客户端收到的 401。
+        current_app.logger.warning("MCP 认证失败: %s", e)
         # 响应体也写成 JSON-RPC error，MCP 客户端就能直接拿到未通过认证的原因
         response = jsonify(_error(None, UNAUTHORIZED, str(e), {"http_status": 401}))
         response.status_code = 401

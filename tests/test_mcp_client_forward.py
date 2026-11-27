@@ -84,3 +84,22 @@ def test_network_error_maps_to_502(client, monkeypatch):
 
     monkeypatch.setattr(config_forward.requests, "get", boom)
     assert client.get("/api/model-config/current", headers=_auth()).status_code == 502
+
+
+def test_mcp_client_ignores_env_proxies(monkeypatch):
+    """MCP 客户端不能继承代理环境变量，否则 127.0.0.1 会被代理转成 502。"""
+    import mcp_client.client as client_module
+
+    captured = {}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop before network")
+
+    monkeypatch.setattr(client_module.httpx2, "AsyncClient", FakeAsyncClient)
+    client = client_module.McpClient("http://127.0.0.1:8001/mcp")
+    with pytest.raises(RuntimeError, match="stop before network"):
+        client.list_tools("token")
+
+    assert captured.get("trust_env") is False

@@ -66,6 +66,9 @@ def create_app(mcp_url: str | None = None) -> Flask:
 
     @app.errorhandler(McpCallError)
     def on_mcp_error(e: McpCallError):
+        # 显式记录真实原因（kind + message），否则 gunicorn 默认不带 access log 时
+        # 终端只会一片安静，调用方只能看到 502。
+        app.logger.warning("MCP 调用失败 [%s]: %s", e.kind, e)
         if e.kind == "auth":
             return jsonify({"error": "unauthorized", "message": str(e)}), 401
         return jsonify({"error": "mcp_unavailable", "message": str(e)}), 502

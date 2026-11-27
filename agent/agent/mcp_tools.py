@@ -47,7 +47,17 @@ def call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> tuple
         if response.status_code == 401:
             raise ToolAuthError("项目二拒绝了该令牌，请重新登录")
         if not response.ok:
-            raise ToolProxyError(f"工具服务返回异常状态（HTTP {response.status_code}）")
+            # 尽量带出项目二响应体里的真实原因（如"连不上 MCP 服务 …"），
+            # 否则页面/日志只能看到 HTTP 502，无法定位。
+            detail = ""
+            try:
+                payload = response.json()
+                if isinstance(payload, dict):
+                    detail = payload.get("message") or payload.get("error") or ""
+            except ValueError:
+                detail = ""
+            suffix = f": {detail}" if detail else ""
+            raise ToolProxyError(f"工具服务返回异常状态（HTTP {response.status_code}）{suffix}")
         # 解析也放进 try：2xx 但响应体不是 JSON（如中间层重定向到 HTML 页）
         # 会抛 JSONDecodeError，它在当前 requests 版本里是 RequestException
         # 的子类，与连接失败同归 ToolProxyError，避免漏成未文档化的 500

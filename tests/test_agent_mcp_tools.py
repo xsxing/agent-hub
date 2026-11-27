@@ -254,3 +254,24 @@ def test_resume_list_p2_garbage_body_502(agent_app_with_p2, token, fake_p2_post)
     body = response.get_json()
     assert body["error"] == "mcp_unavailable"
     assert body["message"]
+
+
+def test_proxy_error_includes_upstream_message(monkeypatch):
+    """502 时要带出项目二的 message，页面/日志才能定位根因。"""
+
+    class FakeResponse:
+        status_code = 502
+        ok = False
+
+        def json(self):
+            return {
+                "error": "mcp_unavailable",
+                "message": "连不上 MCP 服务 http://127.0.0.1:8001/mcp: ProxyError",
+            }
+
+    monkeypatch.setattr(mcp_tools.requests, "post", lambda *a, **k: FakeResponse())
+
+    with pytest.raises(ToolProxyError) as exc:
+        call_mcp_tool("list_resumes", {}, "token", "http://127.0.0.1:8002")
+
+    assert "连不上 MCP 服务" in str(exc.value)

@@ -181,6 +181,7 @@ def create_app(
     @app.errorhandler(ToolProxyError)
     def _proxy_failed(e: ToolProxyError):
         """工具代理连不上项目二（或项目一不可达）统一转 502。"""
+        app.logger.warning("工具代理失败: %s", e)
         return jsonify({"error": "mcp_unavailable", "message": str(e)}), 502
 
     @app.errorhandler(ToolAuthError)

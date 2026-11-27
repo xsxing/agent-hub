@@ -61,7 +61,12 @@ class McpClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            async with httpx2.AsyncClient(headers=headers, timeout=self.timeout) as http:
+            # trust_env=False：MCP 端点始终是内部服务，不能继承开发者 shell/系统里的
+            # HTTP(S)_PROXY / ALL_PROXY。否则 127.0.0.1 会被代理转发，代理连不到本机
+            # MCP 服务时返回 502，表现为"工具服务返回异常状态（HTTP 502）"。
+            async with httpx2.AsyncClient(
+                headers=headers, timeout=self.timeout, trust_env=False
+            ) as http:
                 async with streamable_http_client(self.url, http_client=http) as (read, write):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
