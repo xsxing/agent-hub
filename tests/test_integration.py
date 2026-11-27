@@ -22,7 +22,8 @@ def test_list_and_call_tools_over_mcp(mcp, client):
     alice = login(client, "alice")
 
     tools = mcp.list_tools(alice["access_token"])
-    assert [t.name for t in tools] == ["create_order", "list_orders", "query_order", "add"]
+    assert [t.name for t in tools] == ["create_order", "list_orders", "query_order", "add",
+                                       "save_resume", "list_resumes", "get_resume", "delete_resume"]
     assert tools[0].description and tools[0].input_schema["required"] == ["amount"]
 
     created = mcp.call_tool("create_order", {"amount": 9.9}, alice["access_token"])
@@ -78,7 +79,8 @@ def test_project_two_calls_on_behalf_of_user(api, client):
     alice, bob = two_users(client)
 
     listed = api.get("/api/tools", headers=bearer(alice)).get_json()
-    assert [t["name"] for t in listed] == ["create_order", "list_orders", "query_order", "add"]
+    assert [t["name"] for t in listed] == ["create_order", "list_orders", "query_order", "add",
+                                           "save_resume", "list_resumes", "get_resume", "delete_resume"]
 
     created = api.post("/api/tools/create_order/call", json={"amount": 100}, headers=bearer(alice))
     assert created.status_code == 200

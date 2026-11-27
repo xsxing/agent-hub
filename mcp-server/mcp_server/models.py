@@ -2,7 +2,7 @@
 
 import datetime as dt
 
-from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, func
+from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .extensions import db
@@ -44,6 +44,33 @@ class RefreshToken(db.Model):
             "token_hash": self.token_hash,
             "user_id": self.user_id,
             "expires_at": self.expires_at,
+        }
+
+
+class Resume(db.Model):
+    """简历：归属用户，(user_id, title) 唯一，同名保存即更新。"""
+
+    __tablename__ = "resumes"
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"))
+    title: Mapped[str] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (db.UniqueConstraint("user_id", "title"),)
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "user_id": self.user_id,
+            "title": self.title,
+            "content": self.content,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
         }
 
 

@@ -7,6 +7,7 @@ from flask import Flask, jsonify
 from sqlalchemy import create_engine, inspect
 
 from . import orders  # noqa: F401  导入即注册工具
+from . import resumes  # noqa: F401  导入即注册工具
 from .auth import auth_bp
 from .extensions import db
 from .mcp_endpoint import mcp_bp

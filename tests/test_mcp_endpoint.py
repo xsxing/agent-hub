@@ -34,8 +34,10 @@ def test_initialize_lists_capabilities(client):
 def test_tools_list_matches_registry(client):
     alice, _ = two_users(client)
     listed = rpc(client, alice, "tools/list").get_json()["result"]["tools"]
-    assert [t["name"] for t in listed] == ["create_order", "list_orders", "query_order", "add"]
+    assert [t["name"] for t in listed] == ["create_order", "list_orders", "query_order", "add",
+                                           "save_resume", "list_resumes", "get_resume", "delete_resume"]
     assert listed[3]["inputSchema"]["required"] == ["a", "b"]
+    assert listed[4]["inputSchema"]["required"] == ["title", "content"]
     assert rpc(client, alice, "tools/list", {"cursor": "anything"}).get_json()["result"] == {"tools": []}
 
 
