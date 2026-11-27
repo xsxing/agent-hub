@@ -1,4 +1,8 @@
-"""agent 服务骨架测试：/health 免鉴权，其余请求透传 JWT 给项目一验证。"""
+"""agent 服务骨架测试：/health 免鉴权，其余请求透传 JWT 给项目一验证。
+
+agent_app / agent_client fixtures 已移入 tests/conftest.py（Task 5），
+供聊天/简历端点测试共用。
+"""
 
 import pytest
 
@@ -6,20 +10,6 @@ from agent.app import AuthError, create_app, verify_user
 from tests.conftest import login, register
 
 DEAD_AUTH_URL = "http://127.0.0.1:1"  # 没有服务在监听的端口
-
-
-@pytest.fixture
-def agent_app(tmp_path, monkeypatch, live_server, agent_database_url):
-    """复用 conftest.live_server（项目一真跑起来）做鉴权后端；库用已迁移的用例库。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
-    return create_app()
-
-
-@pytest.fixture
-def agent_client(agent_app):
-    return agent_app.test_client()
 
 
 def test_health_no_auth(agent_client):

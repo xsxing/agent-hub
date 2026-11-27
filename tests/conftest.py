@@ -114,3 +114,31 @@ def agent_db(agent_database_url):
     yield session
     session.close()
     engine.dispose()
+
+
+# —— 以下为 Task 5 的临时实现：agent_app / agent_client 自 tests/test_agent_app.py 移入 ——
+
+from agent.app import create_app as _agent_create_app  # noqa: E402
+
+
+@pytest.fixture
+def agent_deepseek():
+    """注入 create_app 的 deepseek callable，默认 None（真 DeepSeek）。
+
+    需要假 LLM 的测试文件定义同名 fixture 覆盖即可（如 tests/test_agent_chat.py）。
+    """
+    return None
+
+
+@pytest.fixture
+def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_deepseek):
+    """复用 conftest.live_server（项目一真跑起来）做鉴权后端；库用已迁移的用例库。"""
+    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    return _agent_create_app(deepseek=agent_deepseek)
+
+
+@pytest.fixture
+def agent_client(agent_app):
+    return agent_app.test_client()

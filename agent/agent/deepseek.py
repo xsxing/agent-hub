@@ -65,6 +65,10 @@ class DeepseekClient:
         except openai.OpenAIError as e:
             raise DeepseekError("api", f"DeepSeek API 调用失败: {e}") from None
 
+        if not response.choices:
+            # 200 但没有候选（服务端异常行为的罕见情况），按 API 层错误处理，
+            # 避免 IndexError 逃过 DeepseekError → 502 的映射
+            raise DeepseekError("api", "DeepSeek 返回的响应没有 choices") from None
         choice = response.choices[0]
         message = choice.message
         content = message.content or ""
