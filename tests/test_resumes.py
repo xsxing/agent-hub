@@ -90,12 +90,13 @@ def test_get_and_delete_resume_scoped(client):
     assert rpc(client, alice, "get_resume", {"resume_id": resume_id}) == not_found
 
 
-def test_resumes_table_added_by_migration(agent_database_url):
+def test_resumes_table_added_by_migration(empty_database_url):
     """旧库停在初始迁移时没有 resumes 表；升到 head 后建出。
 
-    复用 agent_database_url 只为拿一个按用例隔离的空库（本用例不建项目三的表）。
+    用未迁移的空库：agent_database_url 会先把库迁到 agent 的 head，其版本号
+    写进 alembic_version 后项目一的脚本目录解析不到。
     """
-    url = agent_database_url
+    url = empty_database_url
     alembic_upgrade(url, SERVER_INI, "5e0e76d55169")
     engine = create_engine(url)
     try:
