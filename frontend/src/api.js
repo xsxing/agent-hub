@@ -1,9 +1,9 @@
 // HTTP 请求封装：相对路径 + Bearer 令牌 + 401 自动刷新（单飞）后重放一次
 //
-// 依赖注入避免循环引用：
-// - auth store 通过动态 import 本模块的 loginRequest 等，本模块不静态 import store；
-// - token 通过 setTokenProvider 注入，router 通过 setUnauthorizedHandler 注入。
-//   两者都在 main.js 里完成绑定。
+// 与 auth store / router 之间用注入解耦，避免循环 import：
+// - 本模块不 import store 和 router；
+// - main.js 在启动时用 setTokenProvider / setAuthHooks / setUnauthorizedHandler
+//   把"取 token、读写 token、清登录态并跳 /login"接进来。
 
 let getToken = () => null;
 let onUnauthorized = () => {};
@@ -187,7 +187,7 @@ export async function request(path, { method, body, auth = true } = {}) {
   return parseBody(replay);
 }
 
-// —— 认证接口（供 auth store 通过动态 import 调用，避免循环依赖） ——
+// —— 认证接口（auth store 静态 import 这些函数，无循环依赖） ——
 
 /** POST /api/auth/register → 201 {id, username, role} */
 export function registerRequest(username, password) {
