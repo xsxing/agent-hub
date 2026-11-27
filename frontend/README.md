@@ -25,7 +25,7 @@ npm run build      # 产物输出到 dist/
 - **部署时**：由 nginx 按相同规则反向代理（见 `nginx/default.conf.template`，
   由 `Dockerfile` 打进镜像，Task 11 提供）。
 
-后端服务在同仓库的三个子项目里，按各自 README 启动（8001 / 8002 / 8003）；
+后端服务在同仓库的三个子项目里，启动命令见仓库根 README 的快速开始一节（8001 / 8002 / 8003）；
 其中 8003 需要设置 `DEEPSEEK_API_KEY`。三个服务全部就绪后，`npm run dev` 即可完整联调。
 
 ## Docker 镜像（nginx 唯一入口）
