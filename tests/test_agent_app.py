@@ -9,10 +9,10 @@ DEAD_AUTH_URL = "http://127.0.0.1:1"  # 没有服务在监听的端口
 
 
 @pytest.fixture
-def agent_app(tmp_path, monkeypatch, live_server):
-    """复用 conftest.live_server（项目一真跑起来）做鉴权后端。"""
+def agent_app(tmp_path, monkeypatch, live_server, agent_database_url):
+    """复用 conftest.live_server（项目一真跑起来）做鉴权后端；库用已迁移的用例库。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", "postgresql+psycopg://placeholder/db")  # Task 0 合入后改为 conftest 的 agent_database_url
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     return create_app()
 
@@ -86,17 +86,19 @@ def test_create_app_fails_fast_without_api_key(monkeypatch, tmp_path):
         create_app()
 
 
-def test_explicit_urls_override_env(monkeypatch):
+def test_explicit_urls_override_env(monkeypatch, agent_database_url):
     monkeypatch.setenv("AUTH_SERVER_URL", "http://from-env:9999")
     monkeypatch.setenv("MCP_CLIENT_URL", "http://from-env:8888")
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     app = create_app(auth_url="http://explicit-auth:1", mcp_url="http://explicit-mcp:2")
     assert app.config["AUTH_SERVER_URL"] == "http://explicit-auth:1"
     assert app.config["MCP_CLIENT_URL"] == "http://explicit-mcp:2"
 
 
-def test_injected_deepseek_is_stored(monkeypatch):
+def test_injected_deepseek_is_stored(monkeypatch, agent_database_url):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # 注入 fake 时不应要求真实 Key
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
     fake = lambda messages, tools=None, temperature=0.3: ("ok", [])  # noqa: E731
     app = create_app(deepseek=fake)
     assert app.config["DEEPSEEK"] is fake
