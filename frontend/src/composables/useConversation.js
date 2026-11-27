@@ -1,0 +1,133 @@
+// 两个页面共享的对话逻辑：恢复历史、发送、stale session_id 单次重试
+//
+// - session_id 持久化在 localStorage（聊天页 `mcp_chat_session`，简历页 `mcp_resume_session`）；
+// - 存储里的 id 可能已失效（后端重启 / 属于别的用户）：
+//   - 拉历史 404 → 清 key、保持空会话（页面可用）；
+//   - 发送 404 → 清 key、清界面历史，把同一条消息不带 session_id 重发一次（仅一次，不循环）。
+import { ref } from "vue";
+import { ApiError } from "../api";
+
+/**
+ * @param {object} options
+ * @param {string} options.storageKey localStorage 里的会话 key
+ * @param {(sessionId: string, message: string) => Promise<{session_id: string, reply: string}>} options.send
+ * @param {(sessionId: string) => Promise<Array<{role: string, content: string}>>} options.fetchMessages
+ */
+export function useConversation({ storageKey, send, fetchMessages }) {
+  const messages = ref([]); // [{role, content, created_at?}]
+  const sessionId = ref("");
+  const loading = ref(false); // 恢复历史中
+  const sending = ref(false); // 消息发送中
+  const errorMessage = ref("");
+
+  function readStoredId() {
+    try {
+      return window.localStorage.getItem(storageKey) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function storeId(id) {
+    try {
+      if (id) window.localStorage.setItem(storageKey, id);
+      else window.localStorage.removeItem(storageKey);
+    } catch {
+      // localStorage 不可用时只保留内存态
+    }
+  }
+
+  function clear() {
+    messages.value = [];
+    sessionId.value = "";
+    errorMessage.value = "";
+    storeId("");
+  }
+
+  /** 归一化 404 判断（ApiError.status === 404，兼容 code === "not_found"） */
+  function isNotFound(error) {
+    return error instanceof ApiError && error.status === 404;
+  }
+
+  /**
+   * 挂载时恢复历史。失败（含 404）时清空会话，页面保持可用。
+   */
+  async function restore() {
+    const stored = readStoredId();
+    if (!stored) return;
+    loading.value = true;
+    try {
+      const history = await fetchMessages(stored);
+      if (Array.isArray(history) && history.length > 0) {
+        sessionId.value = stored;
+        messages.value = history.map((m) => ({
+          role: m && m.role === "assistant" ? "assistant" : "user",
+          content: typeof (m && m.content) === "string" ? m.content : "",
+          created_at: m && m.created_at,
+        }));
+      } else {
+        // 空历史：也视为有效会话，后续发送带上该 id
+        sessionId.value = stored;
+      }
+    } catch (error) {
+      // 历史恢复失败不阻塞页面：清掉可能失效的 key，从空会话开始
+      if (isNotFound(error)) {
+        storeId("");
+      }
+      // 其他错误（网络等）保留 key，但同样空会话可用
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  /**
+   * 发送一条消息。stale id（404）时清 key 清历史，不带 session_id 重试一次。
+   * @param {string} text
+   */
+  async function sendUserMessage(text) {
+    const trimmed = text.trim();
+    if (!trimmed || sending.value) return;
+    errorMessage.value = "";
+    sending.value = true;
+    messages.value.push({ role: "user", content: trimmed });
+    try {
+      let data;
+      try {
+        data = await send(sessionId.value, trimmed);
+      } catch (error) {
+        if (!isNotFound(error) || !sessionId.value) throw error;
+        // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）
+        clear();
+        messages.value.push({ role: "user", content: trimmed });
+        data = await send("", trimmed);
+      }
+      sessionId.value = data.session_id;
+      storeId(data.session_id);
+      messages.value.push({ role: "assistant", content: data.reply });
+    } catch (error) {
+      // 发送失败：把乐观插入的用户气泡撤掉，错误就地展示
+      if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === "user") {
+        messages.value.pop();
+      }
+      errorMessage.value = error && error.message ? error.message : "发送失败，请稍后重试";
+    } finally {
+      sending.value = false;
+    }
+  }
+
+  /** "新建会话"：清存储与界面 */
+  function startNew() {
+    clear();
+  }
+
+  return {
+    messages,
+    sessionId,
+    loading,
+    sending,
+    errorMessage,
+    restore,
+    sendUserMessage,
+    startNew,
+  };
+}
