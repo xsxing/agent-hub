@@ -5,6 +5,16 @@ const STORAGE_KEY = "mcp_demo_auth";
 // 会话 key 由 Task 9 的页面写入；登出时一并清除，避免换账号后串用历史会话
 const SESSION_KEYS = ["mcp_chat_session", "mcp_resume_session"];
 
+function clearSessionKeys() {
+  try {
+    for (const key of SESSION_KEYS) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // localStorage 不可用时忽略
+  }
+}
+
 function readStored() {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -62,8 +72,13 @@ export const useAuthStore = defineStore("auth", {
     /** 登录：成功返回 user，失败抛 Error（message 已是可读中文） */
     async login(username, password) {
       const data = await loginRequest(username, password);
-      this.setSession(data);
-      return data.user;
+      // 后端返回 snake_case（access_token / refresh_token），store 内部用 camelCase
+      this.setSession({
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        user: data.user,
+      });
+      return this.user;
     },
 
     /** 注册：成功返回新用户信息（不自动置登录态） */
@@ -86,12 +101,10 @@ export const useAuthStore = defineStore("auth", {
       this.user = null;
       try {
         window.localStorage.removeItem(STORAGE_KEY);
-        for (const key of SESSION_KEYS) {
-          window.localStorage.removeItem(key);
-        }
       } catch {
         // localStorage 不可用时忽略
       }
+      clearSessionKeys();
     },
   },
 });
@@ -103,4 +116,9 @@ export function restoreAuth() {
   if (restored) return;
   restored = true;
   useAuthStore().restore();
+}
+
+/** 清除两个会话 key（main.js 的 api.js wipe 钩子复用，单一来源） */
+export function clearConversationKeys() {
+  clearSessionKeys();
 }
