@@ -4,19 +4,23 @@ import os
 import secrets
 
 from flask import Flask, jsonify
+from sqlalchemy import create_engine, inspect
 
 from . import orders  # noqa: F401  导入即注册工具
 from .auth import auth_bp
-from .db import close_db, init_db
+from .extensions import db
 from .mcp_endpoint import mcp_bp
+
+# 与 alembic/env.py 保持一致的开发默认值（本地 compose 的 db 服务）
+DEFAULT_DATABASE_URL = "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo"
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["MCP_PATH"] = os.environ.get("MCP_PATH", "/mcp")
-    # 数据库默认放在项目根目录的 instance/ 下，可用环境变量 DATABASE 覆盖
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    app.config["DATABASE"] = os.environ.get("DATABASE") or os.path.join(project_root, "instance", "mcp_demo.db")
+    app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL") or DEFAULT_DATABASE_URL
+    # 会话时区固定为 UTC，时间列统一按 UTC 存取
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}
 
     jwt_secret = os.environ.get("JWT_SECRET")
     if jwt_secret and len(jwt_secret.encode("utf-8")) < 32:
@@ -29,13 +33,22 @@ def create_app() -> Flask:
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(mcp_bp, url_prefix=app.config["MCP_PATH"])
-    app.teardown_appcontext(close_db)
+
+    db.init_app(app)
 
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
 
-    os.makedirs(os.path.dirname(app.config["DATABASE"]) or ".", exist_ok=True)
+    # 启动自检：应用不再自己建表，库必须已经由 Alembic 迁移过
     with app.app_context():
-        init_db()
+        engine = create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+        try:
+            if not inspect(engine).has_table("alembic_version"):
+                raise RuntimeError(
+                    "数据库还没有迁移（缺 alembic_version 表），请先执行 "
+                    "alembic -c mcp-server/mcp_server/alembic.ini upgrade head"
+                )
+        finally:
+            engine.dispose()
     return app

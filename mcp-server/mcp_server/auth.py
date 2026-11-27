@@ -8,13 +8,15 @@
 import datetime as dt
 import hashlib
 import secrets
-import sqlite3
 
 import bcrypt
 import jwt
 from flask import Blueprint, Response, current_app, g, jsonify, request
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
-from .db import get_db
+from .extensions import db
+from .models import RefreshToken, User
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
@@ -68,40 +70,38 @@ def validate_credentials(username: str, password: str):
 
 # ---------- 用户 ----------
 
-def create_user(username: str, password: str):
-    db = get_db()
+def create_user(username: str, password: str) -> User:
     # 第一个注册的用户是管理员，其余都是普通用户
-    role = "user" if db.execute("SELECT 1 FROM users LIMIT 1").fetchone() else "admin"
-    password_hash = hash_password(password)
+    role = "user" if db.session.scalar(select(User).limit(1)) else "admin"
     try:
-        db.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-                   (username, password_hash, role))
-        db.commit()
-    except sqlite3.IntegrityError:
-        db.rollback()
+        user = User(username=username, password_hash=hash_password(password), role=role)
+        db.session.add(user)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
         raise ValidationError("用户名已被占用", status=409) from None
-    return db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    return user
 
 
-def authenticate(username: str, password: str):
+def authenticate(username: str, password: str) -> User | None:
     global _DUMMY_HASH
-    row = get_db().execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-    if row is None:
+    user = db.session.scalar(select(User).where(User.username == username))
+    if user is None:
         # 用户不存在时也算一次哈希，避免通过响应时间探测用户名是否存在
         _DUMMY_HASH = _DUMMY_HASH or hash_password("not-a-real-password")
         verify_password(password, _DUMMY_HASH)
         return None
-    return row if verify_password(password, row["password_hash"]) else None
+    return user if verify_password(password, user.password_hash) else None
 
 
 # ---------- access token ----------
 
-def issue_access_token(user) -> str:
+def issue_access_token(user: User) -> str:
     now = _now()
     payload = {
         "iss": ISSUER,
-        "sub": str(user["id"]),
-        "role": user["role"],
+        "sub": str(user.id),
+        "role": user.role,
         "iat": now,
         "exp": now + ACCESS_TTL,
         "jti": secrets.token_hex(8),  # 令牌唯一编号，同一秒内签发的令牌也不相同
@@ -110,7 +110,7 @@ def issue_access_token(user) -> str:
                       headers={"typ": "at+jwt"})
 
 
-def user_from_access_token(token: str):
+def user_from_access_token(token: str) -> User:
     """验签并检查过期，再回库确认用户仍然存在。"""
     try:
         payload = jwt.decode(
@@ -120,7 +120,7 @@ def user_from_access_token(token: str):
         user_id = int(payload["sub"])
     except (jwt.PyJWTError, ValueError, TypeError, KeyError) as e:
         raise AuthError(f"access token 无效: {type(e).__name__}") from None
-    user = get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    user = db.session.get(User, user_id)
     if user is None:
         raise AuthError("用户不存在")
     return user
@@ -133,7 +133,7 @@ def _bearer_token() -> str:
     return header[len("Bearer "):].strip()
 
 
-def current_user():
+def current_user() -> User:
     """当前已登录用户（由 /mcp 入口验签后写入 g）。"""
     user = g.get("user")
     if user is None:
@@ -149,23 +149,23 @@ def _hash(token: str) -> str:
 
 def issue_refresh_token(user_id: int) -> str:
     raw = secrets.token_urlsafe(48)
-    db = get_db()
     # 顺手清理该用户已过期的 refresh token
-    db.execute("DELETE FROM refresh_tokens WHERE user_id = ? AND expires_at < ?",
-               (user_id, _now().isoformat()))
-    db.execute("INSERT INTO refresh_tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-               (_hash(raw), user_id, (_now() + REFRESH_TTL).isoformat()))
-    db.commit()
+    db.session.execute(
+        delete(RefreshToken).where(RefreshToken.user_id == user_id,
+                                   RefreshToken.expires_at < _now()))
+    db.session.add(RefreshToken(token_hash=_hash(raw), user_id=user_id,
+                                expires_at=_now() + REFRESH_TTL))
+    db.session.commit()
     return raw
 
 
-def _token_response(user) -> dict:
+def _token_response(user: User) -> dict:
     return {
         "access_token": issue_access_token(user),
         "token_type": "Bearer",
         "expires_in": int(ACCESS_TTL.total_seconds()),
-        "refresh_token": issue_refresh_token(user["id"]),
-        "user": {"id": user["id"], "username": user["username"], "role": user["role"]},
+        "refresh_token": issue_refresh_token(user.id),
+        "user": {"id": user.id, "username": user.username, "role": user.role},
     }
 
 
@@ -186,7 +186,7 @@ def register():
         raise ValidationError("需要字符串类型的 username 和 password")
     validate_credentials(username, password)
     user = create_user(username, password)
-    return jsonify({"id": user["id"], "username": user["username"], "role": user["role"]}), 201
+    return jsonify({"id": user.id, "username": user.username, "role": user.role}), 201
 
 
 @auth_bp.post("/login")
@@ -204,14 +204,14 @@ def refresh():
     raw = _json_body().get("refresh_token")
     if not isinstance(raw, str):
         raise ValidationError("需要字符串类型的 refresh_token")
-    db = get_db()
-    row = db.execute("SELECT * FROM refresh_tokens WHERE token_hash = ?", (_hash(raw),)).fetchone()
+    token_hash = _hash(raw)
+    row = db.session.get(RefreshToken, token_hash)
     if row is not None:
-        db.execute("DELETE FROM refresh_tokens WHERE token_hash = ?", (_hash(raw),))  # 用一次就换新的
-        db.commit()
-    if row is None or row["expires_at"] <= _now().isoformat():
+        db.session.delete(row)  # 用一次就换新的
+        db.session.commit()
+    if row is None or row.expires_at <= _now():
         raise AuthError("refresh token 无效或已过期")
-    user = db.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+    user = db.session.get(User, row.user_id)
     if user is None:
         raise AuthError("用户不存在")
     return jsonify(_token_response(user))
@@ -220,17 +220,16 @@ def refresh():
 @auth_bp.post("/logout")
 def logout():
     raw = _json_body().get("refresh_token")
-    db = get_db()
     if isinstance(raw, str):
-        db.execute("DELETE FROM refresh_tokens WHERE token_hash = ?", (_hash(raw),))
-        db.commit()
+        db.session.execute(delete(RefreshToken).where(RefreshToken.token_hash == _hash(raw)))
+        db.session.commit()
     return Response(status=204)
 
 
 @auth_bp.get("/me")
 def me():
     user = user_from_access_token(_bearer_token())
-    return jsonify({"id": user["id"], "username": user["username"], "role": user["role"]})
+    return jsonify({"id": user.id, "username": user.username, "role": user.role})
 
 
 @auth_bp.errorhandler(ValidationError)
