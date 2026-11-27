@@ -94,13 +94,13 @@ def create_app(
 
         def _deepseek_with_config(messages, tools=None, temperature=0.3, session_override=None):
             from .config_forward_proxy import fetch_backend_config
-            from .model_config import build_client
+            from .model_config import build_client, merge
 
             auth_header = request.headers.get("Authorization", "")
             token = auth_header[len("Bearer "):].strip() if auth_header.startswith("Bearer ") else ""
             backend = fetch_backend_config(app.config["MCP_CLIENT_URL"], token)
-            config = resolve(backend, session_override)
-            return DeepseekClient(api_key=config.api_key, base_url=config.base_url).chat(
+            config = merge(backend, session_override)
+            return build_client(config).chat(
                 messages, tools=tools, temperature=temperature,
                 model=config.model, reasoning_effort=config.reasoning_effort)
 

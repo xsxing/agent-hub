@@ -8,9 +8,7 @@
 
 from dataclasses import dataclass
 
-import openai
-
-from .deepseek import MODEL
+from .deepseek import DeepseekClient, MODEL
 
 # reasoning_effort 合法值；None/空 = 用模型默认
 VALID_EFFORTS = ("low", "high", "max")
@@ -57,6 +55,10 @@ def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
     )
 
 
-def build_client(config: EffectiveConfig) -> "openai.OpenAI":
-    """按生效配置构造 OpenAI 兼容客户端（无网络调用，构造廉价）。"""
-    return openai.OpenAI(api_key=config.api_key, base_url=config.base_url)
+def build_client(config: EffectiveConfig) -> DeepseekClient:
+    """按生效配置构造 DeepSeek 客户端（内部构造 openai.OpenAI，无网络调用）。
+
+    必须返回 DeepseekClient 而不是裸 openai.OpenAI：生产路径直接调用
+    `client.chat(...)`，而裸客户端的 `.chat` 是资源对象、不可调用。
+    """
+    return DeepseekClient(api_key=config.api_key, base_url=config.base_url)
