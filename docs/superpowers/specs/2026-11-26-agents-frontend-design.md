@@ -3,7 +3,7 @@
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
 修订：2026-11-27 仓库布局调整：`mcp-demo` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
-修订：2026-11-27 数据库全部改用 PostgreSQL 并由 Alembic 管理结构，应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
+修订：2026-11-27 数据库全部改用 PostgreSQL（SQLAlchemy ORM + Alembic 管理结构），应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
 
@@ -56,11 +56,11 @@ Agent 服务（项目三，Flask，端口 8003）
 - 不改项目一现有工具（orders 等）的行为。
 - 不做多用户实时协作、消息推送（SSE/WebSocket）——聊天用普通 HTTP 请求/响应即可。
 - 不做 SQLite 历史数据迁移到 PostgreSQL 的脚本（演示项目：直接在空的 PostgreSQL 上由 Alembic 建表）。
-- 不引入 ORM：应用层继续用 psycopg 直接写 SQL，Alembic 只负责结构迁移，版本文件手写（不用 autogenerate）。
+- 不在应用代码里写原生 SQL：SQLAlchemy 的 `text()`、`exec_driver_sql()`、手写 SQL 字符串都不用；唯一例外是测试基础设施里建库/删库这种 SQLAlchemy Core 没有对应 API 的操作。
 
 ## 约束
 
-- Python 3.10+，与现有两个项目同一套技术栈：Flask + PostgreSQL（驱动 psycopg 3）。
+- Python 3.10+，与现有两个项目同一套技术栈：Flask + PostgreSQL（SQLAlchemy 2.0 ORM，驱动 psycopg 3）。
   （2026-11-27 修订：存储由 SQLite 改为 PostgreSQL，项目一的接口与行为不变。）
 - 部署用 Docker Compose（2026-11-27 修订）：`deploy/docker-compose.yml` 统一管理数据库与全部应用服务，nginx 是唯一入口。
 - DeepSeek 走 OpenAI 兼容协议（`https://api.deepseek.com`，模型 `deepseek-chat`），
@@ -70,8 +70,9 @@ Agent 服务（项目三，Flask，端口 8003）
 - 前端 Vue 3 + Vite，是仓库里的独立子项目 `frontend/`，独立构建部署，产物由 nginx 托管。
 - 仓库布局（2026-11-27 修订）：`/mnt/d/work/mcp-demo` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
   所有测试集中在仓库根的 `tests/`（含跨服务集成测试）。
+- 应用代码用 ORM（2026-11-27 修订）：SQLAlchemy 2.0 声明式模型 + 表达式 API，不写原生 SQL。
 - 数据库结构用 Alembic 管理（2026-11-27 修订）：项目一、项目三各有一套迁移
-  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），应用启动时不建表。
+  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），`target_metadata` 指向各自的 `Base.metadata`，应用启动时不建表。
 - 聊天消息/简历内容在 DeepSeek 与项目三之间传输属于第三方 API 调用，文档中注明数据出境到 DeepSeek。
 
 ## 备选方案（已讨论后选定 A）
@@ -97,10 +98,11 @@ mcp-demo/
 │   ├── Dockerfile
 │   └── mcp_server/           Python 包
 │       ├── app.py / auth.py / db.py / mcp_endpoint.py / orders.py
+│       ├── models.py         SQLAlchemy 模型：User、RefreshToken、Order
 │       ├── resumes.py        简历工具（本次新增）
 │       ├── alembic.ini       项目一数据库的 Alembic 配置
 │       ├── alembic/          迁移脚本（env.py、script.py.mako、versions/）
-│       └── requirements.txt  Flask, PyJWT, bcrypt, psycopg, alembic, gunicorn
+│       └── requirements.txt  Flask, PyJWT, bcrypt, SQLAlchemy, psycopg, alembic, gunicorn
 ├── mcp-client/               项目二：调用 MCP 的一方（Flask，端口 8002）
 │   ├── Dockerfile
 │   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）+ requirements.txt
@@ -114,9 +116,10 @@ mcp-demo/
 │       ├── resume_agent.py   简历 agent：工具调用（经项目二 REST）
 │       ├── mcp_tools.py      项目二 REST 的工具代理（调 /api/tools/<name>/call）
 │       ├── history.py        会话与消息存储（PostgreSQL，项目三自己的库 mcp_demo_agent）
+│       ├── models.py         SQLAlchemy 模型：ChatSession、Message
 │       ├── alembic.ini       项目三数据库的 Alembic 配置
 │       ├── alembic/          迁移脚本
-│       └── requirements.txt  flask, openai, requests, psycopg, alembic, gunicorn
+│       └── requirements.txt  flask, openai, requests, SQLAlchemy, psycopg, alembic, gunicorn
 ├── frontend/                 前端应用（Vue 3 + Vite）
 │   ├── Dockerfile            node 构建静态产物 → nginx 托管 + 反向代理
 │   ├── nginx.conf            反向代理规则（与 vite dev 代理一致）
@@ -203,9 +206,11 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 - 两个库：`mcp_demo` 给项目一（users、refresh_tokens、orders、resumes），`mcp_demo_agent` 给项目三（sessions、messages）。
   项目三不碰项目一的库，反过来也一样。
-- 连接串走环境变量：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
-- 结构由 **Alembic** 管理，项目一、项目三各一套迁移（`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），
-  只连自己的库。版本文件手写（不用 autogenerate），应用层不引入 ORM。升级命令（仓库根目录执行）：
+- 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
+- **ORM**：应用代码一律用 SQLAlchemy 2.0——声明式模型（`mcp-server/mcp_server/models.py`、`agent/agent/models.py`）加表达式 API
+  （`select()` / `session.execute()` / `session.add()` 等），不写原生 SQL。每个请求一个 `Session`，随请求关闭。
+- 结构由 **Alembic** 管理，项目一、项目三各一套迁移
+  只连自己的库；`target_metadata` 指向各自的 `Base.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。升级命令（仓库根目录执行）：
   `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`、`alembic -c agent/agent/alembic.ini upgrade head`。
 - 应用启动时**不再建表**，只检查 `alembic_version` 表是否存在，不存在就报错退出并提示先执行升级命令（fail fast）。
 - 项目一的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移，仓库里不残留 SQLite。

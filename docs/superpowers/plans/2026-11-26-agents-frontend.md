@@ -4,9 +4,9 @@
 
 **Goal:** 为 mcp-demo 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、项目一的简历 MCP 工具、以及 Vue 3 前端界面。
 
-**Architecture:** 单一仓库 `/mnt/d/work/mcp-demo`，内含四个子项目：`mcp-server/`（项目一，MCP 服务端）、`mcp-client/`（项目二，REST 调用方）、`agent/`（项目三，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。项目一新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL + Alembic，整套应用由 Docker Compose 部署（nginx 为唯一入口）。
+**Architecture:** 单一仓库 `/mnt/d/work/mcp-demo`，内含四个子项目：`mcp-server/`（项目一，MCP 服务端）、`mcp-client/`（项目二，REST 调用方）、`agent/`（项目三，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。项目一新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL（SQLAlchemy ORM + Alembic），整套应用由 Docker Compose 部署（nginx 为唯一入口）。
 
-**Tech Stack:** Flask、PostgreSQL（psycopg 3 + Alembic）、Docker Compose + nginx、openai SDK（DeepSeek 兼容层）、requests；Vue 3 `<script setup>`、Vite、vue-router、Pinia、marked、DOMPurify。
+**Tech Stack:** Flask、PostgreSQL（SQLAlchemy 2.0 ORM + Alembic，驱动 psycopg 3）、Docker Compose + nginx、openai SDK（DeepSeek 兼容层）、requests；Vue 3 `<script setup>`、Vite、vue-router、Pinia、marked、DOMPurify。
 
 **Spec:** `docs/superpowers/specs/2026-11-26-agents-frontend-design.md`
 
@@ -16,7 +16,7 @@
 - DeepSeek：`base_url=https://api.deepseek.com`，模型 `deepseek-chat`，`DEEPSEEK_API_KEY` 环境变量，未配置时启动 fail fast。
 - 项目三调工具必须走项目二 REST `/api/tools/<name>/call`，不直连项目一 /mcp。
 - 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
-- （2026-11-27 修订）数据库全部用 PostgreSQL（psycopg 3；镜像 `postgres:17`，由 compose 的 `db` 服务提供）。两个库：`mcp_demo` 给项目一，`mcp_demo_agent` 给项目三。连接串：项目一 `DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`）。
+- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`mcp_demo` 给项目一，`mcp_demo_agent` 给项目三。连接串用 SQLAlchemy 格式：项目一 `DATABASE_URL`（默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`）。
 - （2026-11-27 修订）仓库布局：`/mnt/d/work/mcp-demo` 是单一 git 仓库，内含四个子项目 `mcp-server/`（项目一，包 `mcp_server`）、`mcp-client/`（项目二，包 `mcp_client`）、`agent/`（项目三，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个子项目自带 requirements.txt 与 Dockerfile，可独立构建；测试导入包靠顶层 `pytest.ini` 的 `pythonpath`。下文路径均相对仓库根。
 - （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `frontend/Dockerfile` + `frontend/nginx.conf` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
 - agent 服务端口 8003；前端 dev 端口 5173。
@@ -26,7 +26,7 @@
 - （2026-11-27 修订）测试需要一个可达的 PostgreSQL（先 `cd deploy && docker compose up -d db`）：conftest 为每个用例新建独立数据库、用 Alembic 迁移到 head，结束时删除，不共用状态。
 - （2026-11-27 修订）前端请求一律用相对路径（同源），不写死主机和端口——dev 走 vite 代理，部署走 nginx 反向代理，两者规则相同。
 - 老项目接口不变：项目一的 HTTP / MCP 接口与行为不变。Task 0 只换存储实现（db.py / auth.py / orders.py 等）并引入 Alembic，Task 1 起只加 `mcp-server/mcp_server/resumes.py`、一条新增的 Alembic 迁移、app.py 一行 import。
-- （2026-11-27 修订）数据库结构用 Alembic 管理，不引入 ORM：`mcp-server/mcp_server/alembic.ini` + `alembic/`、`agent/agent/alembic.ini` + `alembic/` 各管各的库；版本文件手写（`op.create_table` 等，不用 autogenerate）。应用启动时不再建表，只检查 `alembic_version` 表存在，否则报错退出。仓库里不得残留 SQLite（代码、测试、README）。
+- （2026-11-27 修订）ORM 与迁移：应用代码一律用 SQLAlchemy 2.0（声明式模型 + 表达式 API），不写原生 SQL（不出现 `text()` / `exec_driver_sql()` / 手写 SQL 字符串；唯一例外是测试基础设施里 Core 没有对应 API 的建库/删库）。表结构由 Alembic 管理：`mcp-server/mcp_server/alembic.ini` + `alembic/`、`agent/agent/alembic.ini` + `alembic/` 各管各的库，`target_metadata` 指向各自模型的 `Base.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。应用启动时不再建表，只检查 `alembic_version` 表存在，否则报错退出。仓库里不得残留 SQLite（代码、测试、README）。
 
 ## Review Focus
 
@@ -40,23 +40,26 @@
 
 ---
 
-### Task 0: 项目一数据层迁移到 PostgreSQL + Alembic + db 容器
+### Task 0: 项目一数据层迁移到 PostgreSQL + SQLAlchemy + Alembic + db 容器
 
 **Files:**
-- Modify: `mcp-server/mcp_server/db.py`、`auth.py`、`orders.py`、`tools.py`、`app.py`（都在同一个包内；`mcp_client` 不涉及数据库，不动）
-- Modify: `mcp-server/mcp_server/requirements.txt`（加 `psycopg[binary]`、`alembic`，均锁版本）、`tests/conftest.py`、`.gitignore`、`README.md`
-- Create: `mcp-server/mcp_server/alembic.ini`、`mcp-server/mcp_server/alembic/env.py`、`alembic/script.py.mako`、`alembic/versions/<rev>_init_schema.py`（users / refresh_tokens / orders 三张表的初始迁移）
+- Create: `mcp-server/mcp_server/models.py`（`Base` 与 `User` / `RefreshToken` / `Order` 三个声明式模型）
+- Modify: `mcp-server/mcp_server/db.py`（引擎与会话管理）、`auth.py`、`orders.py`、`tools.py`、`app.py`（都在同一个包内；`mcp_client` 不涉及数据库，不动）
+- Modify: `mcp-server/mcp_server/requirements.txt`（加 `SQLAlchemy`、`psycopg[binary]`、`alembic`，均锁版本）、`tests/conftest.py`、`.gitignore`、`README.md`
+- Create: `mcp-server/mcp_server/alembic.ini`、`mcp-server/mcp_server/alembic/env.py`、`alembic/script.py.mako`、`alembic/versions/<rev>_init_schema.py`（初始迁移：users / refresh_tokens / orders）
 - Create: `deploy/docker-compose.yml`（本任务只含 `db` 服务与命名卷，带 healthcheck）、`deploy/postgres/init/01-create-agent-db.sql`、`deploy/.env.example`
 - Test: 现有 38 个用例原样通过（只允许改 `tests/conftest.py`，不改任何测试用例）
 
 **Interfaces:**
 - Consumes: PostgreSQL 实例（`docker compose up -d db`，`postgres:17`，`127.0.0.1:5432`）。
 - Produces:
-  - `mcp_server.db.get_db()` 仍返回“当前请求用的连接”，但换成 psycopg 连接，行是 dict（`psycopg.rows.dict_row`），`row["col"]` 的用法不变；`close_db` 的签名与语义不变。仍是每个请求开一个连接、随请求关闭，不引入连接池。`SCHEMA` 与 `init_db()` 删除，`create_app` 不再建表。
-  - 环境变量 `DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），存入 `app.config["DATABASE_URL"]`。
-  - 启动自检：`create_app` 连一次数据库确认 `alembic_version` 表存在，不存在则抛 `RuntimeError`，中文提示先执行 `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
-  - Alembic：`mcp-server/mcp_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 的连接串优先取命令行 `-x url=...`，其次环境变量 `DATABASE_URL`，最后用上面的默认值；`target_metadata = None`（不用 autogenerate）。升级命令（仓库根目录执行）：`alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
-  - conftest：fixture `database_url`（项目一用例库）和 `agent_database_url`（项目三用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后 `DROP DATABASE ... WITH (FORCE)`；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用）。管理连接串取环境变量 `TEST_DATABASE_URL`（默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres`）。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
+  - `models.py`：`class Base(DeclarativeBase)`；`User`（表 `users`）、`RefreshToken`（表 `refresh_tokens`）、`Order`（表 `orders`）——`__tablename__` 显式写出，列与约束同现状：自增主键 `mapped_column(Identity(always=True), primary_key=True)`，时间列 `mapped_column(DateTime(timezone=True), server_default=func.now())`，`users.username` 唯一，外键保留 `ON DELETE CASCADE`。每个模型提供 `as_dict() -> dict`，供工具结果序列化。
+  - `db.py`：`init_db(app)` 按 `app.config["DATABASE_URL"]` 创建引擎并绑定到这个 app；`get_session() -> Session` 返回当前请求的会话（放在 `flask.g`，`expire_on_commit=False`，提交后返回的对象仍可读）；`close_db`（teardown 时关闭会话，沿用这个名字）。`SCHEMA`、`get_db()`、裸连接都不再存在。
+  - **应用代码不写原生 SQL**：查询与写入一律走 SQLAlchemy 2.0 表达式 API（`select()`、`update()`、`delete()`、`session.execute()`、`session.scalar()`、`session.add()`），不出现 `text()` / `exec_driver_sql()` / 手写 SQL 字符串。
+  - 环境变量 `DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），存入 `app.config["DATABASE_URL"]`。
+  - 启动自检：`init_db` 连一次数据库确认 `alembic_version` 表存在，不存在则抛 `RuntimeError`，中文提示先执行 `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
+  - Alembic：`mcp-server/mcp_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 的 `target_metadata = Base.metadata`，连接串优先取命令行 `-x url=...`，其次环境变量 `DATABASE_URL`，最后用上面的默认值；迁移用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"` 生成后人工检查。升级命令（仓库根目录执行）：`alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
+  - conftest：fixture `database_url`（项目一用例库）和 `agent_database_url`（项目三用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用）。管理连接串取环境变量 `TEST_DATABASE_URL`（默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/postgres`）。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。conftest 里建库/删库用引擎执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 SQLAlchemy Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。
   - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=mcp_demo`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `mcp_demo_agent` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
 
 - [ ] **Step 1: 起数据库并写 fixture（RED）**
@@ -71,8 +74,8 @@ Expected: FAIL（现有实现还是 SQLite：没人读 `DATABASE_URL`，库是�
 
 - [ ] **Step 2: Implement**
 
-存储层：`get_db()` 用 `psycopg.connect(url, row_factory=dict_row)`，会话时区固定为 UTC；`auth.py` / `orders.py` 里的 `?` 改 `%s`，refresh token 的过期判断由“ISO 字符串比较”改为时间比较，`sqlite3.IntegrityError` 换成 `psycopg.errors.UniqueViolation`；`tools.py` 的 `_to_text` 去掉 `sqlite3.Row` 分支，并对 datetime 做序列化。工具结果里的时间字段格式尽量保持现状（`YYYY-MM-DD HH:MM:SS`，UTC）；做不到就在报告里说明取舍，以现有测试为准。
-迁移：手写初始迁移，用 `op.create_table` 建出 users / refresh_tokens / orders（自增主键 `sa.Identity(always=True)`，时间列 `sa.DateTime(timezone=True)` + `server_default=sa.text("now()")`，保留原有的 UNIQUE、外键与 `ON DELETE CASCADE`）。
+存储层：`models.py` 定义三个模型；`db.py` 用 `create_engine(url)` + `sessionmaker(expire_on_commit=False)` 管理会话；`auth.py` / `orders.py` 改用 ORM 查询（用户名重复时捕获 `sqlalchemy.exc.IntegrityError`；refresh token 的过期判断直接比较带时区的 `datetime`）；`tools.py` 的 `_to_text` 去掉 `sqlite3.Row` 分支，改为序列化 dict / list / `datetime`（`YYYY-MM-DD HH:MM:SS`，UTC）/ 字符串 / 数字，工具函数返回 `as_dict()` 的结果。对外输出格式以现有测试为准；做不到就在报告里说明取舍。
+迁移：用 autogenerate 生成初始迁移并检查（应恰好是 users / refresh_tokens / orders 三次建表及其约束）。
 仓库里不得再出现 SQLite：`grep -rIi sqlite mcp-server mcp-client tests` 应无结果（README 只允许在“不迁移 SQLite 历史数据”的说明里出现）。
 
 - [ ] **Step 3: Run tests to verify they pass**
@@ -88,7 +91,7 @@ Expected: 38 PASS，输出干净（无警告）
 
 ```bash
 git add mcp-server/mcp_server tests/conftest.py deploy .gitignore README.md
-git commit -m "refactor: 项目一数据层迁移到 PostgreSQL，结构用 Alembic 管理，新增 docker compose 的 db 服务"
+git commit -m "refactor: 项目一数据层迁移到 PostgreSQL（SQLAlchemy + Alembic），新增 docker compose 的 db 服务"
 ```
 
 ---
@@ -96,9 +99,10 @@ git commit -m "refactor: 项目一数据层迁移到 PostgreSQL，结构用 Alem
 ### Task 1: 项目一简历 MCP 工具
 
 **Files:**
-- Create: `mcp-server/mcp_server/alembic/versions/<rev>_add_resumes.py`（新增一条迁移，建 resumes 表）
-- Create: `mcp_server/resumes.py`
-- Modify: `mcp_server/app.py`（加 `from . import resumes`）
+- Create: `mcp-server/mcp_server/resumes.py`
+- Modify: `mcp-server/mcp_server/models.py`（加 `Resume` 模型，表 `resumes`）
+- Create: `mcp-server/mcp_server/alembic/versions/<rev>_add_resumes.py`（autogenerate 生成后检查的迁移：建 resumes 表）
+- Modify: `mcp-server/mcp_server/app.py`（加 `from . import resumes`）
 - Test: `tests/test_resumes.py`
 
 **Interfaces:**
@@ -138,7 +142,7 @@ Expected: FAIL（`TOOLS` 中无 save_resume / ImportError）
 
 - [ ] **Step 3: Implement**
 
-新增一条 Alembic 迁移（`down_revision` 指向项目一的初始迁移），用 `op.create_table` 建出下表（自增主键 `sa.Identity(always=True)`，时间列 `sa.DateTime(timezone=True)` + `server_default=sa.text("now()")`；下面的 SQL 只是等价 DDL，便于对照）：
+在 `models.py` 加 `Resume` 模型（表 `resumes`，列与约束如下；下面的 SQL 只是等价 DDL，便于对照），再用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "add resumes"` 生成迁移并检查（应只有一次建表加唯一约束，`down_revision` 指向项目一的初始迁移）：
 
 ```sql
 CREATE TABLE IF NOT EXISTS resumes (
@@ -152,7 +156,7 @@ CREATE TABLE IF NOT EXISTS resumes (
 );
 ```
 
-`resumes.py` 照 `orders.py` 模式写四个 `@tool` 函数。`save_resume` 用 `INSERT ... ON CONFLICT (user_id, title) DO UPDATE SET content = EXCLUDED.content, updated_at = now() RETURNING *` 直接拿到保存后的行。归属校验照 `query_order`：`row is None or (row["user_id"] != user["id"] and user["role"] != "admin")` → `ToolError`。`app.py` 在 `from . import orders` 旁加 `from . import resumes`。
+`resumes.py` 照 `orders.py` 模式写四个 `@tool` 函数。`save_resume` 的“同名则更新”用 SQLAlchemy 的 PostgreSQL upsert——`insert(Resume).values(...).on_conflict_do_update(index_elements=[Resume.user_id, Resume.title], set_={"content": ..., "updated_at": func.now()}).returning(Resume)`——或“先查、有则改无则加”，二选一；同样不得写原生 SQL。归属校验照 `query_order`：`row is None or (row["user_id"] != user["id"] and user["role"] != "admin")` → `ToolError`。`app.py` 在 `from . import orders` 旁加 `from . import resumes`。
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -162,7 +166,7 @@ Expected: 全 PASS（test_tools 不回归）
 - [ ] **Step 5: Commit**
 
 ```bash
-git add mcp-server/mcp_server/alembic/versions mcp-server/mcp_server/resumes.py mcp-server/mcp_server/app.py tests/test_resumes.py
+git add mcp-server/mcp_server/models.py mcp-server/mcp_server/alembic/versions mcp-server/mcp_server/resumes.py mcp-server/mcp_server/app.py tests/test_resumes.py
 git commit -m "feat: 项目一新增简历 MCP 工具 save/list/get/delete_resume"
 ```
 
@@ -250,39 +254,44 @@ git commit -m "feat: agent 服务骨架：JWT 透传鉴权 + DeepSeek 客户端�
 
 ---
 
-### Task 3: 会话与消息存储（history.py，PostgreSQL + Alembic）
+### Task 3: 会话与消息存储（history.py，PostgreSQL + SQLAlchemy + Alembic）
 
 **Files:**
-- Create: `agent/agent/history.py`
-- Create: `agent/agent/alembic.ini`、`agent/agent/alembic/env.py`、`alembic/script.py.mako`、`alembic/versions/<rev>_init_schema.py`（sessions / messages 两张表的初始迁移）
-- Modify: `agent/agent/app.py`（读取 `AGENT_DATABASE_URL`、启动自检）、`agent/agent/requirements.txt`（加 `psycopg[binary]`、`alembic`）、`tests/conftest.py`（让 `agent_database_url` 建库后用 Alembic 迁移到 head）
+- Create: `agent/agent/models.py`（`Base` 与 `ChatSession` / `Message` 两个模型——模型名用 `ChatSession`，避免和 SQLAlchemy 的 `Session` 混淆）、`agent/agent/db.py`（引擎与会话管理，与 `mcp_server/db.py` 同一套写法）、`agent/agent/history.py`
+- Create: `agent/agent/alembic.ini`、`agent/agent/alembic/env.py`、`alembic/script.py.mako`、`alembic/versions/<rev>_init_schema.py`（autogenerate 生成后检查的初始迁移：sessions / messages）
+- Modify: `agent/agent/app.py`（读取 `AGENT_DATABASE_URL`、调用 `init_db(app)`）、`agent/agent/requirements.txt`（加 `SQLAlchemy`、`psycopg[binary]`、`alembic`）、`tests/conftest.py`（让 `agent_database_url` 建库后用 Alembic 迁移到 head，并提供取会话的便利 fixture）
 - Test: `tests/test_agent_history.py`
 
 **Interfaces:**
 - Consumes: PostgreSQL（项目三自己的库，连接串 `AGENT_DATABASE_URL`）；Task 0 的 conftest helper `alembic_upgrade(url, ini_path, revision)`。
 - Produces:
-  - `create_session(user_id: int, kind: str, db_url: str | None = None) -> str`（返回 uuid4 session_id；kind 为 "chat" 或 "resume"）
-  - `get_session(session_id: str, db_url: str | None = None) -> dict | None`（键：`session_id, user_id, kind, created_at`）
-  - `append_message(session_id: str, role: str, content: str, db_url: str | None = None) -> None`（role: "user"/"assistant"/"tool"）
-  - `list_messages(session_id: str, limit: int = 200, db_url: str | None = None) -> list[dict]`（按 id 升序，键：`id, session_id, role, content, created_at`）
-  - 表：`sessions(session_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`、`messages(id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY, session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`。
-  - Alembic：`agent/agent/alembic.ini`（`script_location = %(here)s/alembic`），`env.py` 连接串优先级：命令行 `-x url=` → 环境变量 `AGENT_DATABASE_URL` → 默认值；`target_metadata = None`。升级命令（仓库根目录执行）：`alembic -c agent/agent/alembic.ini upgrade head`。
-  - `create_app`：`app.config["AGENT_DATABASE_URL"] = os.environ.get("AGENT_DATABASE_URL") or <默认连接串>`（默认值见 Global Constraints），并做启动自检——`alembic_version` 表不存在则抛 `RuntimeError`，中文提示执行上面的升级命令。测试通过 fixture 传入已迁移的库，所以自检在测试里自然通过。
+  - `models.py`：`class Base(DeclarativeBase)`；`ChatSession`（表 `sessions`）、`Message`（表 `messages`），列与约束：
+    `sessions(session_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`、
+    `messages(id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY, session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`。每个模型提供 `as_dict() -> dict`。
+  - `db.py`：`init_db(app)`（按 `app.config["AGENT_DATABASE_URL"]` 建引擎并绑定到 app，同时做启动自检——`alembic_version` 表不存在则抛 `RuntimeError`，中文提示执行下面的升级命令；测试传入的库已迁移，所以自检在测试里自然通过）、`get_session()`（当前请求的会话，`expire_on_commit=False`）、`close_db`。
+  - history 函数都带可选参数 `db: Session | None = None`，为 None 时用 `get_session()`（请求内使用）；单元测试直接传入绑定到测试引擎的 `Session`：
+    - `create_session(user_id: int, kind: str, db: Session | None = None) -> str`（返回 uuid4 session_id；kind 为 "chat" 或 "resume"）
+    - `get_session_row(session_id: str, db: Session | None = None) -> dict | None`（键：`session_id, user_id, kind, created_at`）
+    - `append_message(session_id: str, role: str, content: str, db: Session | None = None) -> None`（role: "user"/"assistant"/"tool"）
+    - `list_messages(session_id: str, limit: int = 200, db: Session | None = None) -> list[dict]`（按 id 升序，键：`id, session_id, role, content, created_at`）
+  - 应用代码不写原生 SQL（同 Global Constraints）。时间列返回给接口/LLM 时用 ISO 字符串（UTC）。
+  - Alembic：`agent/agent/alembic.ini`（`script_location = %(here)s/alembic`），`env.py` 的 `target_metadata = Base.metadata`，连接串优先级：命令行 `-x url=` → 环境变量 `AGENT_DATABASE_URL` → 默认值。升级命令（仓库根目录执行）：`alembic -c agent/agent/alembic.ini upgrade head`。
+  - `create_app`：`app.config["AGENT_DATABASE_URL"] = os.environ.get("AGENT_DATABASE_URL") or <默认连接串>`（默认值见 Global Constraints），在 `create_app` 里调用 `init_db(app)` 并注册 teardown。
 
 - [ ] **Step 1: Write the failing tests**
 
-`agent_database_url` 是 conftest 里按用例隔离、已迁移到 head 的库：
+`agent_database_url` 是 conftest 里按用例隔离、已迁移到 head 的库；测试用绑定到它的 `Session`：
 
 ```python
-def test_create_and_get_session(agent_database_url):
-    sid = create_session(1, "chat", db_url=agent_database_url)
-    row = get_session(sid, db_url=agent_database_url)
+def test_create_and_get_session(agent_db):
+    sid = create_session(1, "chat", db=agent_db)
+    row = get_session_row(sid, db=agent_db)
     assert row["user_id"] == 1 and row["kind"] == "chat"
 
-def test_append_and_list_messages_ordered(agent_database_url):
+def test_append_and_list_messages_ordered(agent_db):
     # append 三条（user/assistant/user），list_messages 按 id 升序、content 逐一对应
 
-def test_list_messages_limit_keeps_latest(agent_database_url):
+def test_list_messages_limit_keeps_latest(agent_db):
     # append 5 条，limit=2 → 返回最后 2 条且顺序仍升序
 ```
 
@@ -293,7 +302,7 @@ Expected: FAIL（ModuleNotFoundError / ImportError）
 
 - [ ] **Step 3: Implement**
 
-每次调用内部 `psycopg.connect(db_url, row_factory=dict_row)`，用完即关；`db_url` 为 None 时取 `current_app.config["AGENT_DATABASE_URL"]`。迁移手写：`op.create_table` 建出 sessions / messages（`sa.Identity(always=True)`、`sa.DateTime(timezone=True)` + `server_default=sa.text("now()")`、外键 `ON DELETE CASCADE`）。时间列返回给接口/LLM 时用 ISO 字符串（UTC）。
+`models.py` 定义两个模型；`db.py` 用 `create_engine(url)` + `sessionmaker(expire_on_commit=False)`；history 函数全部走 SQLAlchemy 表达式 API（`select()`、`session.add()`、`session.scalars()` 等）。迁移用 autogenerate 生成并检查（应恰好是 sessions / messages 两次建表及外键）。
 
 - [ ] **Step 4: Run tests to verify they pass**
 
@@ -303,8 +312,8 @@ Expected: PASS
 - [ ] **Step 5: Commit**
 
 ```bash
-git add agent/agent/history.py agent/agent/app.py agent/agent/alembic.ini agent/agent/alembic agent/agent/requirements.txt tests/test_agent_history.py tests/conftest.py
-git commit -m "feat: agent 会话与消息 PostgreSQL 存储（Alembic 管理结构）"
+git add agent/agent/models.py agent/agent/db.py agent/agent/history.py agent/agent/app.py agent/agent/alembic.ini agent/agent/alembic agent/agent/requirements.txt tests/test_agent_history.py tests/conftest.py
+git commit -m "feat: agent 会话与消息 PostgreSQL 存储（SQLAlchemy + Alembic）"
 ```
 
 ---
