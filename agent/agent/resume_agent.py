@@ -62,20 +62,21 @@ def _execute_tool_calls(
 ) -> list[dict]:
     """逐个执行模型要求的工具调用，按顺序返回对应的 tool 消息。
 
-    业务失败不抛出，错误文本原样回传让 LLM 自行处理；未知工具名不发
-    代理请求，回"未知工具: <name>"让模型自纠。ToolProxyError /
+    业务失败不抛出，错误文本原样回传让 LLM 自行处理；未知工具名或参数
+    不是 JSON 对象时不发代理请求，回错误文本让模型自纠。ToolProxyError /
     ToolAuthError 向上抛（项目二不可达时循环已不可能成功，继续空转
     只会让用户白等）。
     """
     tool_messages = []
     for call in tool_calls:
         name = call["name"]
-        if name not in TOOL_NAMES:
+        arguments = call.get("arguments")
+        if name not in TOOL_NAMES or not isinstance(arguments, dict):
             tool_messages.append(
                 {"role": "tool", "tool_call_id": call["id"],
                  "content": f"未知工具: {name}"})
             continue
-        ok, payload = call_mcp_tool(name, call["arguments"], token, mcp_url)
+        ok, payload = call_mcp_tool(name, arguments, token, mcp_url)
         result_text = tool_result_text(payload) if ok else str(payload)
         tool_messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result_text})

@@ -235,6 +235,26 @@ def test_resume_unknown_tool_reported_to_llm(agent_client, agent_deepseek, token
     assert tool_message["content"] == "未知工具: delete_all_resumes"
 
 
+def test_resume_bad_arguments_not_sent_to_proxy(agent_client, agent_deepseek, token, monkeypatch):
+    """模型给的参数不是 JSON 对象：同样不发代理请求，tool 消息让模型自纠。"""
+    agent_deepseek.script.append(("", [{
+        "name": "save_resume", "arguments": ["not", "a", "dict"], "id": "call-1",
+    }]))
+    agent_deepseek.script.append(("参数有误，请换个说法。", []))
+
+    def must_not_call(name, arguments, tok, mcp_url):
+        raise AssertionError(f"不应调用工具代理: {name}")
+
+    monkeypatch.setattr(resume_agent, "call_mcp_tool", must_not_call)
+
+    response = agent_client.post(
+        "/api/resume/chat", json={"message": "保存简历"}, headers=auth(token))
+    assert response.status_code == 200
+    tool_message = agent_deepseek.seen[1][-1]
+    assert tool_message["role"] == "tool"
+    assert tool_message["content"] == "未知工具: save_resume"
+
+
 def test_resume_history_stores_only_final_messages(agent_client, agent_deepseek, token, monkeypatch):
     """history 只存最终 user/assistant 两条，工具中间消息不落库；接口形状同聊天历史。"""
     agent_deepseek.script.append(("", [{
