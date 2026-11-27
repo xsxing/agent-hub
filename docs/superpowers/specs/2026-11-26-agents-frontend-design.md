@@ -2,8 +2,8 @@
 
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
-修订：2026-11-27 前端拆为独立项目 `mcp-demo-frontend`（用户确认，详见下文“约束”与“目录结构”）
-修订：2026-11-27 数据库全部改用 PostgreSQL，应用与数据库统一由 Docker Compose 部署（用户确认，详见“数据存储与部署”）
+修订：2026-11-27 仓库布局调整：`mcp-demo` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
+修订：2026-11-27 数据库全部改用 PostgreSQL 并由 Alembic 管理结构，应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
 
@@ -18,7 +18,7 @@ mcp-demo 目前是"项目一（MCP 服务端 + 用户系统）+ 项目二（MCP 
 - **产出形式：Markdown + 在线预览**（前端渲染，不写 Word/PDF 导出）。
 - **简历存储：作为 MCP 工具入库**（项目一注册 save_resume / list_resumes 等工具，存 PostgreSQL，按用户隔离）。
 - **前端：独立 Vue 项目**（项目四），不做 Flask 托管的单页 HTML。
-  （2026-11-27 修订：前后端是两个项目——后端 `mcp-demo`、前端 `mcp-demo-frontend`，目录平级、各自独立的 git 仓库。）
+  （2026-11-27 修订：仓库拆成四个子项目——`mcp-server`、`mcp-client`、`agent`、`frontend`，放在同一个 git 仓库里。）
 
 方案 A 的整体形态（用户在四个选项中选了 A，即本文档描述的方案）：
 
@@ -55,19 +55,23 @@ Agent 服务（项目三，Flask，端口 8003）
 - 不做项目三自己的用户体系（身份完全复用项目一的 JWT）。
 - 不改项目一现有工具（orders 等）的行为。
 - 不做多用户实时协作、消息推送（SSE/WebSocket）——聊天用普通 HTTP 请求/响应即可。
-- 不做 SQLite 历史数据迁移到 PostgreSQL 的脚本（演示项目：直接在空的 PostgreSQL 上初始化建表）。
+- 不做 SQLite 历史数据迁移到 PostgreSQL 的脚本（演示项目：直接在空的 PostgreSQL 上由 Alembic 建表）。
+- 不引入 ORM：应用层继续用 psycopg 直接写 SQL，Alembic 只负责结构迁移，版本文件手写（不用 autogenerate）。
 
 ## 约束
 
 - Python 3.10+，与现有两个项目同一套技术栈：Flask + PostgreSQL（驱动 psycopg 3）。
   （2026-11-27 修订：存储由 SQLite 改为 PostgreSQL，项目一的接口与行为不变。）
-- 部署用 Docker Compose（2026-11-27 修订）：后端仓库根目录的 `docker-compose.yml` 统一管理数据库与全部应用服务。
+- 部署用 Docker Compose（2026-11-27 修订）：`deploy/docker-compose.yml` 统一管理数据库与全部应用服务，nginx 是唯一入口。
 - DeepSeek 走 OpenAI 兼容协议（`https://api.deepseek.com`，模型 `deepseek-chat`），
   用 `openai` Python SDK 访问，API Key 从环境变量 `DEEPSEEK_API_KEY` 读取，代码里不落盘。
 - 项目三调用 MCP 工具时**通过项目二的 REST 接口**（`/api/tools/<name>/call`），
   不直接连项目一的 /mcp——保持"项目三是项目二的又一个消费者"这个演示叙事。
-- 前端 Vue 3 + Vite，是独立项目：目录 `/mnt/d/work/mcp-demo-frontend`，与后端 `mcp-demo` 平级，
-  各自独立的 git 仓库；后端 `mcp-demo` 里不放前端代码。前端独立构建，产物可由项目三托管或独立部署。
+- 前端 Vue 3 + Vite，是仓库里的独立子项目 `frontend/`，独立构建部署，产物由 nginx 托管。
+- 仓库布局（2026-11-27 修订）：`/mnt/d/work/mcp-demo` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
+  所有测试集中在仓库根的 `tests/`（含跨服务集成测试）。
+- 数据库结构用 Alembic 管理（2026-11-27 修订）：项目一、项目三各有一套迁移
+  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），应用启动时不建表。
 - 聊天消息/简历内容在 DeepSeek 与项目三之间传输属于第三方 API 调用，文档中注明数据出境到 DeepSeek。
 
 ## 备选方案（已讨论后选定 A）
@@ -83,47 +87,53 @@ Agent 服务（项目三，Flask，端口 8003）
 
 ## 设计
 
-### 目录结构（新增部分）
+### 目录结构（2026-11-27 修订）
+
+`/mnt/d/work/mcp-demo` 是一个 git 仓库，四个子项目各占一个目录：
 
 ```
 mcp-demo/
+├── mcp-server/               项目一：MCP 服务端 + 用户系统（Flask，端口 8001）
+│   ├── Dockerfile
+│   └── mcp_server/           Python 包
+│       ├── app.py / auth.py / db.py / mcp_endpoint.py / orders.py
+│       ├── resumes.py        简历工具（本次新增）
+│       ├── alembic.ini       项目一数据库的 Alembic 配置
+│       ├── alembic/          迁移脚本（env.py、script.py.mako、versions/）
+│       └── requirements.txt  Flask, PyJWT, bcrypt, psycopg, alembic, gunicorn
+├── mcp-client/               项目二：调用 MCP 的一方（Flask，端口 8002）
+│   ├── Dockerfile
+│   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）+ requirements.txt
 ├── agent/                    项目三：agent 服务（Flask，端口 8003）
-│   ├── __init__.py
-│   ├── app.py                应用入口：路由、CORS、错误处理
-│   ├── wsgi.py               gunicorn 入口
-│   ├── deepseek.py           DeepSeek 客户端封装（openai SDK，兼容协议）
-│   ├── chat_agent.py         聊天 agent：多轮上下文，无工具
-│   ├── resume_agent.py       简历 agent：工具调用（经项目二 REST）
-│   ├── mcp_tools.py          项目二 REST 的工具代理（调 /api/tools/<name>/call）
-│   ├── history.py            会话与消息存储（PostgreSQL，agent 自己的库 mcp_demo_agent）
-│   └── requirements.txt      flask, openai, requests, gunicorn
-├── docs/superpowers/specs/   本设计文档
-├── tests/                    新增 agent 服务的测试（mock DeepSeek + 项目二）
-├── Dockerfile                项目一/二/三共用（构建参数指定入口模块）
-├── docker-compose.yml        db + server + client + agent + web
-├── .dockerignore
-└── .env.example              compose 用到的环境变量样例（真实 .env 不入库）
-
-mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与后端 mcp-demo 平级）
-├── package.json
-├── vite.config.js            dev 代理 /api → 8001（认证）/ 8003（agent）
-├── index.html
-├── Dockerfile                node 构建 + nginx 托管静态产物
-├── nginx.conf                反向代理（与 vite dev 代理同规则）
-├── .dockerignore
-└── src/
-    ├── main.js
-    ├── App.vue               布局：登录 / agent 选择 / 聊天区
-    ├── api.js                fetch 封装（带 Bearer token）
-    ├── router.js             vue-router：/login、/chat、/resume
-    ├── stores/auth.js        Pinia：token、用户信息、登出
-    ├── views/
-    │   ├── LoginView.vue         登录/注册页
-    │   ├── ChatView.vue          日常聊天页（气泡式对话）
-    │   └── ResumeView.vue        简历页（对话 + Markdown 预览）
-    └── components/
-        ├── MessageBubble.vue     单条消息气泡
-        └── ResumePreview.vue     Markdown 渲染预览（marked + 样式）
+│   ├── Dockerfile
+│   └── agent/                Python 包
+│       ├── app.py            应用入口：路由、CORS、错误处理
+│       ├── wsgi.py           gunicorn 入口
+│       ├── deepseek.py       DeepSeek 客户端封装（openai SDK，兼容协议）
+│       ├── chat_agent.py     聊天 agent：多轮上下文，无工具
+│       ├── resume_agent.py   简历 agent：工具调用（经项目二 REST）
+│       ├── mcp_tools.py      项目二 REST 的工具代理（调 /api/tools/<name>/call）
+│       ├── history.py        会话与消息存储（PostgreSQL，项目三自己的库 mcp_demo_agent）
+│       ├── alembic.ini       项目三数据库的 Alembic 配置
+│       ├── alembic/          迁移脚本
+│       └── requirements.txt  flask, openai, requests, psycopg, alembic, gunicorn
+├── frontend/                 前端应用（Vue 3 + Vite）
+│   ├── Dockerfile            node 构建静态产物 → nginx 托管 + 反向代理
+│   ├── nginx.conf            反向代理规则（与 vite dev 代理一致）
+│   ├── vite.config.js        dev 代理 /api → 8001（认证）/ 8003（agent）
+│   ├── index.html
+│   └── src/
+│       ├── main.js
+│       ├── App.vue           布局：登录 / agent 选择 / 聊天区
+│       ├── api.js            fetch 封装（带 Bearer token）
+│       ├── router.js         vue-router：/login、/chat、/resume
+│       ├── stores/auth.js    Pinia：token、用户信息、登出
+│       ├── views/            LoginView.vue（登录/注册）、ChatView.vue（聊天）、ResumeView.vue（简历）
+│       └── components/       MessageBubble.vue（消息气泡）、ResumePreview.vue（Markdown 预览）
+├── deploy/                   部署：docker-compose.yml、.env.example、postgres 初始化脚本
+├── tests/                    全部测试（含跨服务集成测试），mock DeepSeek + 项目二
+├── docs/superpowers/         设计文档与实施计划
+└── README.md
 ```
 
 ### 项目三：agent 服务（Flask，端口 8003）
@@ -156,10 +166,10 @@ mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与
 - `list_resumes(limit: int = 20) -> list`：当前用户的简历列表（id、title、updated_at，不含全文）。
 - `get_resume(resume_id: int) -> dict`：取一份简历全文。
 - `delete_resume(resume_id: int) -> dict`：删除自己的简历。
-- 建表：`resumes(id, user_id, title, content, created_at, updated_at, UNIQUE(user_id, title))`，
-  建表语句加进 db.py；`mcp_server/app.py` 里补一行 `from . import resumes` 以触发工具注册。
-  （PostgreSQL：自增主键用 `GENERATED ALWAYS AS IDENTITY`，时间列用 `TIMESTAMPTZ DEFAULT now()`，
-  同名更新用 `INSERT ... ON CONFLICT (user_id, title) DO UPDATE ... RETURNING *`。）
+- 表：`resumes(id, user_id, title, content, created_at, updated_at, UNIQUE(user_id, title))`，
+  由项目一 Alembic 的一条新增迁移建出（接在初始迁移之后）；`mcp_server/app.py` 里补一行 `from . import resumes` 以触发工具注册。
+  PostgreSQL 写法：自增主键 `GENERATED ALWAYS AS IDENTITY`，时间列 `TIMESTAMPTZ DEFAULT now()`，
+  同名更新用 `INSERT ... ON CONFLICT (user_id, title) DO UPDATE ... RETURNING *`。
 
 **打开历史简历继续编辑**：resume agent 的工具只有 save/list（不拿全文），由前端
 `GET /api/resume/<id>` 取全文后，作为首条用户消息注入新会话（如"这是我的简历《xx》，请基于它继续优化"），
@@ -194,27 +204,33 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 - 两个库：`mcp_demo` 给项目一（users、refresh_tokens、orders、resumes），`mcp_demo_agent` 给项目三（sessions、messages）。
   项目三不碰项目一的库，反过来也一样。
 - 连接串走环境变量：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
-- 建表仍在应用启动时执行 `CREATE TABLE IF NOT EXISTS`（`init_db`），不引入迁移框架；老库自动补出新表。
-- 项目一的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移。
-- 测试：每个用例在同一个 PostgreSQL 实例上新建一个独立数据库，用例结束即删除；跑测试前先 `docker compose up -d db`。
+- 结构由 **Alembic** 管理，项目一、项目三各一套迁移（`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），
+  只连自己的库。版本文件手写（不用 autogenerate），应用层不引入 ORM。升级命令（仓库根目录执行）：
+  `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`、`alembic -c agent/agent/alembic.ini upgrade head`。
+- 应用启动时**不再建表**，只检查 `alembic_version` 表是否存在，不存在就报错退出并提示先执行升级命令（fail fast）。
+- 项目一的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移，仓库里不残留 SQLite。
+- 测试：每个用例在同一个 PostgreSQL 实例上新建一个独立数据库，用 Alembic 迁移到 head（也可以先停在某个历史版本再升级），
+  用例结束即删除；跑测试前先 `cd deploy && docker compose up -d db`。
 
-**部署**：后端仓库根目录的 `docker-compose.yml` 统一管理五个服务：
+**部署**：`deploy/docker-compose.yml` 统一管理整套应用，在 `deploy/` 目录执行 `docker compose up -d --build`：
 
 | 服务 | 内容 | 宿主机端口 |
 |---|---|---|
-| db | postgres:17，数据放命名卷 | 5432 |
+| db | postgres:17，数据放命名卷；初始化时额外建出 `mcp_demo_agent` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
+| migrate-server / migrate-agent | 一次性服务：把两套 Alembic 迁移各升到 head，成功结束后才启动应用 | — |
 | server | 项目一（gunicorn + mcp_server.wsgi:app，容器内 8000） | 不对外开放 |
 | client | 项目二（gunicorn + mcp_client.wsgi:app，容器内 8000） | 不对外开放 |
 | agent | 项目三（gunicorn + agent.wsgi:app，容器内 8000） | 不对外开放 |
 | web | nginx：托管前端静态产物 + 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
 
-前端镜像由前端仓库自己的 `Dockerfile` + `nginx.conf` 构建，compose 以 `../mcp-demo-frontend` 为构建上下文引用它：
-前端仓库可以独立构建，而“一条命令起全套”在后端仓库执行（`docker compose up -d --build`）。
-密钥（`DEEPSEEK_API_KEY`、`JWT_SECRET`、数据库密码）放后端仓库的 `.env`（不入库，提供 `.env.example`）。
-**nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
-不向宿主机开放端口（因此部署形态下不依赖 CORS）。`db` 仅绑定在宿主机 `127.0.0.1:5432`，供本地开发与测试使用。
-本地开发方式不变（venv 起三个 Flask 服务 + `npm run dev`），两种方式共用同一个 db 容器。
-前端请求一律用相对路径（同源），不写死主机和端口，所以 dev 代理与 nginx 反向代理可以互换。
+- 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录。
+- 前端镜像由 `frontend/Dockerfile` + `frontend/nginx.conf` 构建（node 构建静态产物 → nginx 托管），反向代理的上游地址
+  通过环境变量 `UPSTREAM_SERVER` / `UPSTREAM_AGENT` 注入。
+- **nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
+  不向宿主机开放端口（因此部署形态下不依赖 CORS）。
+- 密钥（`DEEPSEEK_API_KEY`、`JWT_SECRET`、数据库密码）放 `deploy/.env`（不入库，提供 `deploy/.env.example`）。
+- 本地开发方式不变（venv 起三个 Flask 服务 + `npm run dev`），与部署方式共用同一套 Alembic 迁移；开发时用 `deploy/` 里的 db 容器。
+- 前端请求一律用相对路径（同源），不写死主机和端口，所以 dev 代理与 nginx 反向代理可以互换。
 
 ### 项目四：Vue 前端
 
