@@ -1,0 +1,28 @@
+[project]
+name = "mcp-demo"
+version = "0.1.0"
+description = "MCP 演示：MCP 服务端（mcp-server）、调用方（mcp-client）、agent 服务、前端，Docker Compose 部署"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp-server",
+    "mcp-client",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.uv]
+# 仓库根只负责组织 workspace 与开发依赖，自身不打包
+package = false
+
+[tool.uv.sources]
+mcp-server = { workspace = true }
+mcp-client = { workspace = true }
+
+[tool.uv.workspace]
+members = [
+    "mcp-server",
+    "mcp-client",
+]

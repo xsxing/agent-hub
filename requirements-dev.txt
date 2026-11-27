@@ -1,3 +1,0 @@
--r mcp-server/mcp_server/requirements.txt
--r mcp-client/mcp_client/requirements.txt
-pytest==9.2.0
