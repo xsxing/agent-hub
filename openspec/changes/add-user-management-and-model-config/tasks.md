@@ -2,8 +2,8 @@
 
 ## 1. 用户管理（项目一 + 前端）
 
-- [ ] 1.1 TDD：`tests/test_admin_users.py`——非管理员 403、列表不含密码哈希、改角色、删用户（级联 + token 失效）、改/删自己 400、最后一个管理员保护。实现 `mcp-server/mcp_server/admin.py`（blueprint + before_request 403 + 服务层保护），`app.py` 注册。
-- [ ] 1.2 前端 `/users` 页（表格 + 角色下拉 + 删除确认）、路由守卫 `meta.admin`、顶栏 admin 入口；`npm run build`。
+- [x] 1.1 TDD：`tests/test_admin_users.py`——非管理员 403、列表不含密码哈希、改角色、删用户（级联 + token 失效）、改/删自己 400、最后一个管理员保护。实现 `mcp-server/mcp_server/admin.py`（blueprint + before_request 403 + 服务层保护），`app.py` 注册。
+- [x] 1.2 前端 `/users` 页（表格 + 角色下拉 + 删除确认）、路由守卫 `meta.admin`、顶栏 admin 入口；`npm run build`。
 
 ## 2. 模型配置存储与拉取（项目一）
 

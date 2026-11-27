@@ -14,6 +14,7 @@ const auth = useAuthStore();
 
 const showBar = computed(() => route.path !== "/login");
 const username = computed(() => (auth.user && auth.user.username) || "");
+const isAdmin = computed(() => (auth.user && auth.user.role) === "admin");
 const loggingOut = ref(false);
 
 async function onLogout() {
@@ -39,6 +40,9 @@ async function onLogout() {
         </router-link>
         <router-link to="/resume" class="nav-link" :class="{ active: route.path === '/resume' }">
           简历工作台
+        </router-link>
+        <router-link v-if="isAdmin" to="/users" class="nav-link" :class="{ active: route.path === '/users' }">
+          用户
         </router-link>
       </nav>
       <div class="user-area">

@@ -3,6 +3,7 @@ import { useAuthStore } from "./stores/auth";
 import LoginView from "./views/LoginView.vue";
 import ChatView from "./views/ChatView.vue";
 import ResumeView from "./views/ResumeView.vue";
+import UsersView from "./views/UsersView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -11,6 +12,7 @@ const router = createRouter({
     { path: "/login", name: "login", component: LoginView },
     { path: "/chat", name: "chat", component: ChatView },
     { path: "/resume", name: "resume", component: ResumeView },
+    { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
     { path: "/:pathMatch(.*)*", redirect: "/chat" },
   ],
 });
@@ -22,6 +24,10 @@ router.beforeEach((to) => {
   const auth = useAuthStore();
   if (to.path !== "/login" && !auth.accessToken) {
     return { path: "/login", query: { redirect: to.fullPath } };
+  }
+  // 管理员页面：非管理员重定向到 /chat
+  if (to.meta.admin && auth.user?.role !== "admin") {
+    return { path: "/chat" };
   }
   if (to.path === "/login" && auth.accessToken) {
     return { path: "/chat" };
