@@ -1,0 +1,62 @@
+"""生效模型配置的解析：全局配置（经项目二转发）+ 会话覆盖的合并。
+
+- 无全局配置（或项目一未保存）时回退环境变量 DEEPSEEK_API_KEY + deepseek-chat，
+  与历史行为一致。
+- 每次请求解析一次（项目二侧有 5 秒缓存），配置变更即时生效，无需重启。
+- 会话覆盖只允许 model / reasoning_effort 两个字段。
+"""
+
+from dataclasses import dataclass
+
+import openai
+
+from .deepseek import MODEL
+
+# reasoning_effort 合法值；None/空 = 用模型默认
+VALID_EFFORTS = ("low", "high", "max")
+
+
+class ModelConfigError(Exception):
+    """配置读取失败（项目二/项目一不可达、令牌失效等）。kind 语义同 DeepseekError。"""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass
+class EffectiveConfig:
+    base_url: str
+    api_key: str
+    model: str
+    reasoning_effort: str | None
+
+
+def _clean_override(value, allowed: tuple = ()) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if allowed and value not in allowed:
+        return None
+    return value
+
+
+def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
+    """全局配置（项目一 /api/model-config/current 的响应）+ 会话覆盖 → 生效配置。"""
+    base = backend.get("api_key")
+    if not base:
+        raise ModelConfigError("api", "模型服务未配置：请在管理页保存模型配置，或设置环境变量 DEEPSEEK_API_KEY")
+    override = session_override if isinstance(session_override, dict) else {}
+    return EffectiveConfig(
+        base_url=backend.get("base_url") or "https://api.deepseek.com",
+        api_key=base,
+        model=_clean_override(override.get("model")) or backend.get("model") or MODEL,
+        reasoning_effort=_clean_override(
+            override.get("reasoning_effort"), VALID_EFFORTS
+        ) or _clean_override(backend.get("reasoning_effort"), VALID_EFFORTS),
+    )
+
+
+def build_client(config: EffectiveConfig) -> "openai.OpenAI":
+    """按生效配置构造 OpenAI 兼容客户端（无网络调用，构造廉价）。"""
+    return openai.OpenAI(api_key=config.api_key, base_url=config.base_url)

@@ -155,11 +155,16 @@ def test_config_defaults(agent_app):
     assert callable(agent_app.config["DEEPSEEK"])
 
 
-def test_create_app_fails_fast_without_api_key(monkeypatch, tmp_path):
+def test_create_app_starts_without_api_key_config_checked_lazily(monkeypatch, agent_database_url):
+    """模型 Key 改为页面可配（存库）后，启动不再 fail fast：
+
+    未配置时应用照常启动，首次 LLM 请求由配置解析返回 502 类错误
+    （此前是启动即 RuntimeError，见 openspec change add-user-management-and-model-config）。
+    """
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.setattr("agent.deepseek._default_client", None)  # 清掉可能已缓存的默认客户端
-    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
-        create_app()
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    app = create_app()
+    assert app.config["DEEPSEEK"] is not None
 
 
 def test_explicit_urls_override_env(monkeypatch, agent_database_url):

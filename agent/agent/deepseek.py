@@ -42,18 +42,24 @@ class DeepseekClient:
         messages: list[dict],
         tools: list[dict] | None = None,
         temperature: float = 0.3,
+        model: str = MODEL,
+        reasoning_effort: str | None = None,
     ) -> tuple[str, list[dict]]:
         """调一次对话补全，返回 (content, tool_calls)。
 
         tool_calls 元素为 {"name": str, "arguments": dict, "id": str}，
         arguments 由 SDK 返回的 JSON 字符串解析成 dict。
         content 与 tool_calls 可能同时非空，原样返回。
+        model / reasoning_effort 允许按会话覆盖全局配置；effort 非空才下发
+        （OpenAI 兼容 reasoning_effort 字段，供应商不支持时由 API 报错）。
         """
         kwargs: dict = {
-            "model": MODEL,
+            "model": model,
             "messages": messages,
             "temperature": temperature,
         }
+        if reasoning_effort:
+            kwargs["reasoning_effort"] = reasoning_effort
         if tools:
             kwargs["tools"] = tools
         try:

@@ -84,7 +84,11 @@ def _execute_tool_calls(
 
 
 def run(
-    messages: list[dict], token: str, mcp_url: str, deepseek
+    messages: list[dict],
+    token: str,
+    mcp_url: str,
+    deepseek,
+    session_override: dict | None = None,
 ) -> tuple[str, list[str]]:
     """简历 agent 循环：最多 MAX_LOOPS 次工具往返，返回 (assistant 文本, 执行过的工具名)。
 
@@ -101,7 +105,7 @@ def run(
     tools = resume_tool_definitions()
     executed: list[str] = []
     for _ in range(MAX_LOOPS):
-        content, tool_calls = deepseek(messages, tools=tools)
+        content, tool_calls = deepseek(messages, tools=tools, session_override=session_override)
         if not tool_calls:
             return content or "", executed
         messages.append(_assistant_tool_call_message(content, tool_calls))
@@ -113,7 +117,7 @@ def run(
         messages.extend(_execute_tool_calls(tool_calls, token, mcp_url))
 
     # 最后一搏：不再执行工具，模型给纯文本就用它，否则告知已达上限
-    content, tool_calls = deepseek(messages, tools=tools)
+    content, tool_calls = deepseek(messages, tools=tools, session_override=session_override)
     if not tool_calls:
         return content or "", executed
     return LOOP_CAP_TEXT, executed

@@ -20,6 +20,9 @@ class ChatSession(db.Model):
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)  # "chat" / "resume"
+    # 会话级模型覆盖（None = 用全局配置）；只覆盖 model 与思考等级
+    model_override: Mapped[str | None] = mapped_column(Text, nullable=True)
+    effort_override: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -30,6 +33,8 @@ class ChatSession(db.Model):
             "session_id": self.session_id,
             "user_id": self.user_id,
             "kind": self.kind,
+            "model_override": self.model_override,
+            "effort_override": self.effort_override,
             "created_at": self.created_at,
         }
 

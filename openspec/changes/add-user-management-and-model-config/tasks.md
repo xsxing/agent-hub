@@ -13,10 +13,10 @@
 
 ## 3. agent 接入配置（项目二转发 + agent 重构）
 
-- [ ] 3.1 项目二：转发 `GET /api/model-config/current`（Bearer 透传，响应加 5 秒内存缓存）。
-- [ ] 3.2 TDD：`agent/agent/model_config.py` 的 `resolve(session_override)`——有全局配置用之（合并会话覆盖）、无配置回退环境变量 + deepseek-chat、`openai.OpenAI` 每请求构造。`deepseek.py`：`chat()` 加 `model` / `reasoning_effort` 关键字参数（effort 非空才放 kwargs）；保留 `DeepseekError` 分类与既有测试不回归（`tests/test_agent_deepseek.py` 全过）。
-- [ ] 3.3 TDD：会话覆盖 API——`PATCH/GET /api/chat/<sid>/model-config` 与 resume 同形；覆盖后 LLM 收到的调用参数变化（fake 断言）、新会话回退全局、跨会话互不影响。`sessions` 表迁移加 `model_override` / `effort_override`。
-- [ ] 3.4 生产路径接线：`app.config["DEEPSEEK"]` 保持 callable 契约，内部改为 `resolve()` → 构造客户端调用（fake 注入路径不变，`tests/test_agent_chat.py` / `test_agent_resume.py` 全过）。
+- [x] 3.1 项目二：转发 `GET /api/model-config/current`（Bearer 透传，响应加 5 秒内存缓存）。
+- [x] 3.2 TDD：`agent/agent/model_config.py` 的 `resolve(session_override)`——有全局配置用之（合并会话覆盖）、无配置回退环境变量 + deepseek-chat、`openai.OpenAI` 每请求构造。`deepseek.py`：`chat()` 加 `model` / `reasoning_effort` 关键字参数（effort 非空才放 kwargs）；保留 `DeepseekError` 分类与既有测试不回归（`tests/test_agent_deepseek.py` 全过）。
+- [x] 3.3 TDD：会话覆盖 API——`PATCH/GET /api/chat/<sid>/model-config` 与 resume 同形；覆盖后 LLM 收到的调用参数变化（fake 断言）、新会话回退全局、跨会话互不影响。`sessions` 表迁移加 `model_override` / `effort_override`。
+- [x] 3.4 生产路径接线：`app.config["DEEPSEEK"]` 保持 callable 契约，内部改为 `resolve()` → 构造客户端调用（fake 注入路径不变，`tests/test_agent_chat.py` / `test_agent_resume.py` 全过）。
 
 ## 4. 前端
 

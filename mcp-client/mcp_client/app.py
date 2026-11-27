@@ -13,7 +13,8 @@ from .client import McpCallError, McpClient
 
 def create_app(mcp_url: str | None = None) -> Flask:
     app = Flask(__name__)
-    client = McpClient(mcp_url or os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp"))
+    resolved_mcp_url = mcp_url or os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
+    client = McpClient(resolved_mcp_url)
 
     @app.before_request
     def _require_token():
@@ -27,6 +28,20 @@ def create_app(mcp_url: str | None = None) -> Flask:
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
+
+    @app.get("/api/model-config/current")
+    def forward_model_config():
+        """转发项目一的全局模型配置（5 秒内存缓存），agent 经此读取。"""
+        from .config_forward import ConfigForwardError, fetch_model_config
+
+        token = request.headers["Authorization"][len("Bearer "):]
+        try:
+            return jsonify(fetch_model_config(resolved_mcp_url, token))
+        except ConfigForwardError as e:
+            message = str(e)
+            if message.startswith("unauthorized:"):
+                return jsonify({"error": "unauthorized", "message": "令牌无效"}), 401
+            return jsonify({"error": "mcp_unavailable", "message": message}), 502
 
     @app.get("/api/tools")
     def list_tools():

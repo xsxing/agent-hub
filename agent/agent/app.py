@@ -22,6 +22,7 @@ from .chat_agent import build_messages
 from .deepseek import DeepseekError, _default_deepseek
 from .extensions import db
 from .history import append_message, create_session, get_session_row, list_messages
+from .models import ChatSession
 from .mcp_tools import ToolAuthError, ToolProxyError
 from .resume_agent import SYSTEM_PROMPT
 from .suggest_actions import suggest_actions
@@ -83,9 +84,49 @@ def create_app(
     app.config["AUTH_SERVER_URL"] = auth_url or os.environ.get(
         "AUTH_SERVER_URL", DEFAULT_AUTH_SERVER_URL
     )
-    # deepseek 参数是 duck-typed 的 chat(messages, tools, temperature) 函数，
-    # None 时用真 DeepSeek（无 API Key 则在这里 fail fast）
-    app.config["DEEPSEEK"] = deepseek or _default_deepseek().chat
+    # deepseek 参数是 duck-typed 的 chat(messages, tools, temperature) 函数。
+    # None 时用真 DeepSeek：配置按请求解析（全局 + 会话覆盖合并，经项目二转发），
+    # 每次构造 openai 客户端（无网络调用，配置变更即时生效）。测试注入 fake 不变。
+    if deepseek is not None:
+        app.config["DEEPSEEK"] = deepseek
+    else:
+        from .model_config import ModelConfigError
+
+        def _deepseek_with_config(messages, tools=None, temperature=0.3, session_override=None):
+            from .config_forward_proxy import fetch_backend_config
+            from .model_config import build_client
+
+            auth_header = request.headers.get("Authorization", "")
+            token = auth_header[len("Bearer "):].strip() if auth_header.startswith("Bearer ") else ""
+            backend = fetch_backend_config(app.config["MCP_CLIENT_URL"], token)
+            config = resolve(backend, session_override)
+            return DeepseekClient(api_key=config.api_key, base_url=config.base_url).chat(
+                messages, tools=tools, temperature=temperature,
+                model=config.model, reasoning_effort=config.reasoning_effort)
+
+        def _deepseek_entry(messages, tools=None, temperature=0.3, session_override=None):
+            from .config_forward_proxy import ConfigFetchError
+            from .model_config import ModelConfigError
+
+            try:
+                return _deepseek_with_config(messages, tools, temperature, session_override)
+            except (ModelConfigError, ConfigFetchError) as e:
+                raise DeepseekError(e.kind, str(e)) from None
+
+        app.config["DEEPSEEK"] = _deepseek_entry
+
+    def _call_deepseek(messages, tools=None, temperature=0.3, session_override=None):
+        """调用已配置的 deepseek callable：兼容不接受 session_override 的旧签名（测试 fake）。"""
+        import inspect
+
+        fn = app.config["DEEPSEEK"]
+        try:
+            accepts = "session_override" in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            accepts = False
+        if accepts:
+            return fn(messages, tools=tools, temperature=temperature, session_override=session_override)
+        return fn(messages, tools=tools, temperature=temperature)
 
     # 项目三自己的库；表结构由 Alembic 管理，这里只连接不建表
     app.config["SQLALCHEMY_DATABASE_URI"] = (
@@ -179,19 +220,72 @@ def create_app(
         if session_id is not None and not isinstance(session_id, str):
             return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
 
+        session_row = None
         if session_id is None:
             session_id = create_session(g.user["id"], "chat")
-        elif _owned_session(session_id, "chat") is None:
-            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        else:
+            session_row = _owned_session(session_id, "chat")
+            if session_row is None:
+                return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        override = {
+            "model": session_row.get("model_override"),
+            "reasoning_effort": session_row.get("effort_override"),
+        } if session_row else None
 
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
         # 若先写入再取，同一条 user 消息会进上下文两次
         history_rows = list_messages(session_id)
         append_message(session_id, "user", message)
         messages = build_messages(history_rows, message)
-        content, _tool_calls = app.config["DEEPSEEK"](messages)
+        content, _tool_calls = _call_deepseek(messages, session_override=override)
         append_message(session_id, "assistant", content)
         return jsonify({"session_id": session_id, "reply": content})
+
+    def _session_model_config(session_id: str, kind: str):
+        """GET/PATCH /api/<kind>/chat/<sid>/model-config 的公共实现。"""
+        session_row = _owned_session(session_id, kind)
+        if session_row is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        if request.method == "GET":
+            return jsonify({
+                "session_id": session_id,
+                "model_override": session_row.get("model_override"),
+                "reasoning_effort_override": session_row.get("effort_override"),
+            })
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
+        model = body.get("model")
+        effort = body.get("reasoning_effort")
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            return jsonify({"error": "invalid_request", "message": "model 必须是非空字符串或 null"}), 400
+        if effort is not None and effort != "" and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
+            return jsonify({"error": "invalid_request", "message": "reasoning_effort 只能是 low/high/max 或 null"}), 400
+        row = db.session.get(ChatSession, session_id)
+        row.model_override = model if isinstance(model, str) and model.strip() else None
+        row.effort_override = effort if isinstance(effort, str) and effort.strip() else None
+        db.session.commit()
+        return jsonify({
+            "session_id": session_id,
+            "model_override": row.model_override,
+            "reasoning_effort_override": row.effort_override,
+        })
+
+    @app.get("/api/chat/<session_id>/model-config")
+    def chat_model_config_get(session_id: str):
+        return _session_model_config(session_id, "chat")
+
+    @app.patch("/api/chat/<session_id>/model-config")
+    def chat_model_config_patch(session_id: str):
+        return _session_model_config(session_id, "chat")
+
+    @app.get("/api/resume/chat/<session_id>/model-config")
+    def resume_model_config_get(session_id: str):
+        return _session_model_config(session_id, "resume")
+
+    @app.patch("/api/resume/chat/<session_id>/model-config")
+    def resume_model_config_patch(session_id: str):
+        return _session_model_config(session_id, "resume")
 
     @app.get("/api/chat/<session_id>/messages")
     def chat_messages(session_id: str):
@@ -255,17 +349,25 @@ def create_app(
         if session_id is not None and not isinstance(session_id, str):
             return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
 
+        session_row = None
         if session_id is None:
             session_id = create_session(g.user["id"], "resume")
-        elif _owned_session(session_id, "resume") is None:
-            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        else:
+            session_row = _owned_session(session_id, "resume")
+            if session_row is None:
+                return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        override = {
+            "model": session_row.get("model_override"),
+            "reasoning_effort": session_row.get("effort_override"),
+        } if session_row else None
 
         history_rows = list_messages(session_id)
         append_message(session_id, "user", message)
         messages = build_messages(history_rows, message, system_prompt=SYSTEM_PROMPT)
         reply, executed_tools = resume_agent.run(
             messages, request.headers["Authorization"][len("Bearer "):],
-            app.config["MCP_CLIENT_URL"], app.config["DEEPSEEK"])
+            app.config["MCP_CLIENT_URL"], _call_deepseek,
+            session_override=override)
         append_message(session_id, "assistant", reply)
         return jsonify({
             "session_id": session_id,

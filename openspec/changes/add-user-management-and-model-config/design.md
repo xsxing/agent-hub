@@ -62,3 +62,8 @@
 - **每次请求构造 OpenAI 客户端**：开销可忽略（无网络 I/O）；换取配置即时生效与测试友好。
 - **agent 经项目二转发读配置**：多一跳，但守住架构叙事；转发端点缓存 5 秒（内存）以减少每请求一次的额外调用。
 - **reasoning_effort 兼容性**：非 DeepSeek 供应商可能不认识该参数——发送前仅当配置非空才带；若供应商报 400，错误按现有 DeepseekError("api") 透出。
+
+## 实施中发现的语义变化（需知会）
+
+- **启动不再 fail fast**：原实现 `create_app()` 时无 `DEEPSEEK_API_KEY` 即抛 `RuntimeError`。模型配置改为"页面可配、存库、运行期生效"后，启动时无 Key 是合法状态（用户随后在 /settings 保存）。改为惰性检查：首次 LLM 请求时若无任何配置，`model_config.merge` 抛 `ModelConfigError(kind="api")` → 经 `DeepseekError` → `502 {"error": "llm_unavailable"}`。
+  对应测试 `test_create_app_fails_fast_without_api_key` 改写为 `test_create_app_starts_without_api_key_config_checked_lazily`。

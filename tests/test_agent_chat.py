@@ -22,12 +22,15 @@ def auth(token):
 def agent_deepseek():
     """记录收到的 messages 并回声回复的 fake（覆盖 conftest 的默认 None）。"""
     seen = []
+    overrides = []
 
-    def fake(messages, tools=None, temperature=0.3):
+    def fake(messages, tools=None, temperature=0.3, session_override=None):
+        overrides.append(session_override)
         seen.append(list(messages))
         return "收到：" + messages[-1]["content"], []
 
     fake.seen = seen
+    fake.overrides = overrides
     return fake
 
 
@@ -253,3 +256,47 @@ def test_build_messages_keeps_only_recent_max_history():
     assert messages[1]["content"] == "m20"  # 最旧的 20 条被截掉
     assert messages[-2]["content"] == "m59"
     assert messages[-1] == {"role": "user", "content": "新消息"}
+
+
+def test_chat_session_model_override_drives_llm_call(agent_client, agent_deepseek, token):
+    """会话级覆盖：PATCH 后 LLM 调用带 model/effort；新会话回退。"""
+    # 注入的 fake 接受 session_override（记录收到的值）
+    first = agent_client.post("/api/chat", json={"message": "第一问"}, headers=auth(token))
+    assert first.status_code == 200
+    sid = first.get_json()["session_id"]
+    agent_deepseek.overrides.clear()
+
+    # 无覆盖时 override 为 None（回退全局）
+    r = agent_client.post("/api/chat", json={"session_id": sid, "message": "第二问"}, headers=auth(token))
+    assert r.status_code == 200
+    assert agent_deepseek.overrides[-1] in (None, {"model": None, "reasoning_effort": None})
+
+    # 设置覆盖
+    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={
+        "model": "deepseek-v4-pro", "reasoning_effort": "max"}, headers=auth(token))
+    assert r.status_code == 200, r.get_json()
+    agent_deepseek.overrides.clear()
+    agent_client.post("/api/chat", json={"session_id": sid, "message": "第三问"}, headers=auth(token))
+    assert agent_deepseek.overrides[-1] == {"model": "deepseek-v4-pro", "reasoning_effort": "max"}
+
+    # GET 返回生效配置（覆盖 + 回显）
+    r = agent_client.get(f"/api/chat/{sid}/model-config", headers=auth(token))
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["model_override"] == "deepseek-v4-pro" and body["reasoning_effort_override"] == "max"
+
+    # 清除覆盖（null）→ 回退
+    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={
+        "model": None, "reasoning_effort": None}, headers=auth(token))
+    assert r.status_code == 200
+    agent_deepseek.overrides.clear()
+    agent_client.post("/api/chat", json={"session_id": sid, "message": "第四问"}, headers=auth(token))
+    assert agent_deepseek.overrides[-1] in (None, {"model": None, "reasoning_effort": None})
+
+
+def test_chat_model_override_requires_ownership(agent_client, agent_deepseek, token_a, token_b):
+    """别人的会话不能改覆盖。"""
+    resp = agent_client.post("/api/chat", json={"message": "hi"}, headers=auth(token_a))
+    sid = resp.get_json()["session_id"]
+    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={"model": "x"}, headers=auth(token_b))
+    assert r.status_code == 404
