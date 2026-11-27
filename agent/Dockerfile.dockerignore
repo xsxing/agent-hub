@@ -1,15 +1,12 @@
 # BuildKit 专用：<Dockerfile>.dockerignore（与 agent/Dockerfile 同目录同名），
 # 构建上下文是仓库根（compose 里 context: ..），因此路径相对仓库根书写。
-# 写法：先排除全部，再只放行本镜像 COPY 需要的内容。
+# 写法：先排除全部（*），再逐级放行本镜像 COPY 需要的内容（全部带 !），
+# 最后兜底排除 Python 工件。
 *
-
-# 放行：依赖清单 + 包代码（Dockerfile 里 COPY 的目标）
-agent/requirements.txt
-agent/agent/**
-
-# 元数据（让 COPY 的目录带上正常属性）
-!**
-
-# 排除 Python 工件（放行规则之外兜底）
+!agent/requirements.txt
+!agent/
+!agent/agent/
+!agent/agent/**
 **/__pycache__
 **/*.py[cod]
+
