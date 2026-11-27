@@ -226,7 +226,7 @@ def remark_order(order_id: int, note: str) -> dict:
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-86 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为、集成测试
+125 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为、集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
