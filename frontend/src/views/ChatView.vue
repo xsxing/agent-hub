@@ -7,6 +7,7 @@
 import { nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import { useConversation } from "../composables/useConversation";
+import { shouldSendOnEnter } from "../composables/enterToSend";
 import { sendChatMessage, getChatMessages } from "../api/agent";
 import { useAuthStore } from "../stores/auth";
 
@@ -37,7 +38,7 @@ watch(
 );
 
 function onKeydown(event) {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (shouldSendOnEnter(event)) {
     event.preventDefault();
     submit();
   }
@@ -55,7 +56,14 @@ function submit() {
   <main class="chat-page">
     <header class="chat-head">
       <h1>聊天</h1>
-      <button type="button" class="btn btn-secondary btn-new" @click="startNew">新建会话</button>
+      <button
+        type="button"
+        class="btn btn-secondary btn-new"
+        :disabled="sending"
+        @click="startNew"
+      >
+        新建会话
+      </button>
     </header>
 
     <div ref="listEl" class="chat-list">

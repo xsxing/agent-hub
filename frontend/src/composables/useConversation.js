@@ -4,6 +4,9 @@
 // - 存储里的 id 可能已失效（后端重启 / 属于别的用户）：
 //   - 拉历史 404 → 清 key、保持空会话（页面可用）；
 //   - 发送 404 → 清 key、清界面历史，把同一条消息不带 session_id 重发一次（仅一次，不循环）。
+// - 代次（generation）防竞态：clear()/startNew() 会 +1。restore/send 的每个 await
+//   之后如果代次已变，说明用户在此期间清空/重开了会话——迟到的响应一律丢弃，
+//   不写 messages、不写回 localStorage。
 import { ref } from "vue";
 import { ApiError } from "../api";
 
@@ -19,6 +22,9 @@ export function useConversation({ storageKey, send, fetchMessages }) {
   const loading = ref(false); // 恢复历史中
   const sending = ref(false); // 消息发送中
   const errorMessage = ref("");
+
+  // 会话代次：每次清空 +1；异步操作在 await 后核对，代次变了就丢弃结果
+  let generation = 0;
 
   function readStoredId() {
     try {
@@ -38,6 +44,7 @@ export function useConversation({ storageKey, send, fetchMessages }) {
   }
 
   function clear() {
+    generation += 1;
     messages.value = [];
     sessionId.value = "";
     errorMessage.value = "";
@@ -51,13 +58,16 @@ export function useConversation({ storageKey, send, fetchMessages }) {
 
   /**
    * 挂载时恢复历史。失败（含 404）时清空会话，页面保持可用。
+   * 期间发生 clear()/startNew() 的话，迟到的历史直接丢弃。
    */
   async function restore() {
+    const gen = generation;
     const stored = readStoredId();
     if (!stored) return;
     loading.value = true;
     try {
       const history = await fetchMessages(stored);
+      if (gen !== generation) return; // 期间被清空/重开：丢弃迟到结果
       if (Array.isArray(history) && history.length > 0) {
         sessionId.value = stored;
         messages.value = history.map((m) => ({
@@ -70,23 +80,28 @@ export function useConversation({ storageKey, send, fetchMessages }) {
         sessionId.value = stored;
       }
     } catch (error) {
+      if (gen !== generation) return; // 同上
       // 历史恢复失败不阻塞页面：清掉可能失效的 key，从空会话开始
       if (isNotFound(error)) {
         storeId("");
       }
       // 其他错误（网络等）保留 key，但同样空会话可用
     } finally {
+      // loading 必须复位（clear() 不动 loading，不复位会永久显示"加载中"）；
+      // 界面内容由上面的代次检查负责不被污染
       loading.value = false;
     }
   }
 
   /**
    * 发送一条消息。stale id（404）时清 key 清历史，不带 session_id 重试一次。
+   * 期间发生 clear()/startNew() 的话，迟到的响应直接丢弃（不写界面、不写存储）。
    * @param {string} text
    */
   async function sendUserMessage(text) {
     const trimmed = text.trim();
     if (!trimmed || sending.value) return;
+    const gen = generation;
     errorMessage.value = "";
     sending.value = true;
     messages.value.push({ role: "user", content: trimmed });
@@ -95,27 +110,31 @@ export function useConversation({ storageKey, send, fetchMessages }) {
       try {
         data = await send(sessionId.value, trimmed);
       } catch (error) {
+        if (gen !== generation) return; // 期间被清空：丢弃
         if (!isNotFound(error) || !sessionId.value) throw error;
         // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）
         clear();
         messages.value.push({ role: "user", content: trimmed });
         data = await send("", trimmed);
       }
+      if (gen !== generation) return; // 迟到的响应：丢弃，不写界面与存储
       sessionId.value = data.session_id;
       storeId(data.session_id);
       messages.value.push({ role: "assistant", content: data.reply });
     } catch (error) {
+      if (gen !== generation) return; // 期间被清空：错误也一并丢弃
       // 发送失败：把乐观插入的用户气泡撤掉，错误就地展示
       if (messages.value.length > 0 && messages.value[messages.value.length - 1].role === "user") {
         messages.value.pop();
       }
       errorMessage.value = error && error.message ? error.message : "发送失败，请稍后重试";
     } finally {
+      // 解除发送锁：即使期间被清空也要复位，避免 sending 永久卡住
       sending.value = false;
     }
   }
 
-  /** "新建会话"：清存储与界面 */
+  /** "新建会话"：清存储与界面（并使进行中的发送/恢复结果作废） */
   function startNew() {
     clear();
   }

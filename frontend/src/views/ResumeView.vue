@@ -12,6 +12,7 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
 import { useConversation } from "../composables/useConversation";
+import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendResumeChatMessage,
   getResumeChatMessages,
@@ -74,7 +75,7 @@ async function refreshResumes() {
 }
 
 async function onKeydown(event) {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (shouldSendOnEnter(event)) {
     event.preventDefault();
     submit();
   }
@@ -84,7 +85,16 @@ function submit() {
   const text = draft.value;
   if (!text.trim() || sending.value) return;
   draft.value = "";
-  sendUserMessage(text);
+  sendResumeMessage(text);
+}
+
+/**
+ * 发送包装：复用共享发送逻辑，成功结束后刷新左栏列表——
+ * "对话让它保存 → 左栏出现"不刷新页面即可成立。
+ */
+async function sendResumeMessage(text) {
+  await sendUserMessage(text);
+  refreshResumes();
 }
 
 /**
@@ -108,7 +118,9 @@ async function openResumeItem(item) {
       return;
     }
     openResume.value = { id: detail.id, title: detail.title, content: detail.content };
-    // 新会话：清掉旧对话（含存储 key）
+    // 新会话：清掉旧对话（含存储 key）。
+    // 代次机制保证：取详情期间用户发过消息的话，clear() 会让那条
+    // 进行中的发送作废，这里的新会话从干净状态开始。
     startNew();
     // 首条消息与用户手动输入走完全相同的路径（乐观气泡 → 发送 → 回复）
     const first = `这是我的简历《${detail.title}》，以下是内容，请基于它继续优化：\n\n${detail.content}`;
@@ -121,7 +133,7 @@ async function openResumeItem(item) {
 }
 
 function confirmDelete(item) {
-  if (deletingId.value) return;
+  if (deleteDisabled(item)) return;
   // confirm 是 brief 明确要求的交互
   if (!window.confirm(`确定删除简历《${item.title}》吗？`)) return;
   doDelete(item);
@@ -148,6 +160,11 @@ async function doDelete(item) {
   }
 }
 
+/** 删除按钮禁用条件：删除进行中，或正在删除的对象是当前打开的简历（其重置要避开进行中的发送） */
+function deleteDisabled(item) {
+  return !!deletingId.value || (!!openResume.value && openResume.value.id === item.id && sending.value);
+}
+
 function fmtDate(value) {
   if (!value) return "";
   const d = new Date(value);
@@ -168,7 +185,14 @@ onMounted(() => {
     <aside class="col-list">
       <header class="col-head">
         <h2>我的简历</h2>
-        <button type="button" class="btn btn-secondary btn-new" @click="startNew">新建会话</button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-new"
+          :disabled="sending"
+          @click="startNew"
+        >
+          新建会话
+        </button>
       </header>
 
       <div v-if="listLoading" class="hint">加载中…</div>
@@ -194,7 +218,7 @@ onMounted(() => {
           <button
             type="button"
             class="resume-delete"
-            :disabled="!!deletingId"
+            :disabled="deleteDisabled(item)"
             :title="deletingId === item.id ? '删除中…' : '删除'"
             @click="confirmDelete(item)"
           >
