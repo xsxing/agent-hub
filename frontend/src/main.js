@@ -3,7 +3,7 @@ import { createPinia } from "pinia";
 import App from "./App.vue";
 import router from "./router";
 import "./assets/main.css";
-import { useAuthStore } from "./stores/auth";
+import { useAuthStore, restoreAuth, clearConversationKeys } from "./stores/auth";
 import {
   setTokenProvider,
   setAuthHooks,
@@ -13,6 +13,11 @@ import {
 const app = createApp(App);
 
 app.use(createPinia());
+
+// 恢复持久化登录态：必须在 app.use(router) 之前，
+// 这样首次导航经过路由守卫时就能看到已恢复的 token
+restoreAuth();
+
 app.use(router);
 
 // api.js 与 auth store 通过注入解耦，避免循环 import
@@ -28,11 +33,11 @@ setAuthHooks({
     auth.user = null;
     try {
       window.localStorage.removeItem("mcp_demo_auth");
-      window.localStorage.removeItem("mcp_chat_session");
-      window.localStorage.removeItem("mcp_resume_session");
     } catch {
       // localStorage 不可用时忽略
     }
+    // 会话 key 的清理逻辑与 store.logout() 同一来源，避免两处漂移
+    clearConversationKeys();
   },
 });
 setUnauthorizedHandler(() => router.push("/login"));
