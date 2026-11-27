@@ -14,10 +14,12 @@ import requests
 from flask import Flask, g, jsonify, request
 from sqlalchemy import inspect
 
+from . import mcp_tools
 from .chat_agent import build_messages
 from .deepseek import DeepseekError, _default_deepseek
 from .extensions import db
 from .history import append_message, create_session, get_session_row, list_messages
+from .mcp_tools import ToolAuthError, ToolProxyError
 
 # 环境变量默认值（见全局约束）
 DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
@@ -101,6 +103,16 @@ def create_app(
         """DeepSeek 调用失败统一转 502，不向客户端泄漏内部异常细节。"""
         return jsonify({"error": "llm_unavailable", "message": "AI 服务暂时不可用，请稍后再试"}), 502
 
+    @app.errorhandler(ToolProxyError)
+    def _proxy_failed(e: ToolProxyError):
+        """工具代理连不上项目二（或项目一不可达）统一转 502。"""
+        return jsonify({"error": "mcp_unavailable", "message": str(e)}), 502
+
+    @app.errorhandler(ToolAuthError)
+    def _proxy_auth_failed(e: ToolAuthError):
+        """项目二拒绝令牌（HTTP 401），与项目一的鉴权失败同形响应。"""
+        return jsonify({"error": "unauthorized", "message": str(e)}), 401
+
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
@@ -157,5 +169,46 @@ def create_app(
                 for row in rows
             ]
         )
+
+    # —— 简历转发端点：转发到项目二的简历工具，身份由请求头令牌经链路传递 ——
+
+    def _forward(tool_name: str, arguments: dict):
+        """调项目二的工具并包成 {"success", "data"|"error"}。
+
+        业务失败（success:false）不抛异常，200 + {"success": false, "error": 文本}，
+        错误文本是项目一的原话（区分"不存在"与其他错误）；连接类失败由
+        call_mcp_tool 抛 ToolProxyError / ToolAuthError，经 app 级 errorhandler
+        统一转 502 / 401。
+        """
+        ok, payload = mcp_tools.call_mcp_tool(
+            tool_name, arguments, request.headers["Authorization"][len("Bearer "):],
+            app.config["MCP_CLIENT_URL"])
+        if ok:
+            return jsonify({"success": True, "data": payload})
+        return jsonify({"success": False, "error": payload})
+
+    @app.get("/api/resume/list")
+    def resume_list():
+        raw = request.args.get("limit")
+        arguments = {}
+        if raw is not None:
+            try:
+                limit = int(raw)
+            except ValueError:
+                return jsonify(
+                    {"error": "invalid_request", "message": "limit 必须是正整数"}), 400
+            if limit <= 0:
+                return jsonify(
+                    {"error": "invalid_request", "message": "limit 必须是正整数"}), 400
+            arguments["limit"] = limit
+        return _forward("list_resumes", arguments)
+
+    @app.get("/api/resume/<int:resume_id>")
+    def resume_get(resume_id: int):
+        return _forward("get_resume", {"resume_id": resume_id})
+
+    @app.delete("/api/resume/<int:resume_id>")
+    def resume_delete(resume_id: int):
+        return _forward("delete_resume", {"resume_id": resume_id})
 
     return app
