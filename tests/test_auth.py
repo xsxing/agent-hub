@@ -1,0 +1,118 @@
+import datetime as dt
+import json
+
+import jwt
+import pytest
+
+import mcp_server.auth as auth
+from mcp_server.db import get_db
+from tests.conftest import PASSWORD, bearer, login, register
+
+
+def test_register_login_me(client):
+    created = register(client, "alice")
+    assert created.status_code == 201
+    assert created.get_json() == {"id": 1, "username": "alice", "role": "admin"}
+
+    tokens = login(client, "alice")
+    assert tokens["token_type"] == "Bearer" and tokens["expires_in"] == 1800
+    me = client.get("/api/auth/me", headers=bearer(tokens))
+    assert me.get_json() == {"id": 1, "username": "alice", "role": "admin"}
+
+
+def test_first_user_is_admin(client):
+    register(client, "alice")
+    assert register(client, "bob").get_json()["role"] == "user"
+
+
+def test_password_is_hashed(app, client):
+    register(client, "alice")
+    with app.app_context():
+        stored = get_db().execute("SELECT password_hash FROM users").fetchone()[0]
+    assert stored.startswith("$2") and PASSWORD not in stored
+
+
+def test_login_failure_does_not_reveal_which_is_wrong(client):
+    register(client, "alice")
+    wrong_password = client.post("/api/auth/login", json={"username": "alice", "password": "nope"})
+    unknown_user = client.post("/api/auth/login", json={"username": "nobody", "password": PASSWORD})
+    assert wrong_password.status_code == unknown_user.status_code == 401
+    assert wrong_password.get_json() == unknown_user.get_json()
+
+
+@pytest.mark.parametrize("body,status", [
+    ({"username": "ab", "password": PASSWORD}, 400),            # 用户名太短
+    ({"username": "bad name", "password": PASSWORD}, 400),      # 非法字符
+    ({"username": "carol", "password": "short"}, 400),          # 密码太短
+    ({"username": 42, "password": PASSWORD}, 400),              # 类型不对
+    ("not-an-object", 400),                                     # 不是 JSON 对象
+    ({"username": None, "password": None}, 400),                # 缺字段
+])
+def test_register_validation(client, body, status):
+    response = client.post("/api/auth/register", json=body)
+    assert response.status_code == status
+    assert response.get_json()["error"] == "invalid_request"
+
+
+def test_register_duplicate_username(client):
+    register(client, "alice")
+    assert register(client, "alice").status_code == 409
+    # 冲突之后数据库连接仍可用
+    assert register(client, "alice2").status_code == 201
+
+
+def test_refresh_token_is_rotated(client):
+    register(client, "alice")
+    first = login(client, "alice")
+
+    response = client.post("/api/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert response.status_code == 200
+    second = response.get_json()
+    assert second["refresh_token"] != first["refresh_token"]
+    assert second["access_token"] != first["access_token"]
+    assert client.get("/api/auth/me", headers=bearer(second)).status_code == 200
+
+    # 旧的 refresh token 已经作废
+    reused = client.post("/api/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert reused.status_code == 401
+
+
+def test_logout_revokes_refresh_token(client):
+    register(client, "alice")
+    tokens = login(client, "alice")
+    assert client.post("/api/auth/logout", json={"refresh_token": tokens["refresh_token"]}).status_code == 204
+    assert client.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
+
+
+def test_mcp_requires_valid_token(client):
+    register(client, "alice")
+    tokens = login(client, "alice")
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    missing = client.post("/mcp", json=rpc, headers=accept)
+    assert missing.status_code == 401
+    assert missing.headers["WWW-Authenticate"] == 'Bearer realm="mcp-demo"'
+    assert missing.get_json()["error"]["code"] == -32001
+
+    assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": "Bearer garbage"}).status_code == 401
+
+    forged = jwt.encode({"iss": auth.ISSUER, "sub": "1", "exp": dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)},
+                        "another-secret-" * 4, algorithm="HS256")
+    assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": f"Bearer {forged}"}).status_code == 401
+
+    assert client.post("/mcp", json=rpc, headers={**accept, **bearer(tokens)}).status_code == 200
+
+
+def test_expired_token_is_rejected(client, monkeypatch):
+    register(client, "alice")
+    monkeypatch.setattr(auth, "ACCESS_TTL", dt.timedelta(seconds=-1))
+    tokens = login(client, "alice")
+    assert client.get("/api/auth/me", headers=bearer(tokens)).status_code == 401
+
+
+def test_me_requires_bearer_scheme(client):
+    register(client, "alice")
+    tokens = login(client, "alice")
+    assert client.get("/api/auth/me").status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": f"Basic {tokens['access_token']}"}).status_code == 401

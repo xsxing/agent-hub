@@ -1,0 +1,3 @@
+-r mcp_server/requirements.txt
+-r mcp_client/requirements.txt
+pytest==9.2.0

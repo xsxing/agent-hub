@@ -1,0 +1,58 @@
+"""项目二：调用方服务。
+
+自己不做用户体系：请求方带上用户的 access token，这里校验格式后原样转发给项目一，
+由项目一验签并识别用户身份。
+"""
+
+import os
+
+from flask import Flask, jsonify, request
+
+from .client import McpCallError, McpClient
+
+
+def create_app(mcp_url: str | None = None) -> Flask:
+    app = Flask(__name__)
+    client = McpClient(mcp_url or os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp"))
+
+    @app.before_request
+    def _require_token():
+        if request.endpoint == "health":
+            return None
+        if not request.headers.get("Authorization", "").startswith("Bearer "):
+            return jsonify({"error": "unauthorized",
+                            "message": "请先登录，并携带请求头 Authorization: Bearer <access_token>"}), 401
+        return None
+
+    @app.get("/health")
+    def health():
+        return jsonify({"status": "ok"})
+
+    @app.get("/api/tools")
+    def list_tools():
+        tools = client.list_tools(request.headers["Authorization"][len("Bearer "):])
+        return jsonify([{"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+                        for t in tools])
+
+    @app.post("/api/tools/<name>/call")
+    def call_tool(name: str):
+        arguments = request.get_json(silent=True)
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
+        result = client.call_tool(name, arguments, request.headers["Authorization"][len("Bearer "):])
+        body = {"tool": name, "success": not result.is_error}
+        if result.is_error:
+            body["error"] = result.text
+        else:
+            body["data"] = result.data if result.data is not None else result.text
+        return jsonify(body)
+
+    @app.errorhandler(McpCallError)
+    def on_mcp_error(e: McpCallError):
+        if e.kind == "auth":
+            return jsonify({"error": "unauthorized", "message": str(e)}), 401
+        return jsonify({"error": "mcp_unavailable", "message": str(e)}), 502
+
+    return app

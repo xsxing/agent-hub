@@ -1,0 +1,582 @@
+# mcp-demo Agent 服务与 Vue 前端 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 为 mcp-demo 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、项目一的简历 MCP 工具、以及 Vue 3 前端界面。
+
+**Architecture:** 新增项目三 `agent/`（Flask，端口 8003）：透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 SQLite。项目一新增 `resumes.py` 四个简历工具。前端为独立 Vue 3 + Vite 项目 `/mnt/d/work/mcp-demo-frontend`（与后端平级的独立项目、独立 git 仓库）。
+
+**Tech Stack:** Flask、SQLite、openai SDK（DeepSeek 兼容层）、requests；Vue 3 `<script setup>`、Vite、vue-router、Pinia、marked、DOMPurify。
+
+**Spec:** `docs/superpowers/specs/2026-11-26-agents-frontend-design.md`
+
+## Global Constraints
+
+- Python 3.10+，风格与现有 mcp_server/mcp_client 一致（中文 docstring、create_app 工厂模式）。
+- DeepSeek：`base_url=https://api.deepseek.com`，模型 `deepseek-chat`，`DEEPSEEK_API_KEY` 环境变量，未配置时启动 fail fast。
+- 项目三调工具必须走项目二 REST `/api/tools/<name>/call`，不直连项目一 /mcp。
+- 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）、`AGENT_DATABASE`（默认 `agent/instance/agent.db`）。
+- agent 服务端口 8003；前端 dev 端口 5173。
+- 错误约定：无/失效令牌 401；项目一/项目二不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
+- 会话归属用户，A 用户访问 B 用户的会话/简历返回 404（不泄漏存在性）。
+- 所有新代码的测试不发真实网络请求（DeepSeek 与项目一/项目二全部 mock 或用 test_client/live_server fixture）。
+- 老项目接口不变：只加 `mcp_server/resumes.py`、db.py 建表、app.py 一行 import。
+- （2026-11-27 修订）前后端是两个项目：后端在 `/mnt/d/work/mcp-demo`，前端在 `/mnt/d/work/mcp-demo-frontend`（平级目录，各自独立的 git 仓库）。后端仓库里不放任何前端代码；下文 `mcp-demo-frontend/` 开头的路径均相对前端项目目录。
+- （2026-11-27 修订）DeepSeek 的 `base_url` 可用环境变量 `DEEPSEEK_BASE_URL` 覆盖，默认 `https://api.deepseek.com`。
+
+## Review Focus
+
+前端/联调阶段人工验收时最可能踩的坑（后端对应行为已在各任务测试覆盖）：
+
+1. 前端拿 401 后无限跳登录页（refresh 也失败时应清 token 落地登录页，不循环）。
+2. Markdown 预览被 LLM 输出注入脚本（DOMPurify 必须生效，见 Task 10 测试）。
+3. 会话串号：登录用户 A 刷新后看到 B 的历史（Task 7 测 user 隔离）。
+4. DeepSeek 返回的 tool_calls 参数是 JSON 字符串需二次解析（Task 6 测）。
+5. 简历标题重复时 UNIQUE 约束裸炸 500（Task 1 测幂等更新）。
+
+---
+
+### Task 1: 项目一简历 MCP 工具
+
+**Files:**
+- Modify: `mcp_server/db.py`（SCHEMA 追加 resumes 表）
+- Create: `mcp_server/resumes.py`
+- Modify: `mcp_server/app.py`（加 `from . import resumes`）
+- Test: `tests/test_resumes.py`
+
+**Interfaces:**
+- Consumes: `mcp_server.tools.tool`、`ToolError`；`mcp_server.auth.current_user`；`mcp_server.db.get_db`。
+- Produces: MCP 工具 `save_resume(title: str, content: str) -> dict`、`list_resumes(limit: int = 20) -> list`、`get_resume(resume_id: int) -> dict`、`delete_resume(resume_id: int) -> dict`，注册进 `TOOLS`。字段名：`id/user_id/title/content/created_at/updated_at`（供 Task 4 转发层与前端引用）。
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/test_resumes.py`，复用 conftest 的 `app/client/register/login/bearer` fixture：
+
+```python
+def test_save_resume_creates_and_updates_idempotently(client, bearer):
+    client.post("/api/auth/register", json={"username": "alice", "password": "password123"})
+    r1 = client.post("/mcp", ...)  # 或直接调 tools.call_tool("save_resume", {...})
+    # 直接调 call_tool 更简单：from mcp_server.tools import call_tool
+```
+
+测试要点（用 `mcp_server.tools.call_tool` 直接调，参考 `tests/test_tools.py` 风格；需要 Flask app/request context 时用 `app.test_request_context` + 手动注入用户——更简单的路径是照抄 `tests/test_integration.py` 里走 `/mcp` 端点的现成做法，二选一，实现者定）：
+
+```python
+def test_save_resume_idempotent_by_title(...):
+    # save_resume(title="我的简历", content="# v1") 两次
+    # 第二次不新建，content 更新为 "# v2"，两次返回的 id 相同
+def test_list_resumes_only_own_and_no_content(...):
+    # alice 存 2 份，bob 存 1 份；alice list 拿到 2 条，不含 content 字段
+def test_get_and_delete_resume_scoped(...):
+    # bob 调 get_resume(alice 的 id) → ToolError；delete 同理；本人 delete 后 get 报不存在
+def test_resumes_table_created(...):
+    # 用旧 SCHEMA 建库后再 init_db 也能补出 resumes 表（CREATE TABLE IF NOT EXISTS 语义）
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_resumes.py -v`
+Expected: FAIL（`TOOLS` 中无 save_resume / ImportError）
+
+- [ ] **Step 3: Implement**
+
+`db.py` SCHEMA 追加：
+
+```sql
+CREATE TABLE IF NOT EXISTS resumes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, title)
+);
+```
+
+`resumes.py` 照 `orders.py` 模式写四个 `@tool` 函数。`save_resume` 用 `INSERT ... ON CONFLICT(user_id, title) DO UPDATE SET content=excluded.content, updated_at=datetime('now')`，然后 SELECT 返回。归属校验照 `query_order`：`row is None or (row["user_id"] != user["id"] and user["role"] != "admin")` → `ToolError`。`app.py` 在 `from . import orders` 旁加 `from . import resumes`。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_resumes.py tests/test_tools.py -v`
+Expected: 全 PASS（test_tools 不回归）
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add mcp_server/db.py mcp_server/resumes.py mcp_server/app.py tests/test_resumes.py
+git commit -m "feat: 项目一新增简历 MCP 工具 save/list/get/delete_resume"
+```
+
+---
+
+### Task 2: agent 服务骨架 + DeepSeek 封装
+
+**Files:**
+- Create: `agent/__init__.py`、`agent/deepseek.py`、`agent/app.py`、`agent/wsgi.py`、`agent/requirements.txt`
+- Test: `tests/test_agent_app.py`、`tests/test_agent_deepseek.py`
+
+**Interfaces:**
+- Consumes: 无（首个 agent 文件）。
+- Produces:
+  - `agent.deepseek.chat(messages: list[dict], tools: list[dict] | None = None, temperature: float = 0.3) -> tuple[str, list[dict]]`，返回 `(content, tool_calls)`，tool_calls 元素为 `{"name": str, "arguments": dict, "id": str}`。抛 `DeepseekError`（含 `.kind`："auth"/"network"/"api"）。
+  - `agent.app.create_app(mcp_url=None, auth_url=None, deepseek=None) -> Flask`。deepseek 参数是可注入的 fake（ duck-typed `chat` 函数），生产默认用 `agent.deepseek` 模块级单例。
+  - `agent.app` 提供 `GET /health` → `{"status": "ok"}`；`before_request` 鉴权钩子。
+
+**Interfaces 注入约定（后续任务都靠它做测试）**：`create_app` 的 `deepseek` 参数签名为 `Callable[[list, list|None, float], tuple[str, list]] | None`，None 时用真 DeepSeek。
+
+- [ ] **Step 1: Write the failing tests**
+
+`tests/test_agent_deepseek.py`：
+
+```python
+def test_chat_without_api_key_raises(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    # 初始化 DeepseekClient() 抛 RuntimeError，信息含 DEEPSEEK_API_KEY
+
+def test_chat_parses_tool_calls(monkeypatch):
+    # monkeypatch openai.OpenAI 返回预制 response（content=""，
+    # tool_calls=[{id, function: {name, arguments: '{"title": "x"}'}}]）
+    # 断言 chat(...) 返回 ("", [{"name": ..., "arguments": {"title": "x"}, "id": ...}])
+    # 即 arguments 从 JSON 字符串解析成 dict
+```
+
+`tests/test_agent_app.py`：
+
+```python
+@pytest.fixture
+def agent_app(tmp_path, monkeypatch, live_server):
+    # 复用 conftest.live_server（项目一真跑起来）做鉴权后端：
+    # monkeypatch.setenv("AUTH_SERVER_URL", live_server)
+    # monkeypatch.setenv("AGENT_DATABASE", str(tmp_path/"agent.db"))
+    # monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    # return create_app()
+
+def test_health_no_auth(agent_app):
+    # GET /health → 200
+
+def test_missing_token_401(agent_app):
+    # GET /api/resume/list 无 Authorization → 401 {"error": "unauthorized"}
+
+def test_invalid_token_401(agent_app, agent_client):
+    # Authorization: Bearer garbage → 401（项目一 /me 返回 401 被转发）
+
+def test_valid_token_passes(agent_app):
+    # 注册+登录拿 token；调一个需要鉴权的端点（此任务还没有业务端点，
+    # 直接测鉴权辅助函数 verify_user(token) -> {"id", "username", "role"} 或先建一个
+    # /api/me 转发端点）
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_agent_deepseek.py tests/test_agent_app.py -v`
+Expected: FAIL（ModuleNotFoundError: agent）
+
+- [ ] **Step 3: Implement**
+
+`agent/deepseek.py`：模块级 `class DeepseekError(Exception)`（带 kind）；`DeepseekClient` 包装 `openai.OpenAI(api_key=..., base_url="https://api.deepseek.com")`，构造时无 `DEEPSEEK_API_KEY` 即 `raise RuntimeError`；`chat()` 调 `client.chat.completions.create(model="deepseek-chat", ...)`，把 `openai` 异常归类为 DeepseekError（连接错误→network，401→auth，其余→api），tool_calls 的 `function.arguments`（JSON 字符串）`json.loads` 成 dict。
+
+`agent/app.py`：`create_app(mcp_url=None, auth_url=None, deepseek=None)` 工厂。鉴权：`before_request`（放行 `health`），用 `requests.get(f"{auth_url}/api/auth/me", headers=...)` 验 token，非 200 → 401；成功则把 `g.user` 设为响应 JSON。`auth_url`/`mcp_url` 默认取环境变量（见 Global Constraints）。`deepseek` 存到 `app.config["DEEPSEEK"]`（callable）。`agent/wsgi.py` 照 `mcp_client/wsgi.py` 抄。`requirements.txt`：flask、requests、openai、gunicorn。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_agent_app.py tests/test_agent_deepseek.py -v`
+Expected: 全 PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/ tests/test_agent_app.py tests/test_agent_deepseek.py
+git commit -m "feat: agent 服务骨架：JWT 透传鉴权 + DeepSeek 客户端封装"
+```
+
+---
+
+### Task 3: 会话与消息存储（history.py）
+
+**Files:**
+- Create: `agent/history.py`
+- Test: `tests/test_agent_history.py`
+
+**Interfaces:**
+- Consumes: Flask app（`AGENT_DATABASE` 配置）。
+- Produces:
+  - `init_history_db(app)`：启动时建表（在 `create_app` 里调用）。
+  - `create_session(user_id: int, kind: str) -> str`（返回 uuid4 session_id；kind 为 "chat" 或 "resume"）
+  - `get_session(session_id: str) -> sqlite3.Row | None`（列：`session_id, user_id, kind, created_at`）
+  - `append_message(session_id: str, role: str, content: str) -> None`（role: "user"/"assistant"/"tool"）
+  - `list_messages(session_id: str, limit: int = 200) -> list[sqlite3.Row]`（按 id 升序，列：`id, session_id, role, content, created_at`）
+  - 表：`sessions(session_id TEXT PRIMARY KEY, user_id, kind, created_at)`、`messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id, role, content, created_at)`。
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+def test_create_and_get_session(tmp_app):
+    sid = create_session(1, "chat")
+    row = get_session(sid)
+    assert row["user_id"] == 1 and row["kind"] == "chat"
+
+def test_append_and_list_messages_ordered(tmp_app):
+    # append 三条（user/assistant/user），list_messages 按 id 升序、content 逐一对应
+
+def test_list_messages_limit_keeps_latest(tmp_app):
+    # append 5 条，limit=2 → 返回最后 2 条且顺序仍升序
+```
+
+（`tmp_app` fixture 在本测试文件里自建：`agent` 包的 create_app 或直接 `sqlite3` + 手动 init——实现者选最简路径，不依赖项目一。）
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_agent_history.py -v`
+Expected: FAIL（ModuleNotFoundError / ImportError）
+
+- [ ] **Step 3: Implement**
+
+照 `mcp_server/db.py` 的连接管理模式（`g` + `close_db`），但这是 agent 自己的库文件，连接管理可以模块内自持（不挂 Flask g，直接每次函数内 `sqlite3.connect`，`timeout=10`，`row_factory=Row`）。SQLite 路径从 `current_app.config["AGENT_DATABASE"]` 取；无 app context 的场景（单元测试）允许直接传路径参数：函数签名加可选 `db_path: str | None = None`，None 时走 `current_app`。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_agent_history.py -v`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/history.py tests/test_agent_history.py
+git commit -m "feat: agent 会话与消息 SQLite 存储"
+```
+
+---
+
+### Task 4: 项目二 REST 工具代理（mcp_tools.py）+ 简历转发端点
+
+**Files:**
+- Create: `agent/mcp_tools.py`
+- Modify: `agent/app.py`（加 /api/resume/list、/api/resume/<id>、DELETE 端点）
+- Test: `tests/test_agent_mcp_tools.py`
+
+**Interfaces:**
+- Consumes: 项目二 `POST /api/tools/<name>/call`（请求头 Bearer token，响应 `{"tool", "success", "data"|"error"}`）；conftest 的 `live_server`（项目一）。
+- Produces:
+  - `agent.mcp_tools.call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> str`：成功返回工具结果文本/JSON 字符串；失败（success:false）返回错误描述字符串；连接失败抛 `ToolProxyError`（app 层转 502）。
+  - `agent.mcp_tools.resume_tool_definitions() -> list[dict]`：给 DeepSeek 的 tools 参数（OpenAI function calling 格式）：`save_resume(title, content)` 和 `list_resumes()`，description 中文。
+  - REST 端点（Task 2 的 app 上追加）：`GET /api/resume/list`、`GET /api/resume/<int:resume_id>`、`DELETE /api/resume/<int:resume_id>`，均转发到项目二对应工具，返回 `{"success": ..., "data"|"error"}`。
+
+- [ ] **Step 1: Write the failing tests**
+
+fixture：`live_server`（项目一）+ 据此起一个项目二（照 `tests/test_integration.py` 里现成的项目二启动方式抄，若无则用 `mcp_client.app.create_app(mcp_url=live_server+"/mcp")` + make_server 起随机端口）：
+
+```python
+def test_call_mcp_tool_roundtrip(second_server, token):
+    # 经代理调 save_resume 再 list_resumes，data 里有刚存的 title
+
+def test_call_mcp_tool_business_failure(second_server, token):
+    # get_resume(99999) → 返回含"不存在"的错误字符串（success false 不抛异常）
+
+def test_tool_definitions_shape():
+    # resume_tool_definitions() 返回 2 个定义，name/parameters/description 齐全，
+    # save_resume 的 required == ["title", "content"]
+
+def test_resume_rest_endpoints(agent_app_with_p2, token):
+    # GET /api/resume/list → 200 {"success": true, "data": [...]}
+    # DELETE /api/resume/<不存在 id> → 200 {"success": false, "error": ...}
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_agent_mcp_tools.py -v`
+Expected: FAIL
+
+- [ ] **Step 3: Implement**
+
+`mcp_tools.py`：`requests.post(f"{mcp_url}/api/tools/{name}/call", json=arguments, headers={"Authorization": f"Bearer {token}"}, timeout=30)`；`requests.RequestException` → `ToolProxyError`。三个 REST 端点在 app.py 里调 `call_mcp_tool("list_resumes", {...}, ...)` 等，包成 `{"success", "data"/"error"}`。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_agent_mcp_tools.py -v`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/mcp_tools.py agent/app.py tests/test_agent_mcp_tools.py
+git commit -m "feat: agent 经项目二 REST 代理 MCP 工具 + 简历转发端点"
+```
+
+---
+
+### Task 5: chat agent 端点
+
+**Files:**
+- Create: `agent/chat_agent.py`
+- Modify: `agent/app.py`（POST /api/chat、GET /api/chat/<session_id>/messages）
+- Test: `tests/test_agent_chat.py`
+
+**Interfaces:**
+- Consumes: Task 2 的 `app.config["DEEPSEEK"]` callable、`g.user`；Task 3 的 history 函数。
+- Produces:
+  - `agent.chat_agent.SYSTEM_PROMPT: str`（中文日常聊天助手人设）。
+  - `agent.chat_agent.build_messages(history_rows: list[Row], new_message: str) -> list[dict]`：system + 最近 40 条历史 + 新消息。
+  - `POST /api/chat`：body `{"session_id?": str, "message": str}` → `{"session_id": str, "reply": str}`。session_id 缺失则 `create_session(user["id"], "chat")`；不属于当前用户的 session → 404。
+  - `GET /api/chat/<session_id>/messages` → `[{"role", "content", "created_at"}, ...]`（仅本人）。
+
+- [ ] **Step 1: Write the failing tests**
+
+复用 Task 2 的 `agent_app` fixture + `fake_deepseek`（直接传 `deepseek=lambda messages, tools=None, temperature=0.3: ("收到：" + messages[-1]["content"], [])`）：
+
+```python
+def test_chat_first_message_creates_session(agent_client, token):
+    # POST /api/chat {"message": "你好"} → 200，session_id 非空，reply == "收到：你好"
+
+def test_chat_context_carries_history(agent_client, token):
+    # 连发两条，fake_deepseek 记录收到的 messages；第二条调用时
+    # messages 里包含第一条的 user+assistant（上下文连贯）
+
+def test_chat_wrong_users_session_404(agent_client, token_a, token_b):
+    # a 开会话，b 用 a 的 session_id 发消息 → 404
+
+def test_chat_history_endpoint(agent_client, token):
+    # 发两条后 GET /api/chat/<sid>/messages → 4 条（2 user + 2 assistant），按时间升序
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_agent_chat.py -v`
+Expected: FAIL
+
+- [ ] **Step 3: Implement**
+
+`chat_agent.py` 常量 `MAX_HISTORY = 40`。端点流程：验 session（无则建）→ `append_message(user)` → `build_messages` → `app.config["DEEPSEEK"](messages)` → `append_message(assistant)` → 返回。DeepseekError 由 app 层 errorhandler 转 502 `{"error": "llm_unavailable"}`。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_agent_chat.py -v`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/chat_agent.py agent/app.py tests/test_agent_chat.py
+git commit -m "feat: 日常聊天 agent 端点（多轮上下文 + 会话隔离）"
+```
+
+---
+
+### Task 6: resume agent 端点（工具循环）
+
+**Files:**
+- Create: `agent/resume_agent.py`
+- Modify: `agent/app.py`（POST /api/resume/chat、GET /api/resume/chat/<session_id>/messages）
+- Test: `tests/test_agent_resume.py`
+
+**Interfaces:**
+- Consumes: Task 3 history、Task 4 `resume_tool_definitions()`/`call_mcp_tool()`、Task 2 `app.config["DEEPSEEK"]`。
+- Produces:
+  - `agent.resume_agent.SYSTEM_PROMPT: str`（中文，说明：生成 Markdown 简历、简历正文放在 ```markdown 代码块里输出、主动询问缺失信息、改完建议保存）。
+  - `agent.resume_agent.run(messages: list[dict], token: str, mcp_url: str, deepseek: Callable) -> str`：agent 循环，最多 `MAX_LOOPS = 8` 次工具往返；返回最终 assistant 文本。
+  - `POST /api/resume/chat`：同 /api/chat 的请求/响应形状。
+  - `GET /api/resume/chat/<session_id>/messages`：同 Task 5 形状。
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+def test_resume_agent_calls_save_tool(agent_env, token):
+    # fake_deepseek 第一次返回 tool_call save_resume(title=..., content=...)，
+    # 第二次返回最终文本"已保存"
+    # mock/捕获 call_mcp_tool 的转发参数；断言 save_resume 被以正确参数调用过、
+    # 最终 reply == "已保存"、tool 结果被回传给第二次 LLM 调用（role="tool"）
+
+def test_resume_agent_loop_cap(agent_env, token):
+    # fake_deepseek 永远返回 tool_call；9 次后停止，reply 含"未能完成"提示
+
+def test_resume_chat_rest(agent_client, token):
+    # POST /api/resume/chat {"message": "帮我写简历"} → 200 {"session_id", "reply"}
+
+def test_resume_chat_history_isolated(agent_client, token_a, token_b):
+    # 同 Task 5 的 404 测试
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `python -m pytest tests/test_agent_resume.py -v`
+Expected: FAIL
+
+- [ ] **Step 3: Implement**
+
+循环：`deepseek(messages, tools=resume_tool_definitions())` → 有 tool_calls 则逐个 `call_mcp_tool(name, args, token, mcp_url)`，把 assistant（含 tool_calls）与 tool 结果按 OpenAI 消息格式追加，继续循环；无 tool_calls 则返回 content。工具执行失败不抛出，把错误文本作为 tool 消息回传让 LLM 自行处理。历史构建同 chat_agent（MAX_HISTORY=40），tool 中间消息只在当前请求的循环内存活，不写入 history（history 只存最终 user/assistant 两条）。
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `python -m pytest tests/test_agent_resume.py tests/test_agent_chat.py -v`
+Expected: 全 PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add agent/resume_agent.py agent/app.py tests/test_agent_resume.py
+git commit -m "feat: 简历生成 agent（DeepSeek 工具循环，经项目二保存简历）"
+```
+
+---
+
+### Task 7: 集成测试 + README 更新
+
+**Files:**
+- Test: `tests/test_agent_integration.py`
+- Modify: `README.md`、`requirements-dev.txt`
+
+**Interfaces:**
+- Consumes: 全部前序任务的成品。
+- Produces: 端到端验证（项目一真跑 + 项目二真跑 + agent app test_client + fake DeepSeek）；README 新增项目三/项目四章节、环境变量表补 `DEEPSEEK_API_KEY`/`DEEPSEEK_BASE_URL`/`MCP_CLIENT_URL`/`AUTH_SERVER_URL`/`AGENT_DATABASE`、启动命令；`requirements-dev.txt` 加 `-r agent/requirements.txt` + pytest 已有。
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+def test_full_flow_register_chat_save_resume(live_server, tmp_path):
+    # 起项目二（照 test_integration.py），create_app(deepseek=fake, ...)
+    # 注册→登录→POST /api/chat 两轮（上下文连贯）
+    # → POST /api/resume/chat（fake 触发 save_resume）
+    # → GET /api/resume/list 出现新简历 → GET /api/resume/<id> 全文一致
+    # → DELETE 后 list 为空
+```
+
+- [ ] **Step 2: Run to verify it fails, then pass**
+
+Run: `python -m pytest tests/test_agent_integration.py -v` → FAIL → 实现（主要是 fixture 组装，无新业务代码）→ PASS。
+
+- [ ] **Step 3: 全量回归**
+
+Run: `python -m pytest`
+Expected: 全部 PASS（原 38 个用例 + 新增）。
+
+- [ ] **Step 4: Update README + requirements-dev.txt**
+
+README：架构图加项目三/项目四、快速开始加 8003 启动命令与 `DEEPSEEK_API_KEY` 说明、接口清单加项目三表格、环境变量表补 4 个新变量、目录结构补 `agent/`、注明前端是独立项目 `../mcp-demo-frontend`（启动方式见其 README）、已知限制注明"简历内容会发送到 DeepSeek 第三方 API"。
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add tests/test_agent_integration.py README.md requirements-dev.txt
+git commit -m "feat: agent 端到端集成测试与文档"
+```
+
+---
+
+### Task 8: Vue 前端骨架（工程 + 登录）
+
+**Files:**
+- Create: `/mnt/d/work/mcp-demo-frontend/` 整个 Vite 工程（package.json、vite.config.js、index.html、.gitignore、README.md、src/main.js、src/App.vue、src/router.js、src/api.js、src/stores/auth.js、src/views/LoginView.vue）。该目录是独立 git 仓库（controller 已 `git init` 并建好 `feature/agents-frontend` 分支），本任务只在 `/mnt/d/work/mcp-demo` 之外的这个仓库里改动
+- Modify: 无（后端仓库 `mcp-demo` 在本任务不动）
+
+**Interfaces:**
+- Consumes: 项目一 `/api/auth/register|login|refresh`；`AUTH_SERVER_URL`。
+- Produces:
+  - `mcp-demo-frontend/src/api.js`：`request(path, {method, body, auth}) -> Promise<any>`，自动带 Bearer、401 时尝试 refresh 一次后重放、再失败清 token 并 `router.push("/login")`。
+  - `mcp-demo-frontend/src/stores/auth.js`（Pinia）：`state: {accessToken, refreshToken, user}`，`actions: login(username, password), register(username, password), logout()`，持久化 localStorage（key：`mcp_demo_auth`）。
+  - `mcp-demo-frontend/README.md`：安装、启动（`npm install` / `npm run dev`）、dev 代理指向 8001/8003 的说明、前端手动验收清单的落点。
+  - `mcp-demo-frontend/vite.config.js` 代理：`/api/auth` → `http://127.0.0.1:8001`，其余 `/api` → `http://127.0.0.1:8003`。
+
+无自动化测试（演示项目，前端靠 Task 10 人工验收 + 手动冒烟）；验证方式为 `npm run dev` 后浏览器走通注册→登录→跳 /chat。后端联调方式见 `mcp-demo-frontend/README.md`（后端在平级的 `../mcp-demo`）。
+
+- [ ] **Step 1: Scaffold**
+
+```bash
+cd /mnt/d/work/mcp-demo-frontend && npm create vite@latest . -- --template vue
+npm install vue-router@4 pinia marked dompurify
+```
+
+（沙盒无 node 时：`sudo apt-get install -y nodejs npm`；若 npm create 交互卡住，手写等价的最小工程文件。）
+
+- [ ] **Step 2: Implement router/stores/api/LoginView**
+
+路由：`/login`、`/chat`、`/resume`，全局前置守卫无 token 去 /login。LoginView：用户名+密码两个输入框、登录/注册两个按钮、错误提示条。
+
+- [ ] **Step 3: Manual smoke test**
+
+`npm run dev`，浏览器注册新用户→登录→跳转到 /chat（空页面即可）→刷新仍在（token 持久化）→点登出回 /login。
+
+- [ ] **Step 4: Commit**
+
+```bash
+cd /mnt/d/work/mcp-demo-frontend
+git add -A .
+git commit -m "feat: Vue 前端骨架：登录注册 + 路由守卫 + token 管理"
+```
+
+---
+
+### Task 9: 聊天页与简历页
+
+**Files:**
+- Create: `mcp-demo-frontend/src/components/MessageBubble.vue`、`mcp-demo-frontend/src/components/ResumePreview.vue`、`mcp-demo-frontend/src/views/ChatView.vue`、`mcp-demo-frontend/src/views/ResumeView.vue`
+- Modify: `mcp-demo-frontend/src/App.vue`（顶栏：用户名、登出、导航到 /chat /resume）
+
+（全部在前端仓库 `/mnt/d/work/mcp-demo-frontend` 内；后端仓库不动。）
+
+**Interfaces:**
+- Consumes: Task 8 的 `request()`；项目三 `POST /api/chat`、`GET /api/chat/<sid>/messages`、`POST /api/resume/chat`、`GET /api/resume/chat/<sid>/messages`、`GET /api/resume/list`、`GET /api/resume/<id>`、`DELETE /api/resume/<id>`。
+- Produces: 完整可用的两个页面。
+
+- [ ] **Step 1: ChatView**
+
+气泡列表 + 输入框 + 发送按钮（Enter 发送）；session_id 存 localStorage（key：`mcp_chat_session`），挂载时若有 sid 则拉 `GET messages` 恢复历史；"新建会话"按钮清 localStorage 并清空界面。`MessageBubble.vue`：props `{role, content}`，user 右侧蓝底、assistant 左侧白底。
+
+- [ ] **Step 2: ResumeView**
+
+三栏 grid（左 240px 简历列表 / 中 auto 对话 / 右 40% 预览）：
+- 左栏：`GET /api/resume/list`；点某份 → `GET /api/resume/<id>` 取全文 → 新建会话并以"这是我的简历《title》，以下是内容，请基于它继续优化：\n\n<content>"作为首条消息发送；每项带删除按钮（confirm 后 DELETE，刷新列表）。
+- 中栏：同 ChatView 的对话逻辑（session key：`mcp_resume_session`）。
+- 右栏 `ResumePreview.vue`：props `{markdown}`；从最新 assistant 消息中提取 ```markdown 代码块（无代码块则找以 `# ` 开头的行起头的正文段落），`marked.parse` 后 `DOMPurify.sanitize` 再 v-html；顶部"复制 Markdown"按钮（`navigator.clipboard.writeText`）。
+
+- [ ] **Step 3: Manual smoke test（后端全链路）**
+
+三个终端起 8001/8002/8003（8003 需真实 `DEEPSEEK_API_KEY`）+ `npm run dev`：聊天多轮上下文连贯；简历页粘贴一段素材 → 生成 Markdown 预览 → 对话让它保存 → 左栏出现 → 刷新页面历史恢复 → 点开历史简历继续优化 → 删除。
+
+- [ ] **Step 4: Commit**
+
+```bash
+cd /mnt/d/work/mcp-demo-frontend
+git add src/
+git commit -m "feat: 聊天页与简历页（对话 + 三栏简历工作台 + Markdown 预览）"
+```
+
+---
+
+### Task 10: 安全加固与收尾
+
+**Files:**
+- Modify: `agent/app.py`（flask-cors 限 5173）、后端 `README.md`（补充说明）、`mcp-demo-frontend/README.md`（前端手动验收清单）
+- Test: `tests/test_agent_security.py`
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+def test_cors_only_dev_origin(agent_client):
+    # OPTIONS /api/chat 带 Origin: http://localhost:5173 → 放行
+    # Origin: http://evil.com → 无 CORS 头
+
+def test_resume_preview_xss_covered():
+    # 单测 ResumePreview 的提取逻辑不现实（.vue），改为在 README 手测清单中列明；
+    # 本测试文件只测后端：markdown 内容经 /api/resume/<id> 原样存取、
+    # 保存时 content 中 <script> 不被后端篡改（前端负责 sanitize）
+```
+
+- [ ] **Step 2: Implement + verify**
+
+flask-cors：`CORS(app, origins=["http://localhost:5173", "http://127.0.0.1:5173"])`，加进 `agent/requirements.txt`。Run: `python -m pytest tests/test_agent_security.py -v` → PASS。
+
+- [ ] **Step 3: 全量回归 + README 手测清单**
+
+Run: `python -m pytest` → 全 PASS。前端项目 `mcp-demo-frontend/README.md` 加"手动验收清单"小节（Review Focus 的 5 条，逐条写成可勾选的操作步骤）；后端 README 注明前端为独立项目。
+
+- [ ] **Step 4: Commit**
+
+```bash
+# 后端仓库 /mnt/d/work/mcp-demo
+git add agent/app.py agent/requirements.txt tests/test_agent_security.py README.md
+git commit -m "feat: agent CORS 白名单与安全收尾"
+# 前端仓库 /mnt/d/work/mcp-demo-frontend
+cd /mnt/d/work/mcp-demo-frontend && git add README.md
+git commit -m "docs: 前端手动验收清单"
+```
+

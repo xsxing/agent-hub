@@ -1,0 +1,73 @@
+"""工具注册表：用 @tool 装饰普通函数，根据类型注解自动生成入参 schema。"""
+
+import inspect
+import json
+import logging
+import sqlite3
+from typing import Any, get_origin, get_type_hints
+
+logger = logging.getLogger(__name__)
+
+TOOLS: dict[str, dict[str, Any]] = {}
+
+_JSON_TYPES = {int: "integer", float: "number", bool: "boolean", str: "string", list: "array", dict: "object"}
+
+
+class ToolError(Exception):
+    """工具的业务错误（如订单不存在），会以 isError=True 的结果返回给调用方。"""
+
+
+def _param_schema(annotation) -> dict[str, str]:
+    origin = get_origin(annotation)  # list[str] -> list
+    json_type = _JSON_TYPES.get(origin if origin is not None else annotation)
+    if json_type is None:
+        raise TypeError(f"不支持的工具参数类型: {annotation!r}")
+    return {"type": json_type}
+
+
+def tool(description: str):
+    """把函数注册为 MCP 工具，工具名即函数名。"""
+
+    def decorator(fn):
+        hints = get_type_hints(fn)
+        hints.pop("return", None)
+        parameters = inspect.signature(fn).parameters
+        TOOLS[fn.__name__] = {
+            "description": description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {name: _param_schema(hints[name]) for name in parameters},  # 按定义顺序
+                "required": [name for name in parameters
+                             if parameters[name].default is inspect.Parameter.empty],
+            },
+            "handler": fn,
+        }
+        return fn
+
+    return decorator
+
+
+def _to_text(value) -> str:
+    if isinstance(value, str):
+        return value
+
+    def row_to_dict(item):
+        if isinstance(item, sqlite3.Row):  # 查询结果行
+            return dict(item)
+        raise TypeError(f"工具返回值无法转成 JSON: {type(item).__name__}")
+
+    return json.dumps(value, ensure_ascii=False, indent=2, default=row_to_dict)
+
+
+def call_tool(name: str, arguments: dict) -> tuple[str, bool]:
+    """执行工具，返回 (文本结果, 是否出错)。"""
+    spec = TOOLS.get(name)
+    if spec is None:
+        return f"Unknown tool: {name}", True
+    try:
+        return _to_text(spec["handler"](**arguments)), False
+    except ToolError as e:
+        return str(e), True
+    except Exception as e:
+        logger.exception("工具 %s 执行出错", name)
+        return f"Tool '{name}' 执行失败: {type(e).__name__}: {e}", True
