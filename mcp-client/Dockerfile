@@ -29,4 +29,6 @@ USER demo
 
 EXPOSE 8000
 
-CMD ["gunicorn", "--workers", "2", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "mcp_client.wsgi:app"]
+# --timeout 120 与 nginx 的 proxy_read_timeout 120s 对齐：MCP 调用链路慢时
+# 默认 30s 就会被 master 杀掉、客户端拿到 502
+CMD ["gunicorn", "--workers", "2", "--timeout", "120", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "mcp_client.wsgi:app"]

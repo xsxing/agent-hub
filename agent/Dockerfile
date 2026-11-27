@@ -30,4 +30,6 @@ USER demo
 EXPOSE 8000
 
 # DEEPSEEK_API_KEY 由应用自身在启动时校验（无 Key fail fast），这里直接透传即可
-CMD ["gunicorn", "--workers", "2", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "agent.wsgi:app"]
+# --timeout 120 与 nginx 的 proxy_read_timeout 120s 对齐：agent 主路径同步调
+# DeepSeek，一次回复（尤其工具调用循环）可能几十秒，默认 30s 会被 master 杀掉、客户端拿到 502
+CMD ["gunicorn", "--workers", "2", "--timeout", "120", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "agent.wsgi:app"]
