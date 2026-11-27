@@ -21,7 +21,12 @@ def create_app() -> Flask:
     app.config["MCP_PATH"] = os.environ.get("MCP_PATH", "/mcp")
     app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL") or DEFAULT_DATABASE_URL
     # 会话时区固定为 UTC，时间列统一按 UTC 存取
-    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}
+    # pool_pre_ping：数据库容器可能在应用运行中被重启，取连接前先探活，
+    # 池里的死连接（如重启后的 AdminShutdown）自动重建，避免头几个请求 500
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "connect_args": {"options": "-c timezone=utc"},
+        "pool_pre_ping": True,
+    }
 
     jwt_secret = os.environ.get("JWT_SECRET")
     if jwt_secret and len(jwt_secret.encode("utf-8")) < 32:

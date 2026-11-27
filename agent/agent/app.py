@@ -1,7 +1,9 @@
 """agent 服务：Flask 工厂 + JWT 透传鉴权。
 
 自己不签发令牌：请求头 Authorization: Bearer <access_token> 原样转发给
-项目一 /api/auth/me 验证并取用户信息，无效则 401，项目一不可达则 502。
+项目一 /api/auth/me 验证并取用户信息。项目一明确回 401 才是令牌无效（应用回
+401 unauthorized）；项目一其他异常状态码、响应体异常或不可达都是鉴权服务
+不可用（应用回 502 auth_unavailable），不把后端故障当成令牌问题踢用户下线。
 
 数据库：PostgreSQL（项目三自己的库），Flask-SQLAlchemy 接管连接与会话，
 表结构由 Alembic 管理（agent/agent/alembic/）——启动时只检查
@@ -30,23 +32,42 @@ DEFAULT_DATABASE_URL = "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mc
 
 
 class AuthError(Exception):
-    """请求未通过认证。"""
+    """请求未通过认证（项目一明确拒绝了令牌）。"""
+
+
+class AuthUnavailable(Exception):
+    """鉴权服务本身不可用：项目一异常、响应异常或网络失败（非令牌问题）。"""
 
 
 def verify_user(token: str, auth_url: str) -> dict:
     """拿 access token 向项目一换取用户信息。
 
-    成功返回 {"id", "username", "role"}；令牌无效抛 AuthError；
-    项目一不可达抛 requests.RequestException（由调用方决定如何响应）。
+    成功返回 {"id", "username", "role"}；令牌无效（项目一回 401）抛
+    AuthError；网络失败、项目一返回其他状态码，或响应体不是含整数 id 的
+    JSON 对象一律抛 AuthUnavailable——鉴权失败与鉴权服务不可用是两回事，
+    不能把后端故障当成令牌无效。
     """
-    response = requests.get(
-        f"{auth_url}/api/auth/me",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=10.0,
-    )
-    if response.status_code != 200:
-        raise AuthError(f"项目一拒绝该令牌（HTTP {response.status_code}）")
-    return response.json()
+    try:
+        response = requests.get(
+            f"{auth_url}/api/auth/me",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10.0,
+        )
+    except requests.RequestException as e:
+        raise AuthUnavailable(f"项目一不可达: {e.__class__.__name__}") from None
+    if response.status_code == 401:
+        # 项目一明确拒绝令牌：这是唯一的"未认证"情形（异常消息不含令牌）
+        raise AuthError("项目一拒绝了该令牌")
+    try:
+        body = response.json()
+    except requests.RequestException:
+        # 非 JSON 响应体抛的 JSONDecodeError 在当前 requests 版本里
+        # 是 RequestException 的子类，与连接失败同归 AuthUnavailable
+        raise AuthUnavailable("项目一响应不是 JSON") from None
+    if response.status_code != 200 or not isinstance(body, dict) \
+            or not isinstance(body.get("id"), int):
+        raise AuthUnavailable(f"项目一响应异常（HTTP {response.status_code}）")
+    return body
 
 
 def create_app(
@@ -70,8 +91,11 @@ def create_app(
         os.environ.get("AGENT_DATABASE_URL") or DEFAULT_DATABASE_URL
     )
     # 会话时区固定为 UTC，TIMESTAMPTZ 列的读写不受服务器时区影响
+    # pool_pre_ping：数据库容器可能在应用运行中被重启，取连接前先探活，
+    # 池里的死连接（如重启后的 AdminShutdown）自动重建，避免头几个请求 500
     app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-        "connect_args": {"options": "-c timezone=utc"}
+        "connect_args": {"options": "-c timezone=utc"},
+        "pool_pre_ping": True,
     }
     db.init_app(app)
 
@@ -101,8 +125,10 @@ def create_app(
                                  app.config["AUTH_SERVER_URL"])
         except AuthError:
             return jsonify({"error": "unauthorized"}), 401
-        except requests.RequestException:
-            return jsonify({"error": "auth_unavailable"}), 502
+        except (requests.RequestException, AuthUnavailable):
+            # 与 app 级 errorhandler 保持同一响应体：不含令牌、不含 URL 凭据
+            return jsonify({"error": "auth_unavailable",
+                            "message": "登录服务暂时不可用，请稍后再试"}), 502
         return None
 
     @app.errorhandler(DeepseekError)
@@ -119,6 +145,11 @@ def create_app(
     def _proxy_auth_failed(e: ToolAuthError):
         """项目二拒绝令牌（HTTP 401），与项目一的鉴权失败同形响应。"""
         return jsonify({"error": "unauthorized", "message": str(e)}), 401
+
+    @app.errorhandler(AuthUnavailable)
+    def _auth_unavailable(e: AuthUnavailable):
+        """项目一异常/不可达不是令牌问题：502，前端不应清掉用户令牌。"""
+        return jsonify({"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}), 502
 
     @app.get("/health")
     def health():

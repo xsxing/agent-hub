@@ -2,11 +2,18 @@
 
 agent_app / agent_client fixtures 已移入 tests/conftest.py（Task 5），
 供聊天/简历端点测试共用。
+
+鉴权状态码约定（端到端验收后修订）：项目一回 401 才是令牌无效（agent 回
+401）；项目一其他非 200 状态码、响应体异常或不可达一律 502 auth_unavailable，
+不能把后端故障当成令牌问题踢用户下线。
 """
 
-import pytest
+import json
 
-from agent.app import AuthError, create_app, verify_user
+import pytest
+import requests
+
+from agent.app import AuthError, AuthUnavailable, create_app, verify_user
 from tests.conftest import login, register
 
 DEAD_AUTH_URL = "http://127.0.0.1:1"  # 没有服务在监听的端口
@@ -42,7 +49,86 @@ def test_auth_server_down_502(agent_app, monkeypatch):
     client = app.test_client()
     response = client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
     assert response.status_code == 502
-    assert response.get_json() == {"error": "auth_unavailable"}
+    assert response.get_json() == {
+        "error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+
+
+def _stub_auth_me(monkeypatch, status, payload=None, raw=None):
+    """把 requests.get 桩成项目一对 /api/auth/me 的固定应答。"""
+    response = requests.Response()
+    response.status_code = status
+    if raw is not None:
+        body = raw
+    elif isinstance(payload, str):
+        body = payload
+    else:
+        body = json.dumps(payload)
+    response._content = body.encode("utf-8")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: response)
+
+
+def test_verify_upstream_5xx_is_not_unauthorized(agent_client, monkeypatch):
+    """项目一对 /api/auth/me 回 500（如重启后的连接池故障）：502 而非 401。
+
+    401 会让前端清掉令牌踢用户回登录页；鉴权服务故障必须回 502
+    auth_unavailable，让前端可重试。
+    """
+    _stub_auth_me(monkeypatch, 500)
+    response = agent_client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
+    assert response.status_code == 502
+    assert response.get_json() == {
+        "error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+
+
+def test_verify_upstream_5xx_via_errorhandler_message(agent_app):
+    """app 级 errorhandler 兜底：AuthUnavailable 即使绕过 before_request 也是 502。"""
+    with agent_app.test_request_context():
+        response = agent_app.handle_user_exception(
+            AuthUnavailable("项目一响应异常（HTTP 500）"))
+    assert response.status_code == 502
+    assert response.get_json()["error"] == "auth_unavailable"
+
+
+def test_verify_upstream_200_with_malformed_body_502(agent_client, monkeypatch):
+    """项目一回 200 但响应体不是含整数 id 的 JSON 对象：同样 502。"""
+    cases = [
+        ["id", 1],          # JSON 数组
+        {"username": "x"},  # 对象但没有 id
+        {"id": "1"},        # id 不是整数
+        "plain text",       # JSON 标量（由 raw 分支覆盖）
+    ]
+    for payload in cases:
+        if isinstance(payload, str):
+            _stub_auth_me(monkeypatch, 200, raw=payload)
+        else:
+            _stub_auth_me(monkeypatch, 200, payload=payload)
+        response = agent_client.get(
+            "/api/resume/list", headers={"Authorization": "Bearer whatever"})
+        assert response.status_code == 502, payload
+        assert response.get_json()["error"] == "auth_unavailable", payload
+
+    # 200 但响应体根本不是 JSON（如网关返回 HTML 页）
+    _stub_auth_me(monkeypatch, 200, raw="<html>gateway</html>")
+    response = agent_client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
+    assert response.status_code == 502
+    assert response.get_json()["error"] == "auth_unavailable"
+
+
+def test_verify_user_upstream_error_raises_auth_unavailable(monkeypatch):
+    """verify_user 直接单测：401 仍是 AuthError，其余非 200 是 AuthUnavailable。"""
+    _stub_auth_me(monkeypatch, 401, {"error": "unauthorized"})
+    with pytest.raises(AuthError):
+        verify_user("bad-token", "http://auth:1")
+
+    _stub_auth_me(monkeypatch, 503, {"error": "unavailable"})
+    with pytest.raises(AuthUnavailable) as exc_info:
+        verify_user("good-token", "http://auth:1")
+    # 异常信息不携带令牌，也不含 URL 里的凭据
+    assert "bad-token" not in str(exc_info.value)
+    assert "good-token" not in str(exc_info.value)
+
+    _stub_auth_me(monkeypatch, 200, {"id": 1, "username": "u", "role": "user"})
+    assert verify_user("t", "http://auth:1") == {"id": 1, "username": "u", "role": "user"}
 
 
 def test_valid_token_passes(agent_app, live_server, client):
