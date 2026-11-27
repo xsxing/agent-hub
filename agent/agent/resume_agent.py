@@ -83,8 +83,10 @@ def _execute_tool_calls(
     return tool_messages
 
 
-def run(messages: list[dict], token: str, mcp_url: str, deepseek) -> str:
-    """简历 agent 循环：最多 MAX_LOOPS 次工具往返，返回最终 assistant 文本。
+def run(
+    messages: list[dict], token: str, mcp_url: str, deepseek
+) -> tuple[str, list[str]]:
+    """简历 agent 循环：最多 MAX_LOOPS 次工具往返，返回 (assistant 文本, 执行过的工具名)。
 
     messages 首条应是 system 人设，末条是本次用户消息（构建方式同聊天端点，
     但 system 用本模块的 SYSTEM_PROMPT）。deepseek 是 (messages, tools=…)
@@ -93,18 +95,25 @@ def run(messages: list[dict], token: str, mcp_url: str, deepseek) -> str:
 
     模型要求调工具时，assistant（含 tool_calls）与各 tool 结果消息按 OpenAI
     格式追加进 messages 后继续循环。第 MAX_LOOPS + 1 次调用仍要求工具时
-    放弃，返回固定中文提示（含"未能完成"）。
+    放弃，返回固定中文提示（含"未能完成"）。executed_tools 收集实际发出
+    过代理请求的工具名（未知工具 / 参数错误不计入），供建议动作推导。
     """
     tools = resume_tool_definitions()
+    executed: list[str] = []
     for _ in range(MAX_LOOPS):
         content, tool_calls = deepseek(messages, tools=tools)
         if not tool_calls:
-            return content or ""
+            return content or "", executed
         messages.append(_assistant_tool_call_message(content, tool_calls))
+        executed.extend(
+            call["name"]
+            for call in tool_calls
+            if call["name"] in TOOL_NAMES and isinstance(call.get("arguments"), dict)
+        )
         messages.extend(_execute_tool_calls(tool_calls, token, mcp_url))
 
     # 最后一搏：不再执行工具，模型给纯文本就用它，否则告知已达上限
     content, tool_calls = deepseek(messages, tools=tools)
     if not tool_calls:
-        return content or ""
-    return LOOP_CAP_TEXT
+        return content or "", executed
+    return LOOP_CAP_TEXT, executed

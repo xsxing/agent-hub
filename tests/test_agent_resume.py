@@ -376,3 +376,29 @@ def test_resume_chat_missing_body_400(agent_client, token):
     response = agent_client.post("/api/resume/chat", headers=auth(token))
     assert response.status_code == 400
     assert response.get_json()["error"] == "invalid_request"
+
+
+def test_resume_chat_response_includes_suggested_actions(agent_client, agent_deepseek, token):
+    """/api/resume/chat 的响应带 suggested_actions：生成简历 → 保存/排版/润色建议。"""
+    agent_deepseek.script.append((
+        "这是为您生成的简历：\n\n```markdown\n# 张三\n\n## 工作经历\n\n- 重构订单接口，QPS 提升 3 倍\n```\n\n请查看。",
+        [],
+    ))
+    response = agent_client.post(
+        "/api/resume/chat", json={"message": "帮我写份简历"}, headers=auth(token))
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["reply"].startswith("这是为您生成的简历")
+    actions = body["suggested_actions"]
+    names = [a["action"] for a in actions]
+    assert names[0] == "save_resume" and "change_layout" in names
+    assert all(a["label"] and a["message"] for a in actions)
+
+
+def test_resume_chat_response_plain_reply_no_actions(agent_client, agent_deepseek, token):
+    """/api/resume/chat 的响应带 suggested_actions：普通问答 → 空数组。"""
+    agent_deepseek.script.append(("你好，请问想从哪里开始？", []))
+    response = agent_client.post(
+        "/api/resume/chat", json={"message": "你好"}, headers=auth(token))
+    assert response.status_code == 200
+    assert response.get_json()["suggested_actions"] == []

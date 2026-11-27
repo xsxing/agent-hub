@@ -13,7 +13,7 @@ import { ApiError } from "../api";
 /**
  * @param {object} options
  * @param {string} options.storageKey localStorage 里的会话 key
- * @param {(sessionId: string, message: string) => Promise<{session_id: string, reply: string}>} options.send
+ * @param {(sessionId: string, message: string) => Promise<{session_id: string, reply: string, suggested_actions?: Array<{action: string, label: string, message: string}>}>} options.send
  * @param {(sessionId: string) => Promise<Array<{role: string, content: string}>>} options.fetchMessages
  */
 export function useConversation({ storageKey, send, fetchMessages }) {
@@ -22,6 +22,8 @@ export function useConversation({ storageKey, send, fetchMessages }) {
   const loading = ref(false); // 恢复历史中
   const sending = ref(false); // 消息发送中
   const errorMessage = ref("");
+  // 最近一条 assistant 回复附带的建议动作（形状不符一律视为无建议）
+  const suggestedActions = ref([]);
 
   // 会话代次：每次清空 +1；异步操作在 await 后核对，代次变了就丢弃结果
   let generation = 0;
@@ -48,7 +50,16 @@ export function useConversation({ storageKey, send, fetchMessages }) {
     messages.value = [];
     sessionId.value = "";
     errorMessage.value = "";
+    suggestedActions.value = [];
     storeId("");
+  }
+
+  /** 建议动作形状防御：不是非空数组或元素缺 label/message → [] */
+  function normalizeActions(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (a) => a && typeof a === "object" && a.label && a.message
+    );
   }
 
   /** 归一化 404 判断（ApiError.status === 404，兼容 code === "not_found"） */
@@ -125,6 +136,7 @@ export function useConversation({ storageKey, send, fetchMessages }) {
       sessionId.value = data.session_id;
       storeId(data.session_id);
       messages.value.push({ role: "assistant", content: data.reply });
+      suggestedActions.value = normalizeActions(data.suggested_actions);
     } catch (error) {
       if (gen !== generation) return; // 期间被用户清空：错误也一并丢弃
       // 发送失败：把乐观插入的用户气泡撤掉，错误就地展示
@@ -132,6 +144,7 @@ export function useConversation({ storageKey, send, fetchMessages }) {
         messages.value.pop();
       }
       errorMessage.value = error && error.message ? error.message : "发送失败，请稍后重试";
+      suggestedActions.value = [];
     } finally {
       // 解除发送锁：即使期间被清空也要复位，避免 sending 永久卡住
       sending.value = false;
@@ -148,6 +161,7 @@ export function useConversation({ storageKey, send, fetchMessages }) {
     sessionId,
     loading,
     sending,
+    suggestedActions,
     errorMessage,
     restore,
     sendUserMessage,

@@ -24,6 +24,7 @@ from .extensions import db
 from .history import append_message, create_session, get_session_row, list_messages
 from .mcp_tools import ToolAuthError, ToolProxyError
 from .resume_agent import SYSTEM_PROMPT
+from .suggest_actions import suggest_actions
 
 # 环境变量默认值（见全局约束）
 DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
@@ -262,11 +263,15 @@ def create_app(
         history_rows = list_messages(session_id)
         append_message(session_id, "user", message)
         messages = build_messages(history_rows, message, system_prompt=SYSTEM_PROMPT)
-        reply = resume_agent.run(
+        reply, executed_tools = resume_agent.run(
             messages, request.headers["Authorization"][len("Bearer "):],
             app.config["MCP_CLIENT_URL"], app.config["DEEPSEEK"])
         append_message(session_id, "assistant", reply)
-        return jsonify({"session_id": session_id, "reply": reply})
+        return jsonify({
+            "session_id": session_id,
+            "reply": reply,
+            "suggested_actions": suggest_actions(reply, executed_tools),
+        })
 
     @app.get("/api/resume/list")
     def resume_list():

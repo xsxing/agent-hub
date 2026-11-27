@@ -27,8 +27,16 @@ const STORAGE_KEY = "mcp_resume_session";
 // —— 中栏对话 ——
 const draft = ref("");
 const listEl = ref(null);
-const { messages, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
-  useConversation({
+const {
+  messages,
+  loading,
+  sending,
+  errorMessage,
+  suggestedActions,
+  restore,
+  sendUserMessage,
+  startNew,
+} = useConversation({
     storageKey: STORAGE_KEY,
     send: sendResumeChatMessage,
     fetchMessages: getResumeChatMessages,
@@ -90,6 +98,12 @@ function submit() {
   if (!text.trim() || sending.value) return;
   draft.value = "";
   sendResumeMessage(text);
+}
+
+/** 点击建议动作按钮：message 走同一条发送路径，按钮随发送消失 */
+function onSuggested(action) {
+  if (busy.value || !action || !action.message) return;
+  sendResumeMessage(action.message);
 }
 
 /**
@@ -261,6 +275,18 @@ onMounted(() => {
 
       <div v-if="openError" class="error-bar" role="alert">{{ openError }}</div>
       <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+      <div v-if="suggestedActions.length" class="suggested-actions" role="group" aria-label="建议操作">
+        <button
+          v-for="action in suggestedActions"
+          :key="action.action"
+          type="button"
+          class="btn btn-secondary suggested"
+          :disabled="busy"
+          @click="onSuggested(action)"
+        >
+          {{ action.label }}
+        </button>
+      </div>
 
       <footer class="composer">
         <textarea
@@ -452,6 +478,18 @@ onMounted(() => {
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0 16px;
+}
+
+.suggested-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 16px 8px;
+}
+
+.suggested {
+  font-size: 13px;
+  padding: 6px 12px;
 }
 
 .error-bar {

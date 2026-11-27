@@ -330,6 +330,7 @@ docker compose down -v     # 连数据卷一起删（清空全部数据）
 - 项目二每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
+- LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
   （替换点在 `agent/agent/deepseek.py`）。
 - **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/mcp_demo.db` 里的数据不会
