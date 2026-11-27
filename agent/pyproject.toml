@@ -8,6 +8,9 @@ dependencies = [
     "Flask-Cors==6.0.1",
     "requests==2.34.2",
     "openai==3.60.0",
+    # deepseek.py 直接 import httpx2（openai 的 HTTP 层）：显式声明，
+    # openai 升级换掉 HTTP 层时在 uv lock 阶段就暴露冲突
+    "httpx2==2.16.2",
     "gunicorn==27.0.1; sys_platform != 'win32'",
     "Flask-SQLAlchemy==3.1.1",
     "psycopg[binary]==3.3.9",
