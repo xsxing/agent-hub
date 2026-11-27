@@ -11,6 +11,7 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
+import SessionModelControls from "../components/SessionModelControls.vue";
 import { useConversation } from "../composables/useConversation";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -29,6 +30,7 @@ const draft = ref("");
 const listEl = ref(null);
 const {
   messages,
+  sessionId,
   loading,
   sending,
   errorMessage,
@@ -257,6 +259,7 @@ onMounted(() => {
           对话
           <span v-if="openResume" class="open-tag">《{{ openResume.title }}》</span>
         </h2>
+        <SessionModelControls kind="resume" :session-id="sessionId" :disabled="busy" />
       </header>
 
       <div ref="listEl" class="chat-list">
@@ -469,7 +472,8 @@ onMounted(() => {
 
 /* 中栏对话（与 ChatView 相同的结构） */
 .chat-title {
-  justify-content: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
   border-bottom: 1px solid #e5e7eb;
 }
 

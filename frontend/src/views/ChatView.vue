@@ -6,6 +6,7 @@
 // - 错误内联展示（不用 alert()）。
 import { nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
+import SessionModelControls from "../components/SessionModelControls.vue";
 import { useConversation } from "../composables/useConversation";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import { sendChatMessage, getChatMessages } from "../api/agent";
@@ -17,7 +18,7 @@ const auth = useAuthStore();
 const draft = ref("");
 const listEl = ref(null);
 
-const { messages, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
+const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
     storageKey: STORAGE_KEY,
     send: sendChatMessage,
@@ -56,14 +57,17 @@ function submit() {
   <main class="chat-page">
     <header class="chat-head">
       <h1>聊天</h1>
-      <button
-        type="button"
-        class="btn btn-secondary btn-new"
-        :disabled="sending"
-        @click="startNew"
-      >
-        新建会话
-      </button>
+      <div class="head-actions">
+        <SessionModelControls kind="chat" :session-id="sessionId" :disabled="sending" />
+        <button
+          type="button"
+          class="btn btn-secondary btn-new"
+          :disabled="sending"
+          @click="startNew"
+        >
+          新建会话
+        </button>
+      </div>
     </header>
 
     <div ref="listEl" class="chat-list">
@@ -123,6 +127,14 @@ function submit() {
 .chat-head h1 {
   font-size: 16px;
   font-weight: 600;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .btn-new {

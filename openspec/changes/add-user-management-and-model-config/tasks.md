@@ -21,7 +21,7 @@
 ## 4. 前端
 
 - [x] 4.1 `/settings` 页：表单（base_url / api_key 密码框占位显示脱敏值 / model 下拉 / effort 单选）+ "测试连接并拉取模型"（Key 空时禁用）+ 保存；模型列表存 Pinia 供会话切换控件用。
-- [ ] 4.2 ChatView / ResumeView 头部：会话级模型 + 思考等级切换控件（`GET /api/model-config/options` 有选项才显示；改动即 `PATCH` 会话覆盖，"新建会话"后回退显示全局值）；`npm run build` 无警告。
+- [x] 4.2 ChatView / ResumeView 头部：会话级模型 + 思考等级切换控件（`GET /api/model-config/options` 有选项才显示；改动即 `PATCH` 会话覆盖，"新建会话"后回退显示全局值）；`npm run build` 无警告。
 
 ## 5. 验证与文档
 
