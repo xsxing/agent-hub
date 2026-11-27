@@ -4,8 +4,11 @@ import json
 import jwt
 import pytest
 
+from sqlalchemy import select
+
 import mcp_server.auth as auth
-from mcp_server.db import get_db
+from mcp_server.extensions import db
+from mcp_server.models import User
 from tests.conftest import PASSWORD, bearer, login, register
 
 
@@ -28,8 +31,8 @@ def test_first_user_is_admin(client):
 def test_password_is_hashed(app, client):
     register(client, "alice")
     with app.app_context():
-        stored = get_db().execute("SELECT password_hash FROM users").fetchone()[0]
-    assert stored.startswith("$2") and PASSWORD not in stored
+        stored = db.session.scalar(select(User.password_hash).where(User.username == "alice"))
+    assert stored is not None and stored.startswith("$2") and PASSWORD not in stored
 
 
 def test_login_failure_does_not_reveal_which_is_wrong(client):
