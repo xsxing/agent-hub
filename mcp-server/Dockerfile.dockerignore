@@ -1,0 +1,12 @@
+# BuildKit 专用：<Dockerfile>.dockerignore（与 mcp-server/Dockerfile 同目录同名），
+# 构建上下文是仓库根（compose 里 context: ..），因此路径相对仓库根书写。
+# 写法：先排除全部（*），再逐级放行本镜像 COPY 需要的内容（全部带 !），
+# 最后兜底排除 Python 工件。
+*
+!mcp-server/requirements.txt
+!mcp-server/
+!mcp-server/mcp_server/
+!mcp-server/mcp_server/**
+**/__pycache__
+**/*.py[cod]
+

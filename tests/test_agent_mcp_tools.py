@@ -1,0 +1,206 @@
+"""项目二 REST 工具代理与简历转发端点测试。
+
+真实链路：agent test client → call_mcp_tool → 真实运行的项目二（随机端口）
+→ 真实运行的项目一（conftest.live_server）→ 原路返回，全程不发真实外网请求。
+401 映射这一支无法用真实链路构造（对项目一有效的令牌对项目二同样有效），
+用 monkeypatch 让 call_mcp_tool 抛 ToolAuthError，单测 app 层的错误映射。
+"""
+
+import threading
+
+import pytest
+from werkzeug.serving import make_server
+
+from agent import mcp_tools
+from agent.app import create_app
+from agent.mcp_tools import ToolAuthError, ToolProxyError, call_mcp_tool, resume_tool_definitions
+from mcp_client.app import create_app as create_client_app
+from tests.conftest import login, register
+
+DEAD_P1 = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口（项目一不可达）
+DEAD_P2 = "http://127.0.0.1:1"  # 项目二不可达
+
+
+def _serve(app):
+    """照 conftest.live_server 的方式在随机端口把 Flask app 真跑起来。"""
+    server = make_server("127.0.0.1", 0, app)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.port}"
+    server.shutdown()
+    thread.join()
+
+
+@pytest.fixture
+def second_server(live_server):
+    """项目二真跑起来，指向 live_server（项目一）。"""
+    yield from _serve(create_client_app(live_server + "/mcp"))
+
+
+@pytest.fixture
+def broken_second_server():
+    """项目二真跑起来，但它指向的项目一不可达（转发会拿到 502）。"""
+    yield from _serve(create_client_app(DEAD_P1))
+
+
+@pytest.fixture
+def token(client):
+    register(client, "proxyuser")
+    return login(client, "proxyuser")["access_token"]
+
+
+def _fake_deepseek():
+    return lambda messages, tools=None, temperature=0.3: ("ok", [])
+
+
+@pytest.fixture
+def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server):
+    """agent 服务指向真跑起来的项目二（背后是项目一），DeepSeek 用假实现。"""
+    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    return create_app(mcp_url=second_server, deepseek=_fake_deepseek())
+
+
+@pytest.fixture
+def agent_app_with_broken_p2(monkeypatch, live_server, agent_database_url, broken_second_server):
+    """agent 服务指向"背后的项目一不可达"的项目二。"""
+    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    return create_app(mcp_url=broken_second_server, deepseek=_fake_deepseek())
+
+
+# —— call_mcp_tool：先用项目一现有的订单工具验证通用代理 ——
+
+
+def test_call_mcp_tool_roundtrip(second_server, token):
+    ok, created = call_mcp_tool("create_order", {"amount": 9.9}, token, second_server)
+    assert ok is True
+    assert created["id"] > 0 and created["amount"] == 9.9 and created["status"] == "pending"
+
+    ok, found = call_mcp_tool("query_order", {"order_id": created["id"]}, token, second_server)
+    assert ok is True
+    assert found["id"] == created["id"]
+
+    ok, listed = call_mcp_tool("list_orders", {}, token, second_server)
+    assert ok is True
+    assert [o["id"] for o in listed] == [created["id"]]
+
+
+def test_call_mcp_tool_business_failure(second_server, token):
+    """success:false 不抛异常，返回 (False, 项目一的错误文本)。"""
+    ok, error = call_mcp_tool("query_order", {"order_id": 99999}, token, second_server)
+    assert ok is False
+    assert error == "订单不存在: 99999"
+
+
+def test_call_mcp_tool_project_two_down(second_server, token):
+    """项目二不可达：抛 ToolProxyError（app 层转 502）。"""
+    with pytest.raises(ToolProxyError):
+        call_mcp_tool("list_orders", {}, token, DEAD_P2)
+
+
+def test_call_mcp_tool_project_one_down(broken_second_server, token):
+    """项目二在跑但项目一不可达：项目二回 502，代理同样抛 ToolProxyError。"""
+    with pytest.raises(ToolProxyError):
+        call_mcp_tool("list_orders", {}, token, broken_second_server)
+
+
+def test_call_mcp_tool_bad_token(second_server):
+    """无效令牌被项目二拒绝（401）：抛 ToolAuthError 而非 ToolProxyError。"""
+    with pytest.raises(ToolAuthError):
+        call_mcp_tool("list_orders", {}, "garbage", second_server)
+
+
+# —— resume_tool_definitions：给 DeepSeek 的 tools 参数 ——
+
+
+def test_tool_definitions_shape():
+    tools = resume_tool_definitions()
+    assert [t["type"] for t in tools] == ["function", "function"]
+    save, listing = tools[0]["function"], tools[1]["function"]
+    assert [save["name"], listing["name"]] == ["save_resume", "list_resumes"]
+    assert save["description"] and listing["description"]
+
+    assert save["parameters"]["type"] == "object"
+    assert set(save["parameters"]["properties"]) == {"title", "content"}
+    assert save["parameters"]["properties"]["title"]["type"] == "string"
+    assert save["parameters"]["properties"]["content"]["type"] == "string"
+    assert save["parameters"]["required"] == ["title", "content"]
+
+    assert listing["parameters"]["properties"]["limit"]["type"] == "integer"
+    assert listing["parameters"]["required"] == []
+
+
+# —— 简历转发 REST 端点（依赖项目一的简历工具，Task 1 分支合并前为红）——
+
+
+def test_resume_rest_endpoints(agent_app_with_p2, second_server, token):
+    """存（经代理）→ 列/取（REST）→ 删（REST）→ 再取报不存在。"""
+    ok, saved = call_mcp_tool(
+        "save_resume", {"title": "我的简历", "content": "# 张三的简历"}, token, second_server)
+    assert ok is True
+    resume_id = saved["id"]
+    auth = {"Authorization": f"Bearer {token}"}
+    client = agent_app_with_p2.test_client()
+
+    listed = client.get("/api/resume/list", headers=auth)
+    assert listed.status_code == 200
+    body = listed.get_json()
+    assert body["success"] is True
+    assert [r["title"] for r in body["data"]] == ["我的简历"]
+
+    got = client.get(f"/api/resume/{resume_id}", headers=auth)
+    assert got.status_code == 200
+    assert got.get_json()["success"] is True
+    assert got.get_json()["data"]["content"] == "# 张三的简历"
+
+    deleted = client.delete(f"/api/resume/{resume_id}", headers=auth)
+    assert deleted.status_code == 200
+    assert deleted.get_json()["success"] is True
+
+    gone = client.get(f"/api/resume/{resume_id}", headers=auth)
+    assert gone.status_code == 200
+    assert gone.get_json()["success"] is False
+    assert "不存在" in gone.get_json()["error"]
+
+
+def test_resume_rest_delete_missing(agent_app_with_p2, token):
+    """删除不存在的简历：业务失败 → 200 + success:false，错误文本原样透传。"""
+    response = agent_app_with_p2.test_client().delete(
+        "/api/resume/99999", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["success"] is False
+    assert "不存在" in body["error"]
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "abc", "1.5"])
+def test_resume_list_invalid_limit_400(agent_app_with_p2, token, limit):
+    response = agent_app_with_p2.test_client().get(
+        f"/api/resume/list?limit={limit}", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
+
+
+def test_resume_list_p2_unreachable_502(agent_app_with_broken_p2, token):
+    """项目二在跑但它背后的项目一不可达：ToolProxyError → 502 mcp_unavailable。"""
+    response = agent_app_with_broken_p2.test_client().get(
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 502
+    body = response.get_json()
+    assert body["error"] == "mcp_unavailable"
+    assert body["message"]
+
+
+def test_resume_endpoint_401_mapping(agent_app_with_p2, token, monkeypatch):
+    """ToolAuthError → 401 {"error": "unauthorized", "message": ...}。"""
+    def refuse(name, arguments, tok, mcp_url):
+        raise ToolAuthError("项目二拒绝了该令牌")
+
+    monkeypatch.setattr(mcp_tools, "call_mcp_tool", refuse)
+    response = agent_app_with_p2.test_client().get(
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+    body = response.get_json()
+    assert body["error"] == "unauthorized"
+    assert body["message"]

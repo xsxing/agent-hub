@@ -1,11 +1,13 @@
 # mcp-demo：Flask MCP 服务端 + 调用方
 
-单仓库内的两个后端子项目，项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
+单仓库内的三个后端子项目与一个 Vue 前端，项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
 | `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单类工具 | 8001 |
 | `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
+| `agent/` | 项目三：AI agent 服务（日常聊天，DeepSeek） | 8003 |
+| `frontend/` | Vue 3 前端（详见 `frontend/README.md`） | 5173 |
 
 ```
 前端 / 脚本 ──带用户的 access token──▶ 项目二 ──MCP（Streamable HTTP）──▶ 项目一 /mcp
@@ -34,7 +36,8 @@
 ```bash
 uv sync                                                # 依赖由 uv workspace 管理（根 pyproject.toml + uv.lock）
 cd deploy && cp .env.example .env && docker compose up -d db && cd ..
-uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head   # 建表（应用启动不再建表）
+uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head   # 项目一建表（应用启动不再建表）
+uv run alembic -c agent/agent/alembic.ini upgrade head             # 项目三建表（跑 agent 需要先迁移）
 
 export JWT_SECRET=$(uv run python -c "import secrets; print(secrets.token_hex(32))")
 ```
@@ -46,19 +49,25 @@ uv run gunicorn -w 4 -b 0.0.0.0:8001 mcp_server.wsgi:app
 # 终端 2：项目二
 uv run gunicorn -w 4 -b 0.0.0.0:8002 mcp_client.wsgi:app
 
+# 终端 3：项目三（agent，需要 DEEPSEEK_API_KEY 与已迁移的 agent 库）
+DEEPSEEK_API_KEY=<你的 Key> AGENT_DATABASE_URL=postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent \
+    uv run gunicorn -w 4 -b 0.0.0.0:8003 agent.wsgi:app
+
 # 没有 gunicorn（Windows）时用 Flask 自带服务器：
 uv run python -m flask --app mcp_server.wsgi run --port 8001
 uv run python -m flask --app mcp_client.wsgi run --port 8002
+uv run python -m flask --app agent.wsgi run --port 8003
 ```
 
-数据库连接串由环境变量 `DATABASE_URL` 给出，默认连本机 5432 的 `mcp_demo` 库。
+数据库连接串由环境变量 `DATABASE_URL` 给出，默认连本机 5432 的 `mcp_demo` 库；
+agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
 
 ## 依赖与 requirements.txt
 
 - 开发环境一律 `uv sync`（uv workspace：根 `pyproject.toml` 声明成员与 dev 依赖，`uv.lock` 锁定全部版本）。
-- 各子项目目录下的 `requirements.txt` 由 `scripts/requirements.sh` 从 `uv.lock` 导出，
+- 各后端子项目目录下的 `requirements.txt` 由 `scripts/requirements.sh` 从 `uv.lock` 导出，
   带精确版本与哈希，**只给 Docker 构建用**（`pip install --require-hashes -r requirements.txt`，镜像里不装 uv）。
-  依赖一变就重新运行脚本并一起提交，不要手改这两个文件。
+  依赖一变就重新运行脚本并一起提交，不要手改这些导出文件。
 
 ## 使用方式
 
@@ -173,6 +182,8 @@ def remark_order(order_id: int, note: str) -> dict:
 | `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
 | `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.mcp_demo_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
+| `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent` | agent 库的 SQLAlchemy 连接串 |
+| `DEEPSEEK_API_KEY` | 三 | 无（必填） | DeepSeek API Key，不填 agent 启动即失败 |
 
 ## 测试
 
@@ -180,8 +191,9 @@ def remark_order(order_id: int, note: str) -> dict:
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-38 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为，以及集成测试
-（把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用）。
+86 个用例：认证与用户系统、工具注册、MCP 端点的 JSON-RPC 行为、集成测试
+（把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
+以及 agent 服务的应用、聊天端点、DeepSeek 封装与 PostgreSQL 存储用例。
 每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 ## 目录结构
@@ -210,12 +222,62 @@ mcp-demo/
 │       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       └── call.py          命令行
-├── deploy/                  docker-compose.yml（本阶段只有 db 服务）、.env.example、postgres 初始化脚本
+├── agent/                   项目三（uv workspace 成员）：聊天与简历 agent
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   ├── requirements.txt     同上，导出产物
+│   └── agent/
+│       ├── app.py           agent 应用入口（JWT 透传鉴权 + DeepSeek 聊天端点）
+│       ├── chat_agent.py    日常聊天 agent（多轮上下文 + 会话隔离）
+│       ├── history.py       会话与消息存储（PostgreSQL）
+│       ├── models.py        agent 的 ORM 模型
+│       ├── alembic.ini      项目三自己的 Alembic 配置
+│       └── alembic/         项目三迁移环境与版本文件
+├── frontend/                Vue 3 前端（Vite + Pinia + vue-router，详见 frontend/README.md）
+│   ├── Dockerfile           nginx 托管静态产物 + 反向代理（整套应用的唯一入口）
+│   └── nginx/               nginx 配置模板与启动检查脚本
+├── deploy/                  docker-compose.yml（全套服务）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
 ├── pyproject.toml           workspace 定义与 dev 依赖
 ├── uv.lock
 └── README.md
+```
+
+## Docker Compose 部署
+
+整套应用（PostgreSQL + 三个后端 + 前端）用 `deploy/` 下的一条命令起：
+
+```bash
+cd deploy
+cp .env.example .env      # 填好 JWT_SECRET 和 DEEPSEEK_API_KEY（密钥不入库）
+docker compose up -d --build
+```
+
+然后访问 `http://localhost:8080`（前端，整套应用的唯一入口）。
+
+服务组成：
+
+| 服务 | 说明 | 宿主机端口 |
+|---|---|---|
+| `db` | PostgreSQL 17，两个库：`mcp_demo`（项目一）、`mcp_demo_agent`（项目三） | 127.0.0.1:5432 |
+| `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
+| `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
+| `client` | 项目二：调用 MCP 的一方 | 不开放 |
+| `agent` | 项目三：AI agent 服务 | 不开放 |
+| `web` | 前端：nginx 托管静态产物并反向代理 `/api` | 8080 |
+
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*` 由 nginx 转给
+`server`，其余 `/api` 转给 `agent`。数据放在命名卷 `db-data` 里，首次初始化时
+`deploy/postgres/init/` 下的脚本会建出 `mcp_demo_agent` 库。
+
+常用操作（都在 `deploy/` 下执行）：
+
+```bash
+docker compose up -d db    # 只起数据库（跑测试用）
+docker compose logs -f web # 看日志
+docker compose down        # 停止并删除容器（数据卷保留）
+docker compose down -v     # 连数据卷一起删（清空全部数据）
 ```
 
 ## 已知限制
@@ -226,4 +288,3 @@ mcp-demo/
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/mcp_demo.db` 里的数据不会
   被带走，需要保留时请自行导出重放。
-- agent 子项目与完整 Compose 部署（nginx 唯一入口等）在后续任务中落地，README 暂不展开。

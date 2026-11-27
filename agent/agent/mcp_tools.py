@@ -1,0 +1,109 @@
+"""项目二 REST 工具代理：项目三调 MCP 工具统一走项目二的 HTTP 接口。
+
+项目三不直连项目一 /mcp——按全局约束，工具调用一律经项目二
+POST /api/tools/<name>/call 转发（请求头 Bearer 令牌，请求体是参数对象；
+响应 {"tool", "success", "data"|"error"}）。本项目一不可达时项目二回
+502 mcp_unavailable，令牌被拒时回 401，这里分别归类为 ToolProxyError /
+ToolAuthError，由 app 层统一映射成 HTTP 响应。
+"""
+
+import json
+from typing import Any
+
+import requests
+
+# 单次工具调用的超时秒数（项目二内部还要等项目一，留给链路整体）
+REQUEST_TIMEOUT = 30.0
+
+
+class ToolProxyError(Exception):
+    """连不上项目二，或项目二/项目一不可达（非 401 的失败），调用方应转 502。"""
+
+
+class ToolAuthError(Exception):
+    """项目二拒绝了令牌（HTTP 401），调用方应转 401。"""
+
+
+def call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> tuple[bool, Any]:
+    """经项目二 REST 接口调用一个 MCP 工具。
+
+    返回 (True, data)：工具成功，data 是项目二响应里的 data 字段
+    （list / dict / str / None，项目二已把文本结果解析成 JSON）；
+    返回 (False, error)：工具业务失败（success:false），error 是
+    项目一给出的错误文本（如 "订单不存在: 999"），原样透传不抛异常。
+
+    连接失败 / 超时 / 非 2xx 且非 401 的响应抛 ToolProxyError；
+    项目二回 401 抛 ToolAuthError。
+
+    需要给 LLM 喂文本时用 json.dumps(data, ensure_ascii=False) 序列化。
+    """
+    try:
+        response = requests.post(
+            f"{mcp_url}/api/tools/{name}/call",
+            json=arguments,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as e:
+        raise ToolProxyError(f"工具服务不可达: {e.__class__.__name__}") from None
+
+    if response.status_code == 401:
+        raise ToolAuthError("项目二拒绝了该令牌，请重新登录")
+    if not response.ok:
+        raise ToolProxyError(f"工具服务返回异常状态（HTTP {response.status_code}）")
+
+    body = response.json()
+    if body.get("success"):
+        return True, body.get("data")
+    return False, body.get("error", "工具执行失败")
+
+
+def tool_result_text(data: Any) -> str:
+    """把 call_mcp_tool 成功分支的 data 序列化成给 LLM 看的文本。"""
+    if isinstance(data, str):
+        return data
+    return json.dumps(data, ensure_ascii=False)
+
+
+def resume_tool_definitions() -> list[dict]:
+    """简历 agent 的工具定义（OpenAI function calling 格式，中文描述）。"""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "save_resume",
+                "description": "保存简历。简历正文用 Markdown 编写；同名简历会被更新（以标题为准的幂等保存）。修改完简历后应调用它保存。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "简历标题，同一用户的标题唯一，重复保存视为更新",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "简历正文，Markdown 格式",
+                        },
+                    },
+                    "required": ["title", "content"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_resumes",
+                "description": "列出当前用户已保存的简历（只含标题等摘要，不含正文），用于在用户询问已有简历时展示清单。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "最多返回的条数，默认 20",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+        },
+    ]
