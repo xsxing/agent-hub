@@ -8,6 +8,7 @@ from sqlalchemy import create_engine, inspect
 
 from . import orders  # noqa: F401  导入即注册工具
 from .admin import admin_bp
+from .model_config_admin import config_bp
 from . import resumes  # noqa: F401  导入即注册工具
 from .auth import auth_bp
 from .extensions import db
@@ -40,6 +41,7 @@ def create_app() -> Flask:
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(admin_bp)
+    app.register_blueprint(config_bp)
     app.register_blueprint(mcp_bp, url_prefix=app.config["MCP_PATH"])
 
     db.init_app(app)

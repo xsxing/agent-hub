@@ -95,3 +95,18 @@ class Order(db.Model):
             "status": self.status,
             "created_at": self.created_at,
         }
+
+
+class ModelConfig(db.Model):
+    """全局模型配置（单例行，id=1）。api_key 以 Fernet 密文存储。"""
+
+    __tablename__ = "model_configs"
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    base_url: Mapped[str] = mapped_column(Text, nullable=False)
+    api_key_cipher: Mapped[str] = mapped_column(Text, nullable=True)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    reasoning_effort: Mapped[str] = mapped_column(Text, nullable=True)  # low/high/max
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

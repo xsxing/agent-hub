@@ -7,9 +7,9 @@
 
 ## 2. 模型配置存储与拉取（项目一）
 
-- [ ] 2.1 Alembic 迁移：`model_configs` 单例行（base_url / api_key_cipher / model / reasoning_effort / updated_at）；`mcp-server/mcp_server/model_config.py`：Fernet 加解密（密钥从 JWT_SECRET 派生）+ 读取（解密失败按未设置处理并记日志）+ 脱敏。
-- [ ] 2.2 TDD：`tests/test_model_config_admin.py`——保存/读取（key 脱敏）、空 api_key 保存=保持旧值、未配置回退、`GET /api/model-config/current`（登录用户可读，含解密 key 供 agent 用，非明文回显给管理页——管理页用脱敏字段）。实现 `POST /api/admin/model-config`、`GET /api/admin/model-config`、`GET /api/model-config/current`、`GET /api/model-config/options`（登录用户，model/effort 列表，无 key）。
-- [ ] 2.3 TDD：`POST /api/admin/model-config/test`——正确 Key 返回模型列表（mock 供应商 200 + effort 字段容错）、错误 Key 中文 401、网络失败 502、Key 为空 400。实现：requests 请求 `{base_url}/models`，超时 10s。
+- [x] 2.1 Alembic 迁移：`model_configs` 单例行（base_url / api_key_cipher / model / reasoning_effort / updated_at）；`mcp-server/mcp_server/model_config.py`：Fernet 加解密（密钥从 JWT_SECRET 派生）+ 读取（解密失败按未设置处理并记日志）+ 脱敏。
+- [x] 2.2 TDD：`tests/test_model_config_admin.py`——保存/读取（key 脱敏）、空 api_key 保存=保持旧值、未配置回退、`GET /api/model-config/current`（登录用户可读，含解密 key 供 agent 用，非明文回显给管理页——管理页用脱敏字段）。实现 `POST /api/admin/model-config`、`GET /api/admin/model-config`、`GET /api/model-config/current`、`GET /api/model-config/options`（登录用户，model/effort 列表，无 key）。
+- [x] 2.3 TDD：`POST /api/admin/model-config/test`——正确 Key 返回模型列表（mock 供应商 200 + effort 字段容错）、错误 Key 中文 401、网络失败 502、Key 为空 400。实现：requests 请求 `{base_url}/models`，超时 10s。
 
 ## 3. agent 接入配置（项目二转发 + agent 重构）
 
