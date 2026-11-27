@@ -112,13 +112,25 @@ def database_url(monkeypatch):
 
 
 @pytest.fixture
-def agent_database_url():
-    """项目三（agent）用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
+def empty_database_url():
+    """只建一个独立空库、用完删除，不执行任何迁移。
+
+    供迁移类用例自己控制 Alembic 版本（如 test_resumes_table_added_by_migration
+    要分步升级项目一的迁移）；两套子项目的迁移版本号共用同一张 alembic_version
+    表，混用会互相解析不到对方的版本。
+    """
     name = "test_" + secrets.token_hex(6)
     url = _create_database(name)
-    alembic_upgrade(url, AGENT_INI)
     yield url
     _drop_database(name)
+
+
+@pytest.fixture
+def agent_database_url(empty_database_url):
+    """项目三（agent）用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
+    url = empty_database_url
+    alembic_upgrade(url, AGENT_INI)
+    yield url
 
 
 @pytest.fixture(autouse=True)
