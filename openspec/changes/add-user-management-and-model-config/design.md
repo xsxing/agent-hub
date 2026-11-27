@@ -67,3 +67,9 @@
 
 - **启动不再 fail fast**：原实现 `create_app()` 时无 `DEEPSEEK_API_KEY` 即抛 `RuntimeError`。模型配置改为"页面可配、存库、运行期生效"后，启动时无 Key 是合法状态（用户随后在 /settings 保存）。改为惰性检查：首次 LLM 请求时若无任何配置，`model_config.merge` 抛 `ModelConfigError(kind="api")` → 经 `DeepseekError` → `502 {"error": "llm_unavailable"}`。
   对应测试 `test_create_app_fails_fast_without_api_key` 改写为 `test_create_app_starts_without_api_key_config_checked_lazily`。
+
+## 最终审查裁决（2026-11-27）
+
+- **模型列表持久化**：原设计只把管理员拉到的模型列表放 Pinia（本次 SPA 会话有效）。审查指出这样非管理员/刷新后只剩一个模型可选项，不满足"选项来自已拉取的模型列表"。已改为在测试连接成功时持久化到 `model_configs.model_options`，`GET /api/model-config/options` 对所有登录用户返回完整列表；Pinia 保留为当前会话的即时副本。
+- **内部配置端点的信任边界**：`GET /api/model-config/current` 返回解密后的 Key，只供项目二转发、agent 进程读取。它要求有效用户令牌，但**不是浏览器接口**；vite/nginx 只暴露 `/api/model-config/options`，compose 也不发布 server/client 端口。spec 中"API 响应永不回传完整 key"按**用户/管理页面可见的响应**理解；内部端点不在此范围。若将来把后端端口暴露给不受信网络，必须给该端点加服务间凭证。
+- **跨库会话不物理删除（已知限制）**：项目一删除用户后，agent 库的 sessions/messages 仍在（跨库无法用外键级联），但该用户令牌立即失效、会话不可访问。物理清理需要项目一 → agent 的服务间凭证/事件，本变更未实现；UI 删除确认文案已按实际范围表述。代价：删除用户后其聊天内容在 agent 库保留，直到运维清理。

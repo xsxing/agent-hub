@@ -11,6 +11,10 @@ dependencies = [
     "gunicorn==27.0.1; sys_platform != 'win32'",
     "psycopg[binary]==3.3.9",
     "alembic==1.20.1",
+    # 模型配置：requests 请求供应商 /models；cryptography 做 Fernet 加密。
+    # 必须显式声明——Docker 镜像只装本子项目 requirements.txt，不共享 workspace venv。
+    "requests==2.34.2",
+    "cryptography==50.0.2",
 ]
 
 [build-system]

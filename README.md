@@ -88,6 +88,8 @@ agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
 - Base URL（OpenAI 兼容协议根地址）、API Key（只写不读：页面只回显脱敏值，留空保存 = 沿用旧 Key）
 - "测试连接并拉取模型"：用填写的 Key 请求 `{base_url}/models`；成功后才能从下拉框选模型，
   **未填 Key 时按钮禁用**（供应商返回的 `effort.supported_levels` 会一并带出）
+- 拉取到的完整模型列表会持久化（`model_configs.model_options`），因此**非管理员用户、
+  以及刷新页面之后**，会话切换控件仍能选到多个模型（不只是当前配置的那一个）
 - 思考等级：默认 / low / high / max
 - 保存成功即对所有用户与新建会话生效
 
@@ -109,8 +111,11 @@ agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
 - 从未在页面保存过配置（或配置缺 Key）时，agent 回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。
 - **轮换 `JWT_SECRET` 后旧 Key 解不开**：配置按"未设置"处理并回退环境变量，需要在 `/settings`
   重新保存一次 API Key（服务日志会提示解密失败）。
-- `/api/model-config/current` 含明文 Key，只供 agent 经项目二内部读取；浏览器入口只暴露
-  `/api/model-config/options`（不含 Key）。
+- `/api/model-config/current` 含明文 Key，只供 agent 经项目二内部读取。它要求有效用户令牌，
+  但**不是浏览器接口**：vite/nginx 只暴露 `/api/model-config/options`（不含 Key），
+  compose 也不发布 server/client 端口。不要把 `/current` 暴露到任何入口。
+- 删除用户会级联删除项目一库内的简历/令牌/订单；agent 库里的聊天会话不会被物理删除，
+  但该用户令牌立即失效、会话不可访问（跨库清理需要服务间凭证，暂未实现）。
 
 ## 依赖与 requirements.txt
 

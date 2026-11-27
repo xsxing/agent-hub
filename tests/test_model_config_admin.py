@@ -183,3 +183,35 @@ def test_options_endpoint_no_key_leak(client, admin_and_user):
     assert "api_key" not in json.dumps(body) and "cipher" not in json.dumps(body)
     assert isinstance(body.get("models"), list) and body["models"][0]["id"]
     assert body["reasoning_effort"] in ("low", "high", "max")
+
+
+def test_options_returns_pulled_model_list(client, admin_and_user, monkeypatch):
+    """管理员拉到的完整模型列表应持久化：非管理员/刷新页面后也能选多个模型。"""
+    admin_tokens, user_tokens = admin_and_user
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": [
+                {"id": "mock-fast", "name": "Mock Fast",
+                 "effort": {"supported_levels": ["low", "high"]}},
+                {"id": "mock-pro", "name": "Mock Pro",
+                 "effort": {"supported_levels": ["low", "high", "max"]}},
+            ]}
+
+    monkeypatch.setattr("requests.get", lambda *a, **k: FakeResponse())
+    pull = client.post(TEST_URL, json={
+        "base_url": "https://mock.example", "api_key": "sk-good",
+    }, headers=bearer(admin_tokens))
+    assert pull.status_code == 200, pull.get_json()
+    client.post(CFG_URL, json={
+        "base_url": "https://mock.example", "api_key": "sk-good",
+        "model": "mock-pro", "reasoning_effort": "high",
+    }, headers=bearer(admin_tokens))
+
+    body = client.get(OPTIONS_URL, headers=bearer(user_tokens)).get_json()
+    assert [m["id"] for m in body["models"]] == ["mock-fast", "mock-pro"]
+    assert body["models"][1]["effort_levels"] == ["low", "high", "max"]
+    # 当前全局模型必须单独给出：列表第一项不一定是配置选中的那个
+    assert body["model"] == "mock-pro"

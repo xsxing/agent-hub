@@ -119,6 +119,42 @@ def test_build_client_returns_client_with_callable_chat(monkeypatch):
     assert recorded["reasoning_effort"] == "low"
 
 
+def test_no_config_returns_502(agent_client, backend, token, monkeypatch):
+    """无库配置且无环境变量：生产路径返回 502 llm_unavailable（不是 500）。"""
+    import agent.config_forward_proxy as config_forward_proxy
+
+    monkeypatch.setattr(
+        config_forward_proxy,
+        "fetch_backend_config",
+        lambda *a, **k: {"base_url": "", "api_key": "", "model": "", "reasoning_effort": None, "source": "env"},
+    )
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    response = agent_client.post("/api/chat", json={"message": "你好"}, headers=auth(token))
+
+    assert response.status_code == 502, response.data
+    assert response.get_json()["error"] == "llm_unavailable"
+
+
+def test_resume_production_path_applies_session_override(agent_client, backend, fake_client, token):
+    first = agent_client.post("/api/resume/chat", json={"message": "写简历"}, headers=auth(token))
+    assert first.status_code == 200, first.data
+    sid = first.get_json()["session_id"]
+    patched = agent_client.patch(
+        f"/api/resume/chat/{sid}/model-config",
+        json={"model": "session-model", "reasoning_effort": "low"},
+        headers=auth(token),
+    )
+    assert patched.status_code == 200, patched.data
+
+    second = agent_client.post(
+        "/api/resume/chat", json={"session_id": sid, "message": "再改改"}, headers=auth(token)
+    )
+
+    assert second.status_code == 200, second.data
+    assert fake_client[-1] == {"model": "session-model", "effort": "low"}
+
+
 def test_chat_production_path_applies_session_override(agent_client, backend, fake_client, token):
     first = agent_client.post("/api/chat", json={"message": "第一"}, headers=auth(token))
     sid = first.get_json()["session_id"]

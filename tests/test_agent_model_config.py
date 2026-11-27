@@ -35,10 +35,27 @@ def test_override_invalid_effort_ignored():
     assert cfg.reasoning_effort is None
 
 
-def test_no_key_raises():
+def test_no_key_raises(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with pytest.raises(ModelConfigError) as exc:
         merge({"base_url": "https://x", "api_key": ""}, None)
     assert exc.value.kind == "api"
+
+
+def test_backend_without_key_falls_back_to_agent_env(monkeypatch):
+    """spec MUST：无库配置时 agent 回退自己的 DEEPSEEK_API_KEY（compose 只把它注入 agent）。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "env-key")
+    cfg = merge({"base_url": "", "api_key": "", "model": "", "reasoning_effort": None}, None)
+    assert cfg.api_key == "env-key"
+    assert cfg.model == "deepseek-chat"
+    assert cfg.base_url == "https://api.deepseek.com"
+    assert cfg.reasoning_effort is None
+
+
+def test_backend_key_wins_over_env(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "env-key")
+    cfg = merge({"api_key": "db-key", "model": "m"}, None)
+    assert cfg.api_key == "db-key"
 
 
 def test_no_backend_model_falls_to_default():

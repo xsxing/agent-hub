@@ -35,7 +35,8 @@ export const useModelStore = defineStore("model", {
       const models = data && Array.isArray(data.models) ? data.models : [];
       this.optionsModels = models;
       this.configured = !!(data && data.configured);
-      this.globalModel = models.length ? models[0].id : "";
+      // 后端单独给出当前全局模型；列表第一项只是候选之一
+      this.globalModel = (data && data.model) || (models.length ? models[0].id : "");
       this.globalEffort = (data && data.reasoning_effort) || "";
       this.loaded = true;
       return data;
@@ -46,11 +47,12 @@ export const useModelStore = defineStore("model", {
       this.pulledModels = Array.isArray(models) ? models : [];
     },
 
-    /** 某模型声明的思考等级；缺省/空时退化为固定三档 */
+    /** 某模型声明的思考等级；只保留后端接受的 low/high/max，缺省时退化为固定三档 */
     effortLevelsFor(modelId) {
       const found = this.modelChoices.find((m) => m.id === modelId);
-      if (found && Array.isArray(found.effort_levels) && found.effort_levels.length) {
-        return found.effort_levels;
+      if (found && Array.isArray(found.effort_levels)) {
+        const allowed = found.effort_levels.filter((level) => FALLBACK_EFFORTS.includes(level));
+        if (allowed.length) return allowed;
       }
       return FALLBACK_EFFORTS;
     },

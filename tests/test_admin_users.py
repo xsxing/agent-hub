@@ -106,14 +106,32 @@ def test_last_admin_protected(client):
 def test_delete_user_cascades_and_revokes_tokens(client):
     admin_tokens, user_tokens = _setup(client)
     bob_id = client.get("/api/auth/me", headers=bearer(user_tokens)).get_json()["id"]
+    bob_refresh = user_tokens["refresh_token"]
     r = client.delete(f"/api/admin/users/{bob_id}", headers=bearer(admin_tokens))
     assert r.status_code == 200
     # bob 的令牌立即失效（/me 回库查不到用户 → 401）
     r = client.get("/api/auth/me", headers=bearer(user_tokens))
     assert r.status_code == 401
+    # 已签发的 refresh token 也随之失效（行被级联删除 → 401）
+    r = client.post("/api/auth/refresh", json={"refresh_token": bob_refresh})
+    assert r.status_code == 401
     # 列表里不再有 bob
     users = client.get("/api/admin/users", headers=bearer(admin_tokens)).get_json()
     assert all(u["id"] != bob_id for u in users)
+
+
+def test_last_admin_helper_is_defense_in_depth(client, app):
+    """最后一个管理员保护：API 层只能靠"改/删自己"先拦截，helper 是纵深防御。"""
+    from sqlalchemy import select
+
+    from mcp_server.admin import _is_last_admin
+    from mcp_server.extensions import db
+    from mcp_server.models import User
+
+    register(client, "solo")  # 首个用户 = 唯一管理员
+    with app.app_context():
+        solo = db.session.scalar(select(User).where(User.username == "solo"))
+        assert _is_last_admin(solo) is True
 
 
 def test_delete_missing_user_404(client):

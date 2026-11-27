@@ -6,6 +6,7 @@
 
 import base64
 import hashlib
+import json
 import logging
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -61,6 +62,9 @@ def save_config(base_url: str, api_key: str | None, model: str, reasoning_effort
     返回保存后的行。base_url / model 必填由调用方（端点）校验。
     """
     row = get_config() or ModelConfig()
+    if row.base_url and row.base_url != base_url:
+        # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
+        row.model_options = None
     row.base_url = base_url
     if api_key:  # 空值 = 保持旧密文
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
@@ -69,6 +73,30 @@ def save_config(base_url: str, api_key: str | None, model: str, reasoning_effort
     db.session.add(row)
     db.session.commit()
     return row
+
+
+def save_model_options(models: list[dict]) -> None:
+    """持久化供应商返回的模型列表（测试连接成功后调用）。"""
+    row = get_config()
+    if row is None:
+        row = ModelConfig(base_url="", model="")
+    row.model_options = json.dumps(models, ensure_ascii=False)
+    db.session.add(row)
+    db.session.commit()
+
+
+def stored_model_options() -> list[dict]:
+    """读取持久化的模型列表；无/损坏/形状不符时返回空列表。"""
+    row = get_config()
+    if row is None or not row.model_options:
+        return []
+    try:
+        data = json.loads(row.model_options)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [m for m in data if isinstance(m, dict) and m.get("id")]
 
 
 def resolve_effective() -> dict:
@@ -107,10 +135,13 @@ def public_view() -> dict:
     row = get_config()
     if row is None:
         return {"base_url": "", "api_key_masked": "", "model": "", "reasoning_effort": "", "configured": False}
+    plain = decrypt_api_key(row.api_key_cipher)
+    masked = (plain[:4] + "****" if len(plain) > 8 else "****") if plain else ""
     return {
         "base_url": row.base_url or "",
-        "api_key_masked": mask_key(row.api_key_cipher),
+        "api_key_masked": masked,
         "model": row.model or "",
         "reasoning_effort": row.reasoning_effort or "",
-        "configured": bool(row.api_key_cipher),
+        # JWT_SECRET 轮换导致解密失败时按"未配置"处理，避免页面误显示可用
+        "configured": bool(plain),
     }

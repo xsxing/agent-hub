@@ -262,6 +262,9 @@ def create_app(
         if effort is not None and effort != "" and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
             return jsonify({"error": "invalid_request", "message": "reasoning_effort 只能是 low/high/max 或 null"}), 400
         row = db.session.get(ChatSession, session_id)
+        if row is None:
+            # _owned_session 与 get 之间被删：与"不存在"同形，避免 500
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         row.model_override = model if isinstance(model, str) and model.strip() else None
         row.effort_override = effort if isinstance(effort, str) and effort.strip() else None
         db.session.commit()

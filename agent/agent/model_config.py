@@ -6,6 +6,7 @@
 - 会话覆盖只允许 model / reasoning_effort 两个字段。
 """
 
+import os
 from dataclasses import dataclass
 
 from .deepseek import DeepseekClient, MODEL
@@ -40,8 +41,12 @@ def _clean_override(value, allowed: tuple = ()) -> str | None:
 
 
 def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
-    """全局配置（项目一 /api/model-config/current 的响应）+ 会话覆盖 → 生效配置。"""
-    base = backend.get("api_key")
+    """全局配置（项目一 /api/model-config/current 的响应）+ 会话覆盖 → 生效配置。
+
+    库配置没有 Key 时，回退 agent 自己的 DEEPSEEK_API_KEY（部署时该变量只注入
+    agent 进程，项目一读不到）；两者都没有才报未配置。
+    """
+    base = backend.get("api_key") or os.environ.get("DEEPSEEK_API_KEY")
     if not base:
         raise ModelConfigError("api", "模型服务未配置：请在管理页保存模型配置，或设置环境变量 DEEPSEEK_API_KEY")
     override = session_override if isinstance(session_override, dict) else {}

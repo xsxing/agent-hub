@@ -3,8 +3,16 @@
 import requests as http_requests
 from flask import Blueprint, jsonify, request
 
-from .auth import AuthError, current_user, user_from_access_token
-from .model_config import VALID_EFFORTS, ConfigError, get_config, public_view, resolve_effective, save_config
+from .auth import AuthError, user_from_access_token
+from .model_config import (
+    VALID_EFFORTS,
+    get_config,
+    public_view,
+    resolve_effective,
+    save_config,
+    save_model_options,
+    stored_model_options,
+)
 from .extensions import db
 
 config_bp = Blueprint("model_config", __name__, url_prefix="/api")
@@ -44,8 +52,14 @@ def model_options():
     if row is None or not row.api_key_cipher:
         # 未配置：选项为空，前端隐藏切换控件
         return jsonify({"models": [], "reasoning_effort": None, "configured": False})
+    # 优先用管理员拉取并持久化的完整列表；没有则回退到当前配置的单个模型
+    models = stored_model_options() or [
+        {"id": row.model, "name": row.model, "effort_levels": list(VALID_EFFORTS)}
+    ]
     return jsonify({
-        "models": [{"id": row.model, "name": row.model, "effort_levels": list(VALID_EFFORTS)}],
+        "models": models,
+        # 当前全局选中的模型（列表含多个候选，第一项不一定是它）
+        "model": row.model or "",
         "reasoning_effort": row.reasoning_effort,
         "configured": True,
     })
@@ -99,8 +113,10 @@ def test_model_config():
     if denied:
         return denied
     body = request.get_json(silent=True) or {}
-    base_url = (body.get("base_url") or "").strip().rstrip("/")
-    api_key = (body.get("api_key") or "").strip()
+    raw_base_url = body.get("base_url")
+    raw_api_key = body.get("api_key")
+    base_url = raw_base_url.strip().rstrip("/") if isinstance(raw_base_url, str) else ""
+    api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
     if not base_url:
         return jsonify({"error": "invalid_request", "message": "base_url 必填"}), 400
     if not api_key:
@@ -141,4 +157,6 @@ def test_model_config():
             # effort 是供应商扩展字段，缺失时前端退化为固定三档
             "effort_levels": (effort.get("supported_levels") if isinstance(effort, dict) else None),
         })
+    # 持久化：非管理员、或刷新页面后，会话切换控件仍能拿到完整列表
+    save_model_options(models)
     return jsonify({"models": models})

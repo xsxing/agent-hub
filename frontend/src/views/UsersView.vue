@@ -40,7 +40,9 @@ async function onRoleChange(user, event) {
 }
 
 async function onDelete(user) {
-  if (!window.confirm(`确定删除用户「${user.username}」？其会话与简历将一并删除。`)) return;
+  // 简历/令牌在项目一库内级联删除；跨库的聊天会话立即不可访问（数据保留在 agent 库，
+  // 见 design.md 的已知限制），提示文案不夸大删除范围。
+  if (!window.confirm(`确定删除用户「${user.username}」？其简历与登录令牌将删除，聊天会话将立即不可访问。`)) return;
   busyId.value = user.id;
   try {
     await deleteUser(user.id);
