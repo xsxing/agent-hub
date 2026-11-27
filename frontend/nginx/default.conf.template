@@ -2,7 +2,8 @@
 # 部署形态下 nginx 是整套应用的唯一入口：浏览器只访问该服务。
 # 规则与 frontend/vite.config.js 的 dev 代理完全一致：
 #   /api/auth、/api/admin → $UPSTREAM_SERVER（项目一，mcp-server，认证 + 管理）
-#   /api/model-config/options → $UPSTREAM_SERVER（模型选项，登录用户可读，不含 key）
+#   /api/model-config/options、/api/model-config/providers → $UPSTREAM_SERVER
+#     （模型选项 / 供应商预设，登录用户可读，不含 key）
 #   其余 /api → $UPSTREAM_AGENT（项目三，agent，聊天/简历接口）
 # 注意：/api/model-config/current 含明文 Key，仅供 agent 内部转发，不在此暴露。
 # 由 nginx 官方镜像的 /etc/nginx/templates 机制用 envsubst 渲染
@@ -50,10 +51,20 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # 模型选项（登录用户可读，不含 key）→ 项目一；精确匹配，避免暴露 /current
+    # 模型选项 / 供应商预设（登录用户可读，不含 key）→ 项目一；精确匹配，避免暴露 /current
     location = /api/model-config/options {
         set $options_upstream ${UPSTREAM_SERVER};
         proxy_pass $options_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /api/model-config/providers {
+        set $providers_upstream ${UPSTREAM_SERVER};
+        proxy_pass $providers_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;

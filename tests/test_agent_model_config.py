@@ -61,3 +61,23 @@ def test_backend_key_wins_over_env(monkeypatch):
 def test_no_backend_model_falls_to_default():
     cfg = merge({"api_key": "sk-g"}, None)
     assert cfg.model == "deepseek-chat" and cfg.base_url == "https://api.deepseek.com"
+
+
+def test_merge_drops_effort_when_provider_does_not_support():
+    """GLM：后端声明 supports_effort=false 时，全局与会话覆盖的 effort 都必须清空。"""
+    cfg = merge(
+        {"api_key": "sk-g", "model": "glm-4.6", "reasoning_effort": "high", "supports_effort": False},
+        {"reasoning_effort": "low"},
+    )
+    assert cfg.reasoning_effort is None
+
+
+def test_merge_keeps_effort_when_supported_or_field_absent():
+    # 字段缺省（旧接口/环境变量回退）按支持处理，保持向后兼容
+    cfg = merge({"api_key": "sk-g", "model": "m", "reasoning_effort": "high"}, None)
+    assert cfg.reasoning_effort == "high"
+    cfg = merge(
+        {"api_key": "sk-g", "model": "m", "reasoning_effort": "high", "supports_effort": True},
+        {"reasoning_effort": "low"},
+    )
+    assert cfg.reasoning_effort == "low"

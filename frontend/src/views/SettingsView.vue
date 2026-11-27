@@ -25,15 +25,30 @@ const apiKey = ref("");
 const model = ref("");
 const effort = ref("");
 const maskedKey = ref("");
+const provider = ref("custom"); // 当前下拉选择
+const savedProvider = ref("custom"); // 已保存的供应商，用于判断是否换了供应商
 
 function msg(error, fallback) {
   return error instanceof ApiError ? error.message : fallback;
 }
 
-/** Key 输入框占位：已保存时显示脱敏值，否则提示填写 */
-const apiKeyPlaceholder = computed(() =>
-  maskedKey.value ? `已保存：${maskedKey.value}（留空保持不变）` : "请输入 API Key"
+const selectedPreset = computed(() =>
+  modelStore.providers.find((preset) => preset.id === provider.value)
 );
+/** 预设供应商的地址由系统提供，不允许手改；自定义可编辑 */
+const baseUrlReadonly = computed(() => provider.value !== "custom");
+/** GLM 等预设不支持 reasoning_effort：隐藏思考等级 */
+const supportsEffort = computed(() =>
+  selectedPreset.value ? selectedPreset.value.supports_effort : true
+);
+/** 换了供应商后旧 Key 很可能无效，需要重新填写 */
+const providerChanged = computed(() => provider.value !== savedProvider.value);
+
+/** Key 输入框占位：已保存时显示脱敏值；换供应商时提示重填 */
+const apiKeyPlaceholder = computed(() => {
+  if (providerChanged.value) return "更换供应商后请重新填写 API Key";
+  return maskedKey.value ? `已保存：${maskedKey.value}（留空保持不变）` : "请输入 API Key";
+});
 
 /** 模型下拉选项：优先用已拉取的列表，并保证当前值在选项中 */
 const modelOptions = computed(() => {
@@ -67,12 +82,29 @@ async function loadOptions() {
 async function loadConfig() {
   try {
     const cfg = await getAdminModelConfig();
+    provider.value = cfg.provider || "custom";
+    savedProvider.value = provider.value;
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
     maskedKey.value = cfg.api_key_masked || "";
   } catch (error) {
     errorMessage.value = msg(error, "加载模型配置失败");
+  }
+}
+
+/** 切换供应商：地址自动带出/恢复可编辑，清掉上一个供应商的模型列表 */
+function onProviderChange() {
+  const preset = modelStore.providers.find((item) => item.id === provider.value);
+  model.value = "";
+  modelStore.setPulledModels([]);
+  errorMessage.value = "";
+  successMessage.value = "";
+  if (preset && preset.id !== "custom") {
+    baseUrl.value = preset.base_url;
+  }
+  if (preset && preset.supports_effort === false) {
+    effort.value = "";
   }
 }
 
@@ -92,15 +124,20 @@ async function onTest() {
     const data = await testModelConnection({
       baseUrl: baseUrl.value.trim(),
       apiKey: apiKey.value.trim(),
+      provider: provider.value,
     });
     const models = data && Array.isArray(data.models) ? data.models : [];
     modelStore.setPulledModels(models);
     if (models.length && !models.some((m) => m.id === model.value)) {
       model.value = models[0].id;
     }
-    successMessage.value = models.length
-      ? `连接成功，拉取到 ${models.length} 个模型`
-      : "连接成功，但供应商未返回模型";
+    if (data && data.source === "preset") {
+      successMessage.value = `连接成功（供应商未提供模型列表，已使用内置清单，共 ${models.length} 个）`;
+    } else {
+      successMessage.value = models.length
+        ? `连接成功，拉取到 ${models.length} 个模型`
+        : "连接成功，但供应商未返回模型";
+    }
   } catch (error) {
     errorMessage.value = msg(error, "测试连接失败");
   } finally {
@@ -121,12 +158,23 @@ async function onSave() {
     errorMessage.value = "请选择模型（先测试连接拉取模型列表）";
     return;
   }
+  if (providerChanged.value && !apiKey.value.trim()) {
+    errorMessage.value = "更换供应商后请重新填写 API Key";
+    return;
+  }
   saving.value = true;
   try {
-    const payload = { base_url: url, model: selected, reasoning_effort: effort.value || null };
+    const payload = {
+      provider: provider.value,
+      base_url: url,
+      model: selected,
+      reasoning_effort: supportsEffort.value ? effort.value || null : null,
+    };
     if (apiKey.value.trim()) payload.api_key = apiKey.value.trim();
     const cfg = await saveAdminModelConfig(payload);
     apiKey.value = "";
+    provider.value = cfg.provider || "custom";
+    savedProvider.value = provider.value;
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
@@ -145,7 +193,7 @@ onMounted(async () => {
     router.replace("/chat");
     return;
   }
-  await Promise.all([loadConfig(), loadOptions()]);
+  await Promise.all([modelStore.loadProviders(), loadConfig(), loadOptions()]);
   loading.value = false;
 });
 </script>
@@ -165,15 +213,28 @@ onMounted(async () => {
 
     <form v-else class="config-form" @submit.prevent="onSave">
       <label class="field">
+        <span class="label">供应商</span>
+        <select v-model="provider" @change="onProviderChange">
+          <option v-for="preset in modelStore.providers" :key="preset.id" :value="preset.id">
+            {{ preset.name }}
+          </option>
+        </select>
+        <span class="help">选 DeepSeek / GLM 会自动带出地址；自定义可填任意 OpenAI 兼容地址。</span>
+      </label>
+
+      <label class="field">
         <span class="label">Base URL</span>
         <input
           v-model="baseUrl"
           type="url"
           placeholder="https://api.deepseek.com"
           autocomplete="off"
+          :readonly="baseUrlReadonly"
+          :class="{ readonly: baseUrlReadonly }"
           required
         />
-        <span class="help">OpenAI 兼容协议的根地址；测试连接与调用会请求该地址下的 /models。</span>
+        <span v-if="baseUrlReadonly" class="help">预设供应商的地址由系统提供，不可编辑。</span>
+        <span v-else class="help">OpenAI 兼容协议的根地址；测试连接与调用会请求该地址下的 /models。</span>
       </label>
 
       <label class="field">
@@ -184,7 +245,10 @@ onMounted(async () => {
           autocomplete="new-password"
           :placeholder="apiKeyPlaceholder"
         />
-        <span class="help">仅加密写入、接口不回传明文；留空保存表示沿用已保存的 Key。</span>
+        <span v-if="providerChanged" class="help warn">
+          更换供应商后请重新填写 API Key（旧 Key 通常对新供应商无效）。
+        </span>
+        <span v-else class="help">仅加密写入、接口不回传明文；留空保存表示沿用已保存的 Key。</span>
       </label>
 
       <label class="field">
@@ -197,7 +261,7 @@ onMounted(async () => {
         </select>
       </label>
 
-      <fieldset class="field effort">
+      <fieldset v-if="supportsEffort" class="field effort">
         <legend class="label">思考等级</legend>
         <label v-for="choice in effortChoices" :key="choice.value" class="radio">
           <input v-model="effort" type="radio" :value="choice.value" />
@@ -210,7 +274,7 @@ onMounted(async () => {
           type="button"
           class="btn btn-secondary"
           :disabled="testing || !apiKey.trim()"
-          :title="!apiKey.trim() ? '请先填写 API Key' : ''"
+          :title="!apiKey.trim() ? (providerChanged ? '更换供应商后请重新填写 API Key' : '请先填写 API Key') : ''"
           @click="onTest"
         >
           {{ testing ? "测试中…" : "测试连接并拉取模型" }}
@@ -279,6 +343,16 @@ onMounted(async () => {
 .field input:focus,
 .field select:focus {
   border-color: #3370ff;
+}
+
+.field input[type="url"].readonly {
+  background: #f5f6f8;
+  color: #6b7280;
+  cursor: not-allowed;
+}
+
+.help.warn {
+  color: #b45309;
 }
 
 .help {

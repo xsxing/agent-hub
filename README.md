@@ -85,12 +85,17 @@ agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
 
 **`/settings`（管理员）**——全局模型配置，单份存 PostgreSQL：
 
-- Base URL（OpenAI 兼容协议根地址）、API Key（只写不读：页面只回显脱敏值，留空保存 = 沿用旧 Key）
-- "测试连接并拉取模型"：用填写的 Key 请求 `{base_url}/models`；成功后才能从下拉框选模型，
-  **未填 Key 时按钮禁用**（供应商返回的 `effort.supported_levels` 会一并带出）
-- 拉取到的完整模型列表会持久化（`model_configs.model_options`），因此**非管理员用户、
-  以及刷新页面之后**，会话切换控件仍能选到多个模型（不只是当前配置的那一个）
-- 思考等级：默认 / low / high / max
+- **供应商下拉**：DeepSeek / GLM / 自定义。选 DeepSeek 或 GLM 时 `base_url` 自动填充并只读；
+  选自定义可手填任意 OpenAI 兼容地址。切换供应商后需要重新填写 API Key（旧 Key 通常对新供应商无效）。
+- **预设目录**：由后端单一来源提供（`/api/model-config/providers`），含显示名、默认地址、
+  是否支持思考等级、内置模型清单；`provider` 随配置落库，历史配置按 `base_url` 推导。
+- **测试连接并拉取模型**：请求 `{base_url}/models`；成功后才能从下拉框选模型，**未填 Key 时按钮禁用**。
+  供应商返回 `401/403` 时提示"密钥无效或无权限"，**不兜底**；返回 `404/405` 或 `200` 空列表时，
+  DeepSeek/GLM 使用内置模型清单兜底（页面提示"使用内置模型清单"）；网络失败/`5xx` 报错，不兜底。
+- **模型列表持久化**：最终列表（实时或兜底）写入 `model_configs.model_options`，因此
+  **非管理员用户、以及刷新页面之后**，会话切换控件仍能选到多个模型。
+- **思考等级**：DeepSeek/自定义显示默认 / low / high / max；**GLM 不支持，页面隐藏**，
+  保存与会话覆盖时清空，agent 侧也会强制不发送 `reasoning_effort`。
 - 保存成功即对所有用户与新建会话生效
 
 > 截图位：`docs/screenshots/settings.png`（待补）
@@ -102,7 +107,8 @@ agent 用 `AGENT_DATABASE_URL`，默认指向 `mcp_demo_agent` 库。
 
 **会话级覆盖**：聊天页与简历页头部有"模型 / 思考"两个下拉（仅在全局配置已保存时显示）。
 改动只写当前会话的覆盖（`PATCH .../model-config`），其他会话与全局配置不受影响；
-"新建会话"回到全局值；尚未发消息（没有会话）时控件禁用。
+"新建会话"回到全局值；尚未发消息（没有会话）时控件禁用。全局供应商不支持思考等级
+（如 GLM）时，控件只显示模型选择。
 
 **Key 的存储与回退**：
 
@@ -185,11 +191,12 @@ MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求
 | GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
 | PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
 | DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
-| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏） |
-| POST | `/api/admin/model-config` | 管理员：保存配置；`api_key` 空 = 保持旧值 |
-| POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表 |
-| GET | `/api/model-config/options` | 登录用户：模型/思考等级选项（不含 Key） |
-| GET | `/api/model-config/current` | 内部：agent 经项目二读取生效配置（含明文 Key，不从浏览器入口暴露） |
+| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏，含 provider） |
+| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model；`api_key` 空 = 保持旧值，换供应商需重填） |
+| POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表；`/models` 不可用时按预设兜底 |
+| GET | `/api/model-config/providers` | 登录用户：供应商预设目录（DeepSeek/GLM/自定义，不含 Key） |
+| GET | `/api/model-config/options` | 登录用户：模型/思考等级选项 + provider/supports_effort（不含 Key） |
+| GET | `/api/model-config/current` | 内部：agent 经项目二读取生效配置（含明文 Key、provider/supports_effort，不从浏览器入口暴露） |
 | GET | `/health` | 健康检查 |
 
 MCP 工具：
@@ -269,6 +276,7 @@ def remark_order(order_id: int, note: str) -> dict:
 | `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 | `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | 三 | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
+| `PROVIDER_PRESET_BASE_URLS` | 一 | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
 | `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
 
@@ -366,7 +374,8 @@ docker compose up -d --build
 | `web` | 前端：nginx 托管静态产物并反向代理 `/api` | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
-与 `/api/model-config/options` 由 nginx 转给 `server`，其余 `/api` 转给 `agent`。
+与 `/api/model-config/options`、`/api/model-config/providers` 由 nginx 转给 `server`，
+其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `mcp_demo_agent` 库。

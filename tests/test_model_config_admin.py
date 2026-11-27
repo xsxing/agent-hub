@@ -215,3 +215,183 @@ def test_options_returns_pulled_model_list(client, admin_and_user, monkeypatch):
     assert body["models"][1]["effort_levels"] == ["low", "high", "max"]
     # 当前全局模型必须单独给出：列表第一项不一定是配置选中的那个
     assert body["model"] == "mock-pro"
+
+
+# —— 供应商预设 ——
+
+PROVIDERS_URL = "/api/model-config/providers"
+
+
+def test_providers_endpoint_requires_login(client):
+    assert client.get(PROVIDERS_URL).status_code == 401
+
+
+def test_providers_endpoint_lists_presets(client, admin_and_user):
+    _, user_tokens = admin_and_user
+    r = client.get(PROVIDERS_URL, headers=bearer(user_tokens))
+    assert r.status_code == 200
+    providers = {p["id"]: p for p in r.get_json()["providers"]}
+    assert set(providers) == {"deepseek", "glm", "custom"}
+    assert providers["glm"]["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
+    assert providers["glm"]["supports_effort"] is False
+    assert "api_key" not in json.dumps(r.get_json())
+
+
+def test_save_and_read_provider_forces_preset_base_url(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    r = client.post(CFG_URL, json={
+        "provider": "glm",
+        "api_key": "sk-glm-123456",
+        "model": "glm-4.6",
+        "base_url": "https://attacker.example/v1",  # 预设应忽略
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["provider"] == "glm"
+
+    body = client.get(CFG_URL, headers=bearer(admin_tokens)).get_json()
+    assert body["provider"] == "glm"
+    assert body["base_url"] == "https://open.bigmodel.cn/api/paas/v4"
+
+
+def test_custom_requires_base_url(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    r = client.post(CFG_URL, json={
+        "provider": "custom", "api_key": "sk-x", "model": "m",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 400 and "base_url" in r.get_json()["message"]
+
+
+def test_invalid_provider_rejected(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    r = client.post(CFG_URL, json={
+        "provider": "openai", "base_url": "https://x", "model": "m",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 400
+
+
+def test_historical_config_derives_provider(client, admin_and_user, app):
+    from mcp_server.extensions import db
+    from mcp_server.models import ModelConfig
+
+    admin_tokens, _ = admin_and_user
+    client.post(CFG_URL, json={
+        "provider": "deepseek", "api_key": "sk-abcdef123456", "model": "deepseek-chat",
+    }, headers=bearer(admin_tokens))
+    with app.app_context():
+        row = db.session.query(ModelConfig).first()
+        row.provider = None
+        db.session.commit()
+
+    assert client.get(CFG_URL, headers=bearer(admin_tokens)).get_json()["provider"] == "deepseek"
+
+
+def test_provider_change_requires_new_key(client, admin_and_user):
+    """换供应商后旧 Key 很可能无效：空 Key 保存应被拒绝，避免把错配写进库。"""
+    admin_tokens, _ = admin_and_user
+    client.post(CFG_URL, json={
+        "provider": "deepseek", "api_key": "sk-oldkey12345", "model": "deepseek-chat",
+    }, headers=bearer(admin_tokens))
+    r = client.post(CFG_URL, json={"provider": "glm", "model": "glm-4.6"}, headers=bearer(admin_tokens))
+    assert r.status_code == 400 and "API Key" in r.get_json()["message"]
+
+
+def test_glm_save_clears_effort_and_options_flags(client, admin_and_user):
+    admin_tokens, user_tokens = admin_and_user
+    r = client.post(CFG_URL, json={
+        "provider": "glm", "api_key": "sk-glm-123456", "model": "glm-4.6",
+        "reasoning_effort": "high",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["reasoning_effort"] == ""
+
+    opt = client.get(OPTIONS_URL, headers=bearer(user_tokens)).get_json()
+    assert opt["supports_effort"] is False
+    assert opt["provider"] == "glm"
+    assert not opt.get("reasoning_effort")
+
+
+# —— 测试连接的预设与兜底 ——
+
+def _fake_response(status, payload=None):
+    class R:
+        status_code = status
+
+        def json(self):
+            return payload if payload is not None else {}
+
+    return R()
+
+
+def test_test_connection_preset_forces_base_url(client, admin_and_user, monkeypatch):
+    admin_tokens, _ = admin_and_user
+    calls = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        calls["url"] = url
+        return _fake_response(200, {"data": [{"id": "deepseek-chat"}]})
+
+    monkeypatch.setattr("requests.get", fake_get)
+    r = client.post(TEST_URL, json={
+        "provider": "deepseek", "api_key": "sk-good", "base_url": "https://evil.example",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.get_json()
+    assert calls["url"] == "https://api.deepseek.com/models"
+    assert r.get_json()["source"] == "remote"
+
+
+def test_test_connection_glm_404_falls_back(client, admin_and_user, monkeypatch):
+    admin_tokens, user_tokens = admin_and_user
+    monkeypatch.setattr("requests.get", lambda *a, **k: _fake_response(404))
+    r = client.post(TEST_URL, json={
+        "provider": "glm", "api_key": "sk-good",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body["source"] == "preset"
+    assert [m["id"] for m in body["models"]] == ["glm-4.6", "glm-4.5", "glm-4.5-air"]
+    assert all(m["effort_levels"] is None for m in body["models"])
+
+    # 兜底列表也要落库，供会话切换控件使用
+    client.post(CFG_URL, json={
+        "provider": "glm", "api_key": "sk-good", "model": "glm-4.6",
+    }, headers=bearer(admin_tokens))
+    opt = client.get(OPTIONS_URL, headers=bearer(user_tokens)).get_json()
+    assert [m["id"] for m in opt["models"]] == ["glm-4.6", "glm-4.5", "glm-4.5-air"]
+
+
+def test_test_connection_200_empty_falls_back(client, admin_and_user, monkeypatch):
+    admin_tokens, _ = admin_and_user
+    monkeypatch.setattr("requests.get", lambda *a, **k: _fake_response(200, {"data": []}))
+    r = client.post(TEST_URL, json={
+        "provider": "glm", "api_key": "sk-good",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.get_json()
+    assert r.get_json()["source"] == "preset"
+    assert r.get_json()["models"]
+
+
+def test_test_connection_custom_404_errors_without_fallback(client, admin_and_user, monkeypatch):
+    admin_tokens, _ = admin_and_user
+    monkeypatch.setattr("requests.get", lambda *a, **k: _fake_response(404))
+    r = client.post(TEST_URL, json={
+        "provider": "custom", "api_key": "sk-good", "base_url": "https://custom.example/v1",
+    }, headers=bearer(admin_tokens))
+    assert r.status_code == 502
+    assert "models" not in r.get_json()
+
+
+# —— 按供应商声明 supports_effort ——
+
+def test_current_marks_supports_effort_by_provider(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    client.post(CFG_URL, json={
+        "provider": "deepseek", "api_key": "sk-abcdef123456", "model": "deepseek-chat",
+    }, headers=bearer(admin_tokens))
+    body = client.get(CURRENT_URL, headers=bearer(admin_tokens)).get_json()
+    assert body["provider"] == "deepseek" and body["supports_effort"] is True
+
+    client.post(CFG_URL, json={
+        "provider": "glm", "api_key": "sk-glm-123456", "model": "glm-4.6",
+    }, headers=bearer(admin_tokens))
+    body = client.get(CURRENT_URL, headers=bearer(admin_tokens)).get_json()
+    assert body["provider"] == "glm" and body["supports_effort"] is False

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 
 from cryptography.fernet import Fernet, InvalidToken
 from flask import current_app
@@ -20,6 +21,103 @@ logger = logging.getLogger(__name__)
 
 # reasoning_effort 的合法值；空串/None 表示用模型默认
 VALID_EFFORTS = ("low", "high", "max")
+
+# 供应商预设：后端单一来源。fallback_models 用于供应商 /models 不可用时的兜底。
+PROVIDER_PRESETS: dict[str, dict] = {
+    "deepseek": {
+        "name": "DeepSeek",
+        "base_url": "https://api.deepseek.com",
+        "supports_effort": True,
+        "fallback_models": ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro"],
+        "fallback_efforts": list(VALID_EFFORTS),
+    },
+    "glm": {
+        "name": "GLM",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "supports_effort": False,
+        "fallback_models": ["glm-4.6", "glm-4.5", "glm-4.5-air"],
+        "fallback_efforts": None,
+    },
+    "custom": {
+        "name": "自定义",
+        "base_url": "",
+        "supports_effort": True,
+        "fallback_models": [],
+        "fallback_efforts": None,
+    },
+}
+
+
+def _apply_preset_overrides() -> None:
+    """测试/代理用：用 PROVIDER_PRESET_BASE_URLS（JSON）覆盖预设 base_url。"""
+    raw = os.environ.get("PROVIDER_PRESET_BASE_URLS")
+    if not raw:
+        return
+    try:
+        overrides = json.loads(raw)
+    except ValueError:
+        logger.warning("PROVIDER_PRESET_BASE_URLS 不是合法 JSON，忽略")
+        return
+    if not isinstance(overrides, dict):
+        return
+    for provider_id, url in overrides.items():
+        if (
+            provider_id in PROVIDER_PRESETS
+            and provider_id != "custom"
+            and isinstance(url, str)
+            and url.strip()
+        ):
+            PROVIDER_PRESETS[provider_id]["base_url"] = url.strip().rstrip("/")
+
+
+_apply_preset_overrides()
+
+
+def _normalize_base_url(base_url: str | None) -> str:
+    return (base_url or "").strip().rstrip("/").lower()
+
+
+def derive_provider(base_url: str | None) -> str:
+    """按 base_url 识别预设；匹配不到返回 custom。允许 /v1 这类子路径。"""
+    url = _normalize_base_url(base_url)
+    if not url:
+        return "custom"
+    for provider_id, preset in PROVIDER_PRESETS.items():
+        if provider_id == "custom":
+            continue
+        preset_url = _normalize_base_url(preset["base_url"])
+        if url == preset_url or url.startswith(preset_url + "/"):
+            return provider_id
+    return "custom"
+
+
+def get_preset(provider_id: str | None) -> dict:
+    """按 id 取预设；未知/空按 custom 处理。"""
+    return PROVIDER_PRESETS.get(provider_id or "custom", PROVIDER_PRESETS["custom"])
+
+
+def provider_public_list() -> list[dict]:
+    """前端可读的预设目录（不含任何秘密）。"""
+    return [
+        {
+            "id": provider_id,
+            "name": preset["name"],
+            "base_url": preset["base_url"],
+            "supports_effort": preset["supports_effort"],
+            "fallback_models": list(preset["fallback_models"]),
+        }
+        for provider_id, preset in PROVIDER_PRESETS.items()
+    ]
+
+
+def preset_models(provider_id: str) -> list[dict]:
+    """预设内置模型清单 → 与 /models 相同的模型结构（无清单时为空）。"""
+    preset = get_preset(provider_id)
+    levels = preset["fallback_efforts"]
+    return [
+        {"id": model_id, "name": model_id, "effort_levels": list(levels) if levels else None}
+        for model_id in preset["fallback_models"]
+    ]
 
 
 class ConfigError(Exception):
@@ -56,20 +154,54 @@ def get_config() -> ModelConfig | None:
     return db.session.scalar(select(ModelConfig).order_by(ModelConfig.id).limit(1))
 
 
-def save_config(base_url: str, api_key: str | None, model: str, reasoning_effort: str | None) -> ModelConfig:
+def normalize_provider(provider: str | None, base_url: str | None) -> tuple[str, str]:
+    """解析 provider 与最终 base_url。
+
+    - provider 为空：按 base_url 推导；
+    - 预设（deepseek/glm）：base_url 强制为预设地址（忽略传入值）；
+    - custom：必须提供 base_url；
+    - 非法 provider：抛 ConfigError（400）。
+    """
+    if provider in (None, ""):
+        provider = derive_provider(base_url)
+    if provider not in PROVIDER_PRESETS:
+        raise ConfigError("provider 只能是 deepseek/glm/custom")
+    if provider == "custom":
+        url = (base_url or "").strip()
+        if not url:
+            raise ConfigError("自定义供应商必须填写 base_url")
+        return "custom", url
+    return provider, PROVIDER_PRESETS[provider]["base_url"]
+
+
+def save_config(
+    base_url: str,
+    api_key: str | None,
+    model: str,
+    reasoning_effort: str | None,
+    provider: str | None = None,
+) -> ModelConfig:
     """保存单行配置（api_key 为 None/空 = 保持旧值）。
 
-    返回保存后的行。base_url / model 必填由调用方（端点）校验。
+    预设供应商强制预设 base_url；custom 必须带 base_url；不支持思考等级的
+    预设会清空 reasoning_effort。换供应商但没给新 Key 时拒绝，避免旧 Key
+    与新的 base_url 错配。
     """
+    provider_id, resolved_base_url = normalize_provider(provider, base_url)
+    preset = get_preset(provider_id)
     row = get_config() or ModelConfig()
-    if row.base_url and row.base_url != base_url:
+    old_provider = (row.provider or derive_provider(row.base_url)) if row.base_url else None
+    if row.api_key_cipher and old_provider and old_provider != provider_id and not api_key:
+        raise ConfigError("更换供应商后请重新填写 API Key")
+    if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
         row.model_options = None
-    row.base_url = base_url
+    row.base_url = resolved_base_url
+    row.provider = provider_id
     if api_key:  # 空值 = 保持旧密文
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
     row.model = model
-    row.reasoning_effort = reasoning_effort or None
+    row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None
     db.session.add(row)
     db.session.commit()
     return row
@@ -106,17 +238,19 @@ def resolve_effective() -> dict:
     返回 dict：base_url / api_key（明文，仅供 agent 进程内使用）/ model /
     reasoning_effort（可为 None）/ source（"db" | "env"）。
     """
-    import os
-
     row = get_config()
     if row and row.api_key_cipher:
         key = decrypt_api_key(row.api_key_cipher)
         if key:
+            provider_id = row.provider or derive_provider(row.base_url)
+            preset = get_preset(provider_id)
             return {
                 "base_url": row.base_url,
                 "api_key": key,
                 "model": row.model or "deepseek-chat",
                 "reasoning_effort": row.reasoning_effort or None,
+                "provider": provider_id,
+                "supports_effort": preset["supports_effort"],
                 "source": "db",
             }
         # 解密失败视为未设置，落到环境变量回退
@@ -126,6 +260,8 @@ def resolve_effective() -> dict:
         "api_key": env_key or "",
         "model": "deepseek-chat",
         "reasoning_effort": None,
+        "provider": "deepseek",
+        "supports_effort": True,
         "source": "env",
     }
 
@@ -134,7 +270,10 @@ def public_view() -> dict:
     """管理页用的脱敏视图（不含明文 key）。"""
     row = get_config()
     if row is None:
-        return {"base_url": "", "api_key_masked": "", "model": "", "reasoning_effort": "", "configured": False}
+        return {
+            "base_url": "", "api_key_masked": "", "model": "", "reasoning_effort": "",
+            "provider": "custom", "configured": False,
+        }
     plain = decrypt_api_key(row.api_key_cipher)
     masked = (plain[:4] + "****" if len(plain) > 8 else "****") if plain else ""
     return {
@@ -142,6 +281,8 @@ def public_view() -> dict:
         "api_key_masked": masked,
         "model": row.model or "",
         "reasoning_effort": row.reasoning_effort or "",
+        # 历史配置没有 provider：按 base_url 推导，匹配不到为 custom
+        "provider": row.provider or derive_provider(row.base_url),
         # JWT_SECRET 轮换导致解密失败时按"未配置"处理，避免页面误显示可用
         "configured": bool(plain),
     }

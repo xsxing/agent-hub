@@ -107,6 +107,8 @@ class ModelConfig(db.Model):
     api_key_cipher: Mapped[str] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(Text, nullable=False)
     reasoning_effort: Mapped[str] = mapped_column(Text, nullable=True)  # low/high/max
+    # 供应商预设 id（deepseek/glm/custom）；历史配置为空时按 base_url 推导
+    provider: Mapped[str] = mapped_column(Text, nullable=True)
     # 管理员"测试连接"拉到的模型列表（JSON 文本），供所有登录用户的会话切换控件使用
     model_options: Mapped[str] = mapped_column(Text, nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(

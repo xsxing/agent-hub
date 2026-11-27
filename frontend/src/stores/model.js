@@ -5,9 +5,17 @@
 //   仅存在于本次 SPA 会话，供会话切换控件提供更多模型选项。
 //   刷新页面后回落到 optionsModels（后端只持久化当前选中的一个模型）。
 import { defineStore } from "pinia";
-import { getModelOptions } from "../api/model";
+import { getModelOptions, getModelProviders } from "../api/model";
 
 const FALLBACK_EFFORTS = ["low", "high", "max"];
+// 预设目录拉取失败时的最小可用项：仍允许手填 base_url
+const CUSTOM_PROVIDER = {
+  id: "custom",
+  name: "自定义",
+  base_url: "",
+  supports_effort: true,
+  fallback_models: [],
+};
 
 export const useModelStore = defineStore("model", {
   state: () => ({
@@ -15,6 +23,9 @@ export const useModelStore = defineStore("model", {
     configured: false,
     globalModel: "",
     globalEffort: "",
+    provider: "custom",
+    supportsEffort: true,
+    providers: [CUSTOM_PROVIDER],
     optionsModels: [],
     pulledModels: [],
   }),
@@ -38,8 +49,23 @@ export const useModelStore = defineStore("model", {
       // 后端单独给出当前全局模型；列表第一项只是候选之一
       this.globalModel = (data && data.model) || (models.length ? models[0].id : "");
       this.globalEffort = (data && data.reasoning_effort) || "";
+      this.provider = (data && data.provider) || "custom";
+      // 旧后端/未配置时缺字段，按"支持"处理，保持兼容
+      this.supportsEffort = !(data && data.supports_effort === false);
       this.loaded = true;
       return data;
+    },
+
+    /** 读取供应商预设目录；失败时保留最小可用项（自定义），页面仍可手填 */
+    async loadProviders() {
+      try {
+        const data = await getModelProviders();
+        const providers = data && Array.isArray(data.providers) ? data.providers : [];
+        this.providers = providers.length ? providers : [CUSTOM_PROVIDER];
+      } catch {
+        this.providers = [CUSTOM_PROVIDER];
+      }
+      return this.providers;
     },
 
     /** 管理员测试连接成功后写入完整模型列表 */

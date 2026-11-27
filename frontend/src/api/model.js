@@ -4,9 +4,14 @@
 // - 会话覆盖在项目三 agent：/api/chat/<sid>/model-config 与 /api/resume/chat/<sid>/model-config
 import { request } from "../api";
 
-/** GET /api/model-config/options → {models:[{id,name,effort_levels}], reasoning_effort, configured} */
+/** GET /api/model-config/options → {models:[{id,name,effort_levels}], model, provider, supports_effort, reasoning_effort, configured} */
 export function getModelOptions() {
   return request("/api/model-config/options");
+}
+
+/** GET /api/model-config/providers → {providers:[{id,name,base_url,supports_effort,fallback_models}]} */
+export function getModelProviders() {
+  return request("/api/model-config/providers");
 }
 
 /** GET /api/admin/model-config → {base_url, api_key_masked, model, reasoning_effort, configured} */
@@ -19,10 +24,11 @@ export function saveAdminModelConfig(payload) {
   return request("/api/admin/model-config", { method: "POST", body: payload });
 }
 
-/** POST /api/admin/model-config/test → {models:[{id,name,effort_levels}]}（失败抛 ApiError） */
-export function testModelConnection({ baseUrl, apiKey }) {
+/** POST /api/admin/model-config/test → {models:[{id,name,effort_levels}], source:"remote"|"preset"} */
+export function testModelConnection({ baseUrl, apiKey, provider }) {
   const body = { base_url: baseUrl };
   if (apiKey) body.api_key = apiKey;
+  if (provider) body.provider = provider;
   return request("/api/admin/model-config/test", { method: "POST", body });
 }
 

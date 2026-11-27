@@ -50,13 +50,17 @@ def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
     if not base:
         raise ModelConfigError("api", "模型服务未配置：请在管理页保存模型配置，或设置环境变量 DEEPSEEK_API_KEY")
     override = session_override if isinstance(session_override, dict) else {}
+    effort = _clean_override(override.get("reasoning_effort"), VALID_EFFORTS) or _clean_override(
+        backend.get("reasoning_effort"), VALID_EFFORTS
+    )
+    if backend.get("supports_effort") is False:
+        # 供应商（如 GLM）不支持 reasoning_effort：全局与会话覆盖都清空
+        effort = None
     return EffectiveConfig(
         base_url=backend.get("base_url") or "https://api.deepseek.com",
         api_key=base,
         model=_clean_override(override.get("model")) or backend.get("model") or MODEL,
-        reasoning_effort=_clean_override(
-            override.get("reasoning_effort"), VALID_EFFORTS
-        ) or _clean_override(backend.get("reasoning_effort"), VALID_EFFORTS),
+        reasoning_effort=effort,
     )
 
 

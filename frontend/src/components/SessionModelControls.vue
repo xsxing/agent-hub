@@ -84,6 +84,14 @@ async function syncFromServer() {
 
 watch(() => props.sessionId, syncFromServer, { immediate: true });
 
+// 全局供应商不支持思考等级（如 GLM）时，把本地值清掉，避免切换回支持时带出旧值
+watch(
+  () => store.supportsEffort,
+  (supported) => {
+    if (!supported) effort.value = "";
+  }
+);
+
 onMounted(async () => {
   if (!store.loaded) {
     try {
@@ -104,7 +112,8 @@ async function apply() {
   try {
     const data = await patchSessionModelConfig(props.kind, sid, {
       model: model.value,
-      reasoningEffort: effort.value,
+      // 不支持思考等级的供应商：显式清空，避免把旧覆盖带给 GLM
+      reasoningEffort: store.supportsEffort ? effort.value : "",
     });
     if (props.sessionId !== sid) return;
     setState(data);
@@ -149,7 +158,7 @@ function onEffortSelect(event) {
         </option>
       </select>
     </label>
-    <label class="control">
+    <label v-if="store.supportsEffort" class="control">
       <span class="control-label">思考</span>
       <select
         :value="effort"

@@ -5,8 +5,15 @@ from flask import Blueprint, jsonify, request
 
 from .auth import AuthError, user_from_access_token
 from .model_config import (
+    PROVIDER_PRESETS,
     VALID_EFFORTS,
+    ConfigError,
+    derive_provider,
     get_config,
+    get_preset,
+    normalize_provider,
+    preset_models,
+    provider_public_list,
     public_view,
     resolve_effective,
     save_config,
@@ -41,6 +48,16 @@ def _login_user():
     return user_from_access_token(header[len("Bearer "):].strip())
 
 
+@config_bp.get("/model-config/providers")
+def model_providers():
+    """登录用户可读：供应商预设目录（不含任何 Key）。"""
+    try:
+        _login_user()
+    except AuthError:
+        return jsonify({"error": "unauthorized", "message": "需要登录"}), 401
+    return jsonify({"providers": provider_public_list()})
+
+
 @config_bp.get("/model-config/options")
 def model_options():
     """登录用户可读：当前模型与思考等级（供会话切换控件），不含任何 key。"""
@@ -51,7 +68,12 @@ def model_options():
     row = get_config()
     if row is None or not row.api_key_cipher:
         # 未配置：选项为空，前端隐藏切换控件
-        return jsonify({"models": [], "reasoning_effort": None, "configured": False})
+        return jsonify({
+            "models": [], "reasoning_effort": None,
+            "provider": "custom", "supports_effort": True, "configured": False,
+        })
+    provider_id = row.provider or derive_provider(row.base_url)
+    preset = get_preset(provider_id)
     # 优先用管理员拉取并持久化的完整列表；没有则回退到当前配置的单个模型
     models = stored_model_options() or [
         {"id": row.model, "name": row.model, "effort_levels": list(VALID_EFFORTS)}
@@ -60,7 +82,9 @@ def model_options():
         "models": models,
         # 当前全局选中的模型（列表含多个候选，第一项不一定是它）
         "model": row.model or "",
-        "reasoning_effort": row.reasoning_effort,
+        "provider": provider_id,
+        "supports_effort": preset["supports_effort"],
+        "reasoning_effort": row.reasoning_effort if preset["supports_effort"] else None,
         "configured": True,
     })
 
@@ -89,10 +113,12 @@ def save_admin_config():
     if denied:
         return denied
     body = request.get_json(silent=True) or {}
-    base_url = body.get("base_url")
+    provider = body.get("provider")
+    if provider is not None and (not isinstance(provider, str) or provider not in PROVIDER_PRESETS):
+        return jsonify({"error": "invalid_request", "message": "provider 只能是 deepseek/glm/custom"}), 400
+    raw_base_url = body.get("base_url")
+    base_url = raw_base_url.strip() if isinstance(raw_base_url, str) else ""
     model = body.get("model")
-    if not isinstance(base_url, str) or not base_url.strip():
-        return jsonify({"error": "invalid_request", "message": "base_url 必填"}), 400
     if not isinstance(model, str) or not model.strip():
         return jsonify({"error": "invalid_request", "message": "model 必填"}), 400
     effort = body.get("reasoning_effort")
@@ -101,24 +127,34 @@ def save_admin_config():
     api_key = body.get("api_key")
     if api_key is not None and not isinstance(api_key, str):
         return jsonify({"error": "invalid_request", "message": "api_key 必须是字符串"}), 400
-    row = save_config(base_url.strip(), api_key or None, model.strip(), effort or None)
+    try:
+        save_config(base_url, api_key or None, model.strip(), effort or None, provider)
+    except ConfigError as e:
+        return jsonify({"error": "invalid_request", "message": str(e)}), 400
     db.session.commit()
     return jsonify(public_view())
 
 
 @config_bp.post("/admin/model-config/test")
 def test_model_config():
-    """测试连接 + 拉取模型列表：以提交的（或已存的）凭证请求 {base_url}/models。"""
+    """测试连接 + 拉取模型列表：按供应商预设请求 {base_url}/models，必要时用内置清单兜底。"""
     denied = _require_admin()
     if denied:
         return denied
     body = request.get_json(silent=True) or {}
+    provider = body.get("provider")
+    if provider is not None and (not isinstance(provider, str) or provider not in PROVIDER_PRESETS):
+        return jsonify({"error": "invalid_request", "message": "provider 只能是 deepseek/glm/custom"}), 400
     raw_base_url = body.get("base_url")
     raw_api_key = body.get("api_key")
+    if raw_api_key is not None and not isinstance(raw_api_key, str):
+        return jsonify({"error": "invalid_request", "message": "api_key 必须是字符串"}), 400
     base_url = raw_base_url.strip().rstrip("/") if isinstance(raw_base_url, str) else ""
+    try:
+        provider_id, resolved_base_url = normalize_provider(provider, base_url)
+    except ConfigError as e:
+        return jsonify({"error": "invalid_request", "message": str(e)}), 400
     api_key = raw_api_key.strip() if isinstance(raw_api_key, str) else ""
-    if not base_url:
-        return jsonify({"error": "invalid_request", "message": "base_url 必填"}), 400
     if not api_key:
         # 允许用已存的 key 测试
         row = get_config()
@@ -129,34 +165,48 @@ def test_model_config():
 
     try:
         response = http_requests.get(
-            f"{base_url}/models",
+            f"{resolved_base_url}/models",
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=_MODELS_TIMEOUT,
         )
     except http_requests.RequestException:
         return jsonify({"error": "mcp_unavailable", "message": "连不上模型供应商，请检查 base_url 或网络"}), 502
 
-    if response.status_code == 401:
+    # Key 无效：明确报错，绝不兜底
+    if response.status_code in (401, 403):
         return jsonify({"error": "invalid_key", "message": "密钥无效或无权限"}), 401
-    if response.status_code != 200:
+
+    preset = get_preset(provider_id)
+    source = "remote"
+    models: list[dict] = []
+    if response.status_code in (404, 405):
+        # 供应商不提供 /models：用内置清单兜底（custom 没有清单则报错）
+        models = preset_models(provider_id)
+        if not models:
+            return jsonify({"error": "mcp_unavailable", "message": "供应商未提供模型列表，请检查 base_url 或改用预设供应商"}), 502
+        source = "preset"
+    elif response.status_code != 200:
         return jsonify({"error": "mcp_unavailable", "message": f"供应商返回异常状态（HTTP {response.status_code}）"}), 502
+    else:
+        try:
+            data = response.json().get("data") or []
+        except ValueError:
+            return jsonify({"error": "mcp_unavailable", "message": "供应商响应格式异常"}), 502
+        for item in data:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            effort = item.get("effort") or {}
+            models.append({
+                "id": item["id"],
+                "name": item.get("name") or item["id"],
+                # effort 是供应商扩展字段，缺失时前端退化为固定三档
+                "effort_levels": (effort.get("supported_levels") if isinstance(effort, dict) else None),
+            })
+        # 200 但空列表：同样等于拿不到模型，有内置清单就兜底
+        if not models and preset["fallback_models"]:
+            models = preset_models(provider_id)
+            source = "preset"
 
-    try:
-        data = response.json().get("data") or []
-    except ValueError:
-        return jsonify({"error": "mcp_unavailable", "message": "供应商响应格式异常"}), 502
-
-    models = []
-    for item in data:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        effort = item.get("effort") or {}
-        models.append({
-            "id": item["id"],
-            "name": item.get("name") or item["id"],
-            # effort 是供应商扩展字段，缺失时前端退化为固定三档
-            "effort_levels": (effort.get("supported_levels") if isinstance(effort, dict) else None),
-        })
     # 持久化：非管理员、或刷新页面后，会话切换控件仍能拿到完整列表
     save_model_options(models)
-    return jsonify({"models": models})
+    return jsonify({"models": models, "source": source})
