@@ -3,6 +3,7 @@
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
 修订：2026-11-27 前端拆为独立项目 `mcp-demo-frontend`（用户确认，详见下文“约束”与“目录结构”）
+修订：2026-11-27 数据库全部改用 PostgreSQL，应用与数据库统一由 Docker Compose 部署（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
 
@@ -54,14 +55,15 @@ Agent 服务（项目三，Flask，端口 8003）
 - 不做项目三自己的用户体系（身份完全复用项目一的 JWT）。
 - 不改项目一现有工具（orders 等）的行为。
 - 不做多用户实时协作、消息推送（SSE/WebSocket）——聊天用普通 HTTP 请求/响应即可。
+- 不做 SQLite 历史数据迁移到 PostgreSQL 的脚本（演示项目：直接在空的 PostgreSQL 上初始化建表）。
 
 ## 约束
 
-- Python 3.10+，与现有两个项目同一套技术栈（Flask + SQLite）。
+- Python 3.10+，与现有两个项目同一套技术栈：Flask + PostgreSQL（驱动 psycopg 3）。
+  （2026-11-27 修订：存储由 SQLite 改为 PostgreSQL，项目一的接口与行为不变。）
+- 部署用 Docker Compose（2026-11-27 修订）：后端仓库根目录的 `docker-compose.yml` 统一管理数据库与全部应用服务。
 - DeepSeek 走 OpenAI 兼容协议（`https://api.deepseek.com`，模型 `deepseek-chat`），
   用 `openai` Python SDK 访问，API Key 从环境变量 `DEEPSEEK_API_KEY` 读取，代码里不落盘。
-  （2026-11-27 修订：`base_url` 可用环境变量 `DEEPSEEK_BASE_URL` 覆盖，默认仍是官方地址；
-  用途是没有真实 Key 时把全链路指向本地假 LLM 做验收。）
 - 项目三调用 MCP 工具时**通过项目二的 REST 接口**（`/api/tools/<name>/call`），
   不直接连项目一的 /mcp——保持"项目三是项目二的又一个消费者"这个演示叙事。
 - 前端 Vue 3 + Vite，是独立项目：目录 `/mnt/d/work/mcp-demo-frontend`，与后端 `mcp-demo` 平级，
@@ -93,15 +95,22 @@ mcp-demo/
 │   ├── chat_agent.py         聊天 agent：多轮上下文，无工具
 │   ├── resume_agent.py       简历 agent：工具调用（经项目二 REST）
 │   ├── mcp_tools.py          项目二 REST 的工具代理（调 /api/tools/<name>/call）
-│   ├── history.py            会话与消息存储（SQLite，agent 自己的库或复用项目一库文件）
+│   ├── history.py            会话与消息存储（PostgreSQL，agent 自己的库 mcp_demo_agent）
 │   └── requirements.txt      flask, openai, requests, gunicorn
 ├── docs/superpowers/specs/   本设计文档
-└── tests/                    新增 agent 服务的测试（mock DeepSeek + 项目二）
+├── tests/                    新增 agent 服务的测试（mock DeepSeek + 项目二）
+├── Dockerfile                项目一/二/三共用（构建参数指定入口模块）
+├── docker-compose.yml        db + server + client + agent + web
+├── .dockerignore
+└── .env.example              compose 用到的环境变量样例（真实 .env 不入库）
 
 mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与后端 mcp-demo 平级）
 ├── package.json
 ├── vite.config.js            dev 代理 /api → 8001（认证）/ 8003（agent）
 ├── index.html
+├── Dockerfile                node 构建 + nginx 托管静态产物
+├── nginx.conf                反向代理（与 vite dev 代理同规则）
+├── .dockerignore
 └── src/
     ├── main.js
     ├── App.vue               布局：登录 / agent 选择 / 聊天区
@@ -115,8 +124,6 @@ mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与
     └── components/
         ├── MessageBubble.vue     单条消息气泡
         └── ResumePreview.vue     Markdown 渲染预览（marked + 样式）
-├── docs/superpowers/specs/   本设计文档
-└── tests/                    新增 agent 服务的测试（mock DeepSeek + 项目二）
 ```
 
 ### 项目三：agent 服务（Flask，端口 8003）
@@ -151,6 +158,8 @@ mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与
 - `delete_resume(resume_id: int) -> dict`：删除自己的简历。
 - 建表：`resumes(id, user_id, title, content, created_at, updated_at, UNIQUE(user_id, title))`，
   建表语句加进 db.py；`mcp_server/app.py` 里补一行 `from . import resumes` 以触发工具注册。
+  （PostgreSQL：自增主键用 `GENERATED ALWAYS AS IDENTITY`，时间列用 `TIMESTAMPTZ DEFAULT now()`，
+  同名更新用 `INSERT ... ON CONFLICT (user_id, title) DO UPDATE ... RETURNING *`。）
 
 **打开历史简历继续编辑**：resume agent 的工具只有 save/list（不拿全文），由前端
 `GET /api/resume/<id>` 取全文后，作为首条用户消息注入新会话（如"这是我的简历《xx》，请基于它继续优化"），
@@ -169,13 +178,41 @@ mcp-demo-frontend/            项目四：前端项目（独立 git 仓库，与
 | DELETE | /api/resume/<id> | 删除简历 |
 | GET  | /health | 健康检查 |
 
-session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 SQLite（agent 目录下 `instance/agent.db`），
+session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 PostgreSQL（项目三自己的库 `mcp_demo_agent`），
 同一 session 的消息按时间排序作为上下文。会话归属用户，A 用户拿不到 B 用户的会话/简历。
 项目三访问项目二的基础地址由环境变量 `MCP_CLIENT_URL` 控制，默认 `http://127.0.0.1:8002`；
-访问项目一 `AUTH_SERVER_URL`，默认 `http://127.0.0.1:8001`。
+访问项目一 `AUTH_SERVER_URL`，默认 `http://127.0.0.1:8001`；
+项目三的库由 `AGENT_DATABASE_URL` 指定，默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`。
 
 **错误约定**（沿用项目二风格）：未带令牌/令牌失效 401；项目一/项目二不可达 502；
 DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失败 200 + success:false。
+
+### 数据存储与部署（2026-11-27 修订，用户确认）
+
+**数据库**：全部改用 PostgreSQL（镜像 `postgres:17`，由 Docker Compose 管理），Python 驱动用 psycopg 3。
+
+- 两个库：`mcp_demo` 给项目一（users、refresh_tokens、orders、resumes），`mcp_demo_agent` 给项目三（sessions、messages）。
+  项目三不碰项目一的库，反过来也一样。
+- 连接串走环境变量：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
+- 建表仍在应用启动时执行 `CREATE TABLE IF NOT EXISTS`（`init_db`），不引入迁移框架；老库自动补出新表。
+- 项目一的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移。
+- 测试：每个用例在同一个 PostgreSQL 实例上新建一个独立数据库，用例结束即删除；跑测试前先 `docker compose up -d db`。
+
+**部署**：后端仓库根目录的 `docker-compose.yml` 统一管理五个服务：
+
+| 服务 | 内容 | 宿主机端口 |
+|---|---|---|
+| db | postgres:17，数据放命名卷 | 5432 |
+| server | 项目一（gunicorn + mcp_server.wsgi:app） | 8001 |
+| client | 项目二（gunicorn + mcp_client.wsgi:app） | 8002 |
+| agent | 项目三（gunicorn + agent.wsgi:app） | 8003 |
+| web | 前端静态产物 + nginx 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
+
+前端镜像由前端仓库自己的 `Dockerfile` + `nginx.conf` 构建，compose 以 `../mcp-demo-frontend` 为构建上下文引用它：
+前端仓库可以独立构建，而“一条命令起全套”在后端仓库执行（`docker compose up -d --build`）。
+密钥（`DEEPSEEK_API_KEY`、`JWT_SECRET`、数据库密码）放后端仓库的 `.env`（不入库，提供 `.env.example`）。
+本地开发方式不变（venv 起三个 Flask 服务 + `npm run dev`），两种方式共用同一个 db 容器。
+前端请求一律用相对路径（同源），不写死主机和端口，所以 dev 代理与 nginx 反向代理可以互换。
 
 ### 项目四：Vue 前端
 
