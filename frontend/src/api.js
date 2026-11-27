@@ -1,0 +1,217 @@
+// HTTP 请求封装：相对路径 + Bearer 令牌 + 401 自动刷新（单飞）后重放一次
+//
+// 依赖注入避免循环引用：
+// - auth store 通过动态 import 本模块的 loginRequest 等，本模块不静态 import store；
+// - token 通过 setTokenProvider 注入，router 通过 setUnauthorizedHandler 注入。
+//   两者都在 main.js 里完成绑定。
+
+let getToken = () => null;
+let onUnauthorized = () => {};
+
+/** main.js 调用：注入"取当前 access token"的函数 */
+export function setTokenProvider(fn) {
+  getToken = fn;
+}
+
+/** main.js 调用：注入"登录态失效后清状态并跳 /login"的函数 */
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn;
+}
+
+/** 服务端返回的 Error，带 HTTP 状态码与业务错误码 */
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** 提取服务端的 message（约定 {"error", "message"}，message 为可读中文） */
+async function toApiError(response) {
+  let message = `请求失败（HTTP ${response.status}）`;
+  let code = "";
+  try {
+    const data = await response.json();
+    if (data && typeof data === "object") {
+      if (typeof data.message === "string" && data.message) message = data.message;
+      if (typeof data.error === "string" && data.error) code = data.error;
+    }
+  } catch {
+    // 响应体不是 JSON：用默认消息
+  }
+  return new ApiError(message, response.status, code);
+}
+
+async function parseBody(response) {
+  if (response.status === 204) return null;
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function buildHeaders(withAuth) {
+  const headers = {};
+  if (withAuth) {
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+/** 执行一次请求（不含刷新逻辑） */
+async function doRequest(path, { method, body, auth }) {
+  const headers = buildHeaders(auth);
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(path, {
+      method: method || "GET",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+  if (!response.ok) throw await toApiError(response);
+  return parseBody(response);
+}
+
+// —— 令牌刷新：所有 401 共享同一个进行中的 Promise（refresh token 一次一换） ——
+let refreshInFlight = null;
+
+async function refreshTokens() {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) throw new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+  let response;
+  try {
+    response = await fetch("/api/auth/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+  } catch {
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+  if (!response.ok) throw await toApiError(response);
+  const data = await response.json();
+  applyTokens(data);
+  return data;
+}
+
+function refreshShared() {
+  if (!refreshInFlight) {
+    refreshInFlight = refreshTokens().finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return refreshInFlight;
+}
+
+let getRefreshToken = () => null;
+let applyTokens = () => {};
+let clearAuth = () => {};
+
+/** main.js 调用：注入 refresh token 的读取/写入/清空 */
+export function setAuthHooks({ readRefreshToken, writeTokens, wipe }) {
+  getRefreshToken = readRefreshToken;
+  applyTokens = writeTokens;
+  clearAuth = wipe;
+}
+
+function forceLogout() {
+  clearAuth();
+  onUnauthorized();
+}
+
+/**
+ * 发起请求。
+ * @param {string} path 相对路径，如 "/api/chat"（同源，走 dev 代理或 nginx）
+ * @param {{method?: string, body?: object, auth?: boolean}} options
+ *   auth 默认 true：带 `Authorization: Bearer <accessToken>`；
+ *   遇 401 时刷新一次令牌并重放一次，仍失败则清登录态跳 /login。
+ * @returns {Promise<any>} 2xx 时解析响应 JSON（204 为 null）
+ */
+export async function request(path, { method, body, auth = true } = {}) {
+  let response;
+  try {
+    const headers = buildHeaders(auth);
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    response = await fetch(path, {
+      method: method || "GET",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+
+  if (response.status !== 401 || !auth) {
+    if (!response.ok) throw await toApiError(response);
+    return parseBody(response);
+  }
+
+  // 401 且是认证请求：刷新一次（并发共享），重放一次；仍 401 则登出
+  try {
+    await refreshShared();
+  } catch (error) {
+    forceLogout();
+    throw error instanceof ApiError
+      ? error
+      : new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+  }
+
+  let replay;
+  try {
+    const headers = buildHeaders(auth);
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    replay = await fetch(path, {
+      method: method || "GET",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    forceLogout();
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+  if (replay.status === 401) {
+    forceLogout();
+    throw new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+  }
+  if (!replay.ok) throw await toApiError(replay);
+  return parseBody(replay);
+}
+
+// —— 认证接口（供 auth store 通过动态 import 调用，避免循环依赖） ——
+
+/** POST /api/auth/register → 201 {id, username, role} */
+export function registerRequest(username, password) {
+  return doRequest("/api/auth/register", {
+    method: "POST",
+    body: { username, password },
+    auth: false,
+  });
+}
+
+/** POST /api/auth/login → 200 {access_token, refresh_token, user, ...} */
+export function loginRequest(username, password) {
+  return doRequest("/api/auth/login", {
+    method: "POST",
+    body: { username, password },
+    auth: false,
+  });
+}
+
+/** POST /api/auth/logout → 204 */
+export function logoutRequest(refreshToken) {
+  return doRequest("/api/auth/logout", {
+    method: "POST",
+    body: { refresh_token: refreshToken },
+    auth: false,
+  });
+}
