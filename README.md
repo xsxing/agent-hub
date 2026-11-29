@@ -1008,5 +1008,3 @@ uv run python scripts/cleanup_agent_data.py
   聊天/简历的 `search_knowledge` 会报错并降级为不检索。
 - 聊天/简历的知识库与技能绑定是会话级的：`/skill` 只把技能加入当前会话选择（一次一个），
   多技能请用多选面板；`/` 只在输入开头解析，未知 `/xxx` 按普通文本发送。
-- **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/agent_hub.db` 里的数据不会
-  被带走，需要保留时请自行导出重放。
