@@ -9,13 +9,14 @@
 | `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
 | `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
 | `agent/` | 项目三：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
-| `frontend/` | 项目四：Vue 3 前端（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173 |
+| `frontend/` | 项目四：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
+| `gateway/` | nginx 网关：静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
 
 ```
 浏览器
    │
    ▼
-web/nginx :8080
+gateway/nginx :8080
    ├── /api/auth/*、/api/admin/*、/api/model-config/{options,providers} ──▶ server :8001
    └── 其余 /api ────────────────────────────────────────────────────────▶ agent :8003
                                                                              │
@@ -33,7 +34,7 @@ web/nginx :8080
 └────────────────────────────────┬───────────────────────────────────┘
                                  │ 同源 HTTP
                     ┌────────────▼────────────┐
-                    │ web: nginx :8080        │
+                    │ gateway: nginx :8080    │
                     │ 静态资源 + /api 反向代理 │
                     └───┬─────────────────┬───┘
       /api/auth /admin  │                 │ 其余 /api
@@ -189,10 +190,10 @@ docker compose up -d --build
 docker compose ps         # 等 db/server/client/agent 变为 healthy
 ```
 
-打开 `http://localhost:8080`（nginx 唯一入口），登录后可从顶栏进入 `/agents`。
+打开 `http://localhost:8080`（gateway 唯一入口），登录后可从顶栏进入 `/agents`。
 
 - 启动顺序：`db` → 一次性 `migrate-server` / `migrate-agent`（自动执行 Alembic）→
-  `server` / `client` / `agent` → `web`。
+  `server` / `client` / `agent` → `gateway`。
 - **依赖或迁移有变化时必须加 `--build`**（例如 `requirements.txt` / Dockerfile 变更），
   否则旧镜像里可能缺新包。
 - 服务组成、日志、停止方式见下方「Docker Compose 部署」。
@@ -372,7 +373,7 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - **轮换 `JWT_SECRET` 后旧 Key 解不开**：配置按"未设置"处理并回退环境变量，需要在 `/settings`
   重新保存一次 API Key（服务日志会提示解密失败）。
 - `/api/model-config/current` 含明文 Key，只供 agent 经项目二内部读取。它要求有效用户令牌，
-  但**不是浏览器接口**：vite/nginx 只暴露 `/api/model-config/options`（不含 Key），
+  但**不是浏览器接口**：Vite dev proxy / gateway 只暴露 `/api/model-config/options`（不含 Key），
   compose 也不发布 server/client 端口。不要把 `/current` 暴露到任何入口。
 - 删除用户会级联删除项目一库内的简历/令牌/订单；agent 库里的聊天会话不会被物理删除，
   但该用户令牌立即失效、会话不可访问（跨库清理需要服务间凭证，暂未实现）。
@@ -658,9 +659,10 @@ agent-hub/
 │       ├── models.py        agent 的 ORM 模型（会话/消息/运行/事件/文件）
 │       ├── alembic.ini      项目三自己的 Alembic 配置
 │       └── alembic/         项目三迁移环境与版本文件
-├── frontend/                Vue 3 前端（Vite + Pinia + vue-router，详见 frontend/README.md）
-│   ├── Dockerfile           nginx 托管静态产物 + 反向代理（整套应用的唯一入口）
-│   ├── nginx/               nginx 配置模板与启动检查脚本
+├── gateway/                 nginx 网关：静态/SPA + /api 反向代理（唯一入口）
+│   ├── Dockerfile           多阶段：构建 frontend/ 静态产物 → nginx runtime
+│   └── nginx/               配置模板与启动检查脚本
+├── frontend/                Vue 3 前端源码（Vite + Pinia + vue-router，详见 frontend/README.md）
 │   └── src/                 页面（登录/聊天/简历工作台）、Pinia store、API 封装
 ├── deploy/                  docker-compose.yml（全套服务）、docker-compose.embedding.yml（可选 GPU 向量化）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
@@ -688,13 +690,12 @@ docker compose up -d --build
 - 首次启动会自动执行两个库的 Alembic 迁移（`migrate-server` / `migrate-agent`）。
 - `requirements.txt`、Dockerfile 或依赖有变化时必须加 `--build`，否则旧镜像可能缺新包。
 - 注册第一个用户（管理员）后，进 `/settings` 配置模型供应商与 API Key，再打开 `/agents` 试用。
-- **受限网络构建前端**：如果 npm 需要代理或私有源，可给 web 构建传
+- **受限网络构建前端**：gateway 镜像里的 npm 阶段如果需要代理或私有源，可给 gateway 构建传
   `NODE_USE_ENV_PROXY=1`、`PROXY_CA_CERT_B64`（自签名代理 CA）与
   `NPM_REGISTRY=https://registry.npmjs.org/`；普通环境使用默认 `npm ci` 即可。
-  受限网络可手动构建 web 后再启动：
+  受限网络可手动构建 gateway 后再启动：
 
 ```bash
-cd frontend
 docker build --network=host \
   --build-arg HTTP_PROXY="$HTTP_PROXY" \
   --build-arg HTTPS_PROXY="$HTTPS_PROXY" \
@@ -702,8 +703,8 @@ docker build --network=host \
   --build-arg NODE_USE_ENV_PROXY=1 \
   --build-arg PROXY_CA_CERT_B64="$PROXY_CA_CERT_B64" \
   --build-arg NPM_REGISTRY=https://registry.npmjs.org/ \
-  -t deploy-web:latest .
-cd ../deploy && docker compose up -d --no-build
+  -t agent-hub-gateway:local -f gateway/Dockerfile .
+cd deploy && docker compose up -d --no-build gateway
 ```
 
 服务组成：
@@ -715,17 +716,17 @@ cd ../deploy && docker compose up -d --no-build
 | `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
 | `client` | 项目二：调用 MCP 的一方 | 不开放 |
 | `agent` | 项目三：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
-| `web` | 前端：nginx 托管静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
+| `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
-与 `/api/model-config/options`、`/api/model-config/providers` 由 nginx 转给 `server`，
+与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `server`，
 其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
 
-知识库上传链路：单文件 ≤20MB，nginx `client_max_body_size 25m`、`proxy_read_timeout` /
+知识库上传链路：单文件 ≤20MB，gateway nginx `client_max_body_size 25m`、`proxy_read_timeout` /
 `proxy_send_timeout` 300s，gunicorn `--timeout 300`。大文件同步解析/embedding 会占用一个
 worker；这是 v1 的已知取舍，后续再引入异步 worker。
 
@@ -769,7 +770,7 @@ docker compose exec ollama sh -c \
 
 ```bash
 docker compose up -d db                        # 只起数据库（本地开发/跑测试用）
-docker compose logs -f server client agent web # 看日志（gunicorn 默认不带 access log）
+docker compose logs -f server client agent gateway # 看日志（gunicorn 默认不带 access log）
 docker compose down                            # 停止并删除容器（数据卷保留）
 docker compose down -v                         # 连数据卷一起删（清空全部数据）
 

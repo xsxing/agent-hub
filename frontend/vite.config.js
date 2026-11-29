@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 
-// 开发代理（部署时由 nginx 按同样规则反向代理，见 frontend/nginx/default.conf.template）：
+// 开发代理（仅本地 Vite 使用；部署路由以 gateway/nginx/default.conf.template 为准）：
 //   /api/auth、/api/admin → 项目一（mcp-server，认证 + 用户/模型配置管理，8001）
 //   /api/model-config/options、/api/model-config/providers → 项目一（登录用户可读的模型选项/预设，8001）
 //   其余 /api → 项目三（agent，8003）

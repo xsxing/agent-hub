@@ -151,10 +151,11 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  web:
+  gateway:
+    image: agent-hub-gateway:local
     build:
-      context: ../frontend
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: gateway/Dockerfile
     environment:
       UPSTREAM_SERVER: http://server:8000
       UPSTREAM_AGENT: http://agent:8000
@@ -165,6 +166,12 @@ services:
         condition: service_healthy
       agent:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
     restart: unless-stopped
 
 volumes:

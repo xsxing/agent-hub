@@ -18,7 +18,7 @@
 - 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
 - （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub` 给项目一，`agent_hub_agent` 给项目三。连接串用 SQLAlchemy 格式：项目一 `DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`）。
 - （2026-11-27 修订）仓库布局：`/mnt/d/work/agent-hub` 是单一 git 仓库，内含四个子项目 `mcp-server/`（项目一，包 `mcp_server`）、`mcp-client/`（项目二，包 `mcp_client`）、`agent/`（项目三，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
-- （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `frontend/Dockerfile` + `frontend/nginx.conf` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
+- （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `gateway/Dockerfile` + `gateway/nginx/default.conf.template` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
 - agent 服务端口 8003；前端 dev 端口 5173。
 - 错误约定：无/失效令牌 401；项目一/项目二不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
 - 会话归属用户，A 用户访问 B 用户的会话/简历返回 404（不泄漏存在性）。
@@ -660,7 +660,7 @@ git commit -m "feat: agent CORS 白名单与安全收尾"
 
 **Files:**
 - Create: `mcp-server/Dockerfile`、`mcp-client/Dockerfile`、`agent/Dockerfile`（三个镜像同一种写法：多阶段构建，基础镜像 `python:3.14-slim`——构建阶段先 `pip install --require-hashes -r requirements.txt` 安装该子项目由 uv.lock 导出的依赖，再拷入子项目代码；运行阶段只带安装好的依赖与代码，镜像里不装 uv；启动 gunicorn 监听容器内 `0.0.0.0:8000`；入口分别是 `mcp_server.wsgi:app`、`mcp_client.wsgi:app`、`agent.wsgi:app`。若某个依赖在 Python 3.14 上装不上，退到 `python:3.12-slim` 并在报告里说明）
-- Create: `frontend/Dockerfile`（node 构建静态产物 → nginx 托管 + 反向代理）、`frontend/nginx.conf`（`/api/auth` → `$UPSTREAM_SERVER`，其余 `/api` → `$UPSTREAM_AGENT`，与 `vite.config.js` 同规则；上游地址用官方 nginx 镜像的 `/etc/nginx/templates` 模板机制由环境变量注入；前端路由用 `try_files … /index.html` 兜底）、`frontend/.dockerignore`
+- Create: `gateway/Dockerfile`（node 构建静态产物 → nginx 托管 + 反向代理）、`gateway/nginx/default.conf.template`（`/api/auth` → `$UPSTREAM_SERVER`，其余 `/api` → `$UPSTREAM_AGENT`，与 `vite.config.js` 同规则；上游地址用官方 nginx 镜像的 `/etc/nginx/templates` 模板机制由环境变量注入；前端路由用 `try_files … /index.html` 兜底）、`.dockerignore（仓库根）`
 - Create: `mcp-server/.dockerignore`、`mcp-client/.dockerignore`、`agent/.dockerignore`
 - Modify: `deploy/docker-compose.yml`（加 `migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`）、`deploy/.env.example`、`README.md`、`frontend/README.md`
 
@@ -699,6 +699,6 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/        # 200（前端�
 - [ ] **Step 4: Commit**
 
 ```bash
-git add mcp-server/Dockerfile mcp-server/.dockerignore mcp-client/Dockerfile mcp-client/.dockerignore agent/Dockerfile agent/.dockerignore frontend/Dockerfile frontend/nginx.conf frontend/.dockerignore deploy/docker-compose.yml deploy/.env.example README.md frontend/README.md
+git add mcp-server/Dockerfile mcp-server/.dockerignore mcp-client/Dockerfile mcp-client/.dockerignore agent/Dockerfile agent/.dockerignore gateway/Dockerfile gateway/nginx/default.conf.template .dockerignore（仓库根） deploy/docker-compose.yml deploy/.env.example README.md frontend/README.md
 git commit -m "feat: Docker Compose 部署全套服务（db + 迁移 + server + client + agent + nginx）"
 ```

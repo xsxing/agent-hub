@@ -244,7 +244,7 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 - 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录，
   依赖用该子项目目录下由 uv.lock 导出的 `requirements.txt` 安装（`pip install --require-hashes`），镜像里不装 uv。
-- 前端镜像由 `frontend/Dockerfile` + `frontend/nginx/`（配置模板）构建（node 构建静态产物 → nginx 托管），反向代理的上游地址
+- 前端镜像由 `gateway/Dockerfile` + `gateway/nginx/`（配置模板）构建（node 构建静态产物 → nginx 托管），反向代理的上游地址
   通过环境变量 `UPSTREAM_SERVER` / `UPSTREAM_AGENT` 注入。
 - **nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
   不向宿主机开放端口（因此部署形态下不依赖 CORS）。

@@ -23,44 +23,36 @@ npm run build      # 产物输出到 dist/
   - `/api/auth`、`/api/admin` → `http://127.0.0.1:8001`（项目一：认证 + 用户/模型配置管理）
   - `/api/model-config/options` → `http://127.0.0.1:8001`（登录用户可读的模型选项，不含 Key）
   - 其余 `/api` → `http://127.0.0.1:8003`（项目三 agent 服务，`agent/`，聊天/简历接口）
-- **部署时**：由 nginx 按相同规则反向代理（见 `nginx/default.conf.template`，
-  由 `Dockerfile` 打进镜像）。含明文 Key 的 `/api/model-config/current` 只在后端内部链路使用，
-  不从浏览器入口暴露。
+- **部署时**：由仓库根 `gateway/` 的 nginx 按相同规则反向代理（见
+  `gateway/nginx/default.conf.template`，由 `gateway/Dockerfile` 构建）。frontend 不再自带
+  Dockerfile/nginx；Vite dev proxy 只用于本地开发。含明文 Key 的
+  `/api/model-config/current` 只在后端内部链路使用，不从浏览器入口暴露。
 
 后端服务在同仓库的三个子项目里，启动命令见仓库根 README 的快速开始一节（8001 / 8002 / 8003）；
 8003 的模型 Key 可在 `/settings` 页面配置，也可用 `DEEPSEEK_API_KEY` 回退。
 三个服务全部就绪后，`npm run dev` 即可完整联调。
 
-## Docker 镜像（nginx 唯一入口）
+## 部署（gateway）
 
-`frontend/` 目录即构建上下文，多阶段构建：node 阶段 `npm ci && npm run build`
-产出静态产物，nginx 阶段托管并反向代理：
-
-```bash
-cd frontend
-docker build -t agent-hub-web:dev .
-```
-
-运行时必须设置两个环境变量，决定 nginx 把 API 转发到哪里（未设置时容器
-启动即报错退出，不启动 nginx）：
-
-- `UPSTREAM_SERVER`：项目一认证服务地址，例如 `http://server:8000`——
-  `/api/auth` 前缀的请求转发到这里；
-- `UPSTREAM_AGENT`：项目三 agent 服务地址，例如 `http://agent:8000`——
-  其余 `/api` 请求转发到这里。
+frontend 只提供源码与 Vite 配置，不再产出自己的 nginx/Docker 镜像。部署由仓库根
+`gateway/` 负责：多阶段构建（Node 构建 `frontend/` → nginx runtime），gateway 同时
+托管静态资源/SPA 和 `/api` 反向代理，是整套应用的唯一入口。
 
 ```bash
-docker run --rm -p 8080:80 \
-  -e UPSTREAM_SERVER=http://server:8000 \
-  -e UPSTREAM_AGENT=http://agent:8000 \
-  agent-hub-web:dev
+# 在仓库根构建 gateway
+docker build -f gateway/Dockerfile -t agent-hub-gateway:local .
+
+# 或在 deploy/ 下用 compose（会构建 gateway 并启动）
+cd deploy && docker compose up -d --build gateway
 ```
 
-在 Compose 部署里（`deploy/docker-compose.yml`），这个容器（服务名 `web`）
-是**整套应用的唯一入口**：浏览器只访问它，静态页面由它直接返回，
-所有 API 请求由它按上面的规则转发给后端服务——后端不向宿主机开放端口，
-部署形态下前后端同源，不依赖 CORS。代理超时已放宽（读超时 120s，
-LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长）。
+gateway 上游由 compose 注入：
+
+- `UPSTREAM_SERVER`：项目一认证服务地址，例如 `http://server:8000`；
+- `UPSTREAM_AGENT`：项目三 agent 服务地址，例如 `http://agent:8000`。
+
+gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放端口，部署形态下前后端同源，
+不依赖 CORS。
 
 ## 认证与令牌管理
 
