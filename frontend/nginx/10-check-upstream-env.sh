@@ -1,5 +1,5 @@
 #!/bin/sh
-# mcp-demo 前端容器启动前检查：
+# agent-hub 前端容器启动前检查：
 # UPSTREAM_SERVER / UPSTREAM_AGENT 未设置时给出中文提示并拒绝启动，
 # 避免带着空上游把 nginx 拉起来（所有 API 都会失败）。
 # 本脚本放在 /docker-entrypoint.d/ 下，由 nginx 官方镜像的入口脚本在启动前执行。

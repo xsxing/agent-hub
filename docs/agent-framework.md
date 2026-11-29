@@ -173,7 +173,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENT_WORKSPACE_ROOT` | `/tmp/mcp-demo-workspaces` | 工作区根目录；compose 挂卷 |
+| `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录；compose 挂卷 |
 | `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关 |
 | `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连项目一 |
 | `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
@@ -253,7 +253,7 @@ uv run alembic -c agent/agent/alembic.ini upgrade head
 uv run alembic -c agent/agent/alembic.ini heads
 
 # 按保留天数清理运行/事件/文件/工作区
-AGENT_DATABASE_URL='postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent' \
+AGENT_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 

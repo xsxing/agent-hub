@@ -23,7 +23,7 @@ from mcp_server.app import create_app
 PASSWORD = "password123"
 
 # 连到始终存在的 postgres 维护库，专门用来建库/删库
-TEST_DATABASE_URL = "postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres"
+TEST_DATABASE_URL = "postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres"
 SERVER_INI = "mcp-server/mcp_server/alembic.ini"
 # agent 子项目自己的 Alembic 配置（相对仓库根执行）
 AGENT_INI = "agent/agent/alembic.ini"

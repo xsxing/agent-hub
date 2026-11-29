@@ -20,7 +20,7 @@ from .models import RefreshToken, User
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
-ISSUER = "mcp-demo-server"
+ISSUER = "agent-hub-server"
 ACCESS_TTL = dt.timedelta(minutes=30)
 REFRESH_TTL = dt.timedelta(days=14)
 
@@ -241,5 +241,5 @@ def _invalid(_e):
 def _unauthorized(e):
     response = jsonify({"error": "unauthorized", "message": str(e)})
     response.status_code = 401
-    response.headers["WWW-Authenticate"] = 'Bearer realm="mcp-demo"'
+    response.headers["WWW-Authenticate"] = 'Bearer realm="agent-hub"'
     return response

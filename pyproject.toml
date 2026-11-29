@@ -1,7 +1,7 @@
 [project]
-name = "mcp-demo"
+name = "agent-hub"
 version = "0.1.0"
-description = "MCP 演示：MCP 服务端（mcp-server）、调用方（mcp-client）、agent 服务、前端，Docker Compose 部署"
+description = "Agent Hub：MCP 服务端（mcp-server）、调用方（mcp-client）、agent 服务、前端，Docker Compose 部署"
 requires-python = ">=3.11"
 dependencies = [
     "mcp-server",

@@ -2,7 +2,7 @@
 
 在项目根目录执行：
     python -m mcp_client.call register alice       # 注册（第一个注册的用户是管理员）
-    python -m mcp_client.call login alice          # 登录，令牌保存在 ~/.mcp_demo_credentials.json
+    python -m mcp_client.call login alice          # 登录，令牌保存在 ~/.agent_hub_credentials.json
     python -m mcp_client.call tools                # 列出 MCP 工具
     python -m mcp_client.call call create_order amount=99.5
     python -m mcp_client.call call query_order --json '{"order_id": 1}'
@@ -52,7 +52,7 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
 
 def _credentials_path() -> Path:
     return Path(os.environ.get("MCP_CLIENT_CREDENTIALS")
-                or Path.home() / ".mcp_demo_credentials.json")
+                or Path.home() / ".agent_hub_credentials.json")
 
 
 def _load_tokens() -> dict:

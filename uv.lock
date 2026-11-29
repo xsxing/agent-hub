@@ -12,7 +12,7 @@ resolution-markers = [
 members = [
     "mcp-agent",
     "mcp-client",
-    "mcp-demo",
+    "agent-hub",
     "mcp-server",
 ]
 
@@ -1787,7 +1787,7 @@ requires-dist = [
 ]
 
 [[package]]
-name = "mcp-demo"
+name = "agent-hub"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

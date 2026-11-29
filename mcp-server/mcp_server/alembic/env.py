@@ -21,7 +21,7 @@ from mcp_server import models  # noqa: F401
 target_metadata = db.metadata
 
 # 与 app.py 保持一致的开发默认值
-DEFAULT_URL = "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo"
+DEFAULT_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub"
 
 
 def _database_url() -> str:

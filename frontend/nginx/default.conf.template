@@ -1,4 +1,4 @@
-# mcp-demo 前端：nginx 配置模板
+# agent-hub 前端：nginx 配置模板
 # 部署形态下 nginx 是整套应用的唯一入口：浏览器只访问该服务。
 # 规则与 frontend/vite.config.js 的 dev 代理完全一致：
 #   /api/auth、/api/admin → $UPSTREAM_SERVER（项目一，mcp-server，认证 + 管理）

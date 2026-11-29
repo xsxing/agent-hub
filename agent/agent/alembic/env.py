@@ -28,7 +28,7 @@ if config.config_file_name is not None:
 target_metadata = db.metadata
 
 DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent"
+    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
 )
 
 

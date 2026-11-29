@@ -95,7 +95,7 @@ def test_mcp_requires_valid_token(client):
 
     missing = client.post("/mcp", json=rpc, headers=accept)
     assert missing.status_code == 401
-    assert missing.headers["WWW-Authenticate"] == 'Bearer realm="mcp-demo"'
+    assert missing.headers["WWW-Authenticate"] == 'Bearer realm="agent-hub"'
     assert missing.get_json()["error"]["code"] == -32001
 
     assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": "Bearer garbage"}).status_code == 401

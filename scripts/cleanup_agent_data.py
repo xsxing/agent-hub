@@ -27,7 +27,7 @@ from agent.framework.config import Settings  # noqa: E402
 from agent.framework.persistence import purge_older_than  # noqa: E402
 
 DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent"
+    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
 )
 
 

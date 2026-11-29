@@ -54,7 +54,7 @@ async function submit(mode) {
 <template>
   <main class="login-page">
     <form class="login-card" @submit.prevent="submit('login')">
-      <h1>mcp-demo 登录</h1>
+      <h1>Agent Hub 登录</h1>
       <p class="subtitle">登录后使用聊天与简历工作台</p>
 
       <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>

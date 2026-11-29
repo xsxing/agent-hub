@@ -40,7 +40,7 @@ from .suggest_actions import suggest_actions
 # 环境变量默认值（见全局约束）
 DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
 DEFAULT_AUTH_SERVER_URL = "http://127.0.0.1:8001"
-DEFAULT_DATABASE_URL = "postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
 
 
 class AuthError(Exception):

@@ -40,7 +40,7 @@ def _dispatch(method: str, params: dict) -> dict:
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "mcp-demo-server", "version": "1.0.0"},
+            "serverInfo": {"name": "agent-hub-server", "version": "1.0.0"},
         }
     if method == "ping":
         return {}
@@ -73,7 +73,7 @@ def _require_login():
         # 响应体也写成 JSON-RPC error，MCP 客户端就能直接拿到未通过认证的原因
         response = jsonify(_error(None, UNAUTHORIZED, str(e), {"http_status": 401}))
         response.status_code = 401
-        response.headers["WWW-Authenticate"] = 'Bearer realm="mcp-demo"'
+        response.headers["WWW-Authenticate"] = 'Bearer realm="agent-hub"'
         return response
 
 

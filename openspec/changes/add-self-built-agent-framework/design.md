@@ -139,7 +139,7 @@ class ToolSource(Protocol):
 
 ### D7. Workspace 与内置工具
 
-- 根目录：`AGENT_WORKSPACE_ROOT`（开发默认 `/tmp/mcp-demo-workspaces`，compose 挂命名卷 `/data/workspaces`）；会话目录 `<root>/<user_id>/<session_id>`，权限 0700。
+- 根目录：`AGENT_WORKSPACE_ROOT`（开发默认 `/tmp/agent-hub-workspaces`，compose 挂命名卷 `/data/workspaces`）；会话目录 `<root>/<user_id>/<session_id>`，权限 0700。
 - 路径安全：`Path.resolve()` 后必须位于会话根内；拒绝绝对路径、`..`、跨根符号链接；文件大小上限 1 MiB、单会话 20 MiB、文件数上限 1000。
 - `TerminalTool`：`/bin/bash -lc`，cwd 固定会话根；环境白名单（PATH/HOME/LANG/TERM，不含任何令牌或数据库 URL）；超时 30s；输出截断 64 KiB；`resource.setrlimit` 限制 CPU/内存/文件大小/进程数。**不做网络隔离**，在文档与 spec 中明确。
 - `FileEditorTool`：view/create/str_replace/insert，UTF-8，路径与大小校验。

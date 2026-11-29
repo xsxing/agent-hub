@@ -1,6 +1,6 @@
 <script setup>
 // 通用 agent 页：从 GET /api/agents 加载可用 agent，切换后按 agent 隔离会话。
-// 选择持久化在 localStorage（mcp_agent_name）；路由 /agents/:name? 可直达。
+// 选择持久化在 localStorage（agent_hub_agent_name）；路由 /agents/:name? 可直达。
 import { onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AgentChat from "../components/AgentChat.vue";
@@ -14,7 +14,7 @@ const selected = ref("");
 const loading = ref(true);
 const errorMessage = ref("");
 
-const STORAGE_KEY = "mcp_agent_name";
+const STORAGE_KEY = "agent_hub_agent_name";
 
 function readStored() {
   try {

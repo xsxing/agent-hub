@@ -48,7 +48,7 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 class Settings:
     """框架运行配置；所有长度单位为字节，时间单位为秒。"""
 
-    workspace_root: str = "/tmp/mcp-demo-workspaces"
+    workspace_root: str = "/tmp/agent-hub-workspaces"
     workspace_tools_enabled: bool = False
     mcp_direct: bool = False
     retention_days: int = 30

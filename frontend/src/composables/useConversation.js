@@ -1,6 +1,6 @@
 // 两个页面共享的对话逻辑：恢复历史、发送、stale session_id 单次重试
 //
-// - session_id 持久化在 localStorage（聊天页 `mcp_chat_session`，简历页 `mcp_resume_session`）；
+// - session_id 持久化在 localStorage（聊天页 `agent_hub_chat_session`，简历页 `agent_hub_resume_session`）；
 // - 存储里的 id 可能已失效（后端重启 / 属于别的用户）：
 //   - 拉历史 404 → 清 key、保持空会话（页面可用）；
 //   - 发送 404 → 清 key、清界面历史，把同一条消息不带 session_id 重发一次（仅一次，不循环）。

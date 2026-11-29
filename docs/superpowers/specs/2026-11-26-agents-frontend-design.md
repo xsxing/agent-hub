@@ -1,13 +1,13 @@
-# mcp-demo 增加 AI Agent（聊天 + 简历生成）与前端界面 — 设计文档
+# agent-hub 增加 AI Agent（聊天 + 简历生成）与前端界面 — 设计文档
 
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
-修订：2026-11-27 仓库布局调整：`mcp-demo` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
+修订：2026-11-27 仓库布局调整：`agent-hub` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
 修订：2026-11-27 数据库全部改用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic 管理结构），依赖改用 uv 管理，应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
 
-mcp-demo 目前是"项目一（MCP 服务端 + 用户系统）+ 项目二（MCP 调用方 REST 服务）"的演示。
+agent-hub 目前是"项目一（MCP 服务端 + 用户系统）+ 项目二（MCP 调用方 REST 服务）"的演示。
 现在要让它更像一个完整的 AI 应用：加一个**项目三（agent 服务）**，内含两个 agent——
 日常聊天 agent 和简历生成 agent——再配一个**前端界面**来使用它们。
 
@@ -71,7 +71,7 @@ Agent 服务（项目三，Flask，端口 8003）
 - 项目三调用 MCP 工具时**通过项目二的 REST 接口**（`/api/tools/<name>/call`），
   不直接连项目一的 /mcp——保持"项目三是项目二的又一个消费者"这个演示叙事。
 - 前端 Vue 3 + Vite，是仓库里的独立子项目 `frontend/`，独立构建部署，产物由 nginx 托管。
-- 仓库布局（2026-11-27 修订）：`/mnt/d/work/mcp-demo` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
+- 仓库布局（2026-11-27 修订）：`/mnt/d/work/agent-hub` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
   所有测试集中在仓库根的 `tests/`（含跨服务集成测试）。
 - 应用代码用 ORM（2026-11-27 修订）：Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db.Model` 声明式模型 + 表达式 API，不写原生 SQL。
 - 数据库结构用 Alembic 管理（2026-11-27 修订）：项目一、项目三各有一套迁移
@@ -93,10 +93,10 @@ Agent 服务（项目三，Flask，端口 8003）
 
 ### 目录结构（2026-11-27 修订）
 
-`/mnt/d/work/mcp-demo` 是一个 git 仓库，四个子项目各占一个目录：
+`/mnt/d/work/agent-hub` 是一个 git 仓库，四个子项目各占一个目录：
 
 ```
-mcp-demo/
+agent-hub/
 ├── mcp-server/               项目一：MCP 服务端 + 用户系统（Flask，端口 8001）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明（uv workspace 成员）
@@ -124,7 +124,7 @@ mcp-demo/
 │       ├── chat_agent.py     聊天 agent：多轮上下文，无工具
 │       ├── resume_agent.py   简历 agent：工具调用（经项目二 REST）
 │       ├── mcp_tools.py      项目二 REST 的工具代理（调 /api/tools/<name>/call）
-│       ├── history.py        会话与消息存储（PostgreSQL，项目三自己的库 mcp_demo_agent）
+│       ├── history.py        会话与消息存储（PostgreSQL，项目三自己的库 agent_hub_agent）
 │       ├── extensions.py     db = SQLAlchemy() 实例
 │       ├── models.py         模型：ChatSession、Message
 │       ├── alembic.ini       项目三数据库的 Alembic 配置
@@ -203,11 +203,11 @@ mcp-demo/
 | DELETE | /api/resume/<id> | 删除简历 |
 | GET  | /health | 健康检查 |
 
-session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 PostgreSQL（项目三自己的库 `mcp_demo_agent`），
+session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 PostgreSQL（项目三自己的库 `agent_hub_agent`），
 同一 session 的消息按时间排序作为上下文。会话归属用户，A 用户拿不到 B 用户的会话/简历。
 项目三访问项目二的基础地址由环境变量 `MCP_CLIENT_URL` 控制，默认 `http://127.0.0.1:8002`；
 访问项目一 `AUTH_SERVER_URL`，默认 `http://127.0.0.1:8001`；
-项目三的库由 `AGENT_DATABASE_URL` 指定，默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`。
+项目三的库由 `AGENT_DATABASE_URL` 指定，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`。
 
 **错误约定**（沿用项目二风格）：未带令牌/令牌失效 401；项目一/项目二不可达 502；
 DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失败 200 + success:false。
@@ -216,7 +216,7 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 **数据库**：全部改用 PostgreSQL（镜像 `postgres:17`，由 Docker Compose 管理），Python 驱动用 psycopg 3。
 
-- 两个库：`mcp_demo` 给项目一（users、refresh_tokens、orders、resumes），`mcp_demo_agent` 给项目三（sessions、messages）。
+- 两个库：`agent_hub` 给项目一（users、refresh_tokens、orders、resumes），`agent_hub_agent` 给项目三（sessions、messages）。
   项目三不碰项目一的库，反过来也一样。
 - 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：项目一 `DATABASE_URL`，项目三 `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
 - **ORM**：应用代码一律用 Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db = SQLAlchemy()`、模型继承 `db.Model`
@@ -235,7 +235,7 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 | 服务 | 内容 | 宿主机端口 |
 |---|---|---|
-| db | postgres:17，数据放命名卷；初始化时额外建出 `mcp_demo_agent` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
+| db | postgres:17，数据放命名卷；初始化时额外建出 `agent_hub_agent` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
 | migrate-server / migrate-agent | 一次性服务：把两套 Alembic 迁移各升到 head，成功结束后才启动应用 | — |
 | server | 项目一（gunicorn + mcp_server.wsgi:app，容器内 8000） | 不对外开放 |
 | client | 项目二（gunicorn + mcp_client.wsgi:app，容器内 8000） | 不对外开放 |

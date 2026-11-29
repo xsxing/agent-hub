@@ -1,8 +1,8 @@
-# mcp-demo 前端镜像：多阶段构建
+# agent-hub 前端镜像：多阶段构建
 #   阶段 1（builder）：node 环境里 npm ci + vite build，产出静态文件 dist/
 #   阶段 2（runtime）：nginx 托管静态产物，并作为整套应用的唯一入口反向代理 API
 # 构建上下文为 frontend/ 目录：
-#   cd frontend && docker build -t mcp-demo-web:dev .
+#   cd frontend && docker build -t agent-hub-web:dev .
 FROM node:24-alpine AS builder
 
 # 受限网络环境（如企业代理）可通过 --build-arg NODE_USE_ENV_PROXY=1 让

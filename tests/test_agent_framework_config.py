@@ -27,7 +27,7 @@ def _clear(monkeypatch):
 def test_defaults(monkeypatch):
     _clear(monkeypatch)
     settings = Settings.from_env()
-    assert settings.workspace_root == "/tmp/mcp-demo-workspaces"
+    assert settings.workspace_root == "/tmp/agent-hub-workspaces"
     assert settings.workspace_tools_enabled is False
     assert settings.mcp_direct is False
     assert settings.retention_days == 30
@@ -93,5 +93,5 @@ def test_blank_values_fall_back_to_defaults(monkeypatch):
     monkeypatch.setenv("AGENT_WORKSPACE_ROOT", "   ")
     monkeypatch.setenv("AGENT_RETENTION_DAYS", "  ")
     settings = Settings.from_env()
-    assert settings.workspace_root == "/tmp/mcp-demo-workspaces"
+    assert settings.workspace_root == "/tmp/agent-hub-workspaces"
     assert settings.retention_days == 30

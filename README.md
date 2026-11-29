@@ -1,4 +1,4 @@
-# mcp-demo：MCP 服务端 + 调用方 + 自研多 agent 运行时 + 前端
+# Agent Hub（agent-hub）：MCP 服务端 + 调用方 + 自研多 agent 运行时 + 前端
 
 单仓库内的三个后端子项目与一个 Vue 前端（项目四），项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
 项目三内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
@@ -51,8 +51,8 @@ web/nginx :8080
               │ client :8002    │◀─────────┘              ▼
               │ REST 工具代理   │  工具发现/执行   ┌──────────────────────┐
               └─────────────────┘                  │ PostgreSQL            │
-                                                   │  mcp_demo             │
-                                                   │  mcp_demo_agent       │
+                                                   │  agent_hub             │
+                                                   │  agent_hub_agent       │
                                                    └──────────────────────┘
                                                    ┌──────────────────────┐
                                                    │ workspace 命名卷      │
@@ -221,7 +221,7 @@ uv run alembic -c agent/agent/alembic.ini upgrade head
 if [ ! -f .env.local ]; then
   cat > .env.local <<EOF
 JWT_SECRET=$(uv run python -c 'import secrets; print(secrets.token_hex(32))')
-AGENT_DATABASE_URL=postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent
+AGENT_DATABASE_URL=postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent
 # DEEPSEEK_API_KEY=sk-...   # 可选：不在 /settings 配置时的回退 Key
 EOF
   chmod 600 .env.local
@@ -271,8 +271,8 @@ uv run python -m flask --app mcp_client.wsgi run --port 8002
 uv run python -m flask --app agent.wsgi run --port 8003
 ```
 
-数据库连接串：项目一 `DATABASE_URL`（默认连本机 `mcp_demo`），agent `AGENT_DATABASE_URL`
-（默认 `mcp_demo_agent`）。
+数据库连接串：项目一 `DATABASE_URL`（默认连本机 `agent_hub`），agent `AGENT_DATABASE_URL`
+（默认 `agent_hub_agent`）。
 
 ### 首次配置（两种方式相同）
 
@@ -385,7 +385,7 @@ curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
 
 ```bash
 uv run python -m mcp_client.call register alice          # 注册
-uv run python -m mcp_client.call login alice             # 登录，令牌存在 ~/.mcp_demo_credentials.json
+uv run python -m mcp_client.call login alice             # 登录，令牌存在 ~/.agent_hub_credentials.json
 uv run python -m mcp_client.call tools                   # 列出工具
 uv run python -m mcp_client.call call create_order amount=99.5 status=paid
 uv run python -m mcp_client.call call query_order order_id=1
@@ -499,8 +499,8 @@ def remark_order(order_id: int, note: str) -> dict:
 ## 数据库
 
 - PostgreSQL 17，由 `deploy/docker-compose.yml` 的 `db` 服务提供（`127.0.0.1:5432`，数据放命名卷）。
-  项目一用 `mcp_demo` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
-  `mcp_demo_agent` 库（给后续的 agent 子项目）。
+  项目一用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
+  `agent_hub_agent` 库（给后续的 agent 子项目）。
 - 表结构由 Alembic 管理（`mcp-server/mcp_server/alembic.ini` + `alembic/`），应用启动不再建表，
   只检查 `alembic_version` 表存在，没有就报错退出，提示先执行迁移。
 - 改了模型后用 `uv run alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"`
@@ -511,17 +511,17 @@ def remark_order(order_id: int, note: str) -> dict:
 | 变量 | 项目 | 默认值 | 说明 |
 |---|---|---|---|
 | `JWT_SECRET` | 一 | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
-| `DATABASE_URL` | 一 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo` | SQLAlchemy 连接串 |
+| `DATABASE_URL` | 一 | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub` | SQLAlchemy 连接串 |
 | `MCP_PATH` | 一 | `/mcp` | MCP 端点路径 |
 | `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
-| `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.mcp_demo_credentials.json` | 命令行保存令牌的文件 |
-| `TEST_DATABASE_URL` | 测试 | `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
-| `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent` | agent 库的 SQLAlchemy 连接串 |
+| `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
+| `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
+| `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | 三 | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
 | `PROVIDER_PRESET_BASE_URLS` | 一 | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
 | `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
-| `AGENT_WORKSPACE_ROOT` | 三 | `/tmp/mcp-demo-workspaces` | 会话工作区根目录；compose 挂命名卷 |
+| `AGENT_WORKSPACE_ROOT` | 三 | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
 | `AGENT_WORKSPACE_TOOLS_ENABLED` | 三 | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
 | `AGENT_MCP_DIRECT` | 三 | `false` | 是否启用 fastmcp 直连项目一 `/mcp`（演示/排障） |
 | `AGENT_RETENTION_DAYS` | 三 | `30` | 运行/事件/文件/工作区保留天数 |
@@ -558,7 +558,7 @@ REST/fastmcp 工具源、运行/事件/FileStore 持久化与迁移、取消/回
 ## 目录结构
 
 ```
-mcp-demo/
+agent-hub/
 ├── mcp-server/              项目一（uv workspace 成员）
 │   ├── pyproject.toml
 │   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
@@ -649,7 +649,7 @@ cd ../deploy && docker compose up -d --no-build
 
 | 服务 | 说明 | 宿主机端口 |
 |---|---|---|
-| `db` | PostgreSQL 17，两个库：`mcp_demo`（项目一）、`mcp_demo_agent`（项目三） | 127.0.0.1:5432 |
+| `db` | PostgreSQL 17，两个库：`agent_hub`（项目一）、`agent_hub_agent`（项目三） | 127.0.0.1:5432 |
 | `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
 | `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
 | `client` | 项目二：调用 MCP 的一方 | 不开放 |
@@ -661,7 +661,7 @@ cd ../deploy && docker compose up -d --no-build
 其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
-`mcp_demo_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
+`agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
 
 常用操作（都在 `deploy/` 下执行）：
@@ -685,7 +685,7 @@ docker compose exec -T agent python -c \
 
 ```bash
 # 在仓库根执行
-AGENT_DATABASE_URL='postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent' \
+AGENT_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 ```
@@ -709,5 +709,5 @@ uv run python scripts/cleanup_agent_data.py
 - LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
   （替换点在 `agent/agent/deepseek.py`）。
-- **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/mcp_demo.db` 里的数据不会
+- **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/agent_hub.db` 里的数据不会
   被带走，需要保留时请自行导出重放。

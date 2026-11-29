@@ -32,7 +32,7 @@ setAuthHooks({
     auth.refreshToken = "";
     auth.user = null;
     try {
-      window.localStorage.removeItem("mcp_demo_auth");
+      window.localStorage.removeItem("agent_hub_auth");
     } catch {
       // localStorage 不可用时忽略
     }

@@ -18,7 +18,7 @@ const listEl = ref(null);
 
 const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
-    storageKey: `mcp_agent_session_${props.agent}`,
+    storageKey: `agent_hub_agent_session_${props.agent}`,
     send: (sid, message) => sendAgentMessage(props.agent, sid, message),
     fetchMessages: (sid) => getAgentMessages(props.agent, sid),
   });

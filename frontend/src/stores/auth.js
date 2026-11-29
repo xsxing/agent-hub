@@ -1,9 +1,9 @@
 import { defineStore } from "pinia";
 import { loginRequest, registerRequest, logoutRequest } from "../api";
 
-const STORAGE_KEY = "mcp_demo_auth";
+const STORAGE_KEY = "agent_hub_auth";
 // 会话 key 由 Task 9 的页面写入；登出时一并清除，避免换账号后串用历史会话
-const SESSION_KEYS = ["mcp_chat_session", "mcp_resume_session"];
+const SESSION_KEYS = ["agent_hub_chat_session", "agent_hub_resume_session"];
 
 function clearSessionKeys() {
   try {

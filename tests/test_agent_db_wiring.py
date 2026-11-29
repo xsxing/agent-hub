@@ -38,7 +38,7 @@ def test_agent_db_fixture_targets_the_test_database(
     """agent_db 的连接确确实实指向 agent_database_url 那个库，且是独立引擎。"""
     engine = agent_db.get_bind()
     # SQLAlchemy 的 URL repr 会把密码打码，比较时去掉密码字段
-    assert str(engine.url).replace("***", "mcp_demo") == agent_database_url
+    assert str(engine.url).replace("***", "agent_hub_dev") == agent_database_url
     # agent_db 的引擎和 Flask-SQLAlchemy 为 app 建的引擎不是同一个对象
     from agent.extensions import db
 
@@ -55,7 +55,7 @@ def test_startup_selfcheck_fails_on_unmigrated_database(
     import psycopg
 
     dbname = "unmigrated_selfcheck"
-    admin = "postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres"
+    admin = "postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres"
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
         conn.execute(f'CREATE DATABASE "{dbname}"')

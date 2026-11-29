@@ -1,6 +1,6 @@
-# mcp-demo 前端
+# Agent Hub 前端
 
-`mcp-demo` 仓库里的前端应用（Vue 3 + Vite + Pinia + vue-router），调用同仓库的三个后端服务：
+`agent-hub` 仓库里的前端应用（Vue 3 + Vite + Pinia + vue-router），调用同仓库的三个后端服务：
 `mcp-server/`（项目一，MCP 服务端 + 用户认证）、`mcp-client/`（项目二，MCP 调用方）、
 `agent/`（项目三，聊天与简历 agent）。
 
@@ -38,7 +38,7 @@ npm run build      # 产物输出到 dist/
 
 ```bash
 cd frontend
-docker build -t mcp-demo-web:dev .
+docker build -t agent-hub-web:dev .
 ```
 
 运行时必须设置两个环境变量，决定 nginx 把 API 转发到哪里（未设置时容器
@@ -53,7 +53,7 @@ docker build -t mcp-demo-web:dev .
 docker run --rm -p 8080:80 \
   -e UPSTREAM_SERVER=http://server:8000 \
   -e UPSTREAM_AGENT=http://agent:8000 \
-  mcp-demo-web:dev
+  agent-hub-web:dev
 ```
 
 在 Compose 部署里（`deploy/docker-compose.yml`），这个容器（服务名 `web`）
@@ -64,12 +64,12 @@ LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长�
 
 ## 认证与令牌管理
 
-- 登录态（access token / refresh token / 用户信息）持久化在 `localStorage`，key 为 `mcp_demo_auth`。
+- 登录态（access token / refresh token / 用户信息）持久化在 `localStorage`，key 为 `agent_hub_auth`。
 - 所有请求经 `src/api.js` 的 `request(path, { method, body, auth })` 发出：默认带
   `Authorization: Bearer <accessToken>`；遇 401 时用 refresh token 刷新一次并重放原请求。
 - refresh token 一次一换，并发的多个 401 共享同一次刷新（单飞 promise）。
 - 刷新失败或重放仍 401：清空登录态并跳转 `/login`（不会循环）。
-- 登出时会同时清除会话 key（`mcp_chat_session`、`mcp_resume_session`），避免换账号后串用历史会话。
+- 登出时会同时清除会话 key（`agent_hub_chat_session`、`agent_hub_resume_session`），避免换账号后串用历史会话。
 
 ## 管理员页面与会话模型切换
 
@@ -129,10 +129,10 @@ LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长�
 
 **[开发] / [部署]**
 
-- [ ] 登录后打开浏览器 DevTools → Application → Local Storage，把 key `mcp_demo_auth`
+- [ ] 登录后打开浏览器 DevTools → Application → Local Storage，把 key `agent_hub_auth`
       里的 `accessToken` 改成一个伪造的无效字符串（保留 `refreshToken` 不动），刷新页面。
       预期：应用尝试用 refresh token 刷新一次；刷新成功则正常使用，无报错。
-- [ ] 再把 `mcp_demo_auth` 里的 `accessToken` 与 `refreshToken` 都改成垃圾串，刷新页面
+- [ ] 再把 `agent_hub_auth` 里的 `accessToken` 与 `refreshToken` 都改成垃圾串，刷新页面
       并触发一次请求（进入聊天页发一条消息，或直接刷新简历页）。
       预期：refresh 请求失败一次后，登录态被清空，页面跳转到 `/login`；
       **不再出现第二次跳转**，地址栏稳定在 `/login`，无重定向循环（Network 面板里
@@ -158,7 +158,7 @@ LLM 回复可能要几十秒），请求体上限 2m（简历正文可能较长�
 
 - [ ] 用户 A 登录，在聊天页发一两条消息，在简历工作台保存一份标题独特的简历（如含 A 的名字）。
 - [ ] 点击登出。预期：回到 `/login`；DevTools → Local Storage 中
-      `mcp_chat_session`、`mcp_resume_session` 两个 key 已被清除。
+      `agent_hub_chat_session`、`agent_hub_resume_session` 两个 key 已被清除。
 - [ ] 同一浏览器登录用户 B。预期：B 的聊天页无 A 的历史会话（空白会话），
       简历工作台左栏列表**看不到 A 的简历**（空列表）；DevTools → Network 确认
       `/api/resume/list` 返回的 `data` 为空。

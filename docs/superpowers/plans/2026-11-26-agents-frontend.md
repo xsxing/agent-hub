@@ -1,10 +1,10 @@
-# mcp-demo Agent 服务与 Vue 前端 Implementation Plan
+# agent-hub Agent 服务与 Vue 前端 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 为 mcp-demo 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、项目一的简历 MCP 工具、以及 Vue 3 前端界面。
+**Goal:** 为 agent-hub 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、项目一的简历 MCP 工具、以及 Vue 3 前端界面。
 
-**Architecture:** 单一仓库 `/mnt/d/work/mcp-demo`，内含四个子项目：`mcp-server/`（项目一，MCP 服务端）、`mcp-client/`（项目二，REST 调用方）、`agent/`（项目三，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。项目一新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic），整套应用由 Docker Compose 部署（nginx 为唯一入口）。
+**Architecture:** 单一仓库 `/mnt/d/work/agent-hub`，内含四个子项目：`mcp-server/`（项目一，MCP 服务端）、`mcp-client/`（项目二，REST 调用方）、`agent/`（项目三，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。项目一新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic），整套应用由 Docker Compose 部署（nginx 为唯一入口）。
 
 **Tech Stack:** Flask、PostgreSQL（Flask-SQLAlchemy 3.1 / SQLAlchemy 2.1 + Alembic，驱动 psycopg 3）、uv（依赖管理）、Docker Compose + nginx、openai SDK（DeepSeek 兼容层）、requests；Vue 3 `<script setup>`、Vite、vue-router、Pinia、marked、DOMPurify。
 
@@ -16,8 +16,8 @@
 - DeepSeek：`base_url=https://api.deepseek.com`，模型 `deepseek-chat`，`DEEPSEEK_API_KEY` 环境变量，未配置时启动 fail fast。
 - 项目三调工具必须走项目二 REST `/api/tools/<name>/call`，不直连项目一 /mcp。
 - 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
-- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`mcp_demo` 给项目一，`mcp_demo_agent` 给项目三。连接串用 SQLAlchemy 格式：项目一 `DATABASE_URL`（默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent`）。
-- （2026-11-27 修订）仓库布局：`/mnt/d/work/mcp-demo` 是单一 git 仓库，内含四个子项目 `mcp-server/`（项目一，包 `mcp_server`）、`mcp-client/`（项目二，包 `mcp_client`）、`agent/`（项目三，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
+- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub` 给项目一，`agent_hub_agent` 给项目三。连接串用 SQLAlchemy 格式：项目一 `DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`）。
+- （2026-11-27 修订）仓库布局：`/mnt/d/work/agent-hub` 是单一 git 仓库，内含四个子项目 `mcp-server/`（项目一，包 `mcp_server`）、`mcp-client/`（项目二，包 `mcp_client`）、`agent/`（项目三，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
 - （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `frontend/Dockerfile` + `frontend/nginx.conf` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
 - agent 服务端口 8003；前端 dev 端口 5173。
 - 错误约定：无/失效令牌 401；项目一/项目二不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
@@ -60,12 +60,12 @@
   - `extensions.py`：`db = SQLAlchemy(session_options={"expire_on_commit": False})`——models 与 app 都从这里导入同一个实例。`app.py` 用 `db.init_app(app)` 初始化，每个 app 各有自己的引擎，会话随应用上下文结束自动关闭。
   - `models.py`：`class User(db.Model)`（表 `users`）、`RefreshToken`（表 `refresh_tokens`）、`Order`（表 `orders`）——`__tablename__` 显式写出，列与约束同现状：自增主键 `mapped_column(Identity(always=True), primary_key=True)`（`Identity` 从 `sqlalchemy` 导入），时间列 `mapped_column(DateTime(timezone=True), server_default=func.now())`，`users.username` 唯一，外键保留 `ondelete="CASCADE"`。每个模型提供 `as_dict() -> dict`，供工具结果序列化。
   - **应用代码不写原生 SQL**：查询与写入一律走 SQLAlchemy 2.1 表达式 API（`select()`、`update()`、`delete()`、`db.session.execute()`、`db.session.add()`），不出现 `text()` / `exec_driver_sql()` / 手写 SQL 字符串。
-  - 环境变量 `DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo`），存入 `app.config["SQLALCHEMY_DATABASE_URI"]`；会话时区固定为 UTC（`app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}`）。
+  - 环境变量 `DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），存入 `app.config["SQLALCHEMY_DATABASE_URI"]`；会话时区固定为 UTC（`app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}`）。
   - 启动自检：`create_app` 里连一次数据库，用 `sqlalchemy.inspect(conn).has_table("alembic_version")` 确认已迁移，不存在则抛 `RuntimeError`，中文提示先执行 `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
   - Alembic：`mcp-server/mcp_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 里 `from mcp_server.extensions import db` 并导入全部定义模型的模块，`target_metadata = db.metadata`；连接串优先取命令行 `-x url=...`，其次环境变量 `DATABASE_URL`，最后用上面的默认值；迁移用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"` 生成后人工检查。升级命令（仓库根目录执行）：`alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
-  - conftest：fixture `database_url`（项目一用例库）和 `agent_database_url`（项目三用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://mcp_demo:mcp_demo@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
+  - conftest：fixture `database_url`（项目一用例库）和 `agent_database_url`（项目三用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
   - `scripts/requirements.sh`：对每个已存在的后端 workspace 成员执行 `uv export --frozen --no-dev --no-emit-workspace --format requirements.txt --package <包名> --output-file <子项目目录>/requirements.txt --quiet`（当前是 mcp-server、mcp-client；包名与目录的对应关系写在脚本里，agent 子项目出现后自动包含）。产物带精确版本与哈希；Docker 构建用 `pip install --require-hashes -r requirements.txt` 安装，镜像里不需要 uv。依赖一变就重新导出并一起提交。
-  - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=mcp_demo`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `mcp_demo_agent` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
+  - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=agent_hub`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `agent_hub_agent` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
 
 - [ ] **Step 1: 起数据库并写 fixture（RED）**
 
@@ -550,7 +550,7 @@ git commit -m "feat: agent 端到端集成测试与文档"
 - Consumes: 项目一 `/api/auth/register|login|refresh`；`AUTH_SERVER_URL`。
 - Produces:
   - `frontend/src/api.js`：`request(path, {method, body, auth}) -> Promise<any>`，自动带 Bearer、401 时尝试 refresh 一次后重放、再失败清 token 并 `router.push("/login")`。
-  - `frontend/src/stores/auth.js`（Pinia）：`state: {accessToken, refreshToken, user}`，`actions: login(username, password), register(username, password), logout()`，持久化 localStorage（key：`mcp_demo_auth`）。
+  - `frontend/src/stores/auth.js`（Pinia）：`state: {accessToken, refreshToken, user}`，`actions: login(username, password), register(username, password), logout()`，持久化 localStorage（key：`agent_hub_auth`）。
   - `frontend/README.md`：安装、启动（`npm install` / `npm run dev`）、dev 代理指向 8001/8003 的说明、前端手动验收清单的落点。
   - `frontend/vite.config.js` 代理：`/api/auth` → `http://127.0.0.1:8001`，其余 `/api` → `http://127.0.0.1:8003`。
 
