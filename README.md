@@ -17,6 +17,12 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 > Web Console=`web-console/`，Gateway=`gateway/`。
 > JWT `issuer` 与 MCP `serverInfo.name` 统一为 `hub-server`；升级后旧令牌失效，需要重新登录。
 
+## 界面预览
+
+![Agent Hub 聊天页：知识库与技能检索](docs/images/app-chat.png)
+
+> 截图来自远端真实运行环境：聊天页绑定「退款政策」技能和「产品知识库」，回答带 `[1]` 引用。
+
 ```
 浏览器
    │
