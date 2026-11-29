@@ -25,7 +25,7 @@ npm run build      # 产物输出到 dist/
   - `/api/model-config/options` → `http://127.0.0.1:8001`（登录用户可读的模型选项，不含 Key）
   - 其余 `/api` → `http://127.0.0.1:8003`（Agent Runtime 服务，`agent-runtime/`，聊天/简历/知识库接口）
 - **部署时**：由仓库根 `gateway/` 的 nginx 按相同规则反向代理（见
-  `gateway/nginx/default.conf.template`，由 `gateway/Dockerfile` 构建）。frontend 不再自带
+  `gateway/nginx/default.conf.template`，由 `gateway/Dockerfile` 构建）。Web Console 不再自带
   Dockerfile/nginx；Vite dev proxy 只用于本地开发。含明文 Key 的
   `/api/model-config/current` 只在后端内部链路使用，不从浏览器入口暴露。
 
@@ -35,7 +35,7 @@ npm run build      # 产物输出到 dist/
 
 ## 部署（gateway）
 
-frontend 只提供源码与 Vite 配置，不再产出自己的 nginx/Docker 镜像。部署由仓库根
+Web Console 只提供源码与 Vite 配置，不再产出自己的 nginx/Docker 镜像。部署由仓库根
 `gateway/` 负责：多阶段构建（Node 构建 `web-console/` → nginx runtime），gateway 同时
 托管静态资源/SPA 和 `/api` 反向代理，是整套应用的唯一入口。
 

@@ -347,7 +347,7 @@ docker compose logs -f agent-runtime
 ```bash
 # 依赖与数据库
 uv sync
-cd frontend && npm install && cd ..
+cd web-console && npm install && cd ..
 cd deploy && docker compose up -d db && cd ..
 
 # 迁移（Hub Server + Agent Runtime）

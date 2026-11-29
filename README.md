@@ -15,6 +15,7 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
 > Tool Bridge=`tool-bridge/` / `tool_bridge`，Agent Runtime=`agent-runtime/` / `agent_runtime`，
 > Web Console=`web-console/`，Gateway=`gateway/`。
+> 内部稳定标识 `JWT issuer` 与 MCP `serverInfo.name` 仍为 `agent-hub-server`，避免历史令牌和 MCP 客户端失效。
 
 ```
 浏览器
