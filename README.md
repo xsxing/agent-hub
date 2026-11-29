@@ -1,6 +1,6 @@
 # Agent Hub（agent-hub）：Hub Server + Tool Bridge + Agent Runtime + Web Console
 
-单仓库内的三个后端服务、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
+单仓库内的三个后端服务、gateway、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
 Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
 支持事件持久化、工作区工具（按会话容器隔离执行）与 planner/executor 编排。
 
@@ -209,7 +209,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 ### 方式 A：Docker Compose（推荐，一条命令）
 
-需要 Docker。PostgreSQL、三个后端、工作区沙箱、前端都由 `deploy/docker-compose.yml` 编排。
+需要 Docker。PostgreSQL、三个后端、工作区沙箱、gateway 与前端都由 `deploy/docker-compose.yml` 编排。
 
 ```bash
 cd deploy
@@ -820,7 +820,7 @@ agent-hub/
 │       ├── models.py        agent 的 ORM 模型（会话/消息/运行/事件/文件）
 │       ├── alembic.ini      Agent Runtime自己的 Alembic 配置
 │       └── alembic/         Agent Runtime迁移环境与版本文件
-├── gateway/                 nginx 网关：静态/SPA + /api 反向代理（唯一入口）
+├── gateway/                 nginx 网关：静态/SPA + /api 与 MCP（/mcp、/sse、/messages/）反向代理（唯一入口）
 │   ├── Dockerfile           多阶段：构建 web-console/ 静态产物 → nginx runtime
 │   └── nginx/               配置模板与启动检查脚本
 ├── web-console/                Vue 3 前端源码（Vite + Pinia + vue-router，详见 web-console/README.md）
@@ -839,7 +839,7 @@ agent-hub/
 
 > 一键启动见「快速开始 · 方式 A」；本节是服务组成与运维细节。
 
-整套应用（PostgreSQL + 三个后端 + gateway + 知识库 worker）用 `deploy/` 下的一条命令起：
+整套应用（PostgreSQL + 三个后端 + sandbox + gateway + 知识库 worker）用 `deploy/` 下的一条命令起：
 
 ```bash
 cd deploy
