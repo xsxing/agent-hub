@@ -1,6 +1,9 @@
-"""MCP Streamable HTTP 传输层的 Flask 实现：在 /mcp 上收发 JSON-RPC。
+"""旧版 MCP Streamable HTTP 的 Flask 实现（仅 tools，兼容保留）。
 
-这是无状态、只提供 tools 的服务端：每个请求独立处理，不支持服务端主动推送。
+生产入口是 ``hub_server.asgi:app``：``hub_server.mcp_app`` 把标准 MCP 路由注册在
+Flask fallback 之前，所以 ASGI 的 ``/mcp`` 优先匹配，本 blueprint 不会在部署形态下
+被调用。保留下它是为了让 ``hub_server.wsgi:app`` 以及依赖 Flask test client 的
+历史测试（``tests/test_mcp_endpoint.py``、``tests/test_integration.py``）继续可用。
 """
 
 import json

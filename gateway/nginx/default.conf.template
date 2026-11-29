@@ -5,6 +5,8 @@
 #   /api/model-config/options、/api/model-config/providers → $UPSTREAM_HUB_SERVER
 #     （模型选项 / 供应商预设，登录用户可读，不含 key）
 #   其余 /api → $UPSTREAM_AGENT_RUNTIME（Agent Runtime / agent-runtime，聊天/简历接口）
+#   /mcp（Streamable HTTP）、/sse + /messages/（SSE 传输）→ $UPSTREAM_HUB_SERVER
+#     MCP 与 /api 共用 Hub Server 的 8000 端口；SSE 长连接需要关闭缓冲并放长超时。
 # 注意：/api/model-config/current 含明文 Key，仅供 agent 内部转发，不在此暴露。
 # 由 nginx 官方镜像的 /etc/nginx/templates 机制用 envsubst 渲染
 # （只替换 ${VAR}，nginx 自身的 $variable 不受影响），见 gateway/Dockerfile。
@@ -81,6 +83,57 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # MCP Streamable HTTP → Hub Server（与 /api 共用 8000 端口，URL 不变）
+    # 响应可能是流式 JSON-RPC，同样关闭缓冲并放长超时。
+    location /mcp {
+        set $mcp_upstream ${UPSTREAM_HUB_SERVER};
+        proxy_pass $mcp_upstream;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # 不向上游透传客户端连接头，避免长连接被提前关闭
+        proxy_set_header Connection "";
+    }
+
+    # MCP SSE 事件流 → Hub Server：长连接，必须关闭缓冲与缓存，
+    # 读/写超时 ≥1h，否则默认 300s 会中断空闲的 SSE 连接。
+    location /sse {
+        set $sse_upstream ${UPSTREAM_HUB_SERVER};
+        proxy_pass $sse_upstream;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+    }
+
+    # MCP SSE 客户端消息 POST → Hub Server（与 /sse 同一上游，共用会话）
+    location /messages/ {
+        set $messages_upstream ${UPSTREAM_HUB_SERVER};
+        proxy_pass $messages_upstream;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
     }
 
     # 带哈希的静态资源：内容不变，长缓存（Vite 产物在 /assets/ 下）

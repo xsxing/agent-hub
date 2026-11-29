@@ -15,6 +15,12 @@ dependencies = [
     # 必须显式声明——Docker 镜像只装本子项目 requirements.txt，不共享 workspace venv。
     "requests==2.34.2",
     "cryptography==50.0.2",
+    # MCP 标准传输（Streamable HTTP + SSE）、resources/prompts/进度通知。
+    # ASGI 由 uvicorn 提供，Flask /api 通过 a2wsgi 挂到同一个 Starlette 应用。
+    "mcp==2.3.0",
+    "starlette==1.10.0",
+    "uvicorn==0.54.0",
+    "a2wsgi==1.10.10",
 ]
 
 [build-system]
