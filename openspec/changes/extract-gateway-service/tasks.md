@@ -21,9 +21,9 @@
 ## 4. 集成验证与回滚
 
 - [x] 4.1 运行全量测试（应用代码未变，应保持通过）；验证无回归
-- [ ] 4.2 从 GitHub 干净克隆后执行 `docker compose config`、`docker compose build gateway`，验证仓库自包含
-- [ ] 4.3 远程部署 gateway 并复跑静态/SPA/auth/API/knowledge 冒烟，验证 gateway 成为唯一入口、旧 `web` 命令不再被使用
-- [ ] 4.4 验证回滚：把 compose 恢复为 `web` + `frontend/Dockerfile`（或回退本次 commit）后服务可启动；验证无数据库/数据迁移依赖
+- [x] 4.2 从 GitHub 干净克隆后执行 `docker compose config`、`docker compose build gateway`，验证仓库自包含
+- [x] 4.3 远程部署 gateway 并复跑静态/SPA/auth/API/knowledge 冒烟，验证 gateway 成为唯一入口、旧 `web` 命令不再被使用
+- [x] 4.4 验证回滚：把 compose 恢复为 `web` + `frontend/Dockerfile`（或回退本次 commit）后服务可启动；验证无数据库/数据迁移依赖
 
 ## Workflow follow-up
 
