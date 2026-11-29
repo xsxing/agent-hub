@@ -6,12 +6,12 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
-| `hub-server/` | Hub Server：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
-| `tool-bridge/` | Tool Bridge：调用方，调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
+| `hub-server/` | Hub Server：MCP 服务端（Streamable HTTP `/mcp`、SSE `/sse`+`/messages/`；tools/resources/prompts/进度通知）+ 用户系统 | 8001 |
+| `tool-bridge/` | Tool Bridge：调用方，进程内复用 MCP 会话调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
 | `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
 | `sandbox/` | 工作区沙箱：按会话创建隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
 | `web-console/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
-| `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
+| `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 与 MCP（`/mcp`、`/sse`、`/messages/`）反向代理（整套应用唯一入口） | 8080 |
 
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
 > Tool Bridge=`tool-bridge/` / `tool_bridge`，Agent Runtime=`agent-runtime/` / `agent_runtime`，
@@ -25,16 +25,18 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 > 截图来自远端真实运行环境：聊天页绑定「退款政策」技能和「产品知识库」，回答带 `[1]` 引用。
 
 ```
-浏览器
+浏览器 / MCP 客户端
    │
    ▼
 gateway/nginx :8080
    ├── /api/auth/*、/api/admin/*、/api/model-config/{options,providers} ──▶ hub-server :8001
+   ├── /mcp、/sse、/messages/（MCP）──────────────────────────────────────▶ hub-server :8001
    └── 其余 /api ────────────────────────────────────────────────────────▶ agent-runtime :8003
                                                                              │
                         agent-runtime ── JWT ──▶ hub-server GET /api/auth/me │
                         agent-runtime ── 工具发现/调用 ──▶ tool-bridge :8002 ──MCP──▶ hub-server /mcp
                         agent-runtime ── 工作区工具 ──▶ sandbox :8000 ──▶ 会话容器（--network none）
+                        MCP 客户端 ── Streamable HTTP /mcp 或 SSE /sse+/messages/ ──▶ gateway :8080
 ```
 
 ## 总体架构
@@ -48,7 +50,7 @@ gateway/nginx :8080
                                  │ 同源 HTTP
                     ┌────────────▼────────────┐
                     │ gateway: nginx :8080    │
-                    │ 静态资源 + /api 反向代理 │
+                    │ 静态资源 + /api、MCP 代理 │
                     └───┬─────────────────┬───┘
       /api/auth /admin  │                 │ 其余 /api
       /model-config     │                 │
@@ -57,7 +59,7 @@ gateway/nginx :8080
               │ hub-server      │  │ agent-runtime                       │
               │ 用户 / JWT      │  │ app.py：鉴权、校验、会话、响应      │
               │ 订单 / 简历     │  │ agents.py：Agent 注册表             │
-              │ /mcp MCP 端点   │  │ framework：循环 / 工具 / 网关 /     │
+              │ MCP /mcp /sse   │  │ framework：循环 / 工具 / 网关 /     │
               └───────┬─────────┘  │            事件 / 工作区 / 编排      │
                       ▲            └───────┬──────────────┬──────────────┘
                       │ MCP                │              │
@@ -266,10 +268,9 @@ fi
 三个终端（Hub Server / agent 先 source 同一份 `.env.local`；Tool Bridge不读它，直接起）：
 
 ```bash
-# 终端 1：Hub Server（读 JWT_SECRET）
+# 终端 1：Hub Server（读 JWT_SECRET；ASGI/uvicorn，同时提供 /api 与 /mcp、/sse）
 set -a; source .env.local; set +a
-uv run gunicorn -w 4 -b 0.0.0.0:8001 \
-  --access-logfile - --error-logfile - hub_server.wsgi:app
+uv run uvicorn hub_server.asgi:app --host 0.0.0.0 --port 8001 --access-log
 
 # 终端 2：Tool Bridge（默认 HUB_SERVER_MCP_URL 指向 127.0.0.1:8001/mcp）
 uv run gunicorn -w 4 -b 0.0.0.0:8002 \
@@ -290,11 +291,12 @@ npm run dev        # http://localhost:5173
 # npm run dev -- --host 0.0.0.0 --port 5173
 ```
 
-没有 gunicorn（Windows）时用 Flask 自带服务器：
+没有 gunicorn（Windows）时，Tool Bridge / Agent Runtime 可用 Flask 自带服务器；
+Hub Server 必须用上面的 `uvicorn hub_server.asgi:app`（Flask 自带服务器只提供 `/api` 与旧 `/mcp`，
+不含标准 MCP 传输）：
 
 ```bash
 set -a; source .env.local; set +a
-uv run python -m flask --app hub_server.wsgi run --port 8001
 uv run python -m flask --app tool_bridge.wsgi run --port 8002
 uv run python -m flask --app agent_runtime.wsgi run --port 8003
 ```
@@ -473,10 +475,57 @@ curl -X POST localhost:8002/api/tools/create_order/call -H "Authorization: Beare
      -H 'Content-Type: application/json' -d '{"amount": 99.5}'
 ```
 
+Tool Bridge 的 `McpClient` 在进程内复用 MCP 会话：同步 `list_tools` / `call_tool` 按
+`(MCP URL, sha256(token))` 复用已初始化的 `ClientSession`（每 token 默认一个、同一会话串行），
+空闲超时或认证/网络/协议错误时关闭并在下次调用重建；不会自动重试工具调用。异步
+`alist_tools` / `acall_tool` 不走池，每次新建会话。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `MCP_POOL_MAX_SESSIONS` | `100` | 单 worker 会话池上限；`0` 关闭复用（每次新建，回滚/排障开关） |
+| `MCP_POOL_IDLE_SECONDS` | `300` | 空闲会话回收秒数 |
+| `MCP_POOL_MAX_PER_TOKEN` | `1` | 每个 `(URL, token)` 的最大会话数；默认串行复用 |
+
+每个 gunicorn worker 有独立的池，总连接数约为 `workers × MCP_POOL_MAX_SESSIONS`；池不跨
+worker/进程共享。token 只以 SHA-256 哈希作为池键，不写入日志。
+
 ### 4. 直接调 MCP（任何 MCP 客户端）
 
-MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求头带 `Authorization: Bearer <access_token>`。
-用代码调时可以直接复用Tool Bridge里的 `tool_bridge.client.McpClient`。
+MCP 服务同时提供两种传输，所有请求都必须带 `Authorization: Bearer <access_token>`：
+
+| 传输 | 路径 | 说明 |
+|---|---|---|
+| Streamable HTTP | `POST /mcp` | 默认传输；Tool Bridge 使用它 |
+| SSE | `GET /sse` + `POST /messages/` | 长连接事件流；`/messages/` 发送 JSON-RPC 请求 |
+
+地址：
+
+- 经 gateway（推荐给外部客户端）：`http://<主机>:8080/mcp`、`http://<主机>:8080/sse` + `/messages/`
+- 直连 Hub Server（本地/排障）：`http://127.0.0.1:8001/mcp`、`/sse` + `/messages/`
+
+能力：`tools`（订单/简历工具，名称、参数 schema 与结果不变）、`resources`、`prompts`，
+以及 `progressToken` 进度通知（请求 `_meta.progressToken` 存在时至少发送开始/结束两条）。
+缺少或无效 Bearer 令牌返回 HTTP 401 + `WWW-Authenticate: Bearer`（JSON-RPC error `-32001`）。
+
+| 类型 | 名称 | 说明 |
+|---|---|---|
+| resource | `agent-hub://health` | 服务状态与工具数量 |
+| resource | `agent-hub://users/me` | 当前用户 id/username/role |
+| resource | `agent-hub://orders/{id}` | 当前用户订单；跨用户读取不泄漏内容 |
+| resource | `agent-hub://resumes/{id}` | 当前用户简历；跨用户读取不泄漏内容 |
+| prompt | `summarize-orders` | 参数 `status?`，生成订单总结提示 |
+| prompt | `improve-resume` | 参数 `resume_id?` / `content?`，生成简历优化提示 |
+
+用代码调时可以直接复用 Tool Bridge 里的 `tool_bridge.client.McpClient`（同步方法会复用
+进程内会话池）：
+
+```python
+from tool_bridge.client import McpClient
+
+client = McpClient("http://127.0.0.1:8001/mcp")
+print(client.list_tools(token=TOKEN))
+print(client.call_tool("list_orders", {"status": "paid"}, token=TOKEN))
+```
 
 ## 接口清单
 
@@ -489,7 +538,9 @@ Hub Server：
 | POST | `/api/auth/refresh` | 用 refresh token 换一对新令牌，旧的作废 |
 | POST | `/api/auth/logout` | 撤销 refresh token |
 | GET | `/api/auth/me` | 当前用户信息 |
-| POST | `/mcp` | MCP 端点（JSON-RPC） |
+| POST | `/mcp` | MCP Streamable HTTP（JSON-RPC；Bearer 鉴权） |
+| GET | `/sse` | MCP SSE 事件流（Bearer 鉴权；长连接） |
+| POST | `/messages/` | MCP SSE 客户端消息入口（Bearer 鉴权） |
 | GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
 | PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
 | DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
@@ -513,6 +564,10 @@ MCP 工具：
 | `list_resumes` | `limit`（可选） | 当前用户的简历列表（不含正文） |
 | `get_resume` | `resume_id` | 取简历全文，只能取自己的（管理员除外） |
 | `delete_resume` | `resume_id` | 删除简历，只能删自己的（管理员除外） |
+
+MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://orders/{id}`、
+`agent-hub://resumes/{id}`（后两者按用户归属校验）；MCP prompts：`summarize-orders`、
+`improve-resume`。详细能力与传输见「使用方式 · 直接调 MCP」。
 
 Tool Bridge：
 
@@ -610,6 +665,9 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server` | SQLAlchemy 连接串 |
 | `MCP_PATH` | Hub Server | `/mcp` | MCP 端点路径 |
 | `HUB_SERVER_MCP_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
+| `MCP_POOL_MAX_SESSIONS` | Tool Bridge | `100` | 单 worker 进程内 MCP 会话池上限；`0` = 关闭复用（每次新建，回滚/排障开关） |
+| `MCP_POOL_IDLE_SECONDS` | Tool Bridge | `300` | 池内空闲会话回收秒数；超过后关闭、下次调用重建 |
+| `MCP_POOL_MAX_PER_TOKEN` | Tool Bridge | `1` | 每个 `(MCP URL, token)` 的最大会话数；默认同一 token 串行复用 |
 | `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_tool_bridge_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 | `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime` | agent 库的 SQLAlchemy 连接串 |
@@ -690,9 +748,10 @@ uv run pre-commit run --all-files
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-565 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
-工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
-MCP 客户端的代理环境隔离）、集成测试
+600 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+工具注册、MCP 端点的 JSON-RPC 行为与标准 MCP 传输（Streamable HTTP / SSE）、resources、
+prompts、进度通知与 401、Tool Bridge MCP 会话池（复用/TTL/LRU/错误回收/并发/token 隔离）、
+agent 服务（含数据库弹性回归、生产配置路径回归、MCP 客户端的代理环境隔离）、集成测试
 （把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
@@ -719,13 +778,15 @@ agent-hub/
 │   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
 │   └── hub_server/
 │       ├── app.py           应用入口：配置、注册蓝图、连接数据库并自检
-│       ├── wsgi.py          gunicorn 入口
+│       ├── asgi.py          uvicorn 入口：同一进程提供 MCP + Flask /api、/health
+│       ├── wsgi.py          gunicorn/Flask 旧入口（仅 /api 与旧 /mcp）
 │       ├── auth.py          用户系统、JWT 签发与校验、/api/auth/*
 │       ├── extensions.py    Flask-SQLAlchemy 实例（db）
 │       ├── models.py        ORM 模型（users / refresh_tokens / orders）
 │       ├── alembic.ini      Alembic 配置（script_location 用 %(here)s 定位）
 │       ├── alembic/         迁移环境与版本文件
-│       ├── mcp_endpoint.py  /mcp：Streamable HTTP 传输层（JSON-RPC）
+│       ├── mcp_app.py       标准 MCP：Streamable HTTP/SSE、tools/resources/prompts、Bearer 鉴权
+│       ├── mcp_endpoint.py  旧 Flask /mcp（仅 tools；仅为旧单测/WSGI 入口保留）
 │       ├── tools.py         工具注册表
 │       └── orders.py        订单工具
 ├── tool-bridge/              Tool Bridge（uv workspace 成员）
@@ -735,6 +796,7 @@ agent-hub/
 │       ├── app.py           REST 服务：校验令牌格式后转发
 │       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
+│       ├── pool.py          MCP 会话池（按 URL+token 哈希复用，TTL/LRU）
 │       └── call.py          命令行
 ├── sandbox/                 工作区沙箱服务（uv workspace 成员）：会话容器编排与内部工具 API
 │   ├── Dockerfile           会话容器镜像（bash/coreutils/grep/find/python3 + workspace_ops.py）
@@ -813,17 +875,22 @@ cd deploy && docker compose up -d --no-build gateway
 |---|---|---|
 | `db` | PostgreSQL 17，两个库：`hub_server`（Hub Server）、`agent_runtime`（Agent Runtime） | 127.0.0.1:5432 |
 | `migrate-hub-server` / `migrate-agent-runtime` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
-| `hub-server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
-| `tool-bridge` | Tool Bridge：调用 MCP 的一方 | 不开放 |
+| `hub-server` | Hub Server（ASGI/uvicorn）：MCP 服务端（Streamable HTTP/SSE）+ 用户系统 | 不开放 |
+| `tool-bridge` | Tool Bridge：调用 MCP 的一方，进程内复用 MCP 会话 | 不开放 |
 | `agent-runtime` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
 | `sandbox` | 工作区沙箱：按会话创建隔离容器执行工作区工具；唯一挂载 Docker socket 的服务 | 不开放 |
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
-| `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
+| `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面）与 MCP（`/mcp`、`/sse`、`/messages/`） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，
 其余 `/api` 转给 `agent-runtime`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
+
+Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 8000 端口提供 MCP
+（`/mcp`、`/sse`、`/messages/`）与 Flask `/api`、`/health`。gateway/nginx 对 MCP 路径关闭
+`proxy_buffering`/缓存并把读写超时放大到 3600s（SSE 长连接）；MCP 客户端可经 gateway
+`http://<主机>:8080/mcp` 访问，或本地直连 Hub Server `:8001/mcp`。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime
 容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按
@@ -889,7 +956,7 @@ docker compose exec ollama sh -c \
 
 ```bash
 docker compose up -d db                        # 只起数据库（本地开发/跑测试用）
-docker compose logs -f hub-server tool-bridge agent-runtime gateway # 看日志（gunicorn 默认不带 access log）
+docker compose logs -f hub-server tool-bridge agent-runtime gateway # 看日志（Hub Server 为 uvicorn；其余 gunicorn 默认不带 access log）
 docker compose down                            # 停止并删除容器（数据卷保留）
 docker compose down -v                         # 连数据卷一起删（清空全部数据）
 
@@ -917,9 +984,9 @@ uv run python scripts/cleanup_agent_data.py
 
 ## 已知限制
 
-- `/mcp` 是无状态、只提供 tools 的服务端：不支持服务端主动推送（SSE 长连接）、进度通知、resources、prompts。
-  需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
-- Tool Bridge每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
+- Tool Bridge 的 MCP 会话池按 gunicorn worker 隔离：`-w N` 时总连接数约为
+  `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。
+  `MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**。开启后不再在 agent-runtime
   进程内执行，而是由 `sandbox` 服务在按会话创建的隔离容器内执行：`--network none`（无网络）、

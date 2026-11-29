@@ -112,6 +112,27 @@ workspace 工具（默认关闭）：
         只在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 preset 显式启用时出现
 ```
 
+Hub Server 的 `/mcp` 是标准 MCP 服务端（`hub_server.asgi:app`，uvicorn）：同时提供
+Streamable HTTP（`/mcp`）与 SSE（`/sse` + `/messages/`），除 tools 外还有 resources
+（`agent-hub://health`、`agent-hub://users/me`、`agent-hub://orders/{id}`、
+`agent-hub://resumes/{id}`）、prompts（`summarize-orders`、`improve-resume`）与
+`progressToken` 进度通知。gateway 把 `/mcp`、`/sse`、`/messages/` 转给 Hub Server
+（关闭缓冲、长读超时）；`AGENT_MCP_DIRECT=1` 的 fastmcp 直连走 Streamable HTTP `/mcp`。
+
+Tool Bridge 的 `McpClient` 同步方法（`list_tools` / `call_tool`）在进程内复用 MCP 会话：
+按 `(MCP URL, sha256(token))` 缓存已初始化的 `ClientSession`，每 token 默认一个、串行执行，
+空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。异步 `alist_tools` /
+`acall_tool` 不走池。每个 gunicorn worker 独立一个池，总连接数约为
+`workers × MCP_POOL_MAX_SESSIONS`。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MCP_POOL_MAX_SESSIONS` | `100` | 单 worker 会话池上限；`0` = 关闭复用（每次新建） |
+| `MCP_POOL_IDLE_SECONDS` | `300` | 空闲会话回收秒数 |
+| `MCP_POOL_MAX_PER_TOKEN` | `1` | 每个 `(URL, token)` 的最大会话数 |
+
+token 只以 SHA-256 哈希作为池键，不写入日志。
+
 ### 3.3 编排流程
 
 ```
@@ -306,7 +327,7 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 | `AGENT_WORKSPACE_SANDBOX_URL` | 无（compose `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必填 |
 | `AGENT_WORKSPACE_SANDBOX_TOKEN` | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
 | `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | `30` | 调用 sandbox 的 HTTP 超时（秒） |
-| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连Hub Server |
+| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连 Hub Server Streamable HTTP `/mcp`（演示/排障） |
 | `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
 | `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
 | `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单会话总量上限 |
