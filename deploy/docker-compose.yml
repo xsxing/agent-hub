@@ -122,8 +122,11 @@ services:
       # 可选 embedding 服务（docker-compose.embedding.yml）；空 = 知识库功能不可用，
       # 但 agent 启动不连接、不阻塞。
       AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
+      AGENT_EMBEDDING_API_KEY: ${AGENT_EMBEDDING_API_KEY:-}
       AGENT_EMBEDDING_MODEL: ${AGENT_EMBEDDING_MODEL:-bge-m3}
       AGENT_EMBEDDING_DIM: ${AGENT_EMBEDDING_DIM:-1024}
+      AGENT_EMBEDDING_TIMEOUT: ${AGENT_EMBEDDING_TIMEOUT:-180}
+      AGENT_EMBEDDING_BATCH_SIZE: ${AGENT_EMBEDDING_BATCH_SIZE:-32}
     volumes:
       - agent-workspaces:/data/workspaces
     depends_on:

@@ -1,0 +1,143 @@
+"""知识库 ORM：知识库、文档、切块（pgvector 1024 维）、会话-知识库绑定。"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    LargeBinary,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ..extensions import db
+
+KB_VECTOR_DIM = 1024
+
+
+class KnowledgeBase(db.Model):
+    """一个知识库；owner_user_id 为 NULL 表示管理员共享库。"""
+
+    __tablename__ = "knowledge_bases"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    visibility: Mapped[str] = mapped_column(Text, nullable=False)  # private / shared
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'active'"))
+    embedding_model: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_kb_owner", "owner_user_id"),
+        Index(
+            "uq_kb_private_owner_name",
+            "owner_user_id",
+            "name",
+            unique=True,
+            postgresql_where=text("owner_user_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_kb_shared_name",
+            "name",
+            unique=True,
+            postgresql_where=text("owner_user_id IS NULL"),
+        ),
+    )
+
+
+class KbDocument(db.Model):
+    """知识库中的原始文档；status: ingesting / ready / failed。"""
+
+    __tablename__ = "kb_documents"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    kb_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
+    )
+    filename: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    checksum: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'ingesting'"))
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("kb_id", "checksum", name="uq_kb_documents_kb_checksum"),
+        Index("ix_kb_documents_kb", "kb_id"),
+    )
+
+
+class KbChunk(db.Model):
+    """文档切块；embedding 固定 1024 维（BGE-M3 dense 向量）。"""
+
+    __tablename__ = "kb_chunks"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, Identity(always=True), primary_key=True
+    )
+    kb_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("kb_documents.id", ondelete="CASCADE"), nullable=False
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    heading_path: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    chunk_metadata: Mapped[dict] = mapped_column(
+        "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    embedding: Mapped[list[float]] = mapped_column(Vector(KB_VECTOR_DIM), nullable=False)
+
+    __table_args__ = (
+        Index("ix_kb_chunks_kb", "kb_id"),
+        Index("ix_kb_chunks_document", "document_id"),
+        Index(
+            "ix_kb_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+
+class SessionKnowledgeBase(db.Model):
+    """会话与知识库的绑定；position 保留选择顺序。"""
+
+    __tablename__ = "session_knowledge_bases"
+
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("sessions.session_id", ondelete="CASCADE"), primary_key=True
+    )
+    kb_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

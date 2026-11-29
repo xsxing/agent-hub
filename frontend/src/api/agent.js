@@ -53,6 +53,7 @@ export function listAgents() {
 export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   const body = sessionId ? { session_id: sessionId, message } : { message };
   if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
+  if (Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
   return request(`/api/agents/${encodeURIComponent(agent)}/chat`, {
     method: "POST",
     body,

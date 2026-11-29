@@ -44,6 +44,19 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     return value
 
 
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"{name} 必须是数字，收到 {raw!r}") from None
+    if value < minimum:
+        raise ConfigError(f"{name} 必须 >= {minimum}，收到 {value}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """框架运行配置；所有长度单位为字节，时间单位为秒。"""
@@ -72,6 +85,23 @@ class Settings:
     skill_max_file_bytes: int = 1024 * 1024
     skill_max_files: int = 50
     skill_max_uncompressed_bytes: int = 10 * 1024 * 1024
+
+    # 知识库：会话绑定数、文档/切块上限、检索参数
+    max_session_kbs: int = 5
+    kb_max_document_bytes: int = 2 * 1024 * 1024
+    kb_max_chunks: int = 2000
+    kb_chunk_chars: int = 800
+    kb_chunk_overlap: int = 120
+    kb_search_top_k: int = 5
+    kb_search_min_score: float = 0.2
+
+    # 可选 embedding 服务；为空时知识库接口返回 503，平台启动不受影响
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "bge-m3"
+    embedding_dim: int = 1024
+    embedding_timeout: int = 180
+    embedding_batch_size: int = 32
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -122,5 +152,40 @@ class Settings:
             skill_max_uncompressed_bytes=_env_int(
                 "AGENT_SKILL_MAX_UNCOMPRESSED_BYTES",
                 cls.skill_max_uncompressed_bytes,
+            ),
+            max_session_kbs=_env_int(
+                "AGENT_MAX_SESSION_KBS", cls.max_session_kbs
+            ),
+            kb_max_document_bytes=_env_int(
+                "AGENT_KB_MAX_DOCUMENT_BYTES", cls.kb_max_document_bytes
+            ),
+            kb_max_chunks=_env_int("AGENT_KB_MAX_CHUNKS", cls.kb_max_chunks),
+            kb_chunk_chars=_env_int("AGENT_KB_CHUNK_CHARS", cls.kb_chunk_chars),
+            kb_chunk_overlap=_env_int(
+                "AGENT_KB_CHUNK_OVERLAP", cls.kb_chunk_overlap, minimum=0
+            ),
+            kb_search_top_k=_env_int(
+                "AGENT_KB_SEARCH_TOP_K", cls.kb_search_top_k
+            ),
+            kb_search_min_score=_env_float(
+                "AGENT_KB_SEARCH_MIN_SCORE", cls.kb_search_min_score
+            ),
+            embedding_base_url=_env_str(
+                "AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url
+            ),
+            embedding_api_key=_env_str(
+                "AGENT_EMBEDDING_API_KEY", cls.embedding_api_key
+            ),
+            embedding_model=_env_str(
+                "AGENT_EMBEDDING_MODEL", cls.embedding_model
+            ),
+            embedding_dim=_env_int(
+                "AGENT_EMBEDDING_DIM", cls.embedding_dim
+            ),
+            embedding_timeout=_env_int(
+                "AGENT_EMBEDDING_TIMEOUT", cls.embedding_timeout
+            ),
+            embedding_batch_size=_env_int(
+                "AGENT_EMBEDDING_BATCH_SIZE", cls.embedding_batch_size
             ),
         )

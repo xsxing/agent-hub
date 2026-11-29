@@ -314,8 +314,9 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，会话里选择后，
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
   共享技能由管理员发布，普通用户可复制。详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
-- **知识库/RAG（规划中）**：embedding 服务是可选外部依赖，平台启动**不连接、不探测、不阻塞**；
-  未配置或不可达时知识库接口返回 503，agent 与技能主流程照常工作。
+- **知识库/RAG**：用户在 `/knowledge` 上传 `.md`/`.txt`，切块后用 BGE-M3 向量化并存入 pgvector；
+  会话绑定后 `general` agent 通过 `search_knowledge` 检索并引用原文。embedding 服务是可选外部依赖，
+  平台启动**不连接、不探测、不阻塞**；未配置/不可达时知识库接口返回 503，agent 与技能照常工作。
 - 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
 - 详细设计、环境变量、数据表与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 
@@ -469,7 +470,18 @@ MCP 工具：
 | GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
 | POST | `/api/skills/<id>/publish` | 管理员：发布共享副本 |
 | POST | `/api/skills/<id>/fork` | 复制共享技能到当前用户私有库 |
-| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级技能绑定 `{skill_ids}` |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
+
+项目三知识库接口：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
+| GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
+| POST | `/api/knowledge/bases/<id>/documents` | 上传 `.md`/`.txt`（multipart `file`），同步切块+embedding |
+| DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
+| POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
+| GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
 
 出错时的约定：未带令牌或令牌失效返回 401；连不上项目一或项目一返回协议错误返回 502；
 工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
@@ -550,6 +562,11 @@ def remark_order(order_id: int, note: str) -> dict:
 | `AGENT_EMBEDDING_BASE_URL` | 三 | 空 | 可选 embedding 地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，不阻塞启动 |
 | `AGENT_EMBEDDING_MODEL` | 三 | `bge-m3` | embedding 模型名 |
 | `AGENT_EMBEDDING_DIM` | 三 | `1024` | BGE-M3 向量维度 |
+| `AGENT_MAX_SESSION_KBS` | 三 | `5` | 单会话最多绑定知识库数 |
+| `AGENT_KB_CHUNK_CHARS` | 三 | `800` | 切块字符数 |
+| `AGENT_KB_SEARCH_TOP_K` | 三 | `5` | 默认检索片段数 |
+| `AGENT_KB_SEARCH_MIN_SCORE` | 三 | `0.2` | 余弦相似度阈值 |
+| `AGENT_KB_MAX_DOCUMENT_BYTES` | 三 | `2097152` | 单文档上限 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -613,6 +630,7 @@ agent-hub/
 │       ├── agents.py        agent 注册表（chat/resume/general/planning）
 │       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
 │       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
+│       ├── knowledge/       知识库/RAG：文档入库、pgvector 检索、search_knowledge
 │       ├── chat_agent.py    日常聊天兼容薄层
 │       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）

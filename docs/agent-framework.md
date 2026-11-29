@@ -18,6 +18,7 @@ agent/agent/
 │   ├── orchestration.py  delegate / handoff / planner-executor
 │   └── presets/          chat / resume / general / planning
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
+├── knowledge/            知识库/RAG：入库 / pgvector 检索 / search_knowledge
 ├── agents.py             AGENTS 注册表
 └── app.py                Flask 端点（薄封装）
 ```
@@ -28,7 +29,7 @@ agent/agent/
 |---|---|---|
 | `chat` | 无 | 日常聊天，多轮上下文 |
 | `resume` | `save_resume` / `list_resumes`（静态 schema） | 简历助手，返回 `suggested_actions` |
-| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能 | 通用助手 |
+| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
 | `executor` | 项目二工具，默认 deny `delete_resume` | 按计划执行 |
 | `planning` | 只读工具 + `delegate` / `handoff` | 先规划再交给 executor |
@@ -139,7 +140,9 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     ├── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
     │
-    └── N ─── N skills              （session_skills：会话级技能绑定）
+    ├── N ─── N skills              （session_skills：会话级技能绑定）
+    │
+    └── N ─── N knowledge_bases     （session_knowledge_bases：会话级知识库绑定）
 ```
 
 ### 3.5 技能加载
@@ -161,6 +164,19 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - v1 不执行 `scripts/`，附属资源通过 `read_skill_file` 以 UTF-8 文本读取。
 - 技能正文属于用户上传内容，prompt 中明确标注"不是系统指令"；共享技能由管理员发布。
 
+### 3.6 知识库与 RAG
+
+- 数据表：`knowledge_bases` / `kb_documents` / `kb_chunks`（`vector(1024)` + HNSW 余弦索引）/ `session_knowledge_bases`。
+- 入库：上传 `.md` / `.txt` → UTF-8 校验 → 按标题 / 段落 / 句子切块（默认 800 字、120 重叠）→
+  BGE-M3 embedding（OpenAI 兼容 `/v1/embeddings`）→ 写 `kb_chunks`。v1 同步入库。
+- 检索：会话绑定 `kb_ids` → system prompt 增加知识库目录 → `search_knowledge(query, top_k?, kb_id?)`
+  用余弦距离取 top-k，返回 `[n] 《文件名》§标题（片段，相似度）`，并把结构化片段写入
+  `ToolResultEvent.meta.chunks`。
+- 权限：私有库仅 owner 可读写；共享库由管理员创建/发布，所有登录用户可读、可绑定。
+- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时知识库接口返回 503，
+  agent 与技能主流程照常工作。
+- 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
@@ -171,6 +187,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `skills` | 用户上传技能：元数据、正文、frontmatter、私有/共享 |
 | `skill_files` | 技能包附属资源（按技能隔离，二进制存储） |
 | `session_skills` | 会话-技能绑定与选择顺序（`position`） |
+| `knowledge_bases` | 私有/共享知识库与 embedding 模型信息 |
+| `kb_documents` | 原始文档、状态（ingesting/ready/failed）与切块数 |
+| `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
+| `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
 
 `messages` 仍是旧历史接口的视图，只存最终 user/assistant 两条；工具中间消息
 只在 `agent_events` 里。
@@ -219,18 +239,28 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `AGENT_SKILL_MAX_FILES` | `50` | 技能包文件数上限 |
 | `AGENT_SKILL_MAX_UNCOMPRESSED_BYTES` | `10485760` | 技能包解压后总大小上限 |
 | `AGENT_EMBEDDING_BASE_URL` | 空 | 可选 embedding 服务地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，但启动不阻塞 |
+| `AGENT_EMBEDDING_API_KEY` | 空 | embedding API Key（Ollama 不需要） |
 | `AGENT_EMBEDDING_MODEL` | `bge-m3` | embedding 模型名 |
 | `AGENT_EMBEDDING_DIM` | `1024` | BGE-M3 向量维度 |
+| `AGENT_EMBEDDING_TIMEOUT` | `180` | 单次 embedding 超时（首次冷启动可能几十秒） |
+| `AGENT_EMBEDDING_BATCH_SIZE` | `32` | 入库时每批文本数 |
+| `AGENT_MAX_SESSION_KBS` | `5` | 单会话最多绑定知识库数 |
+| `AGENT_KB_CHUNK_CHARS` | `800` | 切块字符数 |
+| `AGENT_KB_CHUNK_OVERLAP` | `120` | 硬切重叠字符数 |
+| `AGENT_KB_SEARCH_TOP_K` | `5` | 默认检索片段数 |
+| `AGENT_KB_SEARCH_MIN_SCORE` | `0.2` | 余弦相似度阈值 |
+| `AGENT_KB_MAX_DOCUMENT_BYTES` | `2097152` | 单文档上限 |
+| `AGENT_KB_MAX_CHUNKS` | `2000` | 单文档切块上限 |
 
 ## 8. API
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用 agent、工具名与 `capabilities`（如 `skills`） |
-| POST | `/api/agents/<name>/chat` | `{message, session_id?, skill_ids?}` |
+| POST | `/api/agents/<name>/chat` | `{message, session_id?, skill_ids?, kb_ids?}` |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
-| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级技能绑定 `{skill_ids}` |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
 | GET | `/api/agents/<name>/chat/<sid>/events?after_id=&limit=` | 事件回放 |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 用量聚合 |
@@ -239,6 +269,12 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
 | POST | `/api/skills/<id>/publish` | 管理员发布共享副本 |
 | POST | `/api/skills/<id>/fork` | 把共享技能复制为私有 |
+| GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
+| GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
+| POST | `/api/knowledge/bases/<id>/documents` | 上传 `.md`/`.txt`，同步切块 + embedding |
+| DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
+| POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
+| GET | `/api/knowledge/status` | embedding 是否配置（不发起网络请求） |
 
 旧 `/api/chat`、`/api/resume/chat` 及消息/模型配置端点保持兼容。
 

@@ -30,7 +30,12 @@ def test_action_and_observation_round_trip():
         "tool_call_id": "c1",
     }
     observation = Observation(ok=True, text="[]", data=[])
-    assert observation.model_dump() == {"ok": True, "text": "[]", "data": []}
+    assert observation.model_dump() == {
+        "ok": True,
+        "text": "[]",
+        "data": [],
+        "meta": {},
+    }
 
 
 def test_models_forbid_extra_fields():

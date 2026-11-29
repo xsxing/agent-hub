@@ -32,6 +32,15 @@ from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.tools import ToolContext, resolve_tools
 from .framework.workspace import Workspace, build_workspace_source
 from .history import append_message, create_session, get_session_row, list_messages
+from .knowledge.api import bp as knowledge_bp
+from .knowledge.prompt import apply_knowledge
+from .knowledge.service import (
+    KnowledgeError,
+    get_bound_kbs,
+    kb_payload,
+    resolve_kb_ids,
+    set_session_kbs,
+)
 from .mcp_tools import ToolAuthError, ToolProxyError
 from .model_config import ModelConfigError, merge
 from .models import ChatSession
@@ -118,9 +127,12 @@ def create_app(
     auth_url: str | None = None,
     deepseek=None,
     llm_gateway=None,
+    embedding_provider=None,
 ) -> Flask:
     app = Flask(__name__)
     app.config["LLM_GATEWAY"] = llm_gateway
+    # 测试注入；None 时知识库请求按 AGENT_EMBEDDING_* 惰性构造（启动不连接）
+    app.config["EMBEDDING_PROVIDER"] = embedding_provider
     app.config["DEEPSEEK_INJECTED"] = deepseek is not None
     app.config["AGENT_SETTINGS"] = Settings.from_env()
     app.config["MCP_CLIENT_URL"] = mcp_url or os.environ.get(
@@ -188,6 +200,7 @@ def create_app(
     }
     db.init_app(app)
     app.register_blueprint(skills_bp)
+    app.register_blueprint(knowledge_bp)
 
     # CORS 只放行前端开发服务器（部署时 nginx 同源反代，无需 CORS）；
     # 非白名单来源不返回 CORS 头，不开凭据、不开通配
@@ -245,6 +258,11 @@ def create_app(
     @app.errorhandler(SkillError)
     def _skill_failed(e: SkillError):
         """技能操作失败：保留可读中文原因与业务错误码。"""
+        return jsonify({"error": e.code, "message": str(e)}), e.status
+
+    @app.errorhandler(KnowledgeError)
+    def _knowledge_failed(e: KnowledgeError):
+        """知识库操作失败：保留可读中文原因与业务错误码。"""
         return jsonify({"error": e.code, "message": str(e)}), e.status
 
     @app.errorhandler(413)
@@ -382,17 +400,38 @@ def create_app(
                 }), 400
             requested_skills = resolve_skill_ids(skill_ids, g.user, settings)
 
+        kb_ids = body.get("kb_ids")
+        requested_kbs = None
+        if kb_ids is not None:
+            if not isinstance(kb_ids, list) or not all(
+                isinstance(item, str) for item in kb_ids
+            ):
+                return jsonify({
+                    "error": "invalid_request",
+                    "message": "kb_ids 必须是字符串数组",
+                }), 400
+            if kb_ids and not agent.knowledge_enabled:
+                return jsonify({
+                    "error": "knowledge_not_supported",
+                    "message": "该 agent 不支持知识库",
+                }), 400
+            requested_kbs = resolve_kb_ids(kb_ids, g.user, settings)
+
         session_row = None
         if session_id is None:
             session_id = create_session(g.user["id"], agent.name)
             if requested_skills is not None:
                 set_session_skills(session_id, requested_skills)
+            if requested_kbs is not None:
+                set_session_kbs(session_id, requested_kbs)
         else:
             session_row = _owned_session(session_id, agent.name)
             if session_row is None:
                 return jsonify({"error": "not_found", "message": "会话不存在"}), 404
             if requested_skills is not None:
                 set_session_skills(session_id, requested_skills)
+            if requested_kbs is not None:
+                set_session_kbs(session_id, requested_kbs)
         override = {
             "model": session_row.get("model_override"),
             "reasoning_effort": session_row.get("effort_override"),
@@ -404,8 +443,15 @@ def create_app(
             if requested_skills is not None
             else get_bound_skills(session_id, g.user, settings)
         )
+        bound_kbs = (
+            requested_kbs
+            if requested_kbs is not None
+            else get_bound_kbs(session_id, g.user, settings)
+        )
+        agent = apply_knowledge(agent, bound_kbs, settings)
         agent = apply_skills(agent, bound_skills, settings)
         bound_skill_ids = [skill.id for skill in bound_skills]
+        bound_kb_ids = [kb.id for kb in bound_kbs]
 
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
         # 若先写入再取，同一条 user 消息会进上下文两次
@@ -465,7 +511,10 @@ def create_app(
                     session_id=session_id,
                     agent_name=agent.name,
                     workspace=workspace,
-                    extra={"skill_ids": bound_skill_ids},
+                    extra={
+                        "skill_ids": bound_skill_ids,
+                        "kb_ids": bound_kb_ids,
+                    },
                 )
                 if agent.name == "planning":
                     result = run_orchestrated(
@@ -503,7 +552,10 @@ def create_app(
                 "title": agent.title,
                 "description": agent.description,
                 "tools": _agent_tool_names(agent, token),
-                "capabilities": {"skills": agent.skills_enabled},
+                "capabilities": {
+                    "skills": agent.skills_enabled,
+                    "knowledge": agent.knowledge_enabled,
+                },
             }
             for agent in list_agents()
         ])
@@ -566,12 +618,14 @@ def create_app(
         return _session_model_config(session_id, "resume")
 
     def _resources_payload(session_id: str) -> dict:
-        skills = get_bound_skills(
-            session_id, g.user, app.config["AGENT_SETTINGS"]
-        )
+        settings = app.config["AGENT_SETTINGS"]
+        skills = get_bound_skills(session_id, g.user, settings)
+        kbs = get_bound_kbs(session_id, g.user, settings)
         return {
             "skill_ids": [skill.id for skill in skills],
             "skills": [skill_payload(skill, g.user) for skill in skills],
+            "kb_ids": [kb.id for kb in kbs],
+            "knowledge_bases": [kb_payload(kb, g.user) for kb in kbs],
         }
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/resources")
@@ -579,10 +633,10 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None:
             return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
-        if not agent.skills_enabled:
+        if not (agent.skills_enabled or agent.knowledge_enabled):
             return jsonify({
-                "error": "skills_not_supported",
-                "message": "该 agent 不支持技能",
+                "error": "resources_not_supported",
+                "message": "该 agent 不支持技能或知识库",
             }), 400
         if _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
@@ -593,10 +647,10 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None:
             return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
-        if not agent.skills_enabled:
+        if not (agent.skills_enabled or agent.knowledge_enabled):
             return jsonify({
-                "error": "skills_not_supported",
-                "message": "该 agent 不支持技能",
+                "error": "resources_not_supported",
+                "message": "该 agent 不支持技能或知识库",
             }), 400
         if _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
@@ -607,15 +661,41 @@ def create_app(
                 "message": "请求体必须是 JSON 对象",
             }), 400
         skill_ids = body.get("skill_ids")
-        if not isinstance(skill_ids, list):
+        kb_ids = body.get("kb_ids")
+        if skill_ids is None and kb_ids is None:
             return jsonify({
                 "error": "invalid_request",
-                "message": "skill_ids 必须是数组",
+                "message": "至少提供 skill_ids 或 kb_ids",
             }), 400
-        rows = resolve_skill_ids(
-            skill_ids, g.user, app.config["AGENT_SETTINGS"]
-        )
-        set_session_skills(session_id, rows)
+        settings = app.config["AGENT_SETTINGS"]
+        if skill_ids is not None:
+            if not isinstance(skill_ids, list):
+                return jsonify({
+                    "error": "invalid_request",
+                    "message": "skill_ids 必须是数组",
+                }), 400
+            if skill_ids and not agent.skills_enabled:
+                return jsonify({
+                    "error": "skills_not_supported",
+                    "message": "该 agent 不支持技能",
+                }), 400
+            set_session_skills(
+                session_id, resolve_skill_ids(skill_ids, g.user, settings)
+            )
+        if kb_ids is not None:
+            if not isinstance(kb_ids, list):
+                return jsonify({
+                    "error": "invalid_request",
+                    "message": "kb_ids 必须是数组",
+                }), 400
+            if kb_ids and not agent.knowledge_enabled:
+                return jsonify({
+                    "error": "knowledge_not_supported",
+                    "message": "该 agent 不支持知识库",
+                }), 400
+            set_session_kbs(
+                session_id, resolve_kb_ids(kb_ids, g.user, settings)
+            )
         return jsonify(_resources_payload(session_id))
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/model-config")

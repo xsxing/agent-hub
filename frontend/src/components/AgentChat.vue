@@ -12,6 +12,7 @@ import {
   getAgentResources,
 } from "../api/agent";
 import { listSkills } from "../api/skills";
+import { listKnowledgeBases } from "../api/knowledge";
 
 const props = defineProps({
   agent: { type: String, required: true },
@@ -26,6 +27,11 @@ const selectedSkillIds = ref([]);
 const skillPanelOpen = ref(false);
 const skillError = ref("");
 const skillsEnabled = computed(() => Boolean(props.capabilities?.skills));
+const knowledgeBases = ref([]);
+const selectedKbIds = ref([]);
+const kbPanelOpen = ref(false);
+const kbError = ref("");
+const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
 
 const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
@@ -33,6 +39,7 @@ const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMe
     send: (sid, message) =>
       sendAgentMessage(props.agent, sid, message, {
         skill_ids: selectedSkillIds.value,
+        kb_ids: selectedKbIds.value,
       }),
     fetchMessages: (sid) => getAgentMessages(props.agent, sid),
   });
@@ -54,19 +61,44 @@ async function loadSkills() {
   }
 }
 
+async function loadKnowledgeBases() {
+  try {
+    const data = await listKnowledgeBases();
+    knowledgeBases.value = Array.isArray(data)
+      ? data.filter(
+          (kb) =>
+            kb &&
+            kb.status === "active" &&
+            (kb.owned || kb.shared)
+        )
+      : [];
+  } catch (error) {
+    kbError.value =
+      error && error.message ? error.message : "加载知识库失败";
+  }
+}
+
 onMounted(() => {
   restore();
   if (skillsEnabled.value) loadSkills();
+  if (knowledgeEnabled.value) loadKnowledgeBases();
 });
 
-// 恢复/切换会话后同步该会话已绑定的技能
+// 恢复/切换会话后同步该会话已绑定的技能与知识库
 watch(sessionId, async (sid) => {
-  if (!sid || !skillsEnabled.value) return;
+  if (!sid || (!skillsEnabled.value && !knowledgeEnabled.value)) return;
   try {
     const data = await getAgentResources(props.agent, sid);
-    selectedSkillIds.value = Array.isArray(data.skill_ids) ? data.skill_ids : [];
+    if (skillsEnabled.value) {
+      selectedSkillIds.value = Array.isArray(data.skill_ids)
+        ? data.skill_ids
+        : [];
+    }
+    if (knowledgeEnabled.value) {
+      selectedKbIds.value = Array.isArray(data.kb_ids) ? data.kb_ids : [];
+    }
   } catch {
-    // 技能资源读取失败不阻塞对话
+    // 资源读取失败不阻塞对话
   }
 });
 
@@ -135,6 +167,43 @@ function submit() {
                 type="button"
                 class="btn btn-secondary"
                 @click="skillPanelOpen = false"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+        <div v-if="knowledgeEnabled" class="skill-control">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="sending"
+            @click="kbPanelOpen = !kbPanelOpen"
+          >
+            知识库{{ selectedKbIds.length ? ` (${selectedKbIds.length})` : "" }}
+          </button>
+          <div v-if="kbPanelOpen" class="skill-popover">
+            <div v-if="kbError" class="error-bar" role="alert">{{ kbError }}</div>
+            <div v-else-if="knowledgeBases.length === 0" class="hint">
+              还没有知识库，去“知识库”页创建并上传文档。
+            </div>
+            <label v-for="kb in knowledgeBases" :key="kb.id" class="skill-row">
+              <input v-model="selectedKbIds" type="checkbox" :value="kb.id" />
+              <span class="skill-name">{{ kb.name }}</span>
+              <span class="skill-desc">{{ kb.description || "无描述" }}</span>
+            </label>
+            <div class="skill-actions">
+              <router-link
+                to="/knowledge"
+                class="btn btn-secondary"
+                @click="kbPanelOpen = false"
+              >
+                管理知识库
+              </router-link>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                @click="kbPanelOpen = false"
               >
                 关闭
               </button>

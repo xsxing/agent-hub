@@ -204,6 +204,7 @@ def run(
                         tool_call_id=call_id,
                         ok=observation.ok,
                         text=observation.text,
+                        meta=observation.meta,
                     )
                 )
                 messages.append(

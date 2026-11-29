@@ -47,6 +47,7 @@ class Observation(BaseModel):
     ok: bool
     text: str
     data: Any | None = None
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolSpec(BaseModel):
@@ -115,6 +116,7 @@ class AgentSpec(BaseModel):
     suggest_actions: bool = False
     workspace_tools: bool = False
     skills_enabled: bool = False
+    knowledge_enabled: bool = False
     enabled: bool = True
 
     @field_validator("name")

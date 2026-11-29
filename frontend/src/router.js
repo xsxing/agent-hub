@@ -5,6 +5,7 @@ import ChatView from "./views/ChatView.vue";
 import ResumeView from "./views/ResumeView.vue";
 import AgentView from "./views/AgentView.vue";
 import SkillsView from "./views/SkillsView.vue";
+import KnowledgeView from "./views/KnowledgeView.vue";
 import UsersView from "./views/UsersView.vue";
 import SettingsView from "./views/SettingsView.vue";
 
@@ -17,6 +18,7 @@ const router = createRouter({
     { path: "/resume", name: "resume", component: ResumeView },
     { path: "/agents/:name?", name: "agents", component: AgentView },
     { path: "/skills", name: "skills", component: SkillsView },
+    { path: "/knowledge", name: "knowledge", component: KnowledgeView },
     { path: "/settings", name: "settings", component: SettingsView, meta: { admin: true } },
     { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
     { path: "/:pathMatch(.*)*", redirect: "/chat" },

@@ -18,6 +18,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from agent import models  # noqa: F401  导入即把 ChatSession / Message 注册进 db.metadata
+from agent.knowledge import models as knowledge_models  # noqa: F401  注册知识库相关表
 from agent.skills import models as skill_models  # noqa: F401  注册技能相关表
 from agent.extensions import db
 

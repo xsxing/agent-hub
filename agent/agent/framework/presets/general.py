@@ -35,6 +35,7 @@ def build_general_agent(direct: bool | None = None) -> AgentSpec:
         temperature=0.3,
         workspace_tools=True,
         skills_enabled=True,
+        knowledge_enabled=True,
     )
 
 
