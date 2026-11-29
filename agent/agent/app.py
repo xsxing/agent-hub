@@ -18,13 +18,23 @@ from flask_cors import CORS
 from sqlalchemy import inspect
 
 from . import mcp_tools, resume_agent
-from .chat_agent import build_messages
+from .agents import AGENTS, get_agent, list_agents
+from .config_forward_proxy import ConfigFetchError, fetch_backend_config
 from .deepseek import DeepseekError, _default_deepseek
 from .extensions import db
+from .framework.agent import build_messages as build_agent_messages
+from .framework.agent import run as run_agent_runtime
+from .framework.config import Settings
+from .framework.llm import LLMConfig, LLMResponse, LitellmGateway
+from .framework.models import ToolBinding
+from .framework.orchestration import run_orchestrated
+from .framework.persistence import EventStore, RunStore, SessionBusy
+from .framework.tools import ToolContext, resolve_tools
+from .framework.workspace import Workspace, build_workspace_source
 from .history import append_message, create_session, get_session_row, list_messages
-from .models import ChatSession
 from .mcp_tools import ToolAuthError, ToolProxyError
-from .resume_agent import SYSTEM_PROMPT
+from .model_config import ModelConfigError, merge
+from .models import ChatSession
 from .suggest_actions import suggest_actions
 
 # 环境变量默认值（见全局约束）
@@ -39,6 +49,28 @@ class AuthError(Exception):
 
 class AuthUnavailable(Exception):
     """鉴权服务本身不可用：项目一异常、响应异常或网络失败（非令牌问题）。"""
+
+
+class _SessionGateway:
+    """把旧的 ``_call_deepseek`` 适配成 LLMGateway，用于兼容测试注入与旧配置路径。"""
+
+    def __init__(self, call, session_override: dict | None):
+        self._call = call
+        self._session_override = session_override
+
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        config: LLMConfig,
+    ) -> LLMResponse:
+        content, tool_calls = self._call(
+            messages,
+            tools=tools,
+            temperature=config.temperature,
+            session_override=self._session_override,
+        )
+        return LLMResponse(content=content or "", tool_calls=list(tool_calls or []))
 
 
 def verify_user(token: str, auth_url: str) -> dict:
@@ -76,8 +108,12 @@ def create_app(
     mcp_url: str | None = None,
     auth_url: str | None = None,
     deepseek=None,
+    llm_gateway=None,
 ) -> Flask:
     app = Flask(__name__)
+    app.config["LLM_GATEWAY"] = llm_gateway
+    app.config["DEEPSEEK_INJECTED"] = deepseek is not None
+    app.config["AGENT_SETTINGS"] = Settings.from_env()
     app.config["MCP_CLIENT_URL"] = mcp_url or os.environ.get(
         "MCP_CLIENT_URL", DEFAULT_MCP_CLIENT_URL
     )
@@ -209,8 +245,91 @@ def create_app(
             return None
         return row
 
-    @app.post("/api/chat")
-    def chat():
+    def _messages_payload(session_id: str):
+        rows = list_messages(session_id)
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"],
+                "created_at": row["created_at"].isoformat(),
+            }
+            for row in rows
+        ]
+
+    def _gateway_for(agent, override: dict | None, token: str):
+        """按注入情况选择网关：显式网关 > 注入的 fake > 生产 litellm。"""
+        if app.config.get("LLM_GATEWAY") is not None:
+            return app.config["LLM_GATEWAY"], LLMConfig(
+                provider="injected", base_url="", api_key="", model="",
+                temperature=agent.temperature,
+            )
+        if app.config.get("DEEPSEEK_INJECTED"):
+            # 用 _call_deepseek 做签名适配：旧 fake 可能不接受 session_override
+            return _SessionGateway(_call_deepseek, override), LLMConfig(
+                provider="compat", base_url="", api_key="", model="",
+                temperature=agent.temperature,
+            )
+        try:
+            backend = fetch_backend_config(app.config["MCP_CLIENT_URL"], token)
+            effective = merge(backend, override)
+        except (ModelConfigError, ConfigFetchError) as e:
+            raise DeepseekError(e.kind, str(e)) from None
+        provider = backend.get("provider")
+        config = LLMConfig(
+            provider=provider if isinstance(provider, str) and provider else "custom",
+            base_url=effective.base_url,
+            api_key=effective.api_key,
+            model=effective.model,
+            reasoning_effort=effective.reasoning_effort,
+            temperature=agent.temperature,
+            supports_effort=backend.get("supports_effort") is not False,
+        )
+        return LitellmGateway(), config
+
+    def _agent_tool_names(agent, token: str) -> list[str]:
+        """列出 agent 的工具名；动态来源失败时降级为空列表，不影响元数据接口。"""
+        try:
+            ctx = ToolContext(
+                token=token,
+                mcp_client_url=app.config["MCP_CLIENT_URL"],
+                user_id=g.user["id"],
+                session_id="",
+                agent_name=agent.name,
+            )
+            return [spec.name for spec in resolve_tools(agent.tools, ctx).specs]
+        except Exception as e:  # noqa: BLE001 - 元数据接口不应因工具发现失败而 502
+            app.logger.warning("列出 agent %s 的工具失败: %s", agent.name, e)
+            return []
+
+    def _agent_with_workspace(agent, session_id: str):
+        """按双重开关给 agent 追加工作区工具源，并构造本会话 Workspace。"""
+        settings = app.config["AGENT_SETTINGS"]
+        source = build_workspace_source(settings, agent.workspace_tools)
+        if source is None:
+            return agent, None
+        # 规划类只读：只暴露 glob/grep；执行类可暴露终端与文件编辑
+        names = (
+            {"glob", "grep"}
+            if agent.name in ("planner", "planning")
+            else {"terminal", "file_editor", "glob", "grep"}
+        )
+        allow = None if agent.tools.allow is None else agent.tools.allow | names
+        binding = ToolBinding(
+            sources=tuple(agent.tools.sources) + (source,),
+            allow=allow,
+            deny=agent.tools.deny,
+        )
+        workspace = Workspace(
+            settings.workspace_root, g.user["id"], session_id, settings
+        )
+        return agent.model_copy(update={"tools": binding}), workspace
+
+    def _handle_agent(agent_name: str):
+        """统一 agent 端点：校验、会话、运行、事件落库、消息视图与建议动作。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
+
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
@@ -223,9 +342,9 @@ def create_app(
 
         session_row = None
         if session_id is None:
-            session_id = create_session(g.user["id"], "chat")
+            session_id = create_session(g.user["id"], agent.name)
         else:
-            session_row = _owned_session(session_id, "chat")
+            session_row = _owned_session(session_id, agent.name)
             if session_row is None:
                 return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         override = {
@@ -233,14 +352,114 @@ def create_app(
             "reasoning_effort": session_row.get("effort_override"),
         } if session_row else None
 
+        agent, workspace = _agent_with_workspace(agent, session_id)
+
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
         # 若先写入再取，同一条 user 消息会进上下文两次
         history_rows = list_messages(session_id)
+        token = request.headers["Authorization"][len("Bearer "):]
+
+        run_store = RunStore(db.session)
+        try:
+            run_id = run_store.start(session_id, agent.name)
+        except SessionBusy:
+            return jsonify({
+                "error": "session_busy",
+                "message": "该会话已有运行中的请求，请稍后再试",
+            }), 409
+
         append_message(session_id, "user", message)
-        messages = build_messages(history_rows, message)
-        content, _tool_calls = _call_deepseek(messages, session_override=override)
-        append_message(session_id, "assistant", content)
-        return jsonify({"session_id": session_id, "reply": content})
+        messages = build_agent_messages(
+            history_rows, message, agent.system_prompt, agent.history_limit
+        )
+        event_store = EventStore(db.session)
+
+        def sink(event):
+            event_store.append(event)
+
+        def cancel_check() -> bool:
+            return RunStore(db.session).is_cancelled(run_id)
+
+        try:
+            if agent.name == "resume":
+                result = resume_agent.run_result(
+                    messages,
+                    token,
+                    app.config["MCP_CLIENT_URL"],
+                    _call_deepseek,
+                    session_override=override,
+                    event_sink=sink,
+                    run_id=run_id,
+                    cancel_check=cancel_check,
+                    session_id=session_id,
+                    user_id=g.user["id"],
+                )
+            else:
+                if agent.name == "chat":
+                    # 旧聊天端点必须继续走 _call_deepseek：生产配置路径的
+                    # build_client 注入与测试 fake 都挂在这条链路上。
+                    gateway = _SessionGateway(_call_deepseek, override)
+                    config = LLMConfig(
+                        provider="compat", base_url="", api_key="", model="",
+                        temperature=agent.temperature,
+                    )
+                else:
+                    gateway, config = _gateway_for(agent, override, token)
+                ctx = ToolContext(
+                    token=token,
+                    mcp_client_url=app.config["MCP_CLIENT_URL"],
+                    user_id=g.user["id"],
+                    session_id=session_id,
+                    agent_name=agent.name,
+                    workspace=workspace,
+                )
+                if agent.name == "planning":
+                    result = run_orchestrated(
+                        agent, messages, gateway, config, ctx, AGENTS,
+                        event_sink=sink, run_id=run_id,
+                    )
+                else:
+                    result = run_agent_runtime(
+                        agent, messages, gateway, config, ctx,
+                        event_sink=sink, run_id=run_id, cancel_check=cancel_check,
+                    )
+            run_store.finish(run_id, result.stop_reason, result.metrics)
+        except Exception:
+            # 事件已尽量落库；运行记录必须离开 running，避免会话永久 409
+            try:
+                run_store.finish(run_id, "error")
+            except Exception:  # noqa: BLE001 - 保留原始异常
+                app.logger.exception("标记运行失败时出错 run_id=%s", run_id)
+            raise
+
+        append_message(session_id, "assistant", result.reply)
+        payload = {"session_id": session_id, "reply": result.reply}
+        if agent.suggest_actions:
+            payload["suggested_actions"] = suggest_actions(
+                result.reply, result.executed_tools
+            )
+        return jsonify(payload)
+
+    @app.get("/api/agents")
+    def agents_list():
+        token = request.headers["Authorization"][len("Bearer "):]
+        return jsonify([
+            {
+                "name": agent.name,
+                "title": agent.title,
+                "description": agent.description,
+                "tools": _agent_tool_names(agent, token),
+            }
+            for agent in list_agents()
+        ])
+
+    @app.post("/api/agents/<agent_name>/chat")
+    def agent_chat(agent_name: str):
+        return _handle_agent(agent_name)
+
+    @app.post("/api/chat")
+    def chat():
+        return _handle_agent("chat")
 
     def _session_model_config(session_id: str, kind: str):
         """GET/PATCH /api/<kind>/chat/<sid>/model-config 的公共实现。"""
@@ -291,21 +510,62 @@ def create_app(
     def resume_model_config_patch(session_id: str):
         return _session_model_config(session_id, "resume")
 
+    @app.get("/api/agents/<agent_name>/chat/<session_id>/model-config")
+    def agent_model_config_get(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None:
+            return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
+        return _session_model_config(session_id, agent.name)
+
+    @app.patch("/api/agents/<agent_name>/chat/<session_id>/model-config")
+    def agent_model_config_patch(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None:
+            return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
+        return _session_model_config(session_id, agent.name)
+
     @app.get("/api/chat/<session_id>/messages")
     def chat_messages(session_id: str):
         if _owned_session(session_id, "chat") is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
-        rows = list_messages(session_id)
-        return jsonify(
-            [
-                {
-                    "role": row["role"],
-                    "content": row["content"],
-                    "created_at": row["created_at"].isoformat(),
-                }
-                for row in rows
-            ]
-        )
+        return jsonify(_messages_payload(session_id))
+
+    @app.get("/api/agents/<agent_name>/chat/<session_id>/messages")
+    def agent_messages(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None or _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        return jsonify(_messages_payload(session_id))
+
+    @app.post("/api/agents/<agent_name>/chat/<session_id>/cancel")
+    def agent_cancel(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None or _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        cancelled = RunStore(db.session).request_cancel(session_id)
+        return jsonify({"session_id": session_id, "cancelled": cancelled})
+
+    @app.get("/api/agents/<agent_name>/chat/<session_id>/events")
+    def agent_events(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None or _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        try:
+            after_id = int(request.args.get("after_id", 0))
+            limit = int(request.args.get("limit", 100))
+        except ValueError:
+            return jsonify({"error": "invalid_request", "message": "after_id/limit 必须是整数"}), 400
+        if after_id < 0 or not 1 <= limit <= 500:
+            return jsonify({"error": "invalid_request", "message": "after_id >= 0 且 limit 在 1..500"}), 400
+        events = EventStore(db.session).list(session_id, after_id, limit)
+        return jsonify([event.model_dump(mode="json") for event in events])
+
+    @app.get("/api/agents/<agent_name>/chat/<session_id>/usage")
+    def agent_usage(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None or _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        return jsonify({"session_id": session_id, **RunStore(db.session).usage(session_id)})
 
     # —— 简历转发端点：转发到项目二的简历工具，身份由请求头令牌经链路传递 ——
 
@@ -328,56 +588,12 @@ def create_app(
     def resume_chat_messages(session_id: str):
         if _owned_session(session_id, "resume") is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
-        rows = list_messages(session_id)
-        return jsonify(
-            [
-                {
-                    "role": row["role"],
-                    "content": row["content"],
-                    "created_at": row["created_at"].isoformat(),
-                }
-                for row in rows
-            ]
-        )
+        return jsonify(_messages_payload(session_id))
 
     @app.post("/api/resume/chat")
     def resume_chat():
-        """简历 agent：校验与存储同 /api/chat，LLM 换成带工具循环的 resume_agent.run。"""
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict):
-            return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
-        message = body.get("message")
-        if not isinstance(message, str) or not message.strip():
-            return jsonify({"error": "invalid_request", "message": "message 必须是非空字符串"}), 400
-        session_id = body.get("session_id")
-        if session_id is not None and not isinstance(session_id, str):
-            return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
-
-        session_row = None
-        if session_id is None:
-            session_id = create_session(g.user["id"], "resume")
-        else:
-            session_row = _owned_session(session_id, "resume")
-            if session_row is None:
-                return jsonify({"error": "not_found", "message": "会话不存在"}), 404
-        override = {
-            "model": session_row.get("model_override"),
-            "reasoning_effort": session_row.get("effort_override"),
-        } if session_row else None
-
-        history_rows = list_messages(session_id)
-        append_message(session_id, "user", message)
-        messages = build_messages(history_rows, message, system_prompt=SYSTEM_PROMPT)
-        reply, executed_tools = resume_agent.run(
-            messages, request.headers["Authorization"][len("Bearer "):],
-            app.config["MCP_CLIENT_URL"], _call_deepseek,
-            session_override=override)
-        append_message(session_id, "assistant", reply)
-        return jsonify({
-            "session_id": session_id,
-            "reply": reply,
-            "suggested_actions": suggest_actions(reply, executed_tools),
-        })
+        """简历 agent：兼容旧端点，内部走统一运行时（含事件落库）。"""
+        return _handle_agent("resume")
 
     @app.get("/api/resume/list")
     def resume_list():

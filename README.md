@@ -1,23 +1,163 @@
-# mcp-demo：Flask MCP 服务端 + 调用方 + AI agent + 前端
+# mcp-demo：MCP 服务端 + 调用方 + 自研多 agent 运行时 + 前端
 
 单仓库内的三个后端子项目与一个 Vue 前端（项目四），项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
+项目三内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
+支持事件持久化、工作区工具与 planner/executor 编排。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
 | `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
 | `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
-| `agent/` | 项目三：AI agent 服务（日常聊天 + 简历助手，DeepSeek） | 8003 |
-| `frontend/` | 项目四：Vue 3 前端（详见 `frontend/README.md`） | 5173 |
+| `agent/` | 项目三：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
+| `frontend/` | 项目四：Vue 3 前端（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173 |
 
 ```
-浏览器（项目四）/ 脚本
-   │  /api/auth/* 直达项目一（登录后其余 /api 走项目三）
+浏览器
+   │
    ▼
-项目三 agent ──JWT 透传鉴权（GET /api/auth/me）──▶ 项目一 /mcp
-   │                                              ▲
-   └── 工具调用 POST /api/tools/<name>/call ──▶ 项目二 ──MCP（Streamable HTTP）──┘
-                                                  验令牌 → 识别用户 → 执行工具
+web/nginx :8080
+   ├── /api/auth/*、/api/admin/*、/api/model-config/{options,providers} ──▶ server :8001
+   └── 其余 /api ────────────────────────────────────────────────────────▶ agent :8003
+                                                                             │
+                        agent ── JWT 透传鉴权 ──▶ server GET /api/auth/me    │
+                        agent ── 工具发现/调用 ──▶ client :8002 ──MCP──▶ server /mcp
 ```
+
+## 总体架构
+
+### 设计图
+
+```
+┌────────────────────────────── 浏览器 ──────────────────────────────┐
+│  Vue 3 前端：聊天 / 简历工作台 / 助手（/agents）/ 设置 / 用户      │
+└────────────────────────────────┬───────────────────────────────────┘
+                                 │ 同源 HTTP
+                    ┌────────────▼────────────┐
+                    │ web: nginx :8080        │
+                    │ 静态资源 + /api 反向代理 │
+                    └───┬─────────────────┬───┘
+      /api/auth /admin  │                 │ 其余 /api
+      /model-config     │                 │
+                        ▼                 ▼
+              ┌─────────────────┐  ┌─────────────────────────────────────┐
+              │ server :8001    │  │ agent :8003                         │
+              │ 用户 / JWT      │  │ app.py：鉴权、校验、会话、响应      │
+              │ 订单 / 简历     │  │ agents.py：Agent 注册表             │
+              │ /mcp MCP 端点   │  │ framework：循环 / 工具 / 网关 /     │
+              └───────┬─────────┘  │            事件 / 工作区 / 编排      │
+                      ▲            └───────┬──────────────┬──────────────┘
+                      │ MCP                │              │
+              ┌───────┴─────────┐          │              │ 运行/事件/文件
+              │ client :8002    │◀─────────┘              ▼
+              │ REST 工具代理   │  工具发现/执行   ┌──────────────────────┐
+              └─────────────────┘                  │ PostgreSQL            │
+                                                   │  mcp_demo             │
+                                                   │  mcp_demo_agent       │
+                                                   └──────────────────────┘
+                                                   ┌──────────────────────┐
+                                                   │ workspace 命名卷      │
+                                                   │ 默认关闭，按需启用    │
+                                                   └──────────────────────┘
+```
+
+### 模块设计
+
+```
+agent/agent/
+├── app.py               Flask 端点：鉴权、参数校验、会话归属、事件落库
+├── agents.py            Agent 注册表：name -> AgentSpec
+├── framework/
+│   ├── models.py        pydantic：Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
+│   ├── agent.py         通用循环：LLM -> tool_calls -> observations -> finish
+│   ├── llm.py           LLMGateway：litellm / OpenAI 兼容 / Callable / Fake
+│   ├── tools.py         ToolSource：静态 / 项目二 REST / fastmcp 直连
+│   ├── persistence.py   RunStore / EventStore / FileStore / 过期清理
+│   ├── workspace.py     会话工作区 + Terminal / FileEditor / Glob / Grep
+│   ├── orchestration.py delegate / handoff / planner-executor
+│   └── presets/         chat / resume / general / planning
+├── chat_agent.py        旧聊天兼容薄层（build_messages）
+├── resume_agent.py      旧简历兼容薄层（run -> 运行时）
+└── models.py            SQLAlchemy ORM：sessions / messages / agent_runs / agent_events / agent_files
+```
+
+### 一次 agent 请求流程
+
+```
+POST /api/agents/<name>/chat
+        │
+        ▼
+[1] 鉴权：Authorization: Bearer -> server GET /api/auth/me
+        │
+        ▼
+[2] 校验 body / agent 是否存在 / session 是否属于当前用户
+        │
+        ▼
+[3] RunStore.start(session_id)
+        ├── 已有 running ──▶ 409 session_busy
+        └── 超过 15 分钟的遗留 running 自动置为 error
+        │
+        ▼
+[4] 取 messages 历史；追加本次 user 消息
+        │
+        ▼
+[5] build_messages(system + 最近 N 条 + 本次消息)
+        │
+        ▼
+[6] 选择网关：litellm / OpenAI 兼容 / 测试注入 fake
+        │
+        ▼
+[7] 工具循环（最多 max_loops）：
+        LLM.chat(tools)
+          ├── 无 tool_calls ──▶ 完成
+          └── 有 tool_calls
+                ├── ToolSource.execute()
+                │     └── client REST ──MCP──▶ server /mcp
+                └── 回填 tool 消息，继续
+        │
+        ▼
+[8] 每条事件写 agent_events；RunStore.finish(status, metrics)
+        │
+        ▼
+[9] messages 追加 assistant；resume 追加 suggested_actions
+        │
+        ▼
+返回 {session_id, reply, ...}
+```
+
+### 工具与编排流程
+
+```
+general agent（默认工具源）：
+  RestMcpProxySource
+    ├── GET  /api/tools               ──▶ client ──▶ server /mcp（发现 schema）
+    └── POST /api/tools/<name>/call   ──▶ client ──▶ server /mcp（执行）
+  可选：AGENT_MCP_DIRECT=1 时增加 fastmcp 直连 server /mcp
+
+planning 编排：
+  planner（只读工具）
+      │ delegate(agent=executor, task=...)
+      ▼
+  executor（可写工具，默认 deny delete_resume）
+      │
+      └── 同一 session / 同一 workspace
+          events.agent = planner / executor
+          events.parent_run_id = 父 run
+  限制：深度 2、总模型调用 32、handoff 3
+```
+
+### 数据模型
+
+```
+sessions 1 ─── N messages          （旧历史接口只读这张表）
+    │
+    ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
+    │              │
+    │              └── 1 ─── N agent_events   （完整事件流，id 递增）
+    │
+    └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+```
+
+更细的设计取舍、环境变量与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 
 ## 认证方案
 
@@ -46,9 +186,10 @@
 cd deploy
 cp .env.example .env      # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
 docker compose up -d --build
+docker compose ps         # 等 db/server/client/agent 变为 healthy
 ```
 
-打开 `http://localhost:8080`（nginx 唯一入口）。
+打开 `http://localhost:8080`（nginx 唯一入口），登录后可从顶栏进入 `/agents`。
 
 - 启动顺序：`db` → 一次性 `migrate-server` / `migrate-agent`（自动执行 Alembic）→
   `server` / `client` / `agent` → `web`。
@@ -140,6 +281,8 @@ uv run python -m flask --app agent.wsgi run --port 8003
    填 API Key → **测试连接并拉取模型** → 选模型 → 保存。
 3. GLM 不支持思考等级（页面自动隐藏）；供应商 `/models` 不可用时用内置清单兜底。
 4. 换供应商后保存必须重新填 Key（旧 Key 通常对新供应商无效）。
+5. 打开 `/agents` 进入通用 agent 页：可切换 `chat` / `resume` / `general` / `planner` /
+   `executor` / `planning`，每个 agent 的会话相互隔离；`/chat`、`/resume` 保留原有页面。
 
 ### 项目三（agent）说明
 
@@ -152,6 +295,24 @@ uv run python -m flask --app agent.wsgi run --port 8003
   （经项目二转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，
   提示去 `/settings` 配置（这是"运行期可配"后的语义变化）。
+
+### 自研 agent 框架（多 agent / 事件 / 编排）
+
+项目三在 2026-11 起自研了一层轻量 agent 框架（不依赖 `openhands-sdk`），
+agent 由"系统提示词 + 工具集 + 模型配置"声明：
+
+| preset | 说明 |
+|---|---|
+| `chat` / `resume` | 原有日常聊天与简历助手，行为保持不变 |
+| `general` | 动态发现项目二全部 MCP 工具，默认排除 `delete_resume` |
+| `planner` / `executor` / `planning` | 只读规划、执行、planner→executor 编排 |
+
+- 统一端点：`GET /api/agents`、`POST /api/agents/<name>/chat`、消息历史、
+  会话模型覆盖、取消、事件回放与用量；旧 `/api/chat`、`/api/resume/chat` 兼容。
+- 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答。
+- 工作区与 Terminal/FileEditor 工具默认关闭，详见 `docs/agent-framework.md`。
+- 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
+- 详细设计、环境变量、数据表与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 
 ## 用户管理与模型配置（/users、/settings）
 
@@ -310,6 +471,13 @@ MCP 工具：
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET / PATCH | `/api/chat/<session_id>/model-config` | 聊天会话的模型/思考等级覆盖（null = 用全局） |
 | GET / PATCH | `/api/resume/chat/<session_id>/model-config` | 简历会话的模型/思考等级覆盖 |
+| GET | `/api/agents` | 列出启用的 agent 与工具名 |
+| POST | `/api/agents/<name>/chat` | 统一 agent 入口，`{message, session_id?}` |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | agent 会话消息历史 |
+| GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | agent 会话的模型/思考等级覆盖 |
+| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
+| GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
+| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/成本/耗时聚合 |
 | GET | `/health` | 健康检查（免鉴权） |
 
 出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；
@@ -353,6 +521,12 @@ def remark_order(order_id: int, note: str) -> dict:
 | `PROVIDER_PRESET_BASE_URLS` | 一 | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
 | `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
+| `AGENT_WORKSPACE_ROOT` | 三 | `/tmp/mcp-demo-workspaces` | 会话工作区根目录；compose 挂命名卷 |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | 三 | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
+| `AGENT_MCP_DIRECT` | 三 | `false` | 是否启用 fastmcp 直连项目一 `/mcp`（演示/排障） |
+| `AGENT_RETENTION_DAYS` | 三 | `30` | 运行/事件/文件/工作区保留天数 |
+| `AGENT_MAX_TOTAL_LLM_CALLS` | 三 | `32` | 单次编排的总模型调用上限 |
+| `AGENT_MAX_HANDOFFS` | 三 | `3` | 单次编排 handoff 上限 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -364,7 +538,7 @@ def remark_order(order_id: int, note: str) -> dict:
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-219 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+382 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
 工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
 MCP 客户端的代理环境隔离）、集成测试
 （把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
@@ -375,6 +549,11 @@ MCP 客户端的代理环境隔离）、集成测试
 `tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖"全局配置 → 会话覆盖 → LLM 调用"
 的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库
 （conftest 建库、迁移到 head、用完删除），互不共用状态。
+
+新增的 agent 框架用例覆盖：pydantic 模型/事件、通用循环、litellm 与 OpenAI 兼容网关、
+REST/fastmcp 工具源、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与
+配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实
+项目二链路、过期数据清理。
 
 ## 目录结构
 
@@ -407,13 +586,15 @@ mcp-demo/
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
 │   └── agent/
-│       ├── app.py           agent 应用入口（JWT 透传鉴权 + 聊天/简历端点）
-│       ├── chat_agent.py    日常聊天 agent（多轮上下文 + 会话隔离）
-│       ├── resume_agent.py  简历 agent（DeepSeek 工具调用循环，经项目二执行工具）
+│       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 agent 端点）
+│       ├── agents.py        agent 注册表（chat/resume/general/planning）
+│       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
+│       ├── chat_agent.py    日常聊天兼容薄层
+│       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
 │       ├── mcp_tools.py     项目二 REST 工具代理（call_mcp_tool）
 │       ├── history.py       会话与消息存储（PostgreSQL）
-│       ├── models.py        agent 的 ORM 模型
+│       ├── models.py        agent 的 ORM 模型（会话/消息/运行/事件/文件）
 │       ├── alembic.ini      项目三自己的 Alembic 配置
 │       └── alembic/         项目三迁移环境与版本文件
 ├── frontend/                Vue 3 前端（Vite + Pinia + vue-router，详见 frontend/README.md）
@@ -423,7 +604,7 @@ mcp-demo/
 ├── deploy/                  docker-compose.yml（全套服务）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
-├── docs/                    设计文档与开发计划
+├── docs/                    设计文档（含 agent-framework.md）与开发计划
 ├── pyproject.toml           workspace 定义与 dev 依赖
 ├── uv.lock
 └── README.md
@@ -445,7 +626,24 @@ docker compose up -d --build
 
 - 首次启动会自动执行两个库的 Alembic 迁移（`migrate-server` / `migrate-agent`）。
 - `requirements.txt`、Dockerfile 或依赖有变化时必须加 `--build`，否则旧镜像可能缺新包。
-- 注册第一个用户（管理员）后，进 `/settings` 配置模型供应商与 API Key。
+- 注册第一个用户（管理员）后，进 `/settings` 配置模型供应商与 API Key，再打开 `/agents` 试用。
+- **受限网络构建前端**：如果 npm 需要代理或私有源，可给 web 构建传
+  `NODE_USE_ENV_PROXY=1`、`PROXY_CA_CERT_B64`（自签名代理 CA）与
+  `NPM_REGISTRY=https://registry.npmjs.org/`；普通环境使用默认 `npm ci` 即可。
+  受限网络可手动构建 web 后再启动：
+
+```bash
+cd frontend
+docker build --network=host \
+  --build-arg HTTP_PROXY="$HTTP_PROXY" \
+  --build-arg HTTPS_PROXY="$HTTPS_PROXY" \
+  --build-arg NO_PROXY="$NO_PROXY" \
+  --build-arg NODE_USE_ENV_PROXY=1 \
+  --build-arg PROXY_CA_CERT_B64="$PROXY_CA_CERT_B64" \
+  --build-arg NPM_REGISTRY=https://registry.npmjs.org/ \
+  -t deploy-web:latest .
+cd ../deploy && docker compose up -d --no-build
+```
 
 服务组成：
 
@@ -455,15 +653,16 @@ docker compose up -d --build
 | `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
 | `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
 | `client` | 项目二：调用 MCP 的一方 | 不开放 |
-| `agent` | 项目三：AI agent 服务 | 不开放 |
-| `web` | 前端：nginx 托管静态产物并反向代理 `/api` | 8080 |
+| `agent` | 项目三：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `web` | 前端：nginx 托管静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
 与 `/api/model-config/options`、`/api/model-config/providers` 由 nginx 转给 `server`，
 其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
-`mcp_demo_agent` 库。
+`mcp_demo_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
+`/data/workspaces`，默认不启用工作区工具）。
 
 常用操作（都在 `deploy/` 下执行）：
 
@@ -472,7 +671,28 @@ docker compose up -d db                        # 只起数据库（本地开发/
 docker compose logs -f server client agent web # 看日志（gunicorn 默认不带 access log）
 docker compose down                            # 停止并删除容器（数据卷保留）
 docker compose down -v                         # 连数据卷一起删（清空全部数据）
+
+# 只改 agent 时：重建并重启 agent
+docker compose build agent && docker compose up -d agent
+docker compose logs -f agent
+
+# 健康检查（容器内）
+docker compose exec -T agent python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
 ```
+
+清理过期 agent 数据（宿主机能访问 5432 时）：
+
+```bash
+# 在仓库根执行
+AGENT_DATABASE_URL='postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent' \
+AGENT_RETENTION_DAYS=30 \
+uv run python scripts/cleanup_agent_data.py
+```
+
+> compose 的工作区在命名卷 `agent-workspaces` 内；脚本默认清理
+> `AGENT_WORKSPACE_ROOT` 指向的宿主机目录。要清理容器卷内工作区，需把
+> `AGENT_WORKSPACE_ROOT` 指向可访问的宿主机路径，或在容器内运行同一脚本。
 
 ## 已知限制
 
@@ -480,6 +700,11 @@ docker compose down -v                         # 连数据卷一起删（清空�
   需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
 - 项目二每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
+- 工作区工具（Terminal / FileEditor / Glob / Grep）默认关闭；开启后终端在进程内执行，
+  只做 cwd 限定、环境变量白名单与资源限制，**不能阻止命令访问工作区外文件系统**，
+  也不做网络隔离；生产环境应改用容器沙箱。
+- `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS`
+  定期运行 `scripts/cleanup_agent_data.py`。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
 - LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型

@@ -3,6 +3,7 @@ import { useAuthStore } from "./stores/auth";
 import LoginView from "./views/LoginView.vue";
 import ChatView from "./views/ChatView.vue";
 import ResumeView from "./views/ResumeView.vue";
+import AgentView from "./views/AgentView.vue";
 import UsersView from "./views/UsersView.vue";
 import SettingsView from "./views/SettingsView.vue";
 
@@ -13,6 +14,7 @@ const router = createRouter({
     { path: "/login", name: "login", component: LoginView },
     { path: "/chat", name: "chat", component: ChatView },
     { path: "/resume", name: "resume", component: ResumeView },
+    { path: "/agents/:name?", name: "agents", component: AgentView },
     { path: "/settings", name: "settings", component: SettingsView, meta: { admin: true } },
     { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
     { path: "/:pathMatch(.*)*", redirect: "/chat" },

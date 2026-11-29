@@ -32,20 +32,23 @@ export function testModelConnection({ baseUrl, apiKey, provider }) {
   return request("/api/admin/model-config/test", { method: "POST", body });
 }
 
-function sessionConfigPath(kind, sessionId) {
+function sessionConfigPath(kind, sessionId, agent = "") {
   const id = encodeURIComponent(sessionId);
+  if (agent) {
+    return `/api/agents/${encodeURIComponent(agent)}/chat/${id}/model-config`;
+  }
   const prefix = kind === "resume" ? `/api/resume/chat/${id}` : `/api/chat/${id}`;
   return `${prefix}/model-config`;
 }
 
 /** GET 会话覆盖 → {session_id, model_override, reasoning_effort_override}（null 表示用全局） */
-export function getSessionModelConfig(kind, sessionId) {
-  return request(sessionConfigPath(kind, sessionId));
+export function getSessionModelConfig(kind, sessionId, agent = "") {
+  return request(sessionConfigPath(kind, sessionId, agent));
 }
 
 /** PATCH 会话覆盖；model/reasoningEffort 传空 = 清除覆盖（回到全局） */
-export function patchSessionModelConfig(kind, sessionId, { model, reasoningEffort }) {
-  return request(sessionConfigPath(kind, sessionId), {
+export function patchSessionModelConfig(kind, sessionId, { model, reasoningEffort }, agent = "") {
+  return request(sessionConfigPath(kind, sessionId, agent), {
     method: "PATCH",
     body: { model: model || null, reasoning_effort: reasoningEffort || null },
   });

@@ -6,7 +6,21 @@
 
 import datetime as dt
 
-from sqlalchemy import DateTime, ForeignKey, Identity, Integer, Text, func
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    LargeBinary,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .extensions import db
@@ -67,3 +81,109 @@ class Message(db.Model):
             "content": self.content,
             "created_at": self.created_at,
         }
+
+
+# ---------------------------------------------------------------------------
+# P1 持久化：运行记录、事件流、FileStore 文件（设计与 D6 对应，全部 additive）
+# ---------------------------------------------------------------------------
+
+
+class AgentRun(db.Model):
+    """一次 agent 运行。
+
+    ``status='running'`` 的行由部分唯一索引
+    ``uq_agent_runs_running_session`` 保证每个会话最多一条，从而在数据库层
+    实现跨 worker 的单会话互斥。``metrics`` 存 Usage 的 JSON 摘要。
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    cancel_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    started_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    metrics: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    __table_args__ = (
+        # 部分唯一索引：只约束 running 状态，终态行可无限累积
+        Index(
+            "uq_agent_runs_running_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+        ),
+    )
+
+
+class AgentEvent(db.Model):
+    """一条持久化事件；``id`` 全局递增，即会话内的事件顺序。
+
+    ``payload`` 保存 Event.model_dump(mode="json") 的完整结果；令牌、API Key
+    与认证请求头由调用方保证不进入事件，本层不做额外落库。
+    """
+
+    __tablename__ = "agent_events"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, Identity(always=True), primary_key=True
+    )
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("agent_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+
+    __table_args__ = (
+        # 回放/分页按 (session_id, id) 升序扫描
+        Index("ix_agent_events_session_id_id", "session_id", "id"),
+    )
+
+
+class AgentFile(db.Model):
+    """数据库版 FileStore 的一个文件；(session_id, path) 唯一，按会话隔离。"""
+
+    __tablename__ = "agent_files"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    content_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id", "path", name="uq_agent_files_session_path"
+        ),
+    )

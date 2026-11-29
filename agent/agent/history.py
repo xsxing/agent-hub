@@ -23,9 +23,15 @@ from sqlalchemy.orm import Session
 from .extensions import db
 from .models import ChatSession, Message
 
-# 会话种类与消息角色（create_session / append_message 的合法取值）
-KINDS = ("chat", "resume")
+# 消息角色（append_message 的合法取值）
 ROLES = ("user", "assistant", "tool")
+
+
+def _kinds() -> tuple[str, ...]:
+    """会话种类来自 agent 注册表，新增 agent 不需要改 history。"""
+    from .agents import AGENTS
+
+    return tuple(AGENTS)
 
 
 def _resolve(session: Optional[Session]):
@@ -35,8 +41,9 @@ def _resolve(session: Optional[Session]):
 
 def create_session(user_id: int, kind: str, session: Optional[Session] = None) -> str:
     """新建一个会话，返回 uuid4 生成的 session_id。kind 为 "chat" 或 "resume"。"""
-    if kind not in KINDS:
-        raise ValueError(f"kind 必须是 {KINDS} 之一，收到 {kind!r}")
+    kinds = _kinds()
+    if kind not in kinds:
+        raise ValueError(f"kind 必须是 {kinds} 之一，收到 {kind!r}")
     session_id = str(uuid.uuid4())
     _resolve(session).add(ChatSession(session_id=session_id, user_id=user_id, kind=kind))
     _resolve(session).commit()

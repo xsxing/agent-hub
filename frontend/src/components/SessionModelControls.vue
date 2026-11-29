@@ -12,7 +12,8 @@ import { getSessionModelConfig, patchSessionModelConfig } from "../api/model";
 import { ApiError } from "../api";
 
 const props = defineProps({
-  kind: { type: String, required: true }, // "chat" | "resume"
+  kind: { type: String, required: true }, // "chat" | "resume" | "agent"
+  agent: { type: String, default: "" }, // 通用 agent 名称；为空时用旧端点
   sessionId: { type: String, default: "" },
   disabled: { type: Boolean, default: false },
 });
@@ -73,7 +74,7 @@ async function syncFromServer() {
   }
   const sid = props.sessionId;
   try {
-    const data = await getSessionModelConfig(props.kind, sid);
+    const data = await getSessionModelConfig(props.kind, sid, props.agent);
     if (props.sessionId !== sid) return;
     setState(data);
   } catch {
@@ -114,7 +115,7 @@ async function apply() {
       model: model.value,
       // 不支持思考等级的供应商：显式清空，避免把旧覆盖带给 GLM
       reasoningEffort: store.supportsEffort ? effort.value : "",
-    });
+    }, props.agent);
     if (props.sessionId !== sid) return;
     setState(data);
   } catch (error) {

@@ -1,0 +1,1044 @@
+"""会话工作区：目录隔离、路径安全、配额与内置文件/终端工具。
+
+安全边界（对应 design D7 与 specs/agent-workspace/spec.md）：
+- 每个会话独占 ``<root>/<user_id>/<session_id>``，按需创建并 chmod 0700；
+- 所有相对路径在 ``Path.resolve()`` 后必须位于会话根内，绝对路径、``..``
+  与指向根外的符号链接一律拒绝；
+- 单文件、单会话总字节数与文件数都有上限，超限写入在落盘前失败；
+- 终端命令的 cwd 固定为会话根，环境变量走白名单，带超时、输出截断与
+  ``resource.setrlimit`` 资源限制；**不做网络隔离**（容器沙箱属于后续 change）；
+- 默认关闭：只有 ``AGENT_WORKSPACE_TOOLS_ENABLED`` 打开且 agent 显式启用时，
+  由 ``build_workspace_source`` 返回工具源。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import logging
+import os
+import re
+import stat as stat_module
+import subprocess
+import tempfile
+from pathlib import Path, PurePath
+from typing import Any, Iterable, Iterator
+
+try:  # Linux/POSIX 才有 resource；导入失败时终端资源限制自动降级
+    import resource
+except ImportError:  # pragma: no cover - 非 POSIX 平台
+    resource = None  # type: ignore[assignment]
+
+from .config import Settings
+from .models import Observation, ToolSpec
+from .tools import ToolContext
+
+logger = logging.getLogger(__name__)
+
+# Glob/Grep 结果上限（spec：结果有界并提示截断）
+RESULT_LIMIT = 100
+# 搜索结果中始终忽略的目录（版本控制、依赖、缓存）
+IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+    }
+)
+# 终端资源限制常量
+TERMINAL_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
+TERMINAL_NPROC_LIMIT = 256
+TERMINAL_CPU_GRACE_SECONDS = 1
+# 终端环境变量白名单（只允许这些键进入子进程）
+TERMINAL_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM")
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DEFAULT_LANG = "C.UTF-8"
+DEFAULT_TERM = "dumb"
+
+
+class WorkspaceError(Exception):
+    """工作区操作失败（业务错误，工具层应转为 Observation(ok=False)）。"""
+
+
+class WorkspacePathError(WorkspaceError, ValueError):
+    """路径非法或越界。"""
+
+
+class WorkspaceQuotaError(WorkspaceError, ValueError):
+    """文件大小、会话总量或文件数超过配额。"""
+
+
+# ---------------------------------------------------------------------------
+# 路径与配额辅助
+# ---------------------------------------------------------------------------
+
+
+def _validate_session_id(session_id: str) -> None:
+    """会话标识只能是单段文件名，避免在路径拼接阶段就产生逃逸。"""
+    if not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id 必须是非空字符串")
+    if session_id in (".", ".."):
+        raise ValueError("session_id 不能是 . 或 ..")
+    if "\x00" in session_id:
+        raise ValueError("session_id 不能包含 NUL 字符")
+    if "/" in session_id or "\\" in session_id or os.sep in session_id:
+        raise ValueError("session_id 不能包含路径分隔符")
+    if os.altsep and os.altsep in session_id:
+        raise ValueError("session_id 不能包含路径分隔符")
+    if PurePath(session_id).is_absolute():
+        raise ValueError("session_id 不能是绝对路径")
+
+
+def _validate_relative(relative: str | Path) -> Path:
+    """把工具传入的相对路径规范化，并拒绝绝对路径、``..`` 与 NUL。"""
+    if isinstance(relative, Path):
+        raw = str(relative)
+    elif isinstance(relative, str):
+        raw = relative
+    else:
+        raise WorkspacePathError(f"路径必须是字符串，收到 {type(relative).__name__}")
+    if "\x00" in raw:
+        raise WorkspacePathError("路径不能包含 NUL 字符")
+    path = Path(raw) if raw else Path(".")
+    if path.is_absolute():
+        raise WorkspacePathError(f"不允许绝对路径: {raw}")
+    if ".." in path.parts:
+        raise WorkspacePathError(f"路径不能包含 ..: {raw}")
+    return path
+
+
+def _validate_pattern(pattern: str, *, tool: str) -> str:
+    """校验 Glob/Grep 的模式参数：只能是相对模式，且不含 ``..``。"""
+    if not isinstance(pattern, str) or not pattern:
+        raise WorkspacePathError(f"{tool} 需要非空 pattern 参数")
+    if "\x00" in pattern:
+        raise WorkspacePathError("pattern 不能包含 NUL 字符")
+    normalized = pattern.replace("\\", "/")
+    if normalized.startswith("/") or Path(normalized).is_absolute():
+        raise WorkspacePathError(f"{tool} 的 pattern 必须是相对模式: {pattern}")
+    if ".." in normalized.split("/"):
+        raise WorkspacePathError(f"{tool} 的 pattern 不能包含 ..: {pattern}")
+    return pattern
+
+
+def _match_glob_parts(path_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> bool:
+    """按路径分量匹配 glob，``**`` 可跨任意多级目录。"""
+    if not pat_parts:
+        return not path_parts
+    head = pat_parts[0]
+    if head == "**":
+        # ** 可以匹配零级或多级目录
+        if _match_glob_parts(path_parts, pat_parts[1:]):
+            return True
+        return bool(path_parts) and _match_glob_parts(path_parts[1:], pat_parts)
+    if not path_parts:
+        return False
+    return fnmatch.fnmatchcase(path_parts[0], head) and _match_glob_parts(
+        path_parts[1:], pat_parts[1:]
+    )
+
+
+def _match_glob(relative_path: str, pattern: str) -> bool:
+    """匹配相对路径；``*`` 不跨目录，``**`` 跨目录（pathlib 语义）。"""
+    path_parts = tuple(part for part in relative_path.split("/") if part not in ("", "."))
+    pat_parts = tuple(part for part in pattern.split("/") if part not in ("", "."))
+    return _match_glob_parts(path_parts, pat_parts)
+
+
+def _include_matches(include: str, relative_path: str, name: str) -> bool:
+    """Grep 的 include 过滤：既支持文件名模式，也支持相对路径模式。"""
+    if fnmatch.fnmatchcase(name, include):
+        return True
+    return _match_glob(relative_path, include)
+
+
+def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
+    """按 UTF-8 字节截断文本，返回 ``(文本, 是否截断)``。"""
+    limit = max(1, int(limit))
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text, False
+    return encoded[:limit].decode("utf-8", errors="replace"), True
+
+
+def _apply_terminal_limits(settings: Settings) -> list[str]:
+    """在子进程内设置资源上限；单项失败只记录并降级，绝不抛出。
+
+    CPU 以终端超时时间为软上限；内存 512 MiB；单文件大小与工作区配额一致；
+    进程数 256。返回值是失败项描述，由 preexec 写入 stderr 便于排查。
+    """
+    if resource is None:  # pragma: no cover - 非 POSIX 平台
+        return ["resource 模块不可用"]
+
+    timeout = max(1, int(settings.terminal_timeout))
+    file_size = max(1, int(settings.max_file_bytes))
+    desired = [
+        ("CPU", getattr(resource, "RLIMIT_CPU", None), timeout, timeout + TERMINAL_CPU_GRACE_SECONDS),
+        (
+            "AS",
+            getattr(resource, "RLIMIT_AS", None),
+            TERMINAL_MEMORY_LIMIT_BYTES,
+            TERMINAL_MEMORY_LIMIT_BYTES,
+        ),
+        ("FSIZE", getattr(resource, "RLIMIT_FSIZE", None), file_size, file_size),
+        (
+            "NPROC",
+            getattr(resource, "RLIMIT_NPROC", None),
+            TERMINAL_NPROC_LIMIT,
+            TERMINAL_NPROC_LIMIT,
+        ),
+    ]
+    errors: list[str] = []
+    infinity = getattr(resource, "RLIM_INFINITY", -1)
+    for label, resource_id, soft, hard in desired:
+        if resource_id is None:
+            errors.append(f"{label}: 当前平台不支持")
+            continue
+        try:
+            current_soft, current_hard = resource.getrlimit(resource_id)
+            new_hard = hard
+            if current_hard != infinity:
+                new_hard = min(hard, current_hard)
+            new_soft = soft
+            if new_hard != infinity:
+                new_soft = min(new_soft, new_hard)
+            if current_soft != infinity:
+                new_soft = min(new_soft, current_soft)
+            resource.setrlimit(resource_id, (new_soft, new_hard))
+        except (OSError, ValueError) as exc:  # 单项失败不拖垮整条命令
+            errors.append(f"{label}: {exc}")
+    return errors
+
+
+class Workspace:
+    """单个会话的工作区。
+
+    构造不会创建目录；首次使用工具时调用 :meth:`ensure` 按需创建。
+    ``path`` 是会话根名义路径，所有文件操作都必须先经过 :meth:`resolve`。
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        user_id: int,
+        session_id: str,
+        settings: Settings,
+    ) -> None:
+        if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 0:
+            raise ValueError("user_id 必须是非负整数")
+        _validate_session_id(session_id)
+        if not isinstance(settings, Settings):
+            raise TypeError("settings 必须是 Settings 实例")
+        # abspath 不解析符号链接，保留调用方传入的根路径形态
+        self.root = Path(os.path.abspath(os.path.expanduser(str(root))))
+        self.user_id = user_id
+        self.session_id = session_id
+        self.settings = settings
+        self._session_path = self.root / str(user_id) / session_id
+
+    # -- 基本属性 ---------------------------------------------------------
+
+    @property
+    def path(self) -> Path:
+        """会话目录名义路径：``<root>/<user_id>/<session_id>``。"""
+        return self._session_path
+
+    def ensure(self) -> Path:
+        """按需创建会话目录，并确保目录权限为 0700。"""
+        root = self.root
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WorkspaceError(f"无法创建工作区根目录 {root}: {exc}") from exc
+
+        user_dir = root / str(self.user_id)
+        try:
+            if user_dir.is_symlink():
+                raise WorkspacePathError(f"用户工作区目录不能是符号链接: {user_dir}")
+            user_dir.mkdir(mode=0o700, exist_ok=True)
+            if user_dir.is_symlink():
+                raise WorkspacePathError(f"用户工作区目录不能是符号链接: {user_dir}")
+            root_real = root.resolve(strict=False)
+            if not user_dir.resolve(strict=False).is_relative_to(root_real):
+                raise WorkspacePathError("用户工作区目录解析到工作区根之外")
+        except WorkspaceError:
+            raise
+        except OSError as exc:
+            raise WorkspaceError(f"无法创建用户工作区目录 {user_dir}: {exc}") from exc
+
+        session_path = self._session_path
+        try:
+            if session_path.is_symlink():
+                raise WorkspacePathError(f"会话工作区目录不能是符号链接: {session_path}")
+            if session_path.exists() and not session_path.is_dir():
+                raise WorkspaceError(f"会话工作区路径已存在且不是目录: {session_path}")
+            session_path.mkdir(mode=0o700, exist_ok=True)
+            if session_path.is_symlink():
+                raise WorkspacePathError(f"会话工作区目录不能是符号链接: {session_path}")
+            session_real = session_path.resolve(strict=False)
+            if session_real == root_real or not session_real.is_relative_to(root_real):
+                raise WorkspacePathError("会话工作区解析到工作区根之外")
+        except WorkspaceError:
+            raise
+        except OSError as exc:
+            raise WorkspaceError(f"无法创建会话工作区目录 {session_path}: {exc}") from exc
+
+        try:
+            os.chmod(user_dir, 0o700)
+            os.chmod(session_path, 0o700)
+        except OSError as exc:
+            raise WorkspaceError(f"无法设置工作区权限: {exc}") from exc
+        return session_path
+
+    # -- 路径解析 ---------------------------------------------------------
+
+    def _session_base(self) -> Path:
+        """返回经校验的会话真实根目录。
+
+        用户目录与会话目录两层都不允许是符号链接；解析结果必须精确等于
+        ``root_real/user_id/session_id``，防止根内重定向造成跨会话访问。
+        """
+        root_real = self.root.resolve(strict=False)
+        current = self.root
+        for part in (str(self.user_id), self.session_id):
+            current = current / part
+            try:
+                if current.is_symlink():
+                    raise WorkspacePathError(f"工作区路径包含符号链接: {current}")
+            except OSError as exc:  # 无法判断时按失败处理
+                raise WorkspacePathError(f"无法检查工作区路径: {exc}") from exc
+        expected = root_real / str(self.user_id) / self.session_id
+        try:
+            base = self._session_path.resolve(strict=False)
+        except OSError as exc:
+            raise WorkspacePathError(f"无法解析工作区路径: {exc}") from exc
+        if base != expected or base == root_real:
+            raise WorkspacePathError("会话工作区解析到预期目录之外")
+        return base
+
+    def resolve(self, relative: str | Path) -> Path:
+        """把工作区相对路径解析为真实路径并做越界校验。
+
+        拒绝：绝对路径、任何包含 ``..`` 的路径、解析后不在会话根内的路径、
+        以及指向根外的符号链接（``Path.resolve`` 会展开符号链接）。
+        """
+        path = _validate_relative(relative)
+        base = self._session_base()
+        if path == Path("."):
+            return base
+        try:
+            candidate = (base / path).resolve(strict=False)
+        except OSError as exc:
+            raise WorkspacePathError(f"无法解析路径 {relative}: {exc}") from exc
+        if candidate != base and not candidate.is_relative_to(base):
+            raise WorkspacePathError(f"路径越界，拒绝访问: {relative}")
+        return candidate
+
+    def contains(self, path: str | Path) -> bool:
+        """判断任意路径解析后是否位于本会话工作区内（不抛异常）。"""
+        try:
+            base = self._session_base()
+            candidate = Path(path).resolve(strict=False)
+        except (OSError, WorkspaceError):
+            return False
+        return candidate == base or candidate.is_relative_to(base)
+
+    def display(self, path: str | Path) -> str:
+        """把工作区内的真实路径转换为方便展示的相对 POSIX 路径。"""
+        base = self._session_base()
+        try:
+            relative = Path(path).resolve(strict=False).relative_to(base)
+        except (OSError, ValueError):
+            raise WorkspacePathError(f"路径不在当前工作区内: {path}") from None
+        text = relative.as_posix()
+        return text or "."
+
+    # -- 配额 -------------------------------------------------------------
+
+    def usage(self) -> tuple[int, int]:
+        """统计会话已用字节数与普通文件数量（不跟随符号链接）。"""
+        base = self._session_base()
+        if not base.exists():
+            return 0, 0
+        total = 0
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            # 配额统计包含 .git 等目录，避免借忽略目录绕过总量限制
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if not os.path.islink(os.path.join(dirpath, name))
+            ]
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                if os.path.islink(full):
+                    continue
+                try:
+                    info = os.lstat(full)
+                except OSError:
+                    continue
+                if stat_module.S_ISREG(info.st_mode):
+                    total += info.st_size
+                    count += 1
+        return total, count
+
+    def _check_write_quota(self, target: Path, size: int) -> None:
+        """在落盘前检查单文件、会话总量与文件数配额。"""
+        max_file = max(1, int(self.settings.max_file_bytes))
+        if size > max_file:
+            raise WorkspaceQuotaError(
+                f"文件超过单文件上限 {max_file} 字节（本次 {size} 字节）"
+            )
+        total, count = self.usage()
+        existed = target.exists() and target.is_file()
+        old_size = target.stat().st_size if existed else 0
+        new_total = total - old_size + size
+        new_count = count - (1 if existed else 0) + 1
+        max_total = max(1, int(self.settings.max_workspace_bytes))
+        max_files = max(1, int(self.settings.max_workspace_files))
+        if new_total > max_total:
+            raise WorkspaceQuotaError(
+                f"会话总大小超过上限 {max_total} 字节（写入后 {new_total} 字节）"
+            )
+        if new_count > max_files:
+            raise WorkspaceQuotaError(
+                f"会话文件数超过上限 {max_files} 个（写入后 {new_count} 个）"
+            )
+
+    # -- 文件便捷方法 -----------------------------------------------------
+
+    def read_text(self, relative: str | Path) -> str:
+        """读取工作区内 UTF-8 文本文件。"""
+        self.ensure()
+        target = self.resolve(relative)
+        if not target.exists():
+            raise WorkspaceError(f"文件不存在: {relative}")
+        if not target.is_file():
+            raise WorkspaceError(f"不是普通文件: {relative}")
+        max_file = max(1, int(self.settings.max_file_bytes))
+        size = target.stat().st_size
+        if size > max_file:
+            raise WorkspaceQuotaError(
+                f"文件超过读取上限 {max_file} 字节（实际 {size} 字节）"
+            )
+        try:
+            return target.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WorkspaceError(f"文件不是合法的 UTF-8 文本: {relative}") from exc
+
+    def write_text(self, relative: str | Path, text: str) -> Path:
+        """原子写入 UTF-8 文本；任何配额或路径失败都不会改动原文件。"""
+        if not isinstance(text, str):
+            raise TypeError("写入内容必须是字符串")
+        self.ensure()
+        target = self.resolve(relative)
+        base = self._session_base()
+        if target == base:
+            raise WorkspaceError("不能写入工作区根目录")
+        if target.exists() and target.is_dir():
+            raise WorkspaceError(f"目标是目录，不能写入: {relative}")
+        data = text.encode("utf-8")
+        self._check_write_quota(target, len(data))
+
+        parent = target.parent
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WorkspaceError(f"无法创建父目录: {exc}") from exc
+        # 父目录也必须仍在会话根内（防止并发替换为符号链接）
+        if not self.contains(parent):
+            raise WorkspacePathError(f"路径越界，拒绝写入: {relative}")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".workspace-tmp-", dir=str(parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return target
+
+    def stat(self, relative: str | Path) -> os.stat_result:
+        """返回工作区内路径的 ``os.stat_result``。"""
+        self.ensure()
+        target = self.resolve(relative)
+        if not target.exists():
+            raise WorkspaceError(f"文件不存在: {relative}")
+        return target.stat()
+
+
+# ---------------------------------------------------------------------------
+# 工具源
+# ---------------------------------------------------------------------------
+
+
+class WorkspaceToolSource:
+    """内置工作区工具源：terminal / file_editor / glob / grep。
+
+    所有业务失败都转换为 ``Observation(ok=False, text=可读原因)``；路径、配额、
+    超时与命令失败不会以未捕获异常的形式抛给运行时。
+    """
+
+    name = "workspace"
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    # -- ToolSource 协议 --------------------------------------------------
+
+    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+        """返回 4 个工作区工具定义（顺序稳定）。"""
+        return [
+            ToolSpec(
+                name="terminal",
+                description=(
+                    "在会话工作区目录内执行 bash 命令。环境变量已白名单化，"
+                    "命令有超时、输出截断与资源限制；不具备网络隔离。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "要执行的 bash 命令，工作目录固定为会话工作区",
+                        }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": False,
+                },
+                source=self.name,
+                destructive=True,
+            ),
+            ToolSpec(
+                name="file_editor",
+                description=(
+                    "查看、创建、替换或插入会话工作区内的 UTF-8 文本文件。"
+                    "路径必须位于工作区内，写入受大小与文件数配额限制。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "enum": ["view", "create", "str_replace", "insert"],
+                            "description": "view 查看；create 创建或覆盖；"
+                            "str_replace 替换唯一片段；insert 在指定行位置插入",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "工作区内相对路径",
+                        },
+                        "file_text": {
+                            "type": "string",
+                            "description": "create 时的完整文件内容",
+                        },
+                        "old_str": {
+                            "type": "string",
+                            "description": "str_replace 时要被替换的片段（必须唯一）",
+                        },
+                        "new_str": {
+                            "type": "string",
+                            "description": "str_replace 的替换文本；insert 的插入文本",
+                        },
+                        "insert_line": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "insert 的插入位置：0 表示文件开头，"
+                            "N 表示第 N 行之后",
+                        },
+                    },
+                    "required": ["command", "path"],
+                    "additionalProperties": False,
+                },
+                source=self.name,
+                destructive=True,
+            ),
+            ToolSpec(
+                name="glob",
+                description=(
+                    "在会话工作区内按 glob 模式查找文件，自动忽略 .git、"
+                    "node_modules、__pycache__、.venv 等目录，最多返回 100 条。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "相对 glob 模式，如 **/*.py 或 *.txt",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "搜索起始目录（工作区内相对路径，默认 .）",
+                            "default": ".",
+                        },
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": False,
+                },
+                source=self.name,
+            ),
+            ToolSpec(
+                name="grep",
+                description=(
+                    "在会话工作区内按正则表达式搜索文本文件，跳过二进制与超限文件，"
+                    "自动忽略依赖/缓存目录，最多返回 100 条 path:line:content。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {
+                            "type": "string",
+                            "description": "Python 正则表达式",
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "搜索起始路径（工作区内相对路径，默认 .）",
+                            "default": ".",
+                        },
+                        "include": {
+                            "type": "string",
+                            "description": "可选文件过滤，如 *.py 或 src/*.py",
+                        },
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": False,
+                },
+                source=self.name,
+            ),
+        ]
+
+    def execute(
+        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
+    ) -> Observation:
+        """分派并执行工具；所有可预期错误都转为错误观察。"""
+        workspace = getattr(ctx, "workspace", None)
+        if workspace is None:
+            return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
+        if not isinstance(arguments, dict):
+            return Observation(ok=False, text="工具参数必须是 JSON 对象")
+        # 防止把 A 会话的工作区对象误用于 B 会话
+        if (
+            getattr(workspace, "user_id", None) != ctx.user_id
+            or getattr(workspace, "session_id", None) != ctx.session_id
+        ):
+            return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
+
+        handlers = {
+            "terminal": self._terminal,
+            "file_editor": self._file_editor,
+            "glob": self._glob,
+            "grep": self._grep,
+        }
+        handler = handlers.get(spec.name)
+        if handler is None:
+            return Observation(ok=False, text=f"未知的工作区工具: {spec.name}")
+
+        try:
+            workspace.ensure()
+            return handler(workspace, arguments)
+        except WorkspacePathError as exc:
+            return Observation(ok=False, text=f"路径不安全，已拒绝: {exc}")
+        except WorkspaceQuotaError as exc:
+            return Observation(ok=False, text=f"工作区配额超限: {exc}")
+        except WorkspaceError as exc:
+            return Observation(ok=False, text=str(exc))
+        except subprocess.TimeoutExpired as exc:  # 兜底，正常应在 handler 内处理
+            return Observation(ok=False, text=f"[timeout] 命令执行超时: {exc}")
+        except (OSError, ValueError, UnicodeError) as exc:
+            return Observation(ok=False, text=f"工具执行失败: {exc}")
+        except Exception as exc:  # noqa: BLE001 - 工具边界不允许把异常抛给运行时
+            logger.exception("工作区工具执行异常: %s", spec.name)
+            return Observation(ok=False, text=f"工具执行异常: {exc}")
+
+    # -- terminal ---------------------------------------------------------
+
+    def _terminal(self, workspace: Workspace, arguments: dict[str, Any]) -> Observation:
+        command = arguments.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return Observation(ok=False, text="terminal 需要非空 command 参数")
+
+        settings = workspace.settings
+        timeout = max(1, int(settings.terminal_timeout))
+        output_limit = max(1, int(settings.terminal_output_limit))
+        env = self._terminal_env(workspace)
+
+        def preexec() -> None:  # pragma: no cover - 在 fork 后的子进程执行
+            errors = _apply_terminal_limits(settings)
+            if errors:
+                try:
+                    os.write(
+                        2,
+                        ("[workspace] 终端资源限制降级: " + "; ".join(errors) + "\n").encode(
+                            "utf-8", errors="replace"
+                        ),
+                    )
+                except OSError:
+                    pass
+
+        posix = os.name == "posix"
+        try:
+            process = subprocess.Popen(
+                ["/bin/bash", "-lc", command],
+                cwd=str(workspace.path),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=posix,
+                preexec_fn=preexec if posix and resource is not None else None,
+            )
+        except OSError as exc:
+            return Observation(
+                ok=False,
+                text=f"无法启动终端命令: {exc}",
+                data={"command": command, "exit_code": None, "truncated": False},
+            )
+
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            # 杀掉整个进程组，避免 bash 的子进程继续运行或占住管道
+            self._kill_process_group(process)
+            try:
+                stdout, stderr = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+
+        body = stdout or ""
+        if stderr:
+            body += ("[stderr]\n" if body and not body.endswith("\n") else "") + stderr
+        body, truncated = _truncate_text(body, output_limit)
+
+        exit_code = process.returncode
+        if timed_out:
+            header = f"[timeout] 命令执行超时（超过 {timeout} 秒），已终止。"
+            ok = False
+        else:
+            header = f"exit code: {exit_code}"
+            ok = exit_code == 0
+        text = header
+        if body:
+            text += "\n" + body
+        if truncated:
+            text += f"\n[truncated] 输出超过 {output_limit} 字节，已截断"
+        return Observation(
+            ok=ok,
+            text=text,
+            data={
+                "command": command,
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "truncated": truncated,
+            },
+        )
+
+    @staticmethod
+    def _terminal_env(workspace: Workspace) -> dict[str, str]:
+        """构造终端环境白名单，绝不继承宿主机令牌/数据库 URL 等变量。"""
+        source = os.environ
+        env = {
+            "PATH": source.get("PATH") or DEFAULT_PATH,
+            "HOME": str(workspace.path),
+            "LANG": source.get("LANG") or DEFAULT_LANG,
+            "LC_ALL": source.get("LC_ALL") or DEFAULT_LANG,
+            "TERM": source.get("TERM") or DEFAULT_TERM,
+        }
+        # 只保留白名单键；显式清空其余宿主机环境
+        return {key: env[key] for key in TERMINAL_ENV_KEYS}
+
+    @staticmethod
+    def _kill_process_group(process: subprocess.Popen) -> None:
+        """尽力终止整个会话进程组，失败时退回终止单个进程。"""
+        try:
+            os.killpg(os.getpgid(process.pid), 9)
+        except (OSError, ProcessLookupError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    # -- file_editor ------------------------------------------------------
+
+    def _file_editor(self, workspace: Workspace, arguments: dict[str, Any]) -> Observation:
+        command = arguments.get("command")
+        if command not in ("view", "create", "str_replace", "insert"):
+            return Observation(
+                ok=False,
+                text="file_editor 的 command 必须是 view/create/str_replace/insert",
+            )
+        path = arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return Observation(ok=False, text="file_editor 需要非空 path 参数")
+
+        if command == "view":
+            content = workspace.read_text(path)
+            relative = workspace.display(workspace.resolve(path))
+            return Observation(
+                ok=True,
+                text=f"{relative}\n{content}",
+                data={"path": relative, "content": content},
+            )
+
+        if command == "create":
+            file_text = arguments.get("file_text", "")
+            if not isinstance(file_text, str):
+                return Observation(ok=False, text="create 的 file_text 必须是字符串")
+            target = workspace.write_text(path, file_text)
+            relative = workspace.display(target)
+            size = len(file_text.encode("utf-8"))
+            return Observation(
+                ok=True,
+                text=f"已写入 {relative}（{size} 字节）",
+                data={"path": relative, "bytes": size},
+            )
+
+        if command == "str_replace":
+            old_str = arguments.get("old_str")
+            new_str = arguments.get("new_str")
+            if not isinstance(old_str, str) or not old_str:
+                return Observation(ok=False, text="str_replace 需要非空 old_str 参数")
+            if not isinstance(new_str, str):
+                return Observation(ok=False, text="str_replace 需要 new_str 参数")
+            content = workspace.read_text(path)
+            occurrences = content.count(old_str)
+            if occurrences == 0:
+                return Observation(ok=False, text=f"未找到要替换的片段: {old_str!r}")
+            if occurrences > 1:
+                return Observation(
+                    ok=False,
+                    text=f"片段出现 {occurrences} 次，无法唯一替换，请提供更长上下文",
+                )
+            updated = content.replace(old_str, new_str, 1)
+            target = workspace.write_text(path, updated)
+            relative = workspace.display(target)
+            size = len(updated.encode("utf-8"))
+            return Observation(
+                ok=True,
+                text=f"已替换 {relative} 中的片段（写入后 {size} 字节）",
+                data={"path": relative, "bytes": size},
+            )
+
+        # insert
+        insert_line = arguments.get("insert_line")
+        if isinstance(insert_line, bool) or not isinstance(insert_line, int):
+            return Observation(ok=False, text="insert 需要整数 insert_line 参数")
+        new_str = arguments.get("new_str")
+        if not isinstance(new_str, str):
+            return Observation(ok=False, text="insert 需要 new_str 参数")
+        content = workspace.read_text(path)
+        lines = content.splitlines(keepends=True)
+        if insert_line < 0 or insert_line > len(lines):
+            return Observation(
+                ok=False,
+                text=f"insert_line 必须在 0..{len(lines)} 之间，收到 {insert_line}",
+            )
+        if insert_line == 0:
+            updated = new_str + content
+        else:
+            prefix = "".join(lines[:insert_line])
+            if prefix and not prefix.endswith("\n"):
+                prefix += "\n"
+            rest = "".join(lines[insert_line:])
+            if rest and not new_str.endswith("\n"):
+                new_str += "\n"
+            updated = prefix + new_str + rest
+        target = workspace.write_text(path, updated)
+        relative = workspace.display(target)
+        size = len(updated.encode("utf-8"))
+        return Observation(
+            ok=True,
+            text=f"已在 {relative} 第 {insert_line} 行后插入内容（写入后 {size} 字节）",
+            data={"path": relative, "bytes": size},
+        )
+
+    # -- glob -------------------------------------------------------------
+
+    def _glob(self, workspace: Workspace, arguments: dict[str, Any]) -> Observation:
+        pattern = _validate_pattern(arguments.get("pattern"), tool="glob")
+        start = arguments.get("path", ".")
+        if start is None:
+            start = "."
+        if not isinstance(start, str):
+            return Observation(ok=False, text="glob 的 path 必须是字符串")
+        base = workspace.resolve(start)
+        if not base.exists():
+            return Observation(ok=False, text=f"路径不存在: {start}")
+        if self._is_ignored_base(workspace, base):
+            return Observation(ok=True, text="路径位于被忽略目录，未执行搜索")
+
+        matches: list[str] = []
+        truncated = False
+        for full in self._iter_files(workspace, base, pattern):
+            matches.append(workspace.display(full))
+            if len(matches) > RESULT_LIMIT:
+                truncated = True
+                break
+
+        lines = sorted(set(matches[:RESULT_LIMIT]))
+        if not lines:
+            return Observation(ok=True, text="未找到匹配项", data={"matches": []})
+        text = "\n".join(lines)
+        if truncated:
+            text += f"\n[truncated] 结果超过 {RESULT_LIMIT} 条，已截断"
+        return Observation(
+            ok=True,
+            text=text,
+            data={"matches": lines, "truncated": truncated},
+        )
+
+    # -- grep -------------------------------------------------------------
+
+    def _grep(self, workspace: Workspace, arguments: dict[str, Any]) -> Observation:
+        raw_pattern = arguments.get("pattern")
+        if not isinstance(raw_pattern, str):
+            return Observation(ok=False, text="grep 需要字符串 pattern 参数")
+        try:
+            regex = re.compile(raw_pattern)
+        except re.error as exc:
+            return Observation(ok=False, text=f"正则表达式非法: {exc}")
+
+        start = arguments.get("path", ".")
+        if start is None:
+            start = "."
+        if not isinstance(start, str):
+            return Observation(ok=False, text="grep 的 path 必须是字符串")
+        include = arguments.get("include")
+        if include is not None:
+            include = _validate_pattern(include, tool="grep include")
+        base = workspace.resolve(start)
+        if not base.exists():
+            return Observation(ok=False, text=f"路径不存在: {start}")
+        if self._is_ignored_base(workspace, base):
+            return Observation(ok=True, text="路径位于被忽略目录，未执行搜索")
+
+        max_file = max(1, int(workspace.settings.max_file_bytes))
+        matches: list[str] = []
+        truncated = False
+        for full in self._iter_files(workspace, base, None):
+            if include is not None:
+                relative_base = self._relative_to_base(base, full)
+                if not _include_matches(include, relative_base, full.name):
+                    continue
+            try:
+                size = full.stat().st_size
+                if size > max_file:
+                    continue
+                data = full.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in data:  # 跳过二进制文件
+                continue
+            text = data.decode("utf-8", errors="replace")
+            relative = workspace.display(full)
+            for line_number, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append(f"{relative}:{line_number}:{line}")
+                    if len(matches) > RESULT_LIMIT:
+                        truncated = True
+                        break
+            if truncated:
+                break
+
+        if not matches:
+            return Observation(ok=True, text="未找到匹配项", data={"matches": []})
+        lines = matches[:RESULT_LIMIT]
+        text = "\n".join(lines)
+        if truncated:
+            text += f"\n[truncated] 结果超过 {RESULT_LIMIT} 条，已截断"
+        return Observation(
+            ok=True,
+            text=text,
+            data={"matches": lines, "truncated": truncated},
+        )
+
+    # -- 遍历辅助 ---------------------------------------------------------
+
+    def _iter_files(
+        self, workspace: Workspace, base: Path, pattern: str | None
+    ) -> Iterator[Path]:
+        """遍历工作区内普通文件；跳过忽略目录、符号链接与根外路径。
+
+        ``pattern`` 为 None 表示不过滤（Grep），否则用 glob 匹配相对 base 的路径。
+        """
+        if base.is_file():
+            if pattern is None or _match_glob(base.name, pattern):
+                if workspace.contains(base) and not base.is_symlink():
+                    yield base
+            return
+
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = [
+                name
+                for name in dirnames
+                if name not in IGNORED_DIRS
+                and not os.path.islink(os.path.join(dirpath, name))
+            ]
+            for name in filenames:
+                full = Path(dirpath) / name
+                if name in IGNORED_DIRS or full.is_symlink():
+                    continue
+                if not workspace.contains(full):
+                    continue
+                if pattern is not None:
+                    relative = self._relative_to_base(base, full)
+                    if not _match_glob(relative, pattern):
+                        continue
+                yield full
+
+    @staticmethod
+    def _relative_to_base(base: Path, path: Path) -> str:
+        try:
+            return path.relative_to(base).as_posix()
+        except ValueError:
+            return path.name
+
+    @staticmethod
+    def _is_ignored_base(workspace: Workspace, base: Path) -> bool:
+        """起始路径本身落在被忽略目录中时，直接报告不搜索。"""
+        try:
+            relative = base.relative_to(workspace.resolve("."))
+        except (ValueError, WorkspaceError):
+            return True
+        return any(part in IGNORED_DIRS for part in relative.parts)
+
+
+def build_workspace_source(
+    settings: Settings, enabled: bool
+) -> WorkspaceToolSource | None:
+    """按双重开关构造工作区工具源；默认（任一为假）返回 None。
+
+    ``settings.workspace_tools_enabled`` 是部署级开关（环境变量
+    ``AGENT_WORKSPACE_TOOLS_ENABLED``）；``enabled`` 是 agent preset 的显式
+    开关。只有两者同时为真时才向模型暴露工具。
+    """
+    if settings.workspace_tools_enabled and enabled:
+        return WorkspaceToolSource(settings)
+    return None
+
+
+__all__ = [
+    "IGNORED_DIRS",
+    "RESULT_LIMIT",
+    "Workspace",
+    "WorkspaceError",
+    "WorkspacePathError",
+    "WorkspaceQuotaError",
+    "WorkspaceToolSource",
+    "build_workspace_source",
+]

@@ -1,0 +1,117 @@
+"""多 agent 编排：delegate、handoff、事件归属与深度限制。"""
+
+import pytest
+
+from agent.framework.llm import FakeGateway, LLMConfig
+from agent.framework.models import AgentSpec, ToolBinding
+from agent.framework.orchestration import run_orchestrated
+from agent.framework.tools import ToolContext
+
+CONFIG = LLMConfig(
+    provider="deepseek", base_url="", api_key="k", model="m", temperature=0.3
+)
+CTX = ToolContext(
+    token="t", mcp_client_url="http://client", user_id=1, session_id="s1",
+    agent_name="planning",
+)
+
+
+def messages():
+    return [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "请完成任务"},
+    ]
+
+
+def agent(name, prompt="p"):
+    return AgentSpec(name=name, title=name, system_prompt=prompt)
+
+
+def test_delegate_runs_child_and_attributes_events():
+    planner = agent("planner")
+    executor = agent("executor")
+    registry = {"planner": planner, "executor": executor}
+    events = []
+    gateway = FakeGateway([
+        ("", [{"name": "delegate", "arguments": {"agent": "executor", "task": "做"}, "id": "d1"}]),
+        ("执行结果", []),
+        ("计划完成", []),
+    ])
+
+    result = run_orchestrated(
+        planner, messages(), gateway, CONFIG, CTX, registry,
+        event_sink=events.append, run_id="run-1",
+    )
+
+    assert result.reply == "计划完成"
+    assert "delegate" in result.executed_tools
+    child_events = [event for event in result.events if event.agent == "executor"]
+    assert child_events
+    assert all(event.parent_run_id == "run-1" for event in child_events)
+    assert events  # sink 收到父子事件
+
+
+def test_handoff_switches_to_target_and_emits_event():
+    planning = agent("planning")
+    executor = agent("executor")
+    registry = {"planning": planning, "executor": executor}
+    gateway = FakeGateway([
+        ("", [{"name": "handoff", "arguments": {"agent": "executor", "reason": "交给执行"}, "id": "h1"}]),
+        ("已交接", []),
+        ("执行完成", []),
+    ])
+
+    result = run_orchestrated(
+        planning, messages(), gateway, CONFIG, CTX, registry, run_id="run-2"
+    )
+
+    assert result.reply == "执行完成"
+    assert result.handoff_to == "executor"
+    assert any(event.kind == "handoff" for event in result.events)
+    assert any(event.kind == "finish" and event.agent == "executor" for event in result.events)
+
+
+def test_delegate_depth_limit():
+    planner = agent("planner")
+    executor = agent("executor")
+    registry = {"planner": planner, "executor": executor}
+    gateway = FakeGateway([
+        # planner 交给 executor
+        ("", [{"name": "delegate", "arguments": {"agent": "executor", "task": "一层"}, "id": "d1"}]),
+        # executor 再想交给 executor：超过 max_depth=1
+        ("", [{"name": "delegate", "arguments": {"agent": "executor", "task": "二层"}, "id": "d2"}]),
+        # executor 收到错误观察后结束
+        ("一层完成", []),
+        # planner 收尾
+        ("计划完成", []),
+    ])
+
+    result = run_orchestrated(
+        planner, messages(), gateway, CONFIG, CTX, registry,
+        run_id="run-3", max_depth=1,
+    )
+
+    assert result.reply == "计划完成"
+    tool_results = [event for event in result.events if event.kind == "tool_result"]
+    assert any("深度超过上限" in event.text for event in tool_results)
+
+
+def test_handoff_limit():
+    planning = agent("planning")
+    executor = agent("executor")
+    registry = {"planning": planning, "executor": executor}
+    # 每次 handoff 都超限（max_handoffs=0），模型拿到错误观察后结束
+    gateway = FakeGateway([
+        ("", [{"name": "handoff", "arguments": {"agent": "executor"}, "id": "h1"}]),
+        ("交接失败", []),
+    ])
+
+    result = run_orchestrated(
+        planning, messages(), gateway, CONFIG, CTX, registry,
+        run_id="run-4", max_handoffs=0,
+    )
+
+    assert result.reply == "交接失败"
+    assert result.handoff_to is None
+    tool_results = [event for event in result.events if event.kind == "tool_result"]
+    assert any("handoff 次数超过上限" in event.text for event in tool_results)

@@ -1,0 +1,282 @@
+# 自研 agent 框架（项目三）
+
+这套框架参考 OpenHands 的 custom agent 模式，但不引入 `openhands-sdk`：
+agent 由**系统提示词 + 工具集 + 模型配置**声明，运行时负责工具循环、事件、
+持久化与编排。
+
+## 1. 分层
+
+```
+agent/agent/
+├── framework/
+│   ├── models.py         pydantic: Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
+│   ├── agent.py          通用循环 run() + build_messages()
+│   ├── tools.py          ToolSource 协议、静态/REST/fastmcp 工具源、绑定解析
+│   ├── llm.py            LLMGateway 协议、litellm 实现、OpenAI 兼容兜底
+│   ├── persistence.py    RunStore / EventStore / FileStore / 过期清理
+│   ├── workspace.py      会话工作区与 Terminal / FileEditor / Glob / Grep
+│   ├── orchestration.py  delegate / handoff / planner-executor
+│   └── presets/          chat / resume / general / planning
+├── agents.py             AGENTS 注册表
+└── app.py                Flask 端点（薄封装）
+```
+
+## 2. Agent 注册表与 preset
+
+| name | 工具 | 说明 |
+|---|---|---|
+| `chat` | 无 | 日常聊天，多轮上下文 |
+| `resume` | `save_resume` / `list_resumes`（静态 schema） | 简历助手，返回 `suggested_actions` |
+| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume` | 通用助手 |
+| `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
+| `executor` | 项目二工具，默认 deny `delete_resume` | 按计划执行 |
+| `planning` | 只读工具 + `delegate` / `handoff` | 先规划再交给 executor |
+
+新增 agent 只需在 `framework/presets/` 写一个 `AgentSpec` 并加入 `agents.py`，
+不用复制循环代码。
+
+## 3. 运行流程
+
+### 3.1 一次 agent 请求
+
+```
+POST /api/agents/<name>/chat
+        │
+        ▼
+[1] 鉴权：Authorization: Bearer -> server GET /api/auth/me
+        │
+        ▼
+[2] 校验 body / agent 是否存在 / session 是否属于当前用户
+        │
+        ▼
+[3] RunStore.start(session_id)
+        ├── 已有 running ──▶ 409 session_busy
+        └── 超过 15 分钟的遗留 running 自动置为 error
+        │
+        ▼
+[4] 取 messages 历史；追加本次 user 消息
+        │
+        ▼
+[5] build_messages(system + 最近 N 条 + 本次消息)
+        │
+        ▼
+[6] 选择网关：litellm / OpenAI 兼容 / 测试注入 fake
+        │
+        ▼
+[7] 工具循环（最多 max_loops）：
+        LLM.chat(tools)
+          ├── 无 tool_calls ──▶ 完成
+          └── 有 tool_calls
+                ├── ToolSource.execute()
+                │     └── client REST ──MCP──▶ server /mcp
+                └── 回填 tool 消息，继续
+        │
+        ▼
+[8] 每条事件写 agent_events；RunStore.finish(status, metrics)
+        │
+        ▼
+[9] messages 追加 assistant；resume 追加 suggested_actions
+        │
+        ▼
+返回 {session_id, reply, ...}
+```
+
+- 工具调用默认经项目二 `POST /api/tools/<name>/call`；`AGENT_MCP_DIRECT=1` 时
+  额外提供 `fastmcp` 直连项目一 `/mcp` 的工具源（演示/排障用）。
+- 业务失败用 `Observation(ok=False)` 回填，不抛异常；传输/认证失败向上抛，
+  应用层映射 502/401。
+- 取消：`POST /api/agents/<name>/chat/<sid>/cancel` 写
+  `agent_runs.cancel_requested`；运行循环在每个模型/工具步骤前查库。
+
+### 3.2 工具调用链路
+
+```
+general agent（默认工具源）：
+  RestMcpProxySource
+    ├── GET  /api/tools               ──▶ client ──▶ server /mcp（发现 schema）
+    └── POST /api/tools/<name>/call   ──▶ client ──▶ server /mcp（执行）
+  可选：AGENT_MCP_DIRECT=1 时增加 fastmcp 直连 server /mcp
+
+resume agent：
+  StaticToolSource
+    └── save_resume / list_resumes ──▶ client REST ──▶ server /mcp
+
+workspace 工具（默认关闭）：
+  WorkspaceToolSource
+    └── terminal / file_editor / glob / grep
+        只在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 preset 显式启用时出现
+```
+
+### 3.3 编排流程
+
+```
+planning 入口
+      │
+      ▼
+  planner（只读工具）
+      │ delegate(agent=executor, task=...)
+      ▼
+  executor（可写工具，默认 deny delete_resume）
+      │
+      └── 同一 session / 同一 workspace
+          events.agent = planner / executor
+          events.parent_run_id = 父 run
+  限制：深度 2、总模型调用 32、handoff 3
+
+  handoff：当前 agent 结束后把控制权交给目标 agent，
+          事件流出现 handoff 事件，最终回复来自目标 agent。
+```
+
+### 3.4 数据模型
+
+```
+sessions 1 ─── N messages          （旧历史接口只读这张表）
+    │
+    ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
+    │              │
+    │              └── 1 ─── N agent_events   （完整事件流，id 递增）
+    │
+    └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+```
+
+## 4. 数据表（Alembic）
+
+| 表 | 用途 |
+|---|---|
+| `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
+| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff） |
+| `agent_files` | 数据库版 FileStore（按会话隔离） |
+
+`messages` 仍是旧历史接口的视图，只存最终 user/assistant 两条；工具中间消息
+只在 `agent_events` 里。
+
+## 5. Workspace 与内置工具
+
+- 目录：`<AGENT_WORKSPACE_ROOT>/<user_id>/<session_id>`，0700。
+- 路径必须 resolve 后位于会话根内；拒绝绝对路径、`..`、符号链接逃逸。
+- 单文件 / 单会话总量 / 文件数有配额。
+- `terminal` 的 cwd 固定在会话根，环境变量白名单，超时、输出截断、`resource`
+  限制；但它**不能阻止命令访问工作区外的文件系统，也不做网络隔离**（进程内
+  执行没有 mount namespace / seccomp）。因此默认关闭，生产环境必须改用容器沙箱。
+- **默认关闭**：`AGENT_WORKSPACE_TOOLS_ENABLED=true` 且 agent preset 显式启用时
+  才向模型暴露；chat/resume 永不启用。
+
+## 6. 编排
+
+- `delegate`：同一会话/工作区启动子运行，子事件带 `parent_run_id`，结果作为
+  observation 回填父 agent。
+- `handoff`：当前 agent 结束后把控制权交给目标 agent。
+- 限制：深度 2、单次总模型调用 32、handoff 3 次；超限返回错误观察或
+  `loop_cap`。
+
+## 7. 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AGENT_WORKSPACE_ROOT` | `/tmp/mcp-demo-workspaces` | 工作区根目录；compose 挂卷 |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关 |
+| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连项目一 |
+| `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
+| `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
+| `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单会话总量上限 |
+| `AGENT_MAX_WORKSPACE_FILES` | `1000` | 单会话文件数上限 |
+| `AGENT_TERMINAL_TIMEOUT` | `30` | 终端命令超时秒数 |
+| `AGENT_TERMINAL_OUTPUT_LIMIT` | `65536` | 终端输出截断字节数 |
+| `AGENT_TOOL_CACHE_TTL` | `60` | 工具发现缓存秒数 |
+| `AGENT_MAX_DELEGATE_DEPTH` | `2` | delegate 最大深度 |
+| `AGENT_MAX_TOTAL_LLM_CALLS` | `32` | 单次编排总模型调用上限 |
+| `AGENT_MAX_HANDOFFS` | `3` | 单次编排 handoff 上限 |
+
+## 8. API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/agents` | 列出启用 agent 与工具名 |
+| POST | `/api/agents/<name>/chat` | `{message, session_id?}` |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
+| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
+| GET | `/api/agents/<name>/chat/<sid>/events?after_id=&limit=` | 事件回放 |
+| GET | `/api/agents/<name>/chat/<sid>/usage` | 用量聚合 |
+
+旧 `/api/chat`、`/api/resume/chat` 及消息/模型配置端点保持兼容。
+
+## 9. 运维与部署
+
+### 9.1 Docker Compose（推荐）
+
+```bash
+cd deploy
+cp .env.example .env        # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
+docker compose up -d --build
+docker compose ps           # 等 db/server/client/agent 变 healthy
+```
+
+- 迁移由一次性服务 `migrate-server` / `migrate-agent` 自动执行。
+- 只改 agent 代码时：
+
+```bash
+cd deploy
+docker compose build agent
+docker compose up -d agent
+docker compose logs -f agent
+```
+
+- 重启后保留数据：`db-data`（数据库）与 `agent-workspaces`（工作区）都是命名卷。
+- 受限网络（代理/自签名 CA/私有 npm 源）构建 web 时，给 `docker build` 传
+  `NODE_USE_ENV_PROXY=1`、`PROXY_CA_CERT_B64`、`NPM_REGISTRY`；普通环境不用。
+  具体命令见根 README「Docker Compose 部署」。
+
+### 9.2 本地开发
+
+```bash
+# 依赖与数据库
+uv sync
+cd frontend && npm install && cd ..
+cd deploy && docker compose up -d db && cd ..
+
+# 迁移（项目一 + 项目三）
+uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head
+uv run alembic -c agent/agent/alembic.ini upgrade head
+
+# agent 服务
+set -a; source .env.local; set +a
+uv run gunicorn -w 2 -b 0.0.0.0:8003 \
+  --access-logfile - --error-logfile - agent.wsgi:app
+```
+
+### 9.3 迁移、清理与排障
+
+```bash
+# 迁移
+uv run alembic -c agent/agent/alembic.ini upgrade head
+uv run alembic -c agent/agent/alembic.ini heads
+
+# 按保留天数清理运行/事件/文件/工作区
+AGENT_DATABASE_URL='postgresql+psycopg://mcp_demo:mcp_demo@127.0.0.1:5432/mcp_demo_agent' \
+AGENT_RETENTION_DAYS=30 \
+uv run python scripts/cleanup_agent_data.py
+
+# 健康检查（容器内）
+docker compose exec -T agent python -c \
+  "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
+```
+
+- `GET /api/agents` 需要 Bearer 令牌；登录后可用于确认注册表与工具发现是否正常。
+- 多 worker：运行互斥与事件顺序由数据库保证；FileStore 默认使用数据库实现。
+- 超过 15 分钟的 `running` 运行会在下次 `RunStore.start` 时自动置为 `error`，
+  避免进程崩溃后会话永久 409。
+- 终端工具仅建议在受信任的演示环境开启；生产环境应迁移到容器沙箱（后续 change）。
+
+## 10. 性能观测（本机实测）
+
+| 指标 | 实测值 | 说明 |
+|---|---|---|
+| agent 镜像大小 | ~923 MB | litellm / fastmcp / tokenizers 等依赖；比改造前的 Flask 镜像大很多 |
+| `import agent.app` | ~0.7 s | litellm 惰性导入，不在启动路径 |
+| 首次 `import litellm` | ~1.9 s | 第一次真实模型调用时发生 |
+| 工具发现缓存 | 60 s | `AGENT_TOOL_CACHE_TTL`；按项目二 origin 缓存 |
+| gunicorn `--timeout` | 120 s | 与 nginx `proxy_read_timeout` 对齐；单次编排最多 32 次模型调用，长任务需关注 |
+
+结论：健康检查 `start_period: 10s` 仍足够；镜像体积主要来自模型/ MCP 依赖，
+若需瘦身可改用 `fastmcp-slim[client]` 或把模型网关拆成独立服务（后续优化）。

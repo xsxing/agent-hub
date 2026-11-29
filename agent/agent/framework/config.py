@@ -1,0 +1,95 @@
+"""框架环境配置：集中读取并校验环境变量。
+
+约定：非法值 fail fast（抛 ConfigError），避免带病启动；布尔值接受
+true/false/1/0/yes/no/on/off（大小写不敏感）。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+class ConfigError(ValueError):
+    """环境变量配置非法。"""
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    return value if value is not None and value.strip() else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} 必须是布尔值（true/false/1/0），收到 {raw!r}")
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} 必须是整数，收到 {raw!r}") from None
+    if value < minimum:
+        raise ConfigError(f"{name} 必须 >= {minimum}，收到 {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    """框架运行配置；所有长度单位为字节，时间单位为秒。"""
+
+    workspace_root: str = "/tmp/mcp-demo-workspaces"
+    workspace_tools_enabled: bool = False
+    mcp_direct: bool = False
+    retention_days: int = 30
+
+    max_file_bytes: int = 1024 * 1024
+    max_workspace_bytes: int = 20 * 1024 * 1024
+    max_workspace_files: int = 1000
+    terminal_timeout: int = 30
+    terminal_output_limit: int = 64 * 1024
+
+    tool_cache_ttl: int = 60
+    max_delegate_depth: int = 2
+    max_total_llm_calls: int = 32
+    max_handoffs: int = 3
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
+            workspace_tools_enabled=_env_bool(
+                "AGENT_WORKSPACE_TOOLS_ENABLED", cls.workspace_tools_enabled
+            ),
+            mcp_direct=_env_bool("AGENT_MCP_DIRECT", cls.mcp_direct),
+            retention_days=_env_int("AGENT_RETENTION_DAYS", cls.retention_days),
+            max_file_bytes=_env_int("AGENT_MAX_FILE_BYTES", cls.max_file_bytes, minimum=1),
+            max_workspace_bytes=_env_int(
+                "AGENT_MAX_WORKSPACE_BYTES", cls.max_workspace_bytes, minimum=1
+            ),
+            max_workspace_files=_env_int(
+                "AGENT_MAX_WORKSPACE_FILES", cls.max_workspace_files, minimum=1
+            ),
+            terminal_timeout=_env_int("AGENT_TERMINAL_TIMEOUT", cls.terminal_timeout),
+            terminal_output_limit=_env_int(
+                "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit
+            ),
+            tool_cache_ttl=_env_int("AGENT_TOOL_CACHE_TTL", cls.tool_cache_ttl),
+            max_delegate_depth=_env_int(
+                "AGENT_MAX_DELEGATE_DEPTH", cls.max_delegate_depth
+            ),
+            max_total_llm_calls=_env_int(
+                "AGENT_MAX_TOTAL_LLM_CALLS", cls.max_total_llm_calls
+            ),
+            max_handoffs=_env_int("AGENT_MAX_HANDOFFS", cls.max_handoffs),
+        )

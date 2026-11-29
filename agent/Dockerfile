@@ -22,9 +22,11 @@ RUN python -m venv /opt/venv \
 # 再拷入子项目代码（WORKDIR /app → 容器内布局 /app/agent/）
 COPY agent/agent/ /app/agent/
 
-# 非 root 运行
+# 非 root 运行；/data/workspaces 是 compose 命名卷的挂载点，
+# 目录必须在镜像里创建并 chown 给 demo，否则挂载空卷后 demo 无法写入。
 RUN useradd --create-home --uid 1000 demo \
-    && chown -R demo:demo /app
+    && mkdir -p /data/workspaces \
+    && chown -R demo:demo /app /data
 USER demo
 
 EXPOSE 8000

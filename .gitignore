@@ -16,3 +16,6 @@ deploy/.env
 
 # IDE
 .idea/
+
+# OpenSpec/agent 工具生成的本机技能目录（含绝对路径）
+.agents/

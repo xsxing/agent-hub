@@ -41,3 +41,48 @@ export function getResume(id) {
 export function deleteResume(id) {
   return request(`/api/resume/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
+
+// —— 通用 agent 接口（/api/agents/*）——
+
+/** GET /api/agents → [{name, title, description, tools}] */
+export function listAgents() {
+  return request("/api/agents");
+}
+
+/** POST /api/agents/<name>/chat → {session_id, reply, suggested_actions?} */
+export function sendAgentMessage(agent, sessionId, message) {
+  const body = sessionId ? { session_id: sessionId, message } : { message };
+  return request(`/api/agents/${encodeURIComponent(agent)}/chat`, {
+    method: "POST",
+    body,
+  });
+}
+
+/** GET /api/agents/<name>/chat/<sid>/messages → [{role, content, created_at}] */
+export function getAgentMessages(agent, sessionId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/messages`
+  );
+}
+
+/** POST /api/agents/<name>/chat/<sid>/cancel → {cancelled} */
+export function cancelAgentRun(agent, sessionId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/cancel`,
+    { method: "POST" }
+  );
+}
+
+/** GET /api/agents/<name>/chat/<sid>/events?after_id=&limit= */
+export function getAgentEvents(agent, sessionId, { afterId = 0, limit = 100 } = {}) {
+  const id = encodeURIComponent(sessionId);
+  const query = `after_id=${encodeURIComponent(afterId)}&limit=${encodeURIComponent(limit)}`;
+  return request(`/api/agents/${encodeURIComponent(agent)}/chat/${id}/events?${query}`);
+}
+
+/** GET /api/agents/<name>/chat/<sid>/usage */
+export function getAgentUsage(agent, sessionId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/usage`
+  );
+}

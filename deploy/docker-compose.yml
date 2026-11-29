@@ -104,6 +104,12 @@ services:
       AUTH_SERVER_URL: http://server:8000
       AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-mcp_demo}:${POSTGRES_PASSWORD:-mcp_demo}@db:5432/mcp_demo_agent
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      AGENT_WORKSPACE_ROOT: /data/workspaces
+      AGENT_WORKSPACE_TOOLS_ENABLED: ${AGENT_WORKSPACE_TOOLS_ENABLED:-false}
+      AGENT_MCP_DIRECT: ${AGENT_MCP_DIRECT:-false}
+      AGENT_RETENTION_DAYS: ${AGENT_RETENTION_DAYS:-30}
+    volumes:
+      - agent-workspaces:/data/workspaces
     depends_on:
       db:
         condition: service_healthy
@@ -137,3 +143,4 @@ services:
 
 volumes:
   db-data:
+  agent-workspaces:

@@ -1,0 +1,198 @@
+<script setup>
+// 通用 agent 对话面板：按 agent 名称使用独立的 localStorage 会话 key。
+// 由 AgentView 以 :key="agent" 渲染，切换 agent 时整体重建，避免串会话。
+import { nextTick, onMounted, ref, watch } from "vue";
+import MessageBubble from "./MessageBubble.vue";
+import SessionModelControls from "./SessionModelControls.vue";
+import { useConversation } from "../composables/useConversation";
+import { shouldSendOnEnter } from "../composables/enterToSend";
+import { sendAgentMessage, getAgentMessages } from "../api/agent";
+
+const props = defineProps({
+  agent: { type: String, required: true },
+  title: { type: String, default: "" },
+});
+
+const draft = ref("");
+const listEl = ref(null);
+
+const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
+  useConversation({
+    storageKey: `mcp_agent_session_${props.agent}`,
+    send: (sid, message) => sendAgentMessage(props.agent, sid, message),
+    fetchMessages: (sid) => getAgentMessages(props.agent, sid),
+  });
+
+onMounted(() => {
+  restore();
+});
+
+watch(
+  () => messages.value.length,
+  async () => {
+    await nextTick();
+    if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
+  }
+);
+
+function onKeydown(event) {
+  if (shouldSendOnEnter(event)) {
+    event.preventDefault();
+    submit();
+  }
+}
+
+function submit() {
+  const text = draft.value;
+  if (!text.trim() || sending.value) return;
+  draft.value = "";
+  sendUserMessage(text);
+}
+</script>
+
+<template>
+  <main class="agent-chat">
+    <header class="chat-head">
+      <h2>{{ title || agent }}</h2>
+      <div class="head-actions">
+        <SessionModelControls
+          kind="agent"
+          :agent="agent"
+          :session-id="sessionId"
+          :disabled="sending"
+        />
+        <button
+          type="button"
+          class="btn btn-secondary btn-new"
+          :disabled="sending"
+          @click="startNew"
+        >
+          新建会话
+        </button>
+      </div>
+    </header>
+
+    <div ref="listEl" class="chat-list">
+      <div v-if="loading" class="hint">正在加载历史会话…</div>
+      <div v-else-if="messages.length === 0" class="hint">
+        开始新对话吧——给 {{ title || agent }} 发一条消息。
+      </div>
+      <MessageBubble
+        v-for="(m, i) in messages"
+        :key="i"
+        :role="m.role"
+        :content="m.content"
+      />
+      <div v-if="sending" class="hint thinking">对方正在输入…</div>
+    </div>
+
+    <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+
+    <footer class="composer">
+      <textarea
+        v-model="draft"
+        rows="2"
+        placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+        :disabled="sending"
+        @keydown="onKeydown"
+      ></textarea>
+      <button
+        type="button"
+        class="btn btn-primary btn-send"
+        :disabled="sending || !draft.trim()"
+        @click="submit"
+      >
+        {{ sending ? "发送中…" : "发送" }}
+      </button>
+    </footer>
+  </main>
+</template>
+
+<style scoped>
+.agent-chat {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+}
+
+.chat-head h2 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.btn-new {
+  padding: 5px 12px;
+  font-size: 13px;
+}
+
+.chat-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 0 16px;
+}
+
+.hint {
+  text-align: center;
+  color: #8a919f;
+  font-size: 13px;
+  padding: 10px 0;
+}
+
+.error-bar {
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border: 1px solid #f5c2c7;
+  border-radius: 6px;
+  background: #fdf0f1;
+  color: #b42318;
+  font-size: 13px;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 0 14px;
+  border-top: 1px solid #e5e7eb;
+  background: #f5f6f8;
+}
+
+.composer textarea {
+  flex: 1;
+  resize: none;
+  padding: 9px 11px;
+  border: 1px solid #d0d3d9;
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  outline: none;
+  min-height: 44px;
+  max-height: 140px;
+  transition: border-color 0.15s ease;
+}
+
+.composer textarea:focus {
+  border-color: #3370ff;
+}
+
+.btn-send {
+  min-width: 76px;
+}
+</style>
