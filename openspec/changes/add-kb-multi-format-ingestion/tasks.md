@@ -31,14 +31,14 @@
 ## 5. 文档与部署
 
 - [x] 5.1 更新 `README.md` 与 `docs/agent-framework.md`：支持格式、限制、错误码、环境变量、`docker-compose` / nginx / gunicorn 变更，以及“不做 OCR/音视频/压缩包/邮件/旧版 Office”的边界；验证文档中的命令与实际配置一致
-- [ ] 5.2 重建并部署 agent/web，确认数据库无需迁移、现有知识库数据保留；在远程依次上传 PDF/DOCX/XLSX/CSV/HTML/JSON/TXT 并验证 `ready` 与引用，验证图片、`.doc`、扫描 PDF、非法 JSON 的 4xx 错误
+- [x] 5.2 重建并部署 agent/web，确认数据库无需迁移、现有知识库数据保留；在远程依次上传 PDF/DOCX/XLSX/CSV/HTML/JSON/TXT 并验证 `ready` 与引用，验证图片、`.doc`、扫描 PDF、非法 JSON 的 4xx 错误
 
 ## 6. 集成验证
 
 - [x] 6.1 运行全量测试（现有 437 个 + 新增解析/API/运行时用例），验证全部通过
-- [ ] 6.2 从 GitHub 干净克隆 `main` 后重新 `uv sync` 并跑全量测试，验证仓库自包含、迁移可重复
-- [ ] 6.3 在远程用真实 BGE-M3 做一次 PDF 与 Excel 的知识库问答，验证 `search_knowledge` 引用含页 / sheet，且失败路径不影响平台其他功能
-- [ ] 6.4 验证回滚步骤：回退 agent 镜像与 nginx/gunicorn 配置后，旧 `.md`/`.txt` 文档仍可检索，已入库的新格式文档仍作为普通切块可用
+- [x] 6.2 从 GitHub 干净克隆 `main` 后重新 `uv sync` 并跑全量测试，验证仓库自包含、迁移可重复
+- [x] 6.3 在远程用真实 BGE-M3 做一次 PDF 与 Excel 的知识库问答，验证 `search_knowledge` 引用含页 / sheet，且失败路径不影响平台其他功能
+- [x] 6.4 验证回滚步骤：回退 agent 镜像与 nginx/gunicorn 配置后，旧 `.md`/`.txt` 文档仍可检索，已入库的新格式文档仍作为普通切块可用
 
 ## Workflow follow-up
 
