@@ -244,7 +244,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 ### 5.1 通过 sandbox 容器执行（启用时）
 
-启用工作区工具后，**进程内执行不再是生产执行路径**。`WorkspaceToolSource` 只做
+启用工作区工具后，**进程内执行不再是生产执行路径**。`SandboxToolSource` 只做
 facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服务
 （`POST http://sandbox:8000/v1/tools/<tool>`，带内部 `X-Sandbox-Token`），由 sandbox
 在会话专属容器内执行 Terminal / FileEditor / Glob / Grep。

@@ -1,14 +1,14 @@
-"""会话工作区：目录隔离、路径安全、配额与内置文件/终端工具。
+"""会话工作区：目录隔离、路径安全、配额，以及本地/sandbox 工作区工具源。
 
 安全边界（对应 design D7 与 specs/agent-workspace/spec.md）：
 - 每个会话独占 ``<root>/<user_id>/<session_id>``，按需创建并 chmod 0700；
 - 所有相对路径在 ``Path.resolve()`` 后必须位于会话根内，绝对路径、``..``
   与指向根外的符号链接一律拒绝；
 - 单文件、单会话总字节数与文件数都有上限，超限写入在落盘前失败；
-- 终端命令的 cwd 固定为会话根，环境变量走白名单，带超时、输出截断与
-  ``resource.setrlimit`` 资源限制；**不做网络隔离**（容器沙箱属于后续 change）；
-- 默认关闭：只有 ``AGENT_WORKSPACE_TOOLS_ENABLED`` 打开且 agent 显式启用时，
-  由 ``build_workspace_source`` 返回工具源。
+- 本模块的 ``WorkspaceToolSource`` 保留本地实现（路径/配额/终端），仅用于单元测试与兼容；
+- 生产启用工作区工具时，``build_workspace_source`` 返回 ``SandboxToolSource``，
+  由 sandbox 服务在会话隔离容器内执行（无网络、只读根、非 root、资源限制）；
+- 默认关闭：只有 ``AGENT_WORKSPACE_TOOLS_ENABLED`` 打开且 agent 显式启用时才暴露工具。
 """
 
 from __future__ import annotations

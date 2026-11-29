@@ -34,6 +34,7 @@ gateway/nginx :8080
                                                                              │
                         agent-runtime ── JWT ──▶ hub-server GET /api/auth/me │
                         agent-runtime ── 工具发现/调用 ──▶ tool-bridge :8002 ──MCP──▶ hub-server /mcp
+                        agent-runtime ── 工作区工具 ──▶ sandbox :8000 ──▶ 会话容器（--network none）
 ```
 
 ## 总体架构
@@ -689,7 +690,7 @@ uv run pre-commit run --all-files
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-502 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+565 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
 工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
 MCP 客户端的代理环境隔离）、集成测试
 （把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），
@@ -700,6 +701,9 @@ Hub Server + Tool Bridge 真跑在随机端口，agent 用 Flask test client，D
 `tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖"全局配置 → 会话覆盖 → LLM 调用"
 的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库
 （conftest 建库、迁移到 head、用完删除），互不共用状态。
+
+工作区沙箱用例覆盖容器参数、`--network none`、只读根/非 root、路径逃逸、
+资源限制、跨会话隔离与 sandbox 故障降级。
 
 新增的 agent 框架用例覆盖：pydantic 模型/事件、通用循环、litellm 与 OpenAI 兼容网关、
 REST/fastmcp 工具源、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与
