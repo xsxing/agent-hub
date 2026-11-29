@@ -493,6 +493,13 @@ def create_app(
                     cancel_check=cancel_check,
                     session_id=session_id,
                     user_id=g.user["id"],
+                    # 绑定会话资源时使用已叠加知识库/技能工具的 agent；
+                    # 未绑定时保持兼容层 agent，行为与改动前一致。
+                    agent=agent if (bound_skill_ids or bound_kb_ids) else None,
+                    extra={
+                        "skill_ids": bound_skill_ids,
+                        "kb_ids": bound_kb_ids,
+                    },
                 )
             else:
                 if agent.name == "chat":

@@ -61,6 +61,8 @@ def make_agent(executor=None) -> AgentSpec:
         history_limit=40,
         temperature=0.3,
         suggest_actions=True,
+        skills_enabled=True,
+        knowledge_enabled=True,
     )
 
 

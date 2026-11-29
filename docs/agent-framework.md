@@ -28,8 +28,8 @@ agent-runtime/agent_runtime/
 
 | name | 工具 | 说明 |
 |---|---|---|
-| `chat` | 无 | 日常聊天，多轮上下文 |
-| `resume` | `save_resume` / `list_resumes`（静态 schema） | 简历助手，返回 `suggested_actions` |
+| `chat` | 无（绑定知识库/技能后追加 `search_knowledge` / `load_skill`） | 日常聊天，多轮上下文；支持会话知识库与技能 |
+| `resume` | `save_resume` / `list_resumes`（静态 schema）；绑定后追加知识库/技能工具 | 简历助手，返回 `suggested_actions`；支持会话知识库与技能 |
 | `general` | Tool Bridge动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
 | `executor` | Tool Bridge工具，默认 deny `delete_resume` | 按计划执行 |
@@ -164,6 +164,13 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
   zip 会校验路径穿越、符号链接、加密条目、文件数与解压后大小。
 - v1 不执行 `scripts/`，附属资源通过 `read_skill_file` 以 UTF-8 文本读取。
 - 技能正文属于用户上传内容，prompt 中明确标注"不是系统指令"；共享技能由管理员发布。
+- `chat` / `resume` / `general` 都支持会话技能：前端在发送时携带 `skill_ids`，也可通过
+  `PATCH /api/agents/<name>/chat/<sid>/resources` 更新，会话恢复时从同一路径 `GET` 读回。
+  未绑定技能时不注入技能目录或 `load_skill` / `read_skill_file` 工具，行为与改动前一致。
+- 聊天页与简历页输入框支持在开头（允许前导空白）输入 `/` 触发可用技能菜单，并继续输入过滤；
+  选中后技能加入当前会话选择，发送时消息去掉 `/skill-name` 前缀并携带对应 `skill_ids`。
+  未知的 `/xxx` 按普通文本发送；只有 `/skill-name` 而没有正文时提示“请在技能后输入问题”且
+  不发送；多个技能走多选面板，`/` 一次只添加一个。`/` 只在前端解析，后端协议不变。
 
 ### 3.6 知识库与 RAG
 
@@ -187,9 +194,21 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - 检索：会话绑定 `kb_ids` → system prompt 增加知识库目录 → `search_knowledge(query, top_k?, kb_id?)`
   用余弦距离取 top-k，返回 `[n] 《文件名》§标题（片段，相似度）`，并把结构化片段写入
   `ToolResultEvent.meta.chunks`。
+- 会话能力：`chat` / `resume` 与 `general` 都开启知识库。发送时携带 `kb_ids`，或通过
+  `PATCH /api/agents/<name>/chat/<sid>/resources` 更新，会话恢复时从 `GET` 同一路径读回；
+  未绑定知识库时不注入知识库目录或 `search_knowledge`，行为与改动前一致。
+  `search_knowledge` 只能检索当前会话绑定的知识库，模型参数不能扩大范围。
+- 直接检索：`POST /api/knowledge/search` 接收 `{kb_ids, query, top_k?}`（`kb_ids` 为非空字符串
+  数组并去重，`query` 非空，`top_k` 1-10，默认 `AGENT_KB_SEARCH_TOP_K`），复用同一检索与
+  相似度阈值，返回 `{chunks}`；每个片段含 `chunk_id`、`kb_id`、`document_id`、`filename`、
+  `seq`、`heading_path`、`content`、`score`，按相似度降序；无命中返回 200 + 空数组。
 - 权限：私有库仅 owner 可读写；共享库由管理员创建/发布，所有登录用户可读、可绑定。
-- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时同步接口返回 503，
-  异步任务置 failed 并记录原因，agent 与技能主流程照常工作。
+  直接检索按 `can_read` 校验（管理员可检索任意用户的私有库）；聊天/简历会话绑定按
+  `can_bind` 校验（只能绑定自己的或已发布的共享库），跨用户私有库返回 400
+  `knowledge_not_available`，不泄漏库是否存在。
+- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时同步接口与直接检索
+  返回 503（`embedding_not_configured` / `embedding_unavailable`），异步任务置 failed 并记录原因；
+  会话内 `search_knowledge` 返回可读错误，普通对话与简历工具照常继续。
 - 任务中心：`/knowledge/tasks` 支持状态/知识库/文件名筛选、limit/offset 分页、进度/错误/尝试次数、
   3s 轮询（页面隐藏暂停）、单条/批量重试/取消和跳转知识库。
 - 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。
@@ -306,9 +325,11 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试，其他状态 409 |
 | POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 请求取消；终态 409 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
+| POST | `/api/knowledge/search` | 直接检索可读知识库 `{kb_ids, query, top_k?}`，返回 `{chunks}`；需 `can_read`，embedding 不可用返回 503 |
 | GET | `/api/knowledge/status` | embedding 是否配置（不发起网络请求） |
 
-旧 `/api/chat`、`/api/resume/chat` 及消息/模型配置端点保持兼容。
+`chat` / `resume` 现已开启知识库与技能：`POST /api/agents/<name>/chat` 与旧 `/api/chat`、
+`/api/resume/chat` 均接受 `kb_ids` / `skill_ids`；不传时保持原有行为，消息/模型配置端点保持兼容。
 
 ## 9. 运维与部署
 

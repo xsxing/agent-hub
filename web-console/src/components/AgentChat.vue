@@ -4,6 +4,8 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "./MessageBubble.vue";
 import SessionModelControls from "./SessionModelControls.vue";
+import SkillPicker from "./SkillPicker.vue";
+import KnowledgePicker from "./KnowledgePicker.vue";
 import { useConversation } from "../composables/useConversation";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -24,12 +26,10 @@ const draft = ref("");
 const listEl = ref(null);
 const skills = ref([]);
 const selectedSkillIds = ref([]);
-const skillPanelOpen = ref(false);
 const skillError = ref("");
 const skillsEnabled = computed(() => Boolean(props.capabilities?.skills));
 const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
-const kbPanelOpen = ref(false);
 const kbError = ref("");
 const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
 
@@ -136,80 +136,20 @@ function submit() {
           :session-id="sessionId"
           :disabled="sending"
         />
-        <div v-if="skillsEnabled" class="skill-control">
-          <button
-            type="button"
-            class="btn btn-secondary"
-            :disabled="sending"
-            @click="skillPanelOpen = !skillPanelOpen"
-          >
-            技能{{ selectedSkillIds.length ? ` (${selectedSkillIds.length})` : "" }}
-          </button>
-          <div v-if="skillPanelOpen" class="skill-popover">
-            <div v-if="skillError" class="error-bar" role="alert">{{ skillError }}</div>
-            <div v-else-if="skills.length === 0" class="hint">
-              还没有技能，去“技能”页上传。
-            </div>
-            <label v-for="skill in skills" :key="skill.id" class="skill-row">
-              <input v-model="selectedSkillIds" type="checkbox" :value="skill.id" />
-              <span class="skill-name">{{ skill.title || skill.name }}</span>
-              <span class="skill-desc">{{ skill.description }}</span>
-            </label>
-            <div class="skill-actions">
-              <router-link
-                to="/skills"
-                class="btn btn-secondary"
-                @click="skillPanelOpen = false"
-              >
-                管理技能
-              </router-link>
-              <button
-                type="button"
-                class="btn btn-secondary"
-                @click="skillPanelOpen = false"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
-        <div v-if="knowledgeEnabled" class="skill-control">
-          <button
-            type="button"
-            class="btn btn-secondary"
-            :disabled="sending"
-            @click="kbPanelOpen = !kbPanelOpen"
-          >
-            知识库{{ selectedKbIds.length ? ` (${selectedKbIds.length})` : "" }}
-          </button>
-          <div v-if="kbPanelOpen" class="skill-popover">
-            <div v-if="kbError" class="error-bar" role="alert">{{ kbError }}</div>
-            <div v-else-if="knowledgeBases.length === 0" class="hint">
-              还没有知识库，去“知识库”页创建并上传文档。
-            </div>
-            <label v-for="kb in knowledgeBases" :key="kb.id" class="skill-row">
-              <input v-model="selectedKbIds" type="checkbox" :value="kb.id" />
-              <span class="skill-name">{{ kb.name }}</span>
-              <span class="skill-desc">{{ kb.description || "无描述" }}</span>
-            </label>
-            <div class="skill-actions">
-              <router-link
-                to="/knowledge"
-                class="btn btn-secondary"
-                @click="kbPanelOpen = false"
-              >
-                管理知识库
-              </router-link>
-              <button
-                type="button"
-                class="btn btn-secondary"
-                @click="kbPanelOpen = false"
-              >
-                关闭
-              </button>
-            </div>
-          </div>
-        </div>
+        <SkillPicker
+          v-if="skillsEnabled"
+          v-model="selectedSkillIds"
+          :skills="skills"
+          :disabled="sending"
+          :error="skillError"
+        />
+        <KnowledgePicker
+          v-if="knowledgeEnabled"
+          v-model="selectedKbIds"
+          :knowledge-bases="knowledgeBases"
+          :disabled="sending"
+          :error="kbError"
+        />
         <button
           type="button"
           class="btn btn-secondary btn-new"
@@ -344,61 +284,4 @@ function submit() {
 .btn-send {
   min-width: 76px;
 }
-.skill-control {
-  position: relative;
-}
-
-.skill-popover {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
-  z-index: 20;
-  width: 320px;
-  max-height: 360px;
-  overflow-y: auto;
-  padding: 10px;
-  border: 1px solid #d0d3d9;
-  border-radius: 8px;
-  background: #fff;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
-}
-
-.skill-row {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 2px 8px;
-  padding: 7px 4px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.skill-row:hover {
-  background: #f5f6f8;
-}
-
-.skill-row input {
-  grid-row: span 2;
-  margin-top: 3px;
-}
-
-.skill-name {
-  color: #374151;
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.skill-desc {
-  color: #8a919f;
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.skill-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid #eef0f3;
-}
-
 </style>

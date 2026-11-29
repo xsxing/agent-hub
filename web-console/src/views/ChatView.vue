@@ -7,9 +7,19 @@
 import { nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import SessionModelControls from "../components/SessionModelControls.vue";
+import SkillPicker from "../components/SkillPicker.vue";
+import KnowledgePicker from "../components/KnowledgePicker.vue";
+import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import { useConversation } from "../composables/useConversation";
+import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
-import { sendChatMessage, getChatMessages } from "../api/agent";
+import {
+  sendChatMessage,
+  getChatMessages,
+  getAgentResources,
+} from "../api/agent";
+import { listSkills } from "../api/skills";
+import { listKnowledgeBases } from "../api/knowledge";
 import { useAuthStore } from "../stores/auth";
 
 const STORAGE_KEY = "agent_runtime_chat_session";
@@ -18,15 +28,93 @@ const auth = useAuthStore();
 const draft = ref("");
 const listEl = ref(null);
 
+// —— 会话级技能 / 知识库选择 ——
+const skills = ref([]);
+const selectedSkillIds = ref([]);
+const skillError = ref("");
+const knowledgeBases = ref([]);
+const selectedKbIds = ref([]);
+const kbError = ref("");
+const skillHint = ref("");
+
 const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
     storageKey: STORAGE_KEY,
-    send: sendChatMessage,
+    // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
+    send: (sid, message) => sendChatMessage(sid, message, buildResourceExtra()),
     fetchMessages: getChatMessages,
   });
 
+function buildResourceExtra() {
+  return {
+    skill_ids: selectedSkillIds.value,
+    kb_ids: selectedKbIds.value,
+  };
+}
+
+// `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
+const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
+  useSkillCommand({
+    draft,
+    skills,
+    onAddSkill: (id) => {
+      if (id && !selectedSkillIds.value.includes(id)) selectedSkillIds.value.push(id);
+    },
+  });
+
+async function loadSkills() {
+  try {
+    const data = await listSkills();
+    skills.value = Array.isArray(data)
+      ? data.filter(
+          (skill) =>
+            skill && skill.status === "active" && (skill.owned || skill.shared)
+        )
+      : [];
+  } catch (error) {
+    skillError.value =
+      error && error.message ? error.message : "加载技能失败";
+  }
+}
+
+async function loadKnowledgeBases() {
+  try {
+    const data = await listKnowledgeBases();
+    knowledgeBases.value = Array.isArray(data)
+      ? data.filter(
+          (kb) => kb && kb.status === "active" && (kb.owned || kb.shared)
+        )
+      : [];
+  } catch (error) {
+    kbError.value =
+      error && error.message ? error.message : "加载知识库失败";
+  }
+}
+
 onMounted(() => {
   restore();
+  loadSkills();
+  loadKnowledgeBases();
+});
+
+// 恢复/切换会话后同步该会话已绑定的技能与知识库（以服务端绑定为准）
+watch(sessionId, async (sid) => {
+  if (!sid) return;
+  try {
+    const data = await getAgentResources("chat", sid);
+    if (sid !== sessionId.value) return; // 期间又切换了会话：丢弃迟到结果
+    selectedSkillIds.value = Array.isArray(data && data.skill_ids)
+      ? data.skill_ids
+      : [];
+    selectedKbIds.value = Array.isArray(data && data.kb_ids) ? data.kb_ids : [];
+  } catch {
+    // 资源读取失败不阻塞对话
+  }
+});
+
+// 用户继续输入时清掉"/技能后需要正文"的提示
+watch(draft, () => {
+  if (skillHint.value) skillHint.value = "";
 });
 
 // 新消息（含乐观插入的用户气泡）到达时滚到底部
@@ -48,8 +136,15 @@ function onKeydown(event) {
 function submit() {
   const text = draft.value;
   if (!text.trim() || sending.value) return;
+  const result = consume();
+  if (result.needsText) {
+    // 只有 `/技能名`、没有正文：提示且不发送
+    skillHint.value = needsTextHint;
+    return;
+  }
+  skillHint.value = "";
   draft.value = "";
-  sendUserMessage(text);
+  sendUserMessage(result.message);
 }
 </script>
 
@@ -59,6 +154,18 @@ function submit() {
       <h1>聊天</h1>
       <div class="head-actions">
         <SessionModelControls kind="chat" :session-id="sessionId" :disabled="sending" />
+        <SkillPicker
+          v-model="selectedSkillIds"
+          :skills="skills"
+          :disabled="sending"
+          :error="skillError"
+        />
+        <KnowledgePicker
+          v-model="selectedKbIds"
+          :knowledge-bases="knowledgeBases"
+          :disabled="sending"
+          :error="kbError"
+        />
         <button
           type="button"
           class="btn btn-secondary btn-new"
@@ -85,6 +192,13 @@ function submit() {
     </div>
 
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+
+    <div v-if="skillHint" class="skill-hint" role="alert">{{ skillHint }}</div>
+    <SkillCommandMenu
+      :open="menuOpen"
+      :skills="filteredSkills"
+      @select="selectSkill"
+    />
 
     <footer class="composer">
       <textarea
@@ -163,6 +277,16 @@ function submit() {
   border-radius: 6px;
   background: #fdf0f1;
   color: #b42318;
+  font-size: 13px;
+}
+
+.skill-hint {
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  background: #fffbeb;
+  color: #92400e;
   font-size: 13px;
 }
 

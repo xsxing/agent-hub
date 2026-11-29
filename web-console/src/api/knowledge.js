@@ -51,6 +51,14 @@ export function deleteKbDocument(kbId, documentId) {
   );
 }
 
+/** POST /api/knowledge/search → { chunks: [...] }（按相似度降序） */
+export function searchKnowledge({ kbIds, query, topK = 5 } = {}) {
+  return request("/api/knowledge/search", {
+    method: "POST",
+    body: { kb_ids: kbIds, query, top_k: topK },
+  });
+}
+
 export function getKnowledgeStatus() {
   return request("/api/knowledge/status");
 }

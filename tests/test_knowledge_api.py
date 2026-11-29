@@ -9,6 +9,8 @@ import pytest
 
 from agent_runtime.framework.config import Settings
 from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
+from agent_runtime.knowledge.models import KB_VECTOR_DIM
+from agent_runtime.knowledge.service import resolve_readable_kb_ids
 from tests.conftest import login, register
 from tests.test_knowledge_parsers import docx_bytes, pdf_bytes, xlsx_bytes
 
@@ -72,6 +74,19 @@ def upload(
         data={"file": (io.BytesIO(payload), filename)},
         headers=auth(token),
         content_type="multipart/form-data",
+    )
+
+
+def constant_embedding(agent_app):
+    """所有文本映射到同一向量：保证检索命中且相似度为 1。"""
+    provider = FakeEmbeddingProvider(fn=lambda _text: [1.0] * KB_VECTOR_DIM)
+    agent_app.config["EMBEDDING_PROVIDER"] = provider
+    return provider
+
+
+def post_search(agent_client, token: str, body: dict):
+    return agent_client.post(
+        "/api/knowledge/search", json=body, headers=auth(token)
     )
 
 
@@ -307,3 +322,141 @@ def test_chunk_limit_marks_failed(agent_client, agent_app, token, fake_embedding
     assert len(detail["documents"]) == 1
     assert detail["documents"][0]["status"] == "failed"
     assert detail["documents"][0]["chunk_count"] == 0
+
+
+SEARCH_CHUNK_FIELDS = {
+    "chunk_id",
+    "kb_id",
+    "document_id",
+    "filename",
+    "seq",
+    "heading_path",
+    "content",
+    "score",
+}
+
+
+def test_search_owned_kb_returns_ranked_chunks(agent_client, agent_app, token):
+    constant_embedding(agent_app)
+    kb = create_kb(agent_client, token).get_json()
+    assert upload(agent_client, token, kb["id"]).status_code == 201
+
+    response = post_search(
+        agent_client, token, {"kb_ids": [kb["id"]], "query": "退款政策"}
+    )
+    assert response.status_code == 200, response.data
+    data = response.get_json()
+    assert data["query"] == "退款政策"
+    chunks = data["chunks"]
+    assert chunks
+    for chunk in chunks:
+        assert set(chunk) == SEARCH_CHUNK_FIELDS
+        assert chunk["kb_id"] == kb["id"]
+        assert chunk["filename"] == "refund.md"
+        assert chunk["content"]
+        assert 0 <= chunk["score"] <= 1
+    scores = [chunk["score"] for chunk in chunks]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_search_shared_kb(agent_client, agent_app, admin_token, token_b):
+    constant_embedding(agent_app)
+    kb = create_kb(
+        agent_client, admin_token, name="共享政策", visibility="shared"
+    ).get_json()
+    assert upload(agent_client, admin_token, kb["id"]).status_code == 201
+
+    response = post_search(
+        agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"}
+    )
+    assert response.status_code == 200, response.data
+    chunks = response.get_json()["chunks"]
+    assert chunks
+    assert all(chunk["kb_id"] == kb["id"] for chunk in chunks)
+
+
+def test_search_cross_user_private_kb_rejected(
+    agent_client, agent_app, token, token_b
+):
+    constant_embedding(agent_app)
+    kb = create_kb(agent_client, token).get_json()
+    response = post_search(
+        agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"}
+    )
+    assert response.status_code == 400
+    payload = response.get_json()
+    assert payload["error"] == "knowledge_not_available"
+    assert "chunks" not in payload
+
+
+def test_search_admin_can_read_private_kb(
+    agent_client, agent_app, admin_token, token
+):
+    constant_embedding(agent_app)
+    kb = create_kb(agent_client, token).get_json()
+    assert upload(agent_client, token, kb["id"]).status_code == 201
+
+    response = post_search(
+        agent_client, admin_token, {"kb_ids": [kb["id"]], "query": "退款"}
+    )
+    assert response.status_code == 200, response.data
+    assert response.get_json()["chunks"]
+
+
+def test_search_empty_result(agent_client, agent_app, token):
+    constant_embedding(agent_app)
+    kb = create_kb(agent_client, token).get_json()
+    response = post_search(
+        agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"}
+    )
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["query"] == "退款"
+    assert data["chunks"] == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"kb_ids": [], "query": "退款"},
+        {"kb_ids": ["kb"], "query": ""},
+        {"kb_ids": ["kb"], "query": "   "},
+        {"kb_ids": ["kb"], "query": 123},
+        {"kb_ids": ["kb"], "query": "退款", "top_k": 0},
+        {"kb_ids": ["kb"], "query": "退款", "top_k": 11},
+        {"kb_ids": ["kb"], "query": "退款", "top_k": True},
+        {"kb_ids": ["kb"], "query": "退款", "top_k": "3"},
+        {"kb_ids": "kb", "query": "退款"},
+    ],
+)
+def test_search_validation_errors(agent_client, agent_app, token, body):
+    constant_embedding(agent_app)
+    response = post_search(agent_client, token, body)
+    assert response.status_code == 400, response.data
+
+
+def test_search_embedding_not_configured(agent_client, agent_app, token):
+    agent_app.config["EMBEDDING_PROVIDER"] = None
+    agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
+    kb = create_kb(agent_client, token).get_json()
+    response = post_search(
+        agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"}
+    )
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "embedding_not_configured"
+
+
+def test_search_dedupes_and_preserves_order(
+    agent_client, agent_app, client, token
+):
+    constant_embedding(agent_app)
+    first = create_kb(agent_client, token, name="第一库").get_json()
+    second = create_kb(agent_client, token, name="第二库").get_json()
+    user = client.get("/api/auth/me", headers=auth(token)).get_json()
+
+    with agent_app.app_context():
+        kbs = resolve_readable_kb_ids(
+            [first["id"], second["id"], first["id"], f"  {second['id']}  "], user
+        )
+        assert [kb.id for kb in kbs] == [first["id"], second["id"]]
+        assert resolve_readable_kb_ids([], user) == []

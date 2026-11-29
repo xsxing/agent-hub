@@ -12,15 +12,22 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
 import SessionModelControls from "../components/SessionModelControls.vue";
+import SkillPicker from "../components/SkillPicker.vue";
+import KnowledgePicker from "../components/KnowledgePicker.vue";
+import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import { useConversation } from "../composables/useConversation";
+import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendResumeChatMessage,
   getResumeChatMessages,
+  getAgentResources,
   listResumes,
   getResume,
   deleteResume,
 } from "../api/agent";
+import { listSkills } from "../api/skills";
+import { listKnowledgeBases } from "../api/knowledge";
 import { extractResumeMarkdown } from "../resume_markdown";
 
 const STORAGE_KEY = "agent_runtime_resume_session";
@@ -28,6 +35,16 @@ const STORAGE_KEY = "agent_runtime_resume_session";
 // —— 中栏对话 ——
 const draft = ref("");
 const listEl = ref(null);
+
+// —— 会话级技能 / 知识库选择 ——
+const skills = ref([]);
+const selectedSkillIds = ref([]);
+const skillError = ref("");
+const knowledgeBases = ref([]);
+const selectedKbIds = ref([]);
+const kbError = ref("");
+const skillHint = ref("");
+
 const {
   messages,
   sessionId,
@@ -40,9 +57,76 @@ const {
   startNew,
 } = useConversation({
     storageKey: STORAGE_KEY,
-    send: sendResumeChatMessage,
+    // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
+    send: (sid, message) => sendResumeChatMessage(sid, message, buildResourceExtra()),
     fetchMessages: getResumeChatMessages,
   });
+
+function buildResourceExtra() {
+  return {
+    skill_ids: selectedSkillIds.value,
+    kb_ids: selectedKbIds.value,
+  };
+}
+
+// `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
+const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
+  useSkillCommand({
+    draft,
+    skills,
+    onAddSkill: (id) => {
+      if (id && !selectedSkillIds.value.includes(id)) selectedSkillIds.value.push(id);
+    },
+  });
+
+async function loadSkills() {
+  try {
+    const data = await listSkills();
+    skills.value = Array.isArray(data)
+      ? data.filter(
+          (skill) =>
+            skill && skill.status === "active" && (skill.owned || skill.shared)
+        )
+      : [];
+  } catch (error) {
+    skillError.value =
+      error && error.message ? error.message : "加载技能失败";
+  }
+}
+
+async function loadKnowledgeBases() {
+  try {
+    const data = await listKnowledgeBases();
+    knowledgeBases.value = Array.isArray(data)
+      ? data.filter(
+          (kb) => kb && kb.status === "active" && (kb.owned || kb.shared)
+        )
+      : [];
+  } catch (error) {
+    kbError.value =
+      error && error.message ? error.message : "加载知识库失败";
+  }
+}
+
+// 恢复/切换会话后同步该会话已绑定的技能与知识库（以服务端绑定为准）
+watch(sessionId, async (sid) => {
+  if (!sid) return;
+  try {
+    const data = await getAgentResources("resume", sid);
+    if (sid !== sessionId.value) return; // 期间又切换了会话：丢弃迟到结果
+    selectedSkillIds.value = Array.isArray(data && data.skill_ids)
+      ? data.skill_ids
+      : [];
+    selectedKbIds.value = Array.isArray(data && data.kb_ids) ? data.kb_ids : [];
+  } catch {
+    // 资源读取失败不阻塞对话
+  }
+});
+
+// 用户继续输入时清掉"/技能后需要正文"的提示
+watch(draft, () => {
+  if (skillHint.value) skillHint.value = "";
+});
 
 // —— 左栏简历列表 ——
 const resumes = ref([]);
@@ -98,8 +182,15 @@ async function onKeydown(event) {
 function submit() {
   const text = draft.value;
   if (!text.trim() || sending.value) return;
+  const result = consume();
+  if (result.needsText) {
+    // 只有 `/技能名`、没有正文：提示且不发送
+    skillHint.value = needsTextHint;
+    return;
+  }
+  skillHint.value = "";
   draft.value = "";
-  sendResumeMessage(text);
+  sendResumeMessage(result.message);
 }
 
 /** 点击建议动作按钮：message 走同一条发送路径，按钮随发送消失 */
@@ -129,6 +220,7 @@ async function openResumeItem(item) {
   if (openingId.value || sending.value) return;
   openError.value = "";
   errorMessage.value = "";
+  skillHint.value = "";
   openingId.value = item.id;
   try {
     const data = await getResume(item.id);
@@ -200,6 +292,8 @@ function fmtDate(value) {
 onMounted(() => {
   restore();
   refreshResumes();
+  loadSkills();
+  loadKnowledgeBases();
 });
 </script>
 
@@ -259,7 +353,21 @@ onMounted(() => {
           对话
           <span v-if="openResume" class="open-tag">《{{ openResume.title }}》</span>
         </h2>
-        <SessionModelControls kind="resume" :session-id="sessionId" :disabled="busy" />
+        <div class="chat-head-actions">
+          <SessionModelControls kind="resume" :session-id="sessionId" :disabled="busy" />
+          <SkillPicker
+            v-model="selectedSkillIds"
+            :skills="skills"
+            :disabled="busy"
+            :error="skillError"
+          />
+          <KnowledgePicker
+            v-model="selectedKbIds"
+            :knowledge-bases="knowledgeBases"
+            :disabled="busy"
+            :error="kbError"
+          />
+        </div>
       </header>
 
       <div ref="listEl" class="chat-list">
@@ -290,6 +398,13 @@ onMounted(() => {
           {{ action.label }}
         </button>
       </div>
+
+      <div v-if="skillHint" class="skill-hint" role="alert">{{ skillHint }}</div>
+      <SkillCommandMenu
+        :open="menuOpen"
+        :skills="filteredSkills"
+        @select="selectSkill"
+      />
 
       <footer class="composer">
         <textarea
@@ -477,6 +592,15 @@ onMounted(() => {
   border-bottom: 1px solid #e5e7eb;
 }
 
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
 .chat-list {
   flex: 1;
   min-height: 0;
@@ -503,6 +627,16 @@ onMounted(() => {
   border-radius: 6px;
   background: #fdf0f1;
   color: #b42318;
+  font-size: 13px;
+}
+
+.skill-hint {
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  background: #fffbeb;
+  color: #92400e;
   font-size: 13px;
 }
 

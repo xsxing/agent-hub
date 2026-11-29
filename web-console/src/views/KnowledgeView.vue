@@ -11,6 +11,7 @@ import {
   getKnowledgeStatus,
   listKnowledgeBases,
   publishKnowledgeBase,
+  searchKnowledge,
   uploadKbDocuments,
 } from "../api/knowledge";
 
@@ -33,6 +34,14 @@ const detailLoading = ref(false);
 const uploading = ref(false);
 const fileInput = ref(null);
 const taskNotice = ref("");
+
+// 详情抽屉内的直接检索
+const searchQuery = ref("");
+const searchTopK = ref(5);
+const searching = ref(false);
+const searchError = ref("");
+const searchChunks = ref([]);
+const searchPerformed = ref(false);
 
 const mine = computed(() => kbs.value.filter((kb) => kb.owned));
 const sharedKbs = computed(() => kbs.value.filter((kb) => kb.shared));
@@ -80,7 +89,21 @@ async function create() {
   }
 }
 
+// 递增后旧请求的结果会被丢弃，避免切换知识库后串结果
+let searchRequestId = 0;
+
+function resetSearch() {
+  searchRequestId += 1;
+  searchQuery.value = "";
+  searchTopK.value = 5;
+  searching.value = false;
+  searchError.value = "";
+  searchChunks.value = [];
+  searchPerformed.value = false;
+}
+
 async function open(kb) {
+  resetSearch();
   detailLoading.value = true;
   try {
     detail.value = await getKnowledgeBase(kb.id);
@@ -92,12 +115,62 @@ async function open(kb) {
 }
 
 function closeDetail() {
+  resetSearch();
   detail.value = null;
 }
 
 async function refreshDetail() {
   if (!detail.value) return;
   detail.value = await getKnowledgeBase(detail.value.id);
+}
+
+function searchErrorText(error) {
+  if (error && error.status === 503) {
+    if (error.code === "embedding_not_configured") {
+      return "检索不可用：未配置 embedding 服务，请启动 embedding 服务后重试。";
+    }
+    return "检索不可用：embedding 服务暂不可达，请稍后重试。";
+  }
+  return error && error.message ? error.message : "检索失败，请稍后重试";
+}
+
+function formatScore(score) {
+  const value = Number(score);
+  return Number.isFinite(value) ? value.toFixed(3) : "—";
+}
+
+async function runSearch() {
+  if (!detail.value || searching.value) return;
+  const query = searchQuery.value.trim();
+  if (!query) {
+    searchError.value = "请输入查询内容";
+    return;
+  }
+  const topK = Number(searchTopK.value);
+  if (!Number.isInteger(topK) || topK < 1 || topK > 10) {
+    searchError.value = "top_k 需为 1-10 之间的整数";
+    return;
+  }
+  const requestId = ++searchRequestId;
+  searching.value = true;
+  searchError.value = "";
+  searchChunks.value = [];
+  searchPerformed.value = false;
+  try {
+    const data = await searchKnowledge({
+      kbIds: [detail.value.id],
+      query,
+      topK,
+    });
+    if (requestId !== searchRequestId) return;
+    searchChunks.value = data && Array.isArray(data.chunks) ? data.chunks : [];
+    searchPerformed.value = true;
+  } catch (error) {
+    if (requestId !== searchRequestId) return;
+    searchError.value = searchErrorText(error);
+  } finally {
+    if (requestId === searchRequestId) searching.value = false;
+  }
 }
 
 function pickFile() {
@@ -330,6 +403,62 @@ onMounted(async () => {
             <router-link to="/knowledge/tasks">查看任务</router-link>
           </div>
           <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+
+          <section class="search-section">
+            <h3>检索片段</h3>
+            <form class="search-row" @submit.prevent="runSearch">
+              <input
+                v-model="searchQuery"
+                type="text"
+                maxlength="500"
+                placeholder="输入查询，如：退款政策"
+                :disabled="searching"
+              />
+              <label class="topk">
+                <span>top_k</span>
+                <input
+                  v-model.number="searchTopK"
+                  type="number"
+                  min="1"
+                  max="10"
+                  step="1"
+                  :disabled="searching"
+                />
+              </label>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                :disabled="searching || !searchQuery.trim()"
+              >
+                {{ searching ? "检索中…" : "检索" }}
+              </button>
+            </form>
+            <div v-if="searchError" class="error-bar" role="alert">{{ searchError }}</div>
+            <div v-else-if="searching" class="hint">正在检索…</div>
+            <div
+              v-else-if="searchPerformed && searchChunks.length === 0"
+              class="hint"
+            >
+              没有找到相关片段。
+            </div>
+            <template v-else-if="searchChunks.length">
+              <article
+                v-for="chunk in searchChunks"
+                :key="chunk.chunk_id"
+                class="chunk-card"
+              >
+                <div class="chunk-head">
+                  <strong>{{ chunk.filename }}</strong>
+                  <span class="badge score">相似度 {{ formatScore(chunk.score) }}</span>
+                </div>
+                <div v-if="chunk.heading_path" class="chunk-heading">
+                  {{ chunk.heading_path }}
+                </div>
+                <p class="chunk-content">{{ chunk.content }}</p>
+              </article>
+            </template>
+          </section>
+
           <h3>文档 <span class="count">{{ detail.document_count }}</span></h3>
           <div v-if="!detail.documents || detail.documents.length === 0" class="hint">还没有文档。</div>
           <article v-for="doc in detail.documents" :key="doc.id" class="doc-card">
@@ -621,5 +750,81 @@ input {
   margin-top: 4px;
   color: #b42318;
   font-size: 12px;
+}
+
+.search-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #eef0f3;
+}
+
+.search-section h3 {
+  margin-top: 0;
+}
+
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.search-row > input {
+  flex: 1;
+  min-width: 120px;
+}
+
+.topk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #6b7280;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.topk input {
+  width: 56px;
+}
+
+.chunk-card {
+  padding: 10px 12px;
+  margin-top: 8px;
+  border: 1px solid #eef0f3;
+  border-radius: 8px;
+  background: #fafbfc;
+}
+
+.chunk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chunk-head strong {
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.badge.score {
+  background: #eef2ff;
+  color: #4f46e5;
+  flex-shrink: 0;
+}
+
+.chunk-heading {
+  margin-top: 4px;
+  color: #8a919f;
+  font-size: 12px;
+}
+
+.chunk-content {
+  margin-top: 6px;
+  color: #374151;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

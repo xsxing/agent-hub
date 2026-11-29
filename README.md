@@ -309,7 +309,7 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 
 | preset | 说明 |
 |---|---|
-| `chat` / `resume` | 原有日常聊天与简历助手，行为保持不变 |
+| `chat` / `resume` | 日常聊天与简历助手；可绑定知识库/技能，不选时行为不变 |
 | `general` | 动态发现Tool Bridge全部 MCP 工具，默认排除 `delete_resume` |
 | `planner` / `executor` / `planning` | 只读规划、执行、planner→executor 编排 |
 
@@ -317,12 +317,14 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
   会话模型覆盖、取消、事件回放与用量；旧 `/api/chat`、`/api/resume/chat` 兼容。
 - 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答。
 - 工作区与 Terminal/FileEditor 工具默认关闭，详见 `docs/agent-framework.md`。
-- **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，会话里选择后，
+- **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，聊天、简历与 `/agents` 会话里可多选绑定；
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
-  共享技能由管理员发布，普通用户可复制。详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
+  共享技能由管理员发布，普通用户可复制。聊天/简历输入框开头输入 `/` 可快速选择技能。
+  详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 - **知识库/RAG**：用户在 `/knowledge` 多选上传 PDF、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON
   或纯文本；上传创建异步入库任务，独立 `kb-worker` 解析、切块并用 BGE-M3 向量化后写入 pgvector。
-  会话绑定后 `general` agent 通过 `search_knowledge` 检索并引用原文；`/knowledge/tasks` 任务中心
+  聊天、简历与 `general` 会话绑定后通过 `search_knowledge` 检索并引用原文；知识库详情抽屉可直接
+  输入关键词检索可读库片段（文件名、相似度、标题路径、正文）。`/knowledge/tasks` 任务中心
   可按状态/知识库/文件名筛选、分页、重试/取消和批量操作。embedding 服务是可选外部依赖，平台启动
   **不连接、不探测、不阻塞**；未配置/不可达时任务失败并记录原因，agent 与技能照常工作。
 - 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
@@ -341,6 +343,21 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - 异步入库：`POST /api/knowledge/bases/<id>/documents/jobs` 创建 queued 任务，`kb-worker` 用
     `FOR UPDATE SKIP LOCKED` 领取；单次最多 10 个文件、总 ≤20MB（`AGENT_KB_BATCH_*` 可调）。
 - 兼容保留同步端点 `POST /api/knowledge/bases/<id>/documents`（单文件，脚本/旧客户端）。
+
+#### 聊天 / 简历会话的知识库、技能与 `/` 触发
+
+- 聊天页与简历工作台都可在发送前多选知识库和技能：请求携带 `kb_ids` / `skill_ids`，按会话保存；
+  重新打开会话时从 `/api/agents/<chat|resume>/chat/<sid>/resources` 恢复选中项。**不选择任何资源时
+  发送空数组，清除该会话的资源绑定；行为与改动前一致**（普通聊天 / 普通简历助手）。
+- 输入框开头（允许前导空白）输入 `/` 弹出当前可用技能并继续输入过滤；选中后该技能加入当前会话
+  选择，发送时剥离 `/skill-name` 前缀并携带对应 `skill_ids`。未知的 `/xxx` 按普通文本原样发送；
+  只有 `/skill-name` 而没有正文时提示“请在技能后输入问题”且不发送；多个技能请用技能多选面板
+  （`/` 一次只添加一个）。
+- 权限：直接检索（`POST /api/knowledge/search` 与详情抽屉）按 `can_read` 校验，管理员可检索他人
+  私有库；聊天/简历会话绑定知识库按 `can_bind` 校验，只能绑定自己的或已发布的共享库，跨用户私有库
+  返回 400。技能同理，只能绑定 active 的私有/共享技能。
+- 降级：embedding 未配置或不可达时直接检索返回 503；会话内 `search_knowledge` 返回可读错误，
+  普通对话与简历工具继续。
 
 ## 用户管理与模型配置（/users、/settings）
 
@@ -508,6 +525,7 @@ Agent Runtime知识库接口：
 | POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试；其他状态 409 |
 | POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 置取消标记，由 worker 清理切块；终态 409 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
+| POST | `/api/knowledge/search` | 直接检索可读知识库：`{kb_ids, query, top_k?}`（`kb_ids` 非空，`top_k` 1-10，默认 `AGENT_KB_SEARCH_TOP_K`）；按相似度返回 `{chunks}`（含 `filename`、`heading_path`、`content`、`score` 等）；需 `can_read` 权限；embedding 未配置/不可用返回 503 |
 | GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
 
 出错时的约定：未带令牌或令牌失效返回 401；连不上Hub Server或Hub Server返回协议错误返回 502；
@@ -517,9 +535,9 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/chat` | 日常聊天，请求体 `{message}` 或 `{session_id, message}`；返回 `{session_id, reply}` |
+| POST | `/api/chat` | 日常聊天，请求体 `{message, session_id?, kb_ids?, skill_ids?}`；返回 `{session_id, reply}` |
 | GET | `/api/chat/<session_id>/messages` | 聊天历史，`[{role, content, created_at}, …]` |
-| POST | `/api/resume/chat` | 简历助手（可触发 `save_resume` / `list_resumes` 工具），请求体同聊天 |
+| POST | `/api/resume/chat` | 简历助手（可触发 `save_resume` / `list_resumes` 工具），请求体同聊天（支持 `kb_ids?` / `skill_ids?`） |
 | GET | `/api/resume/chat/<session_id>/messages` | 简历会话历史，形状同聊天历史（只存最终问答） |
 | GET | `/api/resume/list` | 当前用户简历列表，`?limit=<n>` 可选；返回 `{"success": true, "data": […]}` |
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |

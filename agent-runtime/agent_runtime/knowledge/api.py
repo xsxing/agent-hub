@@ -5,6 +5,7 @@ from __future__ import annotations
 from flask import Blueprint, current_app, g, jsonify, request
 
 from ..extensions import db
+from . import retrieval
 from .embeddings import EmbeddingUnavailable, get_provider
 from .ingestion import ingest_document
 from .jobs import (
@@ -27,6 +28,7 @@ from .service import (
     publish_kb,
     require_read,
     require_write,
+    resolve_readable_kb_ids,
     update_kb,
 )
 
@@ -67,6 +69,45 @@ def knowledge_status():
             "error": error,
         }
     )
+
+
+@bp.post("/search")
+def search_knowledge_endpoint():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise KnowledgeError("请求体必须是 JSON 对象")
+
+    kb_ids = body.get("kb_ids")
+    if not isinstance(kb_ids, list):
+        raise KnowledgeError("kb_ids 必须是非空数组")
+    if not kb_ids:
+        raise KnowledgeError("请至少选择一个知识库")
+
+    query = body.get("query")
+    if not isinstance(query, str) or not query.strip():
+        raise KnowledgeError("query 必须是非空字符串")
+    query = query.strip()
+
+    top_k = body.get("top_k")
+    if top_k is not None:
+        if isinstance(top_k, bool) or not isinstance(top_k, int):
+            raise KnowledgeError("top_k 必须是 1-10 的整数")
+        if not 1 <= top_k <= 10:
+            raise KnowledgeError("top_k 必须在 1-10 之间")
+
+    kbs = resolve_readable_kb_ids(kb_ids, g.user)
+    ids = [kb.id for kb in kbs]
+
+    provider = _provider()
+    if provider is None:
+        raise KnowledgeError(
+            "知识库未配置 embedding 服务（AGENT_EMBEDDING_BASE_URL）",
+            503,
+            "embedding_not_configured",
+        )
+
+    chunks = retrieval.search(query, ids, _settings(), provider, top_k=top_k)
+    return jsonify({"query": query, "chunks": chunks})
 
 
 @bp.get("/bases")

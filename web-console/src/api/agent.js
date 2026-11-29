@@ -1,11 +1,24 @@
 // 后端 API 封装：会话与简历接口（路径相对同源，dev 走 vite 代理，部署走 nginx）
 import { request } from "../api";
 
+/**
+ * 构造聊天请求体：仅在传入了数组时才附加 skill_ids / kb_ids。
+ * 未选择资源时保持与原行为一致——请求体不含这两个字段。
+ */
+function buildChatBody(sessionId, message, extra = {}) {
+  const body = {};
+  if (sessionId) body.session_id = sessionId;
+  body.message = message;
+  if (extra && Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
+  if (extra && Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  return body;
+}
+
 /** POST /api/chat → {session_id, reply} */
-export function sendChatMessage(sessionId, message) {
+export function sendChatMessage(sessionId, message, extra = {}) {
   return request("/api/chat", {
     method: "POST",
-    body: sessionId ? { session_id: sessionId, message } : { message },
+    body: buildChatBody(sessionId, message, extra),
   });
 }
 
@@ -15,10 +28,10 @@ export function getChatMessages(sessionId) {
 }
 
 /** POST /api/resume/chat → {session_id, reply} */
-export function sendResumeChatMessage(sessionId, message) {
+export function sendResumeChatMessage(sessionId, message, extra = {}) {
   return request("/api/resume/chat", {
     method: "POST",
-    body: sessionId ? { session_id: sessionId, message } : { message },
+    body: buildChatBody(sessionId, message, extra),
   });
 }
 
@@ -67,12 +80,37 @@ export function getAgentResources(agent, sessionId) {
   );
 }
 
-/** PATCH /api/agents/<name>/chat/<sid>/resources（会话级技能绑定） */
-export function updateAgentResources(agent, sessionId, skillIds) {
+/**
+ * PATCH /api/agents/<name>/chat/<sid>/resources（会话级资源绑定）
+ *
+ * resources 支持两种形式：
+ * - `{ skillIds, kbIds }`：只提交实际提供的数组（可只提交其中一个）；
+ * - 技能 id 数组（旧调用形式）：等价于 `{ skillIds: resources }`。
+ * 未提供的字段不会进入请求体。
+ */
+export function updateAgentResources(agent, sessionId, resources) {
+  const body = {};
+  if (Array.isArray(resources)) {
+    body.skill_ids = resources;
+  } else if (resources && typeof resources === "object") {
+    const skillIds = Array.isArray(resources.skillIds)
+      ? resources.skillIds
+      : resources.skill_ids;
+    const kbIds = Array.isArray(resources.kbIds)
+      ? resources.kbIds
+      : resources.kb_ids;
+    if (Array.isArray(skillIds)) body.skill_ids = skillIds;
+    if (Array.isArray(kbIds)) body.kb_ids = kbIds;
+  }
   return request(
     `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`,
-    { method: "PATCH", body: { skill_ids: skillIds } }
+    { method: "PATCH", body }
   );
+}
+
+/** GET /api/agents/chat/chat/<sid>/resources（聊天页会话资源便捷封装） */
+export function getChatResources(sessionId) {
+  return getAgentResources("chat", sessionId);
 }
 
 /** GET /api/agents/<name>/chat/<sid>/messages → [{role, content, created_at}] */

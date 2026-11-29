@@ -233,6 +233,44 @@ def resolve_kb_ids(
     return result
 
 
+def resolve_readable_kb_ids(
+    kb_ids: list[Any], user: dict[str, Any]
+) -> list[KnowledgeBase]:
+    """校验并去重一组只读检索目标；保持用户选择顺序。
+
+    与 :func:`resolve_kb_ids` 的区别：直接检索只要求 ``can_read``，
+    管理员因此可以检索任意用户的私有知识库。
+    """
+    if not isinstance(kb_ids, list):
+        raise KnowledgeError("kb_ids 必须是数组")
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in kb_ids:
+        if not isinstance(raw, str) or not raw.strip():
+            raise KnowledgeError("kb_ids 只能包含非空字符串")
+        value = raw.strip()
+        if value in seen:
+            continue
+        seen.add(value)
+        ordered.append(value)
+    if not ordered:
+        return []
+
+    rows = list(
+        db.session.scalars(
+            select(KnowledgeBase).where(KnowledgeBase.id.in_(ordered))
+        ).all()
+    )
+    by_id = {row.id: row for row in rows}
+    result: list[KnowledgeBase] = []
+    for kb_id in ordered:
+        kb = by_id.get(kb_id)
+        if kb is None or not can_read(kb, user):
+            raise KnowledgeError("知识库不存在或不可用", 400, "knowledge_not_available")
+        result.append(kb)
+    return result
+
+
 def set_session_kbs(session_id: str, kbs: list[KnowledgeBase]) -> None:
     db.session.execute(
         delete(SessionKnowledgeBase).where(

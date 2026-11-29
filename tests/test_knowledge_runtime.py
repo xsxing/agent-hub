@@ -191,7 +191,7 @@ def test_search_tool_returns_citations(
 def test_chat_rejects_knowledge_for_unsupported_agent(agent_client, token):
     kb = create_kb(agent_client, token)
     response = agent_client.post(
-        "/api/agents/chat/chat",
+        "/api/agents/planner/chat",
         json={"message": "你好", "kb_ids": [kb["id"]]},
         headers=auth(token),
     )
@@ -361,3 +361,169 @@ def test_pdf_and_excel_citations(
         if message.get("role") == "tool"
     ]
     assert "Sheet: 退款规则" in tool_messages[-1]["content"]
+
+
+# —— chat / resume 会话绑定知识库 ——
+
+CONVERSATIONAL_ENDPOINTS = [
+    pytest.param("chat", "/api/chat", id="chat"),
+    pytest.param("resume", "/api/resume/chat", id="resume"),
+]
+
+
+def _resources(agent_client, token: str, agent_name: str, session_id: str) -> dict:
+    response = agent_client.get(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources", headers=auth(token)
+    )
+    assert response.status_code == 200, response.data
+    return response.get_json()
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_agent_injects_knowledge_prompt_and_tool(
+    agent_client, agent_deepseek, keyword_embedding, token, agent_name, endpoint
+):
+    kb = create_kb(agent_client, token)
+    upload(agent_client, token, kb["id"])
+    agent_deepseek.script.append(("好的", []))
+    response = agent_client.post(
+        endpoint,
+        json={"message": "退款政策是什么？", "kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    session_id = response.get_json()["session_id"]
+
+    system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
+    assert "可检索知识库" in system_prompt
+    assert "退款政策" in system_prompt
+    assert "search_knowledge" in _tool_names(agent_deepseek.seen[0]["tools"])
+
+    resources = _resources(agent_client, token, agent_name, session_id)
+    assert resources["kb_ids"] == [kb["id"]]
+    assert resources["knowledge_bases"][0]["name"] == "退款政策"
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_agent_without_knowledge_has_no_injection(
+    agent_client, agent_deepseek, keyword_embedding, token, agent_name, endpoint
+):
+    agent_deepseek.script.append(("你好", []))
+    response = agent_client.post(
+        endpoint, json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.data
+    session_id = response.get_json()["session_id"]
+
+    system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
+    assert "可检索知识库" not in system_prompt
+    assert "search_knowledge" not in _tool_names(agent_deepseek.seen[0]["tools"])
+    assert _resources(agent_client, token, agent_name, session_id)["kb_ids"] == []
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_cross_user_knowledge_is_rejected(
+    agent_client, token, token_b, agent_name, endpoint
+):
+    kb = create_kb(agent_client, token)
+    response = agent_client.post(
+        endpoint,
+        json={"message": "你好", "kb_ids": [kb["id"]]},
+        headers=auth(token_b),
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "knowledge_not_available"
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_resources_patch_and_clear_knowledge(
+    agent_client, agent_deepseek, keyword_embedding, token, agent_name, endpoint
+):
+    kb = create_kb(agent_client, token)
+    upload(agent_client, token, kb["id"])
+    agent_deepseek.script.append(("创建", []))
+    session_id = agent_client.post(
+        endpoint, json={"message": "你好"}, headers=auth(token)
+    ).get_json()["session_id"]
+
+    assert _resources(agent_client, token, agent_name, session_id)["kb_ids"] == []
+
+    patched = agent_client.patch(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources",
+        json={"kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert patched.status_code == 200, patched.data
+    assert patched.get_json()["kb_ids"] == [kb["id"]]
+    assert _resources(agent_client, token, agent_name, session_id)["kb_ids"] == [
+        kb["id"]
+    ]
+
+    agent_deepseek.script.append(("已绑定", []))
+    agent_client.post(
+        endpoint,
+        json={"message": "继续", "session_id": session_id},
+        headers=auth(token),
+    )
+    assert "可检索知识库" in agent_deepseek.seen[-1]["messages"][0]["content"]
+
+    cleared = agent_client.patch(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources",
+        json={"kb_ids": []},
+        headers=auth(token),
+    )
+    assert cleared.status_code == 200
+    assert cleared.get_json()["kb_ids"] == []
+
+    agent_deepseek.script.append(("已清空", []))
+    agent_client.post(
+        endpoint,
+        json={"message": "继续", "session_id": session_id},
+        headers=auth(token),
+    )
+    assert "可检索知识库" not in agent_deepseek.seen[-1]["messages"][0]["content"]
+
+
+def test_chat_knowledge_tool_call_returns_citations(
+    agent_client, agent_deepseek, keyword_embedding, token
+):
+    kb = create_kb(agent_client, token)
+    upload(agent_client, token, kb["id"])
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "退款"},
+                    "id": "call-chat-kb",
+                }
+            ],
+        )
+    )
+    agent_deepseek.script.append(("已引用退款政策", []))
+    response = agent_client.post(
+        "/api/chat",
+        json={"message": "查退款政策", "kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    assert response.get_json()["reply"] == "已引用退款政策"
+    session_id = response.get_json()["session_id"]
+
+    tool_messages = [
+        message
+        for message in agent_deepseek.seen[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert tool_messages
+    assert "[1]" in tool_messages[-1]["content"]
+    assert "退款" in tool_messages[-1]["content"]
+
+    events = agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/events", headers=auth(token)
+    ).get_json()
+    tool_result = next(event for event in events if event["kind"] == "tool_result")
+    assert tool_result["tool_name"] == "search_knowledge"
+    assert tool_result["meta"]["chunks"]
+    assert tool_result["meta"]["chunks"][0]["filename"] == "refund.md"

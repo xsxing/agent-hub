@@ -9,7 +9,7 @@ from typing import Any
 
 from .framework.agent import LOOP_CAP_TEXT, run as run_agent
 from .framework.llm import CallableGateway, LLMConfig
-from .framework.models import Observation, ToolSpec
+from .framework.models import AgentSpec, Observation, ToolSpec
 from .framework.presets.resume import (
     MAX_LOOPS,
     RESUME_AGENT,
@@ -59,17 +59,25 @@ def run_result(
     cancel_check=None,
     session_id: str = "",
     user_id: int = 0,
+    agent: AgentSpec | None = None,
+    extra: dict | None = None,
 ):
-    """兼容层的完整结果（含事件/指标），供应用层持久化使用。"""
+    """兼容层的完整结果（含事件/指标），供应用层持久化使用。
+
+    ``agent`` 用于传入已叠加知识库/技能资源的 AgentSpec；默认沿用兼容层 spec，
+    这样未绑定资源时行为与改动前完全一致。``extra`` 原样写入 ToolContext，
+    供 search_knowledge / load_skill 限定会话资源范围。
+    """
     ctx = ToolContext(
         token=token,
         tool_bridge_url=mcp_url,
         user_id=user_id,
         session_id=session_id,
         agent_name=RESUME_AGENT.name,
+        extra=dict(extra or {}),
     )
     return run_agent(
-        _COMPAT_AGENT,
+        agent or _COMPAT_AGENT,
         messages,
         CallableGateway(deepseek, session_override),
         _COMPAT_CONFIG,

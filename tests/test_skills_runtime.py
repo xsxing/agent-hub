@@ -170,7 +170,7 @@ def test_chat_injects_skill_prompt_and_tools(agent_client, agent_deepseek, token
 def test_chat_rejects_skill_for_unsupported_agent(agent_client, token):
     skill = upload(agent_client, token).get_json()
     response = agent_client.post(
-        "/api/agents/chat/chat",
+        "/api/agents/planner/chat",
         json={"message": "你好", "skill_ids": [skill["id"]]},
         headers=auth(token),
     )
@@ -354,6 +354,163 @@ def test_disabled_skill_is_removed_from_binding(agent_client, agent_deepseek, to
     _reply(agent_deepseek, "已停用")
     agent_client.post(
         "/api/agents/general/chat",
+        json={"message": "继续", "session_id": session_id},
+        headers=auth(token),
+    )
+    assert "可用技能" not in agent_deepseek.seen[-1]["messages"][0]["content"]
+
+
+# —— chat / resume 会话绑定技能 ——
+
+CONVERSATIONAL_ENDPOINTS = [
+    pytest.param("chat", "/api/chat", id="chat"),
+    pytest.param("resume", "/api/resume/chat", id="resume"),
+]
+
+
+def _resources(agent_client, token: str, agent_name: str, session_id: str) -> dict:
+    response = agent_client.get(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources", headers=auth(token)
+    )
+    assert response.status_code == 200, response.data
+    return response.get_json()
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_agent_injects_skill_prompt_and_tools(
+    agent_client, agent_deepseek, token, agent_name, endpoint
+):
+    skill = upload(agent_client, token).get_json()
+    _reply(agent_deepseek, "好的")
+    response = agent_client.post(
+        endpoint,
+        json={"message": "你好", "skill_ids": [skill["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    session_id = response.get_json()["session_id"]
+
+    system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
+    assert "可用技能" in system_prompt
+    assert "先检索退款政策" in system_prompt
+    assert {"load_skill", "read_skill_file"} <= _tool_names(
+        agent_deepseek.seen[0]["tools"]
+    )
+
+    resources = _resources(agent_client, token, agent_name, session_id)
+    assert resources["skill_ids"] == [skill["id"]]
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_agent_without_skill_has_no_injection(
+    agent_client, agent_deepseek, token, agent_name, endpoint
+):
+    _reply(agent_deepseek, "你好")
+    response = agent_client.post(
+        endpoint, json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.data
+    session_id = response.get_json()["session_id"]
+
+    system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
+    assert "可用技能" not in system_prompt
+    assert "load_skill" not in _tool_names(agent_deepseek.seen[0]["tools"])
+    assert _resources(agent_client, token, agent_name, session_id)["skill_ids"] == []
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_cross_user_skill_is_rejected(
+    agent_client, token, token_b, agent_name, endpoint
+):
+    skill = upload(agent_client, token).get_json()
+    response = agent_client.post(
+        endpoint,
+        json={"message": "你好", "skill_ids": [skill["id"]]},
+        headers=auth(token_b),
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "skill_not_available"
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_load_skill_only_allows_bound_skills(
+    agent_client, agent_deepseek, token, agent_name, endpoint
+):
+    bound = upload(agent_client, token).get_json()
+    other = upload(agent_client, token, content=MD_TWO).get_json()
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "load_skill",
+                    "arguments": {"name": "meeting-notes"},
+                    "id": "call-other",
+                }
+            ],
+        )
+    )
+    _reply(agent_deepseek, "未绑定")
+    response = agent_client.post(
+        endpoint,
+        json={"message": "加载别的技能", "skill_ids": [bound["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    tool_messages = [
+        message
+        for message in agent_deepseek.seen[1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert tool_messages
+    assert "未绑定技能" in tool_messages[-1]["content"]
+    assert other["id"] != bound["id"]
+
+
+@pytest.mark.parametrize("agent_name,endpoint", CONVERSATIONAL_ENDPOINTS)
+def test_conversational_resources_patch_and_clear_skills(
+    agent_client, agent_deepseek, token, agent_name, endpoint
+):
+    first = upload(agent_client, token).get_json()
+    second = upload(agent_client, token, content=MD_TWO).get_json()
+    _reply(agent_deepseek, "创建会话")
+    session_id = agent_client.post(
+        endpoint, json={"message": "你好"}, headers=auth(token)
+    ).get_json()["session_id"]
+
+    assert _resources(agent_client, token, agent_name, session_id)["skill_ids"] == []
+
+    patched = agent_client.patch(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources",
+        json={"skill_ids": [first["id"], second["id"]]},
+        headers=auth(token),
+    )
+    assert patched.status_code == 200, patched.data
+    assert patched.get_json()["skill_ids"] == [first["id"], second["id"]]
+    assert _resources(agent_client, token, agent_name, session_id)["skill_ids"] == [
+        first["id"],
+        second["id"],
+    ]
+
+    _reply(agent_deepseek, "继续")
+    agent_client.post(
+        endpoint,
+        json={"message": "继续", "session_id": session_id},
+        headers=auth(token),
+    )
+    assert "可用技能" in agent_deepseek.seen[-1]["messages"][0]["content"]
+
+    cleared = agent_client.patch(
+        f"/api/agents/{agent_name}/chat/{session_id}/resources",
+        json={"skill_ids": []},
+        headers=auth(token),
+    )
+    assert cleared.status_code == 200
+    assert cleared.get_json()["skill_ids"] == []
+
+    _reply(agent_deepseek, "没有技能")
+    agent_client.post(
+        endpoint,
         json={"message": "继续", "session_id": session_id},
         headers=auth(token),
     )
