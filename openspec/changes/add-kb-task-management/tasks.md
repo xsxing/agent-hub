@@ -30,9 +30,9 @@
 ## 6. 文档、部署与集成验证
 
 - [x] 6.1 更新 README 与 `docs/agent-framework.md`：任务 API、worker、compose、环境变量、异步/同步兼容、批量/取消/重试边界；验证文档命令与配置一致
-- [ ] 6.2 运行全量测试（现有测试 + 新 job/worker/API/前端相关后端用例），验证全部通过；从 GitHub 干净克隆后重跑，验证仓库自包含
-- [ ] 6.3 远程部署 agent/gateway/kb-worker/web，验证异步多文件上传 → 任务 queued/running/ready、进度显示、失败重试、运行中取消；验证任务分页/筛选和知识库检索不受影响
-- [ ] 6.4 验证回滚：停止 worker/回退镜像与前端后，同步上传、旧文档和检索仍可用；确认 `kb_jobs` 遗留任务不会被旧代码误消费
+- [x] 6.2 运行全量测试（现有测试 + 新 job/worker/API/前端相关后端用例），验证全部通过；从 GitHub 干净克隆后重跑，验证仓库自包含
+- [x] 6.3 远程部署 agent/gateway/kb-worker/web，验证异步多文件上传 → 任务 queued/running/ready、进度显示、失败重试、运行中取消；验证任务分页/筛选和知识库检索不受影响
+- [x] 6.4 验证回滚：停止 worker/回退镜像与前端后，同步上传、旧文档和检索仍可用；确认 `kb_jobs` 遗留任务不会被旧代码误消费
 
 ## Workflow follow-up
 
