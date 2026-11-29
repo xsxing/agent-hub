@@ -30,7 +30,7 @@
 - [x] 5.1 Tool Bridge 回归：用现有 `tool_bridge.client.McpClient` 连接新 `/mcp`，验证 `list_tools`/`call_tool` 与错误映射不变；运行 `tests/test_mcp_endpoint.py`、`tests/test_mcp_client_forward.py`、`tests/test_integration.py`。
 - [x] 5.2 新增 MCP 协议测试：Streamable HTTP 与 SSE、resources、prompts、进度通知、401、内容协商、工具错误；验证覆盖上述场景。
 - [x] 5.3 更新 `README.md`、`docs/agent-framework.md`：MCP 传输、resources/prompts、进度、网关路径、OAuth 非目标。验证文档中的 curl/MCP 客户端示例可执行。
-- [ ] 5.4 远端 `192.168.192.14` 部署后冒烟：Tool Bridge 真调工具、SSE 客户端连接、resources/prompts 读取、401；确认 compose 全 healthy、gateway 200。
+- [x] 5.4 远端 `192.168.192.14` 部署后冒烟：Tool Bridge 真调工具、SSE 客户端连接、resources/prompts 读取、401；确认 compose 全 healthy、gateway 200。
 
 ## Workflow follow-up
 

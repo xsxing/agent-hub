@@ -29,7 +29,7 @@
 
 - [x] 5.1 更新 README / `docs/agent-framework.md`：连接复用、配置项、多 worker 连接上限、回滚开关。验证：文档中的环境变量与默认值可在代码中查到。
 - [x] 5.2 回归：`uv run pytest -q tests/test_mcp_client_forward.py tests/test_integration.py tests/test_mcp_endpoint.py tests/test_tool_bridge_credentials.py` 通过。
-- [ ] 5.3 远端 `192.168.192.14` 部署后冒烟：Tool Bridge 连续两次工具调用成功；日志/指标显示复用；重启后仍正常。验证：远端 compose healthy、gateway 200、无连接泄漏。
+- [x] 5.3 远端 `192.168.192.14` 部署后冒烟：Tool Bridge 连续两次工具调用成功；日志/指标显示复用；重启后仍正常。验证：远端 compose healthy、gateway 200、无连接泄漏。
 
 ## Workflow follow-up
 
