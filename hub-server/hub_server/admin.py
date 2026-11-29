@@ -23,7 +23,7 @@ def _bearer_user():
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
         raise AuthError("缺少 Authorization: Bearer <access_token>")
-    return user_from_access_token(header[len("Bearer "):].strip())
+    return user_from_access_token(header[len("Bearer ") :].strip())
 
 
 @admin_bp.before_request
@@ -49,9 +49,7 @@ def _user_dict(user: User) -> dict:
 
 
 def _admin_count() -> int:
-    count = db.session.scalar(
-        select(func.count()).select_from(User).where(User.role == "admin")
-    )
+    count = db.session.scalar(select(func.count()).select_from(User).where(User.role == "admin"))
     return int(count or 0)
 
 

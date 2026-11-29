@@ -43,9 +43,7 @@ class ParsedSkill:
 def parse_skill_upload(filename: str, data: bytes, settings: Settings) -> ParsedSkill:
     """按文件名分派：``.zip`` 走包解析，其他按单文件 SKILL.md 处理。"""
     if len(data) > settings.skill_max_package_bytes:
-        raise SkillParseError(
-            f"技能包超过大小上限（{settings.skill_max_package_bytes} 字节）"
-        )
+        raise SkillParseError(f"技能包超过大小上限（{settings.skill_max_package_bytes} 字节）")
     name = (filename or "").lower()
     if name.endswith(".zip"):
         return _parse_zip(data, settings)
@@ -69,9 +67,7 @@ def _parse_zip(data: bytes, settings: Settings) -> ParsedSkill:
     with archive:
         infos = [info for info in archive.infolist() if not info.is_dir()]
         if len(infos) > settings.skill_max_files:
-            raise SkillParseError(
-                f"技能包文件数超过上限（{settings.skill_max_files}）"
-            )
+            raise SkillParseError(f"技能包文件数超过上限（{settings.skill_max_files}）")
         for info in infos:
             if info.flag_bits & 0x1:
                 raise SkillParseError("技能包不支持加密文件")
@@ -102,10 +98,8 @@ def _parse_zip(data: bytes, settings: Settings) -> ParsedSkill:
         prefix = root + "/"
         for path in entries:
             if not path.startswith(prefix):
-                raise SkillParseError(
-                    "SKILL.md 所在目录外的文件请移到同一目录下"
-                )
-        entries = {path[len(prefix):]: content for path, content in entries.items()}
+                raise SkillParseError("SKILL.md 所在目录外的文件请移到同一目录下")
+        entries = {path[len(prefix) :]: content for path, content in entries.items()}
 
     skill_data = entries.pop("SKILL.md")
     # 去掉 root 后，键都应该回到根；防御空键
@@ -114,9 +108,7 @@ def _parse_zip(data: bytes, settings: Settings) -> ParsedSkill:
     return _parse_markdown(skill_data, settings, files=entries)
 
 
-def _parse_markdown(
-    data: bytes, settings: Settings, files: dict[str, bytes]
-) -> ParsedSkill:
+def _parse_markdown(data: bytes, settings: Settings, files: dict[str, bytes]) -> ParsedSkill:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -151,9 +143,7 @@ def _parse_markdown(
         raise SkillParseError("SKILL.md 正文不能为空")
     body_bytes = len(body.encode("utf-8"))
     if body_bytes > settings.skill_body_bytes:
-        raise SkillParseError(
-            f"SKILL.md 正文超过上限（{settings.skill_body_bytes} 字节）"
-        )
+        raise SkillParseError(f"SKILL.md 正文超过上限（{settings.skill_body_bytes} 字节）")
 
     total_bytes = body_bytes + sum(len(content) for content in files.values())
     if total_bytes > settings.skill_max_uncompressed_bytes:
@@ -190,7 +180,7 @@ def _split_frontmatter(text: str) -> tuple[dict, str]:
     header = "".join(lines[1:end])
     if len(header.encode("utf-8")) > 8192:
         raise SkillParseError("frontmatter 过大（最多 8KB）")
-    body = "".join(lines[end + 1:])
+    body = "".join(lines[end + 1 :])
     try:
         data = yaml.safe_load(header) or {}
     except yaml.YAMLError as exc:

@@ -44,11 +44,7 @@ def can_read(kb: KnowledgeBase, user: dict[str, Any]) -> bool:
         return True
     if kb.owner_user_id == user["id"]:
         return True
-    return (
-        kb.owner_user_id is None
-        and kb.visibility == "shared"
-        and kb.status == "active"
-    )
+    return kb.owner_user_id is None and kb.visibility == "shared" and kb.status == "active"
 
 
 def can_write(kb: KnowledgeBase, user: dict[str, Any]) -> bool:
@@ -143,9 +139,7 @@ def create_kb(
     return kb
 
 
-def update_kb(
-    kb_id: str, user: dict[str, Any], fields: dict[str, Any]
-) -> KnowledgeBase:
+def update_kb(kb_id: str, user: dict[str, Any], fields: dict[str, Any]) -> KnowledgeBase:
     kb = require_write(kb_id, user)
     allowed = {"name", "description", "status"}
     for key, value in fields.items():
@@ -219,9 +213,7 @@ def resolve_kb_ids(
         return []
 
     rows = list(
-        db.session.scalars(
-            select(KnowledgeBase).where(KnowledgeBase.id.in_(ordered))
-        ).all()
+        db.session.scalars(select(KnowledgeBase).where(KnowledgeBase.id.in_(ordered))).all()
     )
     by_id = {row.id: row for row in rows}
     result: list[KnowledgeBase] = []
@@ -233,9 +225,7 @@ def resolve_kb_ids(
     return result
 
 
-def resolve_readable_kb_ids(
-    kb_ids: list[Any], user: dict[str, Any]
-) -> list[KnowledgeBase]:
+def resolve_readable_kb_ids(kb_ids: list[Any], user: dict[str, Any]) -> list[KnowledgeBase]:
     """校验并去重一组只读检索目标；保持用户选择顺序。
 
     与 :func:`resolve_kb_ids` 的区别：直接检索只要求 ``can_read``，
@@ -257,9 +247,7 @@ def resolve_readable_kb_ids(
         return []
 
     rows = list(
-        db.session.scalars(
-            select(KnowledgeBase).where(KnowledgeBase.id.in_(ordered))
-        ).all()
+        db.session.scalars(select(KnowledgeBase).where(KnowledgeBase.id.in_(ordered))).all()
     )
     by_id = {row.id: row for row in rows}
     result: list[KnowledgeBase] = []
@@ -273,22 +261,14 @@ def resolve_readable_kb_ids(
 
 def set_session_kbs(session_id: str, kbs: list[KnowledgeBase]) -> None:
     db.session.execute(
-        delete(SessionKnowledgeBase).where(
-            SessionKnowledgeBase.session_id == session_id
-        )
+        delete(SessionKnowledgeBase).where(SessionKnowledgeBase.session_id == session_id)
     )
     for position, kb in enumerate(kbs):
-        db.session.add(
-            SessionKnowledgeBase(
-                session_id=session_id, kb_id=kb.id, position=position
-            )
-        )
+        db.session.add(SessionKnowledgeBase(session_id=session_id, kb_id=kb.id, position=position))
     db.session.commit()
 
 
-def get_bound_kbs(
-    session_id: str, user: dict[str, Any], settings: Settings
-) -> list[KnowledgeBase]:
+def get_bound_kbs(session_id: str, user: dict[str, Any], settings: Settings) -> list[KnowledgeBase]:
     stmt = (
         select(KnowledgeBase, SessionKnowledgeBase.position)
         .join(
@@ -352,24 +332,16 @@ def document_payload(doc: KbDocument) -> dict[str, Any]:
 
 def documents_for(kb_id: str) -> list[KbDocument]:
     stmt = (
-        select(KbDocument)
-        .where(KbDocument.kb_id == kb_id)
-        .order_by(KbDocument.created_at.desc())
+        select(KbDocument).where(KbDocument.kb_id == kb_id).order_by(KbDocument.created_at.desc())
     )
     return list(db.session.scalars(stmt).all())
 
 
 def chunks_for(document_id: str) -> list[KbChunk]:
-    stmt = (
-        select(KbChunk)
-        .where(KbChunk.document_id == document_id)
-        .order_by(KbChunk.seq)
-    )
+    stmt = select(KbChunk).where(KbChunk.document_id == document_id).order_by(KbChunk.seq)
     return list(db.session.scalars(stmt).all())
 
 
 def get_document(kb_id: str, document_id: str) -> KbDocument | None:
-    stmt = select(KbDocument).where(
-        KbDocument.id == document_id, KbDocument.kb_id == kb_id
-    )
+    stmt = select(KbDocument).where(KbDocument.id == document_id, KbDocument.kb_id == kb_id)
     return db.session.scalars(stmt).first()

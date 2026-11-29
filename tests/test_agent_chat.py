@@ -202,7 +202,9 @@ def test_deepseek_failure_maps_to_502(monkeypatch, live_server, agent_database_u
 def test_chat_history_endpoint(agent_client, token):
     first = agent_client.post("/api/chat", json={"message": "第一问"}, headers=auth(token))
     sid = first.get_json()["session_id"]
-    agent_client.post("/api/chat", json={"session_id": sid, "message": "第二问"}, headers=auth(token))
+    agent_client.post(
+        "/api/chat", json={"session_id": sid, "message": "第二问"}, headers=auth(token)
+    )
 
     response = agent_client.get(f"/api/chat/{sid}/messages", headers=auth(token))
     assert response.status_code == 200
@@ -210,7 +212,10 @@ def test_chat_history_endpoint(agent_client, token):
     assert len(rows) == 4  # 2 user + 2 assistant
     assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
     assert [row["content"] for row in rows] == [
-        "第一问", "收到：第一问", "第二问", "收到：第二问",
+        "第一问",
+        "收到：第一问",
+        "第二问",
+        "收到：第二问",
     ]
     # created_at 是合法的 ISO 8601 字符串，整体按时间升序
     assert all(set(row) == {"role", "content", "created_at"} for row in rows)
@@ -248,8 +253,7 @@ def test_build_messages_filters_tool_roles():
 
 def test_build_messages_keeps_only_recent_max_history():
     history = [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
-        for i in range(60)
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(60)
     ]
     messages = build_messages(history, "新消息")
     assert len(messages) == MAX_HISTORY + 2  # system + 最近 40 条历史 + 新消息
@@ -267,30 +271,44 @@ def test_chat_session_model_override_drives_llm_call(agent_client, agent_deepsee
     agent_deepseek.overrides.clear()
 
     # 无覆盖时 override 为 None（回退全局）
-    r = agent_client.post("/api/chat", json={"session_id": sid, "message": "第二问"}, headers=auth(token))
+    r = agent_client.post(
+        "/api/chat", json={"session_id": sid, "message": "第二问"}, headers=auth(token)
+    )
     assert r.status_code == 200
     assert agent_deepseek.overrides[-1] in (None, {"model": None, "reasoning_effort": None})
 
     # 设置覆盖
-    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={
-        "model": "deepseek-v4-pro", "reasoning_effort": "max"}, headers=auth(token))
+    r = agent_client.patch(
+        f"/api/chat/{sid}/model-config",
+        json={"model": "deepseek-v4-pro", "reasoning_effort": "max"},
+        headers=auth(token),
+    )
     assert r.status_code == 200, r.get_json()
     agent_deepseek.overrides.clear()
-    agent_client.post("/api/chat", json={"session_id": sid, "message": "第三问"}, headers=auth(token))
+    agent_client.post(
+        "/api/chat", json={"session_id": sid, "message": "第三问"}, headers=auth(token)
+    )
     assert agent_deepseek.overrides[-1] == {"model": "deepseek-v4-pro", "reasoning_effort": "max"}
 
     # GET 返回生效配置（覆盖 + 回显）
     r = agent_client.get(f"/api/chat/{sid}/model-config", headers=auth(token))
     assert r.status_code == 200
     body = r.get_json()
-    assert body["model_override"] == "deepseek-v4-pro" and body["reasoning_effort_override"] == "max"
+    assert (
+        body["model_override"] == "deepseek-v4-pro" and body["reasoning_effort_override"] == "max"
+    )
 
     # 清除覆盖（null）→ 回退
-    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={
-        "model": None, "reasoning_effort": None}, headers=auth(token))
+    r = agent_client.patch(
+        f"/api/chat/{sid}/model-config",
+        json={"model": None, "reasoning_effort": None},
+        headers=auth(token),
+    )
     assert r.status_code == 200
     agent_deepseek.overrides.clear()
-    agent_client.post("/api/chat", json={"session_id": sid, "message": "第四问"}, headers=auth(token))
+    agent_client.post(
+        "/api/chat", json={"session_id": sid, "message": "第四问"}, headers=auth(token)
+    )
     assert agent_deepseek.overrides[-1] in (None, {"model": None, "reasoning_effort": None})
 
 
@@ -298,5 +316,7 @@ def test_chat_model_override_requires_ownership(agent_client, agent_deepseek, to
     """别人的会话不能改覆盖。"""
     resp = agent_client.post("/api/chat", json={"message": "hi"}, headers=auth(token_a))
     sid = resp.get_json()["session_id"]
-    r = agent_client.patch(f"/api/chat/{sid}/model-config", json={"model": "x"}, headers=auth(token_b))
+    r = agent_client.patch(
+        f"/api/chat/{sid}/model-config", json={"model": "x"}, headers=auth(token_b)
+    )
     assert r.status_code == 404

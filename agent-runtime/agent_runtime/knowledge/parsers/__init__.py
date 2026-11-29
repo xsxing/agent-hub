@@ -57,9 +57,7 @@ for _ext in TEXT_EXTENSIONS:
     _PARSERS.setdefault(_ext, parse_text)
 
 
-def extract_document(
-    filename: str, data: bytes, settings: Settings
-) -> ExtractedDocument:
+def extract_document(filename: str, data: bytes, settings: Settings) -> ExtractedDocument:
     """按扩展名抽取文本；业务错误保留具体 code，未知异常统一为 parse_failed。"""
     ext = validate_file_type(filename)
     parser = _PARSERS.get(ext)

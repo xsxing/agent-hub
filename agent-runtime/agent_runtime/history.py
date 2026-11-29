@@ -49,9 +49,7 @@ def create_session(user_id: int, kind: str, session: Session | None = None) -> s
     return session_id
 
 
-def get_session_row(
-    session_id: str, session: Session | None = None
-) -> dict | None:
+def get_session_row(session_id: str, session: Session | None = None) -> dict | None:
     """按 session_id 查会话；不存在返回 None。
 
     返回 dict 的键：session_id, user_id, kind, created_at。
@@ -70,15 +68,11 @@ def append_message(
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。"""
     if role not in ROLES:
         raise ValueError(f"role 必须是 {ROLES} 之一，收到 {role!r}")
-    _resolve(session).add(
-        Message(session_id=session_id, role=role, content=content)
-    )
+    _resolve(session).add(Message(session_id=session_id, role=role, content=content))
     _resolve(session).commit()
 
 
-def list_messages(
-    session_id: str, limit: int = 200, session: Session | None = None
-) -> list[dict]:
+def list_messages(session_id: str, limit: int = 200, session: Session | None = None) -> list[dict]:
     """按 id 升序返回会话的最近 limit 条消息。
 
     先按 id 降序取最新 limit 条，再翻回升序——上下文窗口要的是

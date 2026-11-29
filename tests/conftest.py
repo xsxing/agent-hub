@@ -30,6 +30,7 @@ AGENT_INI = "agent-runtime/agent_runtime/alembic.ini"
 
 def _admin_url() -> str:
     import os
+
     return os.environ.get("TEST_DATABASE_URL", TEST_DATABASE_URL)
 
 
@@ -40,7 +41,8 @@ def _create_database(name: str) -> str:
         conn.execute(f'CREATE DATABASE "{name}"')
     # 测试库与管理库同主机同账号，只替换库名
     return admin.replace("/postgres", f"/{name}").replace(
-        "postgresql://", "postgresql+psycopg://", 1)
+        "postgresql://", "postgresql+psycopg://", 1
+    )
 
 
 def _drop_database(name: str) -> None:

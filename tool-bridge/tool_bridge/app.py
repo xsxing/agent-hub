@@ -21,8 +21,12 @@ def create_app(mcp_url: str | None = None) -> Flask:
         if request.endpoint == "health":
             return None
         if not request.headers.get("Authorization", "").startswith("Bearer "):
-            return jsonify({"error": "unauthorized",
-                            "message": "请先登录，并携带请求头 Authorization: Bearer <access_token>"}), 401
+            return jsonify(
+                {
+                    "error": "unauthorized",
+                    "message": "请先登录，并携带请求头 Authorization: Bearer <access_token>",
+                }
+            ), 401
         return None
 
     @app.get("/health")
@@ -34,7 +38,7 @@ def create_app(mcp_url: str | None = None) -> Flask:
         """转发Hub Server的全局模型配置（5 秒内存缓存），agent 经此读取。"""
         from .config_forward import ConfigForwardError, fetch_model_config
 
-        token = request.headers["Authorization"][len("Bearer "):]
+        token = request.headers["Authorization"][len("Bearer ") :]
         try:
             return jsonify(fetch_model_config(resolved_mcp_url, token))
         except ConfigForwardError as e:
@@ -45,9 +49,13 @@ def create_app(mcp_url: str | None = None) -> Flask:
 
     @app.get("/api/tools")
     def list_tools():
-        tools = client.list_tools(request.headers["Authorization"][len("Bearer "):])
-        return jsonify([{"name": t.name, "description": t.description, "inputSchema": t.input_schema}
-                        for t in tools])
+        tools = client.list_tools(request.headers["Authorization"][len("Bearer ") :])
+        return jsonify(
+            [
+                {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+                for t in tools
+            ]
+        )
 
     @app.post("/api/tools/<name>/call")
     def call_tool(name: str):
@@ -56,7 +64,9 @@ def create_app(mcp_url: str | None = None) -> Flask:
             arguments = {}
         if not isinstance(arguments, dict):
             return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
-        result = client.call_tool(name, arguments, request.headers["Authorization"][len("Bearer "):])
+        result = client.call_tool(
+            name, arguments, request.headers["Authorization"][len("Bearer ") :]
+        )
         body = {"tool": name, "success": not result.is_error}
         if result.is_error:
             body["error"] = result.text

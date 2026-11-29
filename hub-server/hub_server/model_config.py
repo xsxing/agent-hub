@@ -271,8 +271,12 @@ def public_view() -> dict:
     row = get_config()
     if row is None:
         return {
-            "base_url": "", "api_key_masked": "", "model": "", "reasoning_effort": "",
-            "provider": "custom", "configured": False,
+            "base_url": "",
+            "api_key_masked": "",
+            "model": "",
+            "reasoning_effort": "",
+            "provider": "custom",
+            "configured": False,
         }
     plain = decrypt_api_key(row.api_key_cipher)
     masked = (plain[:4] + "****" if len(plain) > 8 else "****") if plain else ""

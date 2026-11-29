@@ -52,8 +52,7 @@ def _patch_rest_source(monkeypatch, specs, observation=None):
     monkeypatch.setattr(
         RestMcpProxySource,
         "execute",
-        lambda self, spec, args, ctx: observation
-        or Observation(ok=True, text="[]", data=[]),
+        lambda self, spec, args, ctx: observation or Observation(ok=True, text="[]", data=[]),
     )
 
 
@@ -94,9 +93,7 @@ def test_generic_chat_endpoint_persists_messages_and_events(agent_client, agent_
         ("assistant", "通用回复"),
     ]
 
-    events = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/events", headers=auth(token)
-    ).get_json()
+    events = agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token)).get_json()
     kinds = [event["kind"] for event in events]
     assert kinds == ["user_message", "assistant_message", "finish"]
     assert events[-1]["stop_reason"] == "completed"
@@ -115,9 +112,7 @@ def test_generic_endpoint_session_kind_isolation(agent_client, agent_deepseek, t
         "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
     ).get_json()["session_id"]
 
-    response = agent_client.get(
-        f"/api/agents/resume/chat/{sid}/messages", headers=auth(token)
-    )
+    response = agent_client.get(f"/api/agents/resume/chat/{sid}/messages", headers=auth(token))
     assert response.status_code == 404
 
 
@@ -151,9 +146,7 @@ def test_general_agent_can_call_tool_and_denies_destructive(
         ],
         Observation(ok=True, text='[{"title":"旧简历"}]', data=[{"title": "旧简历"}]),
     )
-    agent_deepseek.script.append(
-        ("", [{"name": "list_resumes", "arguments": {}, "id": "1"}])
-    )
+    agent_deepseek.script.append(("", [{"name": "list_resumes", "arguments": {}, "id": "1"}]))
     agent_deepseek.script.append(("你有一份旧简历。", []))
 
     response = agent_client.post(
@@ -162,22 +155,15 @@ def test_general_agent_can_call_tool_and_denies_destructive(
     assert response.status_code == 200, response.data
     assert response.get_json()["reply"] == "你有一份旧简历。"
 
-    tool_names = [
-        item["function"]["name"]
-        for item in agent_deepseek.seen[0]["tools"]
-    ]
+    tool_names = [item["function"]["name"] for item in agent_deepseek.seen[0]["tools"]]
     assert "list_resumes" in tool_names
     assert "delete_resume" not in tool_names
     tool_messages = [m for m in agent_deepseek.seen[1]["messages"] if m["role"] == "tool"]
     assert tool_messages[-1]["content"] == '[{"title":"旧简历"}]'
 
 
-def test_planning_endpoint_delegates_to_executor(
-    agent_client, agent_deepseek, token, monkeypatch
-):
-    _patch_rest_source(
-        monkeypatch, [ToolSpec(name="list_resumes", description="列出简历")]
-    )
+def test_planning_endpoint_delegates_to_executor(agent_client, agent_deepseek, token, monkeypatch):
+    _patch_rest_source(monkeypatch, [ToolSpec(name="list_resumes", description="列出简历")])
     agent_deepseek.script.append(
         ("", [{"name": "delegate", "arguments": {"agent": "executor", "task": "做"}, "id": "d1"}])
     )
@@ -195,10 +181,7 @@ def test_planning_endpoint_delegates_to_executor(
         f"/api/agents/planning/chat/{sid}/events", headers=auth(token)
     ).get_json()
     assert any(event["agent"] == "executor" for event in events)
-    assert any(
-        event["agent"] == "executor" and event.get("parent_run_id")
-        for event in events
-    )
+    assert any(event["agent"] == "executor" and event.get("parent_run_id") for event in events)
 
 
 def test_workspace_tools_gated_by_env_and_preset(
@@ -257,28 +240,20 @@ def test_events_are_owner_only_and_paginated(agent_client, agent_deepseek, token
     assert ids == sorted(ids)
     assert len(set(ids)) == len(ids)
 
-    other = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/events", headers=auth(token_b)
-    )
+    other = agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token_b))
     assert other.status_code == 404
 
 
-def test_cancel_endpoint_idempotent_and_running(
-    agent_client, agent_db, token
-):
+def test_cancel_endpoint_idempotent_and_running(agent_client, agent_db, token):
     sid = create_session(1, "chat", session=agent_db)
     run_id = RunStore(agent_db).start(sid, "chat")
     assert run_id
 
-    first = agent_client.post(
-        f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token)
-    )
+    first = agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
     assert first.status_code == 200
     assert first.get_json()["cancelled"] is True
 
-    second = agent_client.post(
-        f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token)
-    )
+    second = agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
     assert second.status_code == 200
     assert second.get_json()["cancelled"] is False
 
@@ -289,9 +264,7 @@ def test_usage_endpoint(agent_client, agent_deepseek, token):
         "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
     ).get_json()["session_id"]
 
-    response = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/usage", headers=auth(token)
-    )
+    response = agent_client.get(f"/api/agents/chat/chat/{sid}/usage", headers=auth(token))
     assert response.status_code == 200
     body = response.get_json()
     assert body["runs"] == 1

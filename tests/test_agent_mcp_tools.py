@@ -130,6 +130,7 @@ def test_call_mcp_tool_bad_token(second_server):
 @pytest.fixture
 def fake_p2_post(monkeypatch):
     """把 agent_runtime.mcp_tools 用的 requests.post 换成返回预设假 Response 的实现。"""
+
     def _install(text, status_code=200, content_type="application/json"):
         response = requests.Response()
         response.status_code = status_code
@@ -137,17 +138,22 @@ def fake_p2_post(monkeypatch):
         response._content = text.encode("utf-8")
         response.headers["Content-Type"] = content_type
         monkeypatch.setattr(
-            mcp_tools.requests, "post",
-            lambda url, json=None, headers=None, timeout=None: response)
+            mcp_tools.requests, "post", lambda url, json=None, headers=None, timeout=None: response
+        )
         return response
+
     return _install
 
 
-@pytest.mark.parametrize("text, content_type", [
-    ("<html>网关错误</html>", "text/html"),  # 非 JSON：如中间层重定向到 HTML 页
-    ("[]", "application/json"),  # 合法 JSON 但不是对象
-    ('"x"', "application/json"),  # 合法 JSON 但不是对象
-], ids=["non-json-body", "json-array", "json-string"])
+@pytest.mark.parametrize(
+    "text, content_type",
+    [
+        ("<html>网关错误</html>", "text/html"),  # 非 JSON：如中间层重定向到 HTML 页
+        ("[]", "application/json"),  # 合法 JSON 但不是对象
+        ('"x"', "application/json"),  # 合法 JSON 但不是对象
+    ],
+    ids=["non-json-body", "json-array", "json-string"],
+)
 def test_call_mcp_tool_unusable_body_raises_toolproxyerror(fake_p2_post, text, content_type):
     """2xx 但响应体不可用：抛 ToolProxyError，而非裸 JSONDecodeError / AttributeError。"""
     fake_p2_post(text, content_type=content_type)
@@ -181,7 +187,8 @@ def test_tool_definitions_shape():
 def test_resume_rest_endpoints(agent_app_with_p2, second_server, token):
     """存（经代理）→ 列/取（REST）→ 删（REST）→ 再取报不存在。"""
     ok, saved = call_mcp_tool(
-        "save_resume", {"title": "我的简历", "content": "# 张三的简历"}, token, second_server)
+        "save_resume", {"title": "我的简历", "content": "# 张三的简历"}, token, second_server
+    )
     assert ok is True
     resume_id = saved["id"]
     auth = {"Authorization": f"Bearer {token}"}
@@ -211,7 +218,8 @@ def test_resume_rest_endpoints(agent_app_with_p2, second_server, token):
 def test_resume_rest_delete_missing(agent_app_with_p2, token):
     """删除不存在的简历：业务失败 → 200 + success:false，错误文本原样透传。"""
     response = agent_app_with_p2.test_client().delete(
-        "/api/resume/99999", headers={"Authorization": f"Bearer {token}"})
+        "/api/resume/99999", headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 200
     body = response.get_json()
     assert body["success"] is False
@@ -221,7 +229,8 @@ def test_resume_rest_delete_missing(agent_app_with_p2, token):
 @pytest.mark.parametrize("limit", ["0", "-1", "abc", "1.5"])
 def test_resume_list_invalid_limit_400(agent_app_with_p2, token, limit):
     response = agent_app_with_p2.test_client().get(
-        f"/api/resume/list?limit={limit}", headers={"Authorization": f"Bearer {token}"})
+        f"/api/resume/list?limit={limit}", headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 400
     assert response.get_json()["error"] == "invalid_request"
 
@@ -229,7 +238,8 @@ def test_resume_list_invalid_limit_400(agent_app_with_p2, token, limit):
 def test_resume_list_p2_unreachable_502(agent_app_with_broken_p2, token):
     """Tool Bridge在跑但它背后的Hub Server不可达：ToolProxyError → 502 mcp_unavailable。"""
     response = agent_app_with_broken_p2.test_client().get(
-        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 502
     body = response.get_json()
     assert body["error"] == "mcp_unavailable"
@@ -238,12 +248,14 @@ def test_resume_list_p2_unreachable_502(agent_app_with_broken_p2, token):
 
 def test_resume_endpoint_401_mapping(agent_app_with_p2, token, monkeypatch):
     """ToolAuthError → 401 {"error": "unauthorized", "message": ...}。"""
+
     def refuse(name, arguments, tok, mcp_url):
         raise ToolAuthError("Tool Bridge拒绝了该令牌")
 
     monkeypatch.setattr(mcp_tools, "call_mcp_tool", refuse)
     response = agent_app_with_p2.test_client().get(
-        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 401
     body = response.get_json()
     assert body["error"] == "unauthorized"
@@ -254,7 +266,8 @@ def test_resume_list_p2_garbage_body_502(agent_app_with_p2, token, fake_p2_post)
     """Tool Bridge回 2xx 但响应体不是 JSON 对象：经 errorhandler 转 502 mcp_unavailable。"""
     fake_p2_post("<html>网关错误</html>", content_type="text/html")
     response = agent_app_with_p2.test_client().get(
-        "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
+        "/api/resume/list", headers={"Authorization": f"Bearer {token}"}
+    )
     assert response.status_code == 502
     body = response.get_json()
     assert body["error"] == "mcp_unavailable"

@@ -47,10 +47,16 @@ def _dispatch(method: str, params: dict) -> dict:
     if method == "tools/list":
         if params.get("cursor"):  # 工具一次列完，带游标的续页返回空
             return {"tools": []}
-        return {"tools": [
-            {"name": name, "description": spec["description"], "inputSchema": spec["inputSchema"]}
-            for name, spec in TOOLS.items()
-        ]}
+        return {
+            "tools": [
+                {
+                    "name": name,
+                    "description": spec["description"],
+                    "inputSchema": spec["inputSchema"],
+                }
+                for name, spec in TOOLS.items()
+            ]
+        }
     if method == "tools/call":
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
@@ -69,7 +75,7 @@ def _require_login():
     try:
         if not header.startswith("Bearer "):
             raise AuthError("缺少 Authorization: Bearer <access_token>")
-        g.user = user_from_access_token(header[len("Bearer "):].strip())
+        g.user = user_from_access_token(header[len("Bearer ") :].strip())
     except AuthError as e:
         # 记一条：令牌无效时终端/日志能看到，而不是只有客户端收到的 401。
         current_app.logger.warning("MCP 认证失败: %s", e)
@@ -92,8 +98,11 @@ def handle_mcp():
         return Response(status=202)
 
     try:
-        body = {"jsonrpc": "2.0", "id": msg["id"],
-                "result": _dispatch(msg["method"], msg.get("params") or {})}
+        body = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": _dispatch(msg["method"], msg.get("params") or {}),
+        }
     except _RpcError as e:
         body = _error(msg["id"], e.code, str(e))
 

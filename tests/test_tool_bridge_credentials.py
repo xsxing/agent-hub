@@ -1,4 +1,5 @@
 """Tool Bridge CLI 凭据路径：新默认文件名 + 旧文件自动迁移 + env 覆盖。"""
+
 from __future__ import annotations
 
 from tool_bridge.call import _credentials_path

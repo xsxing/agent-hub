@@ -5,14 +5,26 @@ from agent_runtime.model_config import EffectiveConfig, ModelConfigError, merge
 
 
 def test_merge_global_only():
-    cfg = merge({"base_url": "https://api.deepseek.com", "api_key": "sk-g",
-                 "model": "deepseek-flash", "reasoning_effort": "high"}, None)
+    cfg = merge(
+        {
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-g",
+            "model": "deepseek-flash",
+            "reasoning_effort": "high",
+        },
+        None,
+    )
     assert cfg == EffectiveConfig("https://api.deepseek.com", "sk-g", "deepseek-flash", "high")
 
 
 def test_session_override_wins():
     cfg = merge(
-        {"base_url": "https://x", "api_key": "sk-g", "model": "deepseek-flash", "reasoning_effort": "high"},
+        {
+            "base_url": "https://x",
+            "api_key": "sk-g",
+            "model": "deepseek-flash",
+            "reasoning_effort": "high",
+        },
         {"model": "deepseek-v4-pro", "reasoning_effort": "low"},
     )
     assert cfg.model == "deepseek-v4-pro" and cfg.reasoning_effort == "low"
@@ -65,7 +77,12 @@ def test_no_backend_model_falls_to_default():
 def test_merge_drops_effort_when_provider_does_not_support():
     """GLM：后端声明 supports_effort=false 时，全局与会话覆盖的 effort 都必须清空。"""
     cfg = merge(
-        {"api_key": "sk-g", "model": "glm-4.6", "reasoning_effort": "high", "supports_effort": False},
+        {
+            "api_key": "sk-g",
+            "model": "glm-4.6",
+            "reasoning_effort": "high",
+            "supports_effort": False,
+        },
         {"reasoning_effort": "low"},
     )
     assert cfg.reasoning_effort is None

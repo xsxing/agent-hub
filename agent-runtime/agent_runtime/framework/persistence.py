@@ -101,9 +101,7 @@ class RunStore:
         except IntegrityError as exc:
             # 唯一索引冲突；回滚后调用方可继续处理其他请求
             self._session.rollback()
-            raise SessionBusy(
-                f"会话 {session_id!r} 已有运行中的 agent"
-            ) from exc
+            raise SessionBusy(f"会话 {session_id!r} 已有运行中的 agent") from exc
         return run_id
 
     def finish(
@@ -114,18 +112,14 @@ class RunStore:
     ) -> None:
         """把运行置为终态并写入结束时间；metrics 为 Usage 或普通 dict。"""
         if status not in TERMINAL_STATUSES:
-            raise ValueError(
-                f"status 必须是终态 {TERMINAL_STATUSES} 之一，收到 {status!r}"
-            )
+            raise ValueError(f"status 必须是终态 {TERMINAL_STATUSES} 之一，收到 {status!r}")
         values: dict = {
             "status": status,
             "finished_at": _utc_now(),
         }
         if metrics is not None:
             values["metrics"] = _metrics_json(metrics)
-        self._session.execute(
-            update(AgentRun).where(AgentRun.id == run_id).values(**values)
-        )
+        self._session.execute(update(AgentRun).where(AgentRun.id == run_id).values(**values))
         self._session.commit()
 
     def request_cancel(self, session_id: str) -> bool:
@@ -147,9 +141,7 @@ class RunStore:
 
     def is_cancelled(self, run_id: str) -> bool:
         """读取取消标记；运行不存在时返回 False。"""
-        flag = self._session.scalar(
-            select(AgentRun.cancel_requested).where(AgentRun.id == run_id)
-        )
+        flag = self._session.scalar(select(AgentRun.cancel_requested).where(AgentRun.id == run_id))
         return bool(flag)
 
     def get(self, session_id: str) -> dict | None:
@@ -209,21 +201,13 @@ def purge_older_than(session: Session, cutoff: dt.datetime) -> dict[str, int]:
     cutoff 必须带时区；只删除 started_at/updated_at 早于它的记录，
     未过期会话不受影响。
     """
-    run_ids = list(
-        session.scalars(select(AgentRun.id).where(AgentRun.started_at < cutoff))
-    )
+    run_ids = list(session.scalars(select(AgentRun.id).where(AgentRun.started_at < cutoff)))
     events = 0
     runs = 0
     if run_ids:
-        events = session.execute(
-            delete(AgentEvent).where(AgentEvent.run_id.in_(run_ids))
-        ).rowcount  # type: ignore[attr-defined]
-        runs = session.execute(
-            delete(AgentRun).where(AgentRun.id.in_(run_ids))
-        ).rowcount  # type: ignore[attr-defined]
-    files = session.execute(
-        delete(AgentFile).where(AgentFile.updated_at < cutoff)
-    ).rowcount  # type: ignore[attr-defined]
+        events = session.execute(delete(AgentEvent).where(AgentEvent.run_id.in_(run_ids))).rowcount  # type: ignore[attr-defined]
+        runs = session.execute(delete(AgentRun).where(AgentRun.id.in_(run_ids))).rowcount  # type: ignore[attr-defined]
+    files = session.execute(delete(AgentFile).where(AgentFile.updated_at < cutoff)).rowcount  # type: ignore[attr-defined]
     session.commit()
     return {"runs": runs, "events": events, "files": files}
 
@@ -256,9 +240,7 @@ class EventStore:
         self._session.commit()
         return event_id
 
-    def list(
-        self, session_id: str, after_id: int = 0, limit: int = 100
-    ) -> list[Event]:
+    def list(self, session_id: str, after_id: int = 0, limit: int = 100) -> list[Event]:
         """按 id 升序返回 ``id > after_id`` 的事件，最多 limit 条。
 
         分页语义：把上一页最后一条的 id 作为下一次的 ``after_id``，直到

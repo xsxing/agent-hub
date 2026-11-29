@@ -33,7 +33,9 @@ def test_list_users_no_password_hash(client):
 def test_change_role(client):
     admin_tokens, user_tokens = _setup(client)
     bob_id = client.get("/api/auth/me", headers=bearer(user_tokens)).get_json()["id"]
-    r = client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(admin_tokens))
+    r = client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(admin_tokens)
+    )
     assert r.status_code == 200 and r.get_json()["role"] == "admin"
     # bob 的旧 token 里 role 是签发时的值；me 回库读取，立即反映新角色
     r = client.get("/api/auth/me", headers=bearer(user_tokens))
@@ -43,14 +45,18 @@ def test_change_role(client):
 def test_change_role_invalid_value(client):
     admin_tokens, user_tokens = _setup(client)
     bob_id = client.get("/api/auth/me", headers=bearer(user_tokens)).get_json()["id"]
-    r = client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "root"}, headers=bearer(admin_tokens))
+    r = client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "root"}, headers=bearer(admin_tokens)
+    )
     assert r.status_code == 400
 
 
 def test_cannot_change_own_role(client):
     admin_tokens, _ = _setup(client)
     admin_id = client.get("/api/auth/me", headers=bearer(admin_tokens)).get_json()["id"]
-    r = client.patch(f"/api/admin/users/{admin_id}/role", json={"role": "user"}, headers=bearer(admin_tokens))
+    r = client.patch(
+        f"/api/admin/users/{admin_id}/role", json={"role": "user"}, headers=bearer(admin_tokens)
+    )
     assert r.status_code == 400 and "自己" in r.get_json()["message"]
 
 
@@ -71,20 +77,30 @@ def test_last_admin_protected(client):
         return {"access_token": login(client, name)["access_token"]}
 
     # alice(admin) 把 bob 升为 admin → 2 个管理员
-    r = client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(admin_tokens))
+    r = client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(admin_tokens)
+    )
     assert r.status_code == 200
     # bob(admin) 降级 alice → 只剩 bob 一个管理员
-    r = client.patch(f"/api/admin/users/{admin_id}/role", json={"role": "user"}, headers=bearer(tok("bob")))
+    r = client.patch(
+        f"/api/admin/users/{admin_id}/role", json={"role": "user"}, headers=bearer(tok("bob"))
+    )
     assert r.status_code == 200
     # alice(user) 降级 bob → 403（非管理员），无法触达"最后一个管理员"的保护
-    r = client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(admin_tokens))
+    r = client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(admin_tokens)
+    )
     assert r.status_code == 403
     # 造第二个管理员，再删掉 bob 的管理员同伴后，唯一管理员被另一管理员降级应被拦
     register(client, "carol")
     carol_id = client.get("/api/auth/me", headers=bearer(login(client, "carol"))).get_json()["id"]
-    client.patch(f"/api/admin/users/{carol_id}/role", json={"role": "admin"}, headers=bearer(tok("bob")))
+    client.patch(
+        f"/api/admin/users/{carol_id}/role", json={"role": "admin"}, headers=bearer(tok("bob"))
+    )
     # carol(admin) 降级 bob → 应 400：bob 是仅剩的另一个……不对，carol 也是 admin，共 2 个，应成功
-    r = client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(tok("carol")))
+    r = client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(tok("carol"))
+    )
     assert r.status_code == 200
     # 现在 admin = carol。carol 降级自己 → 400（不能改自己）；carol 删自己 → 400（不能删自己）
     # → "最后一个管理员"只能通过另一管理员降级触发。升 bob 为 admin，再删 carol 自己不行，
@@ -92,14 +108,20 @@ def test_last_admin_protected(client):
     # 直接验证服务层：把 bob 升回 admin，然后 carol 降级 bob 前先删掉其他 admin——即 carol 是唯一 admin 时，
     # 让 bob(admin) 存在，carol 降级 bob 成功；随后 carol 是唯一 admin，无法自我降级（已测）。
     # 服务层"最后管理员"保护用第二个管理员降级最后一人验证：
-    client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(tok("carol")))
+    client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "admin"}, headers=bearer(tok("carol"))
+    )
     # carol 删除自己 → 400（不能删自己）；先给 bob 降级？bob 也是 admin。降级 bob → 剩 carol 唯一 → 允许。
-    client.patch(f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(tok("carol")))
+    client.patch(
+        f"/api/admin/users/{bob_id}/role", json={"role": "user"}, headers=bearer(tok("carol"))
+    )
     # 现在只有 carol 一个 admin。carol 试图删自己 → 400。而其它任何人都非 admin → 403。
     # 服务层保护的直接单测：用 bob 的历史 admin token 已失效（role 变了但 token 里 role 是旧值）；
     # token 的 role 来自签发时，mcp 端点回库读 user。admin_bp 的 _bearer_user 回库读行——bob 行 role=user → 403。
     # 因此"最后一管理员被另一管理员降级"场景需要至少 2 个 admin 且目标是其中之一且其余都不是 admin：
-    r = client.patch(f"/api/admin/users/{carol_id}/role", json={"role": "user"}, headers=bearer(tok("bob")))
+    r = client.patch(
+        f"/api/admin/users/{carol_id}/role", json={"role": "user"}, headers=bearer(tok("bob"))
+    )
     assert r.status_code == 403  # bob 已不是 admin
 
 

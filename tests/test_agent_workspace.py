@@ -50,8 +50,9 @@ def make_source(settings: Settings | None = None) -> WorkspaceToolSource:
     return source
 
 
-def make_ctx(workspace: Workspace | None, *, user_id: int | None = None,
-             session_id: str | None = None) -> ToolContext:
+def make_ctx(
+    workspace: Workspace | None, *, user_id: int | None = None, session_id: str | None = None
+) -> ToolContext:
     return ToolContext(
         token="tok",
         tool_bridge_url="http://client",
@@ -84,9 +85,7 @@ def run_tool(
 
 
 def test_workspace_layout_and_permissions(tmp_path):
-    workspace = Workspace(
-        tmp_path / "wsroot", 7, "session-a", make_settings()
-    )
+    workspace = Workspace(tmp_path / "wsroot", 7, "session-a", make_settings())
     expected = tmp_path / "wsroot" / "7" / "session-a"
     assert workspace.path == expected
     # 按需创建：构造本身不落盘
@@ -199,8 +198,12 @@ def test_single_file_quota_keeps_original(tmp_path):
     workspace.write_text("a.txt", "original")
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="create", path="a.txt", file_text="x" * 30,
+        source,
+        workspace,
+        "file_editor",
+        command="create",
+        path="a.txt",
+        file_text="x" * 30,
     )
     assert obs.ok is False
     assert "上限" in obs.text
@@ -218,8 +221,12 @@ def test_workspace_total_bytes_quota(tmp_path):
     workspace.write_text("a.txt", "a" * 12)
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="create", path="b.txt", file_text="b" * 12,
+        source,
+        workspace,
+        "file_editor",
+        command="create",
+        path="b.txt",
+        file_text="b" * 12,
     )
     assert obs.ok is False
     assert "总大小" in obs.text
@@ -235,8 +242,12 @@ def test_workspace_file_count_quota(tmp_path):
     workspace.write_text("b.txt", "b")
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="create", path="c.txt", file_text="c",
+        source,
+        workspace,
+        "file_editor",
+        command="create",
+        path="c.txt",
+        file_text="c",
     )
     assert obs.ok is False
     assert "文件数" in obs.text
@@ -253,8 +264,12 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     source = make_source()
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="create", path="notes/a.txt", file_text="hello\nworld\n",
+        source,
+        workspace,
+        "file_editor",
+        command="create",
+        path="notes/a.txt",
+        file_text="hello\nworld\n",
     )
     assert obs.ok is True
     assert "notes/a.txt" in obs.text
@@ -265,23 +280,37 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     assert obs.data["path"] == "notes/a.txt"
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="str_replace", path="notes/a.txt",
-        old_str="world", new_str="世界",
+        source,
+        workspace,
+        "file_editor",
+        command="str_replace",
+        path="notes/a.txt",
+        old_str="world",
+        new_str="世界",
     )
     assert obs.ok is True
     assert workspace.read_text("notes/a.txt") == "hello\n世界\n"
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="insert", path="notes/a.txt", insert_line=1, new_str="middle\n",
+        source,
+        workspace,
+        "file_editor",
+        command="insert",
+        path="notes/a.txt",
+        insert_line=1,
+        new_str="middle\n",
     )
     assert obs.ok is True
     assert workspace.read_text("notes/a.txt") == "hello\nmiddle\n世界\n"
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="insert", path="notes/a.txt", insert_line=0, new_str="top\n",
+        source,
+        workspace,
+        "file_editor",
+        command="insert",
+        path="notes/a.txt",
+        insert_line=0,
+        new_str="top\n",
     )
     assert obs.ok is True
     assert workspace.read_text("notes/a.txt") == "top\nhello\nmiddle\n世界\n"
@@ -293,8 +322,13 @@ def test_str_replace_missing_keeps_file(tmp_path):
     workspace.write_text("a.txt", "keep me")
 
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="str_replace", path="a.txt", old_str="not-there", new_str="x",
+        source,
+        workspace,
+        "file_editor",
+        command="str_replace",
+        path="a.txt",
+        old_str="not-there",
+        new_str="x",
     )
     assert obs.ok is False
     assert "未找到" in obs.text
@@ -303,8 +337,13 @@ def test_str_replace_missing_keeps_file(tmp_path):
     # 多处匹配时拒绝，避免替换到非预期位置
     workspace.write_text("b.txt", "dup dup")
     obs = run_tool(
-        source, workspace, "file_editor",
-        command="str_replace", path="b.txt", old_str="dup", new_str="x",
+        source,
+        workspace,
+        "file_editor",
+        command="str_replace",
+        path="b.txt",
+        old_str="dup",
+        new_str="x",
     )
     assert obs.ok is False
     assert workspace.read_text("b.txt") == "dup dup"
@@ -318,8 +357,12 @@ def test_file_editor_rejects_path_escape(tmp_path):
         ("view", {}),
     ):
         obs = run_tool(
-            source, workspace, "file_editor",
-            command=command, path="../escape.txt", **extra,
+            source,
+            workspace,
+            "file_editor",
+            command=command,
+            path="../escape.txt",
+            **extra,
         )
         assert obs.ok is False
         assert "路径" in obs.text
@@ -472,7 +515,9 @@ def test_terminal_output_truncated(tmp_path):
     source = make_source(settings)
 
     obs = run_tool(
-        source, workspace, "terminal",
+        source,
+        workspace,
+        "terminal",
         command="printf 'x%.0s' {1..2000}",
     )
     assert obs.ok is True
@@ -506,7 +551,9 @@ def test_terminal_resource_limits_applied(tmp_path):
     source = make_source(settings)
 
     obs = run_tool(
-        source, workspace, "terminal",
+        source,
+        workspace,
+        "terminal",
         command="ulimit -t; ulimit -v; ulimit -f; ulimit -u",
     )
     assert obs.ok is True
@@ -533,7 +580,10 @@ def test_build_workspace_source_default_off(tmp_path):
     assert source.name == "workspace"
     names = [spec.name for spec in source.list_specs(make_ctx(None))]
     assert names == ["file_editor", "glob", "grep", "terminal"] or names == [
-        "terminal", "file_editor", "glob", "grep"
+        "terminal",
+        "file_editor",
+        "glob",
+        "grep",
     ]
     assert set(names) == {"terminal", "file_editor", "glob", "grep"}
 

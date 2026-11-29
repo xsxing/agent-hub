@@ -48,7 +48,9 @@ def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
     """
     base = backend.get("api_key") or os.environ.get("DEEPSEEK_API_KEY")
     if not base:
-        raise ModelConfigError("api", "模型服务未配置：请在管理页保存模型配置，或设置环境变量 DEEPSEEK_API_KEY")
+        raise ModelConfigError(
+            "api", "模型服务未配置：请在管理页保存模型配置，或设置环境变量 DEEPSEEK_API_KEY"
+        )
     override = session_override if isinstance(session_override, dict) else {}
     effort = _clean_override(override.get("reasoning_effort"), VALID_EFFORTS) or _clean_override(
         backend.get("reasoning_effort"), VALID_EFFORTS

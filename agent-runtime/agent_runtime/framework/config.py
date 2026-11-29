@@ -135,93 +135,47 @@ class Settings:
                 "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit
             ),
             tool_cache_ttl=_env_int("AGENT_TOOL_CACHE_TTL", cls.tool_cache_ttl),
-            max_delegate_depth=_env_int(
-                "AGENT_MAX_DELEGATE_DEPTH", cls.max_delegate_depth
-            ),
-            max_total_llm_calls=_env_int(
-                "AGENT_MAX_TOTAL_LLM_CALLS", cls.max_total_llm_calls
-            ),
+            max_delegate_depth=_env_int("AGENT_MAX_DELEGATE_DEPTH", cls.max_delegate_depth),
+            max_total_llm_calls=_env_int("AGENT_MAX_TOTAL_LLM_CALLS", cls.max_total_llm_calls),
             max_handoffs=_env_int("AGENT_MAX_HANDOFFS", cls.max_handoffs),
-            max_session_skills=_env_int(
-                "AGENT_MAX_SESSION_SKILLS", cls.max_session_skills
-            ),
+            max_session_skills=_env_int("AGENT_MAX_SESSION_SKILLS", cls.max_session_skills),
             skill_inline_bytes=_env_int(
                 "AGENT_SKILL_INLINE_BYTES", cls.skill_inline_bytes, minimum=0
             ),
-            skill_body_bytes=_env_int(
-                "AGENT_SKILL_BODY_BYTES", cls.skill_body_bytes
-            ),
+            skill_body_bytes=_env_int("AGENT_SKILL_BODY_BYTES", cls.skill_body_bytes),
             skill_max_package_bytes=_env_int(
                 "AGENT_SKILL_MAX_PACKAGE_BYTES", cls.skill_max_package_bytes
             ),
-            skill_max_file_bytes=_env_int(
-                "AGENT_SKILL_MAX_FILE_BYTES", cls.skill_max_file_bytes
-            ),
-            skill_max_files=_env_int(
-                "AGENT_SKILL_MAX_FILES", cls.skill_max_files
-            ),
+            skill_max_file_bytes=_env_int("AGENT_SKILL_MAX_FILE_BYTES", cls.skill_max_file_bytes),
+            skill_max_files=_env_int("AGENT_SKILL_MAX_FILES", cls.skill_max_files),
             skill_max_uncompressed_bytes=_env_int(
                 "AGENT_SKILL_MAX_UNCOMPRESSED_BYTES",
                 cls.skill_max_uncompressed_bytes,
             ),
-            max_session_kbs=_env_int(
-                "AGENT_MAX_SESSION_KBS", cls.max_session_kbs
-            ),
+            max_session_kbs=_env_int("AGENT_MAX_SESSION_KBS", cls.max_session_kbs),
             kb_max_document_bytes=_env_int(
                 "AGENT_KB_MAX_DOCUMENT_BYTES", cls.kb_max_document_bytes
             ),
             kb_max_chunks=_env_int("AGENT_KB_MAX_CHUNKS", cls.kb_max_chunks),
-            kb_pdf_max_pages=_env_int(
-                "AGENT_KB_PDF_MAX_PAGES", cls.kb_pdf_max_pages
-            ),
-            kb_sheet_max_rows=_env_int(
-                "AGENT_KB_SHEET_MAX_ROWS", cls.kb_sheet_max_rows
-            ),
-            kb_sheet_max_cols=_env_int(
-                "AGENT_KB_SHEET_MAX_COLS", cls.kb_sheet_max_cols
-            ),
+            kb_pdf_max_pages=_env_int("AGENT_KB_PDF_MAX_PAGES", cls.kb_pdf_max_pages),
+            kb_sheet_max_rows=_env_int("AGENT_KB_SHEET_MAX_ROWS", cls.kb_sheet_max_rows),
+            kb_sheet_max_cols=_env_int("AGENT_KB_SHEET_MAX_COLS", cls.kb_sheet_max_cols),
             kb_max_sheets=_env_int("AGENT_KB_MAX_SHEETS", cls.kb_max_sheets),
-            kb_docx_max_blocks=_env_int(
-                "AGENT_KB_DOCX_MAX_BLOCKS", cls.kb_docx_max_blocks
-            ),
+            kb_docx_max_blocks=_env_int("AGENT_KB_DOCX_MAX_BLOCKS", cls.kb_docx_max_blocks),
             kb_chunk_chars=_env_int("AGENT_KB_CHUNK_CHARS", cls.kb_chunk_chars),
-            kb_chunk_overlap=_env_int(
-                "AGENT_KB_CHUNK_OVERLAP", cls.kb_chunk_overlap, minimum=0
-            ),
-            kb_search_top_k=_env_int(
-                "AGENT_KB_SEARCH_TOP_K", cls.kb_search_top_k
-            ),
-            kb_search_min_score=_env_float(
-                "AGENT_KB_SEARCH_MIN_SCORE", cls.kb_search_min_score
-            ),
-            kb_batch_max_files=_env_int(
-                "AGENT_KB_BATCH_MAX_FILES", cls.kb_batch_max_files
-            ),
-            kb_batch_max_bytes=_env_int(
-                "AGENT_KB_BATCH_MAX_BYTES", cls.kb_batch_max_bytes
-            ),
+            kb_chunk_overlap=_env_int("AGENT_KB_CHUNK_OVERLAP", cls.kb_chunk_overlap, minimum=0),
+            kb_search_top_k=_env_int("AGENT_KB_SEARCH_TOP_K", cls.kb_search_top_k),
+            kb_search_min_score=_env_float("AGENT_KB_SEARCH_MIN_SCORE", cls.kb_search_min_score),
+            kb_batch_max_files=_env_int("AGENT_KB_BATCH_MAX_FILES", cls.kb_batch_max_files),
+            kb_batch_max_bytes=_env_int("AGENT_KB_BATCH_MAX_BYTES", cls.kb_batch_max_bytes),
             kb_worker_poll_seconds=_env_int(
                 "AGENT_KB_WORKER_POLL_SECONDS", cls.kb_worker_poll_seconds
             ),
-            kb_job_stale_seconds=_env_int(
-                "AGENT_KB_JOB_STALE_SECONDS", cls.kb_job_stale_seconds
-            ),
-            embedding_base_url=_env_str(
-                "AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url
-            ),
-            embedding_api_key=_env_str(
-                "AGENT_EMBEDDING_API_KEY", cls.embedding_api_key
-            ),
-            embedding_model=_env_str(
-                "AGENT_EMBEDDING_MODEL", cls.embedding_model
-            ),
-            embedding_dim=_env_int(
-                "AGENT_EMBEDDING_DIM", cls.embedding_dim
-            ),
-            embedding_timeout=_env_int(
-                "AGENT_EMBEDDING_TIMEOUT", cls.embedding_timeout
-            ),
-            embedding_batch_size=_env_int(
-                "AGENT_EMBEDDING_BATCH_SIZE", cls.embedding_batch_size
-            ),
+            kb_job_stale_seconds=_env_int("AGENT_KB_JOB_STALE_SECONDS", cls.kb_job_stale_seconds),
+            embedding_base_url=_env_str("AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url),
+            embedding_api_key=_env_str("AGENT_EMBEDDING_API_KEY", cls.embedding_api_key),
+            embedding_model=_env_str("AGENT_EMBEDDING_MODEL", cls.embedding_model),
+            embedding_dim=_env_int("AGENT_EMBEDDING_DIM", cls.embedding_dim),
+            embedding_timeout=_env_int("AGENT_EMBEDDING_TIMEOUT", cls.embedding_timeout),
+            embedding_batch_size=_env_int("AGENT_EMBEDDING_BATCH_SIZE", cls.embedding_batch_size),
         )

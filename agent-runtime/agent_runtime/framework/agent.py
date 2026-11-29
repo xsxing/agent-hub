@@ -59,9 +59,7 @@ def _assistant_tool_call_message(content: str, tool_calls: list[dict[str, Any]])
                 "type": "function",
                 "function": {
                     "name": call.get("name", ""),
-                    "arguments": json.dumps(
-                        call.get("arguments", {}), ensure_ascii=False
-                    ),
+                    "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
                 },
             }
             for call in tool_calls
@@ -129,7 +127,8 @@ def run(
             FinishEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,
-                agent=agent.name, parent_run_id=parent_run_id,
+                agent=agent.name,
+                parent_run_id=parent_run_id,
                 stop_reason=stop_reason,  # type: ignore[arg-type]
                 usage=metrics,
             )
@@ -143,7 +142,8 @@ def run(
                 UserMessageEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
-                    agent=agent.name, parent_run_id=parent_run_id,
+                    agent=agent.name,
+                    parent_run_id=parent_run_id,
                     content=str(messages[-1].get("content", "")),
                 )
             )
@@ -165,7 +165,8 @@ def run(
                 AssistantMessageEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
-                    agent=agent.name, parent_run_id=parent_run_id,
+                    agent=agent.name,
+                    parent_run_id=parent_run_id,
                     content=response.content or "",
                 )
             )
@@ -183,7 +184,8 @@ def run(
                     ToolCallEvent(
                         session_id=ctx.session_id,
                         run_id=run_id,
-                        agent=agent.name, parent_run_id=parent_run_id,
+                        agent=agent.name,
+                        parent_run_id=parent_run_id,
                         tool_name=name,
                         arguments=arguments if isinstance(arguments, dict) else {},
                         tool_call_id=call_id,
@@ -200,7 +202,8 @@ def run(
                     ToolResultEvent(
                         session_id=ctx.session_id,
                         run_id=run_id,
-                        agent=agent.name, parent_run_id=parent_run_id,
+                        agent=agent.name,
+                        parent_run_id=parent_run_id,
                         tool_name=name,
                         tool_call_id=call_id,
                         ok=observation.ok,
@@ -227,7 +230,8 @@ def run(
             AssistantMessageEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,
-                agent=agent.name, parent_run_id=parent_run_id,
+                agent=agent.name,
+                parent_run_id=parent_run_id,
                 content=response.content or "",
             )
         )
@@ -239,7 +243,8 @@ def run(
             ErrorEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,
-                agent=agent.name, parent_run_id=parent_run_id,
+                agent=agent.name,
+                parent_run_id=parent_run_id,
                 error_kind=str(getattr(exc, "kind", "error")),
                 message=str(exc)[:500],
             )

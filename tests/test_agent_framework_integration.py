@@ -49,9 +49,7 @@ def agent_client(monkeypatch, live_server, second_server, agent_database_url, ag
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     monkeypatch.setenv("TOOL_BRIDGE_URL", second_server)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
-    app = create_agent_app(
-        mcp_url=second_server, auth_url=live_server, deepseek=agent_deepseek
-    )
+    app = create_agent_app(mcp_url=second_server, auth_url=live_server, deepseek=agent_deepseek)
     return app.test_client()
 
 
@@ -61,9 +59,7 @@ def token(client):
     return login(client, "generalagent")["access_token"]
 
 
-def test_general_agent_discovers_and_calls_real_tool(
-    agent_client, agent_deepseek, token
-):
+def test_general_agent_discovers_and_calls_real_tool(agent_client, agent_deepseek, token):
     agent_deepseek.script.append(
         ("", [{"name": "create_order", "arguments": {"amount": 12.5}, "id": "c1"}])
     )

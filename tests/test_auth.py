@@ -41,14 +41,17 @@ def test_login_failure_does_not_reveal_which_is_wrong(client):
     assert wrong_password.get_json() == unknown_user.get_json()
 
 
-@pytest.mark.parametrize("body,status", [
-    ({"username": "ab", "password": PASSWORD}, 400),            # 用户名太短
-    ({"username": "bad name", "password": PASSWORD}, 400),      # 非法字符
-    ({"username": "carol", "password": "short"}, 400),          # 密码太短
-    ({"username": 42, "password": PASSWORD}, 400),              # 类型不对
-    ("not-an-object", 400),                                     # 不是 JSON 对象
-    ({"username": None, "password": None}, 400),                # 缺字段
-])
+@pytest.mark.parametrize(
+    "body,status",
+    [
+        ({"username": "ab", "password": PASSWORD}, 400),  # 用户名太短
+        ({"username": "bad name", "password": PASSWORD}, 400),  # 非法字符
+        ({"username": "carol", "password": "short"}, 400),  # 密码太短
+        ({"username": 42, "password": PASSWORD}, 400),  # 类型不对
+        ("not-an-object", 400),  # 不是 JSON 对象
+        ({"username": None, "password": None}, 400),  # 缺字段
+    ],
+)
 def test_register_validation(client, body, status):
     response = client.post("/api/auth/register", json=body)
     assert response.status_code == status
@@ -81,8 +84,16 @@ def test_refresh_token_is_rotated(client):
 def test_logout_revokes_refresh_token(client):
     register(client, "alice")
     tokens = login(client, "alice")
-    assert client.post("/api/auth/logout", json={"refresh_token": tokens["refresh_token"]}).status_code == 204
-    assert client.post("/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}).status_code == 401
+    assert (
+        client.post("/api/auth/logout", json={"refresh_token": tokens["refresh_token"]}).status_code
+        == 204
+    )
+    assert (
+        client.post(
+            "/api/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+        ).status_code
+        == 401
+    )
 
 
 def test_mcp_requires_valid_token(client):
@@ -96,11 +107,24 @@ def test_mcp_requires_valid_token(client):
     assert missing.headers["WWW-Authenticate"] == 'Bearer realm="agent-hub"'
     assert missing.get_json()["error"]["code"] == -32001
 
-    assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": "Bearer garbage"}).status_code == 401
+    assert (
+        client.post(
+            "/mcp", json=rpc, headers={**accept, "Authorization": "Bearer garbage"}
+        ).status_code
+        == 401
+    )
 
-    forged = jwt.encode({"iss": auth.ISSUER, "sub": "1", "exp": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)},
-                        "another-secret-" * 4, algorithm="HS256")
-    assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": f"Bearer {forged}"}).status_code == 401
+    forged = jwt.encode(
+        {"iss": auth.ISSUER, "sub": "1", "exp": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)},
+        "another-secret-" * 4,
+        algorithm="HS256",
+    )
+    assert (
+        client.post(
+            "/mcp", json=rpc, headers={**accept, "Authorization": f"Bearer {forged}"}
+        ).status_code
+        == 401
+    )
 
     assert client.post("/mcp", json=rpc, headers={**accept, **bearer(tokens)}).status_code == 200
 
@@ -116,4 +140,9 @@ def test_me_requires_bearer_scheme(client):
     register(client, "alice")
     tokens = login(client, "alice")
     assert client.get("/api/auth/me").status_code == 401
-    assert client.get("/api/auth/me", headers={"Authorization": f"Basic {tokens['access_token']}"}).status_code == 401
+    assert (
+        client.get(
+            "/api/auth/me", headers={"Authorization": f"Basic {tokens['access_token']}"}
+        ).status_code
+        == 401
+    )

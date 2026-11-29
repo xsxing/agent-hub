@@ -25,9 +25,7 @@ def compose_knowledge_prompt(base_prompt: str, kbs: list[KnowledgeBase]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def apply_knowledge(
-    agent: AgentSpec, kbs: list[KnowledgeBase], settings: Settings
-) -> AgentSpec:
+def apply_knowledge(agent: AgentSpec, kbs: list[KnowledgeBase], settings: Settings) -> AgentSpec:
     """返回带知识库提示词与 search_knowledge 工具的新 AgentSpec。"""
     if not kbs or not agent.knowledge_enabled:
         return agent
@@ -41,6 +39,4 @@ def apply_knowledge(
         allow=allow,
         deny=agent.tools.deny,
     )
-    return agent.model_copy(
-        update={"system_prompt": system_prompt, "tools": binding}
-    )
+    return agent.model_copy(update={"system_prompt": system_prompt, "tools": binding})

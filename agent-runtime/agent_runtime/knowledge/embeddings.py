@@ -21,8 +21,7 @@ class EmbeddingUnavailable(Exception):
 class EmbeddingProvider(Protocol):
     dim: int
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        ...
+    def embed(self, texts: list[str]) -> list[list[float]]: ...
 
 
 class OpenAIEmbeddingProvider:
@@ -56,16 +55,12 @@ class OpenAIEmbeddingProvider:
             return []
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
-            batch = texts[start:start + self.batch_size]
+            batch = texts[start : start + self.batch_size]
             try:
-                response = self._client.embeddings.create(
-                    model=self.model, input=batch
-                )
+                response = self._client.embeddings.create(model=self.model, input=batch)
             except Exception:
                 # 不把 URL / key / 原始异常带到客户端
-                raise EmbeddingUnavailable(
-                    "embedding 服务不可用或超时，请稍后重试"
-                ) from None
+                raise EmbeddingUnavailable("embedding 服务不可用或超时，请稍后重试") from None
             data = sorted(response.data, key=lambda item: item.index)
             batch_vectors = [list(item.embedding) for item in data]
             if len(batch_vectors) != len(batch):
@@ -91,10 +86,7 @@ class FakeEmbeddingProvider:
         self._fn = fn
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        return [
-            self._fn(text) if self._fn else _hash_vector(text, self.dim)
-            for text in texts
-        ]
+        return [self._fn(text) if self._fn else _hash_vector(text, self.dim) for text in texts]
 
 
 def _hash_vector(text: str, dim: int) -> list[float]:
@@ -109,9 +101,7 @@ def _hash_vector(text: str, dim: int) -> list[float]:
     return values
 
 
-def get_provider(
-    app_config: dict[str, Any] | None, settings: Settings
-) -> EmbeddingProvider | None:
+def get_provider(app_config: dict[str, Any] | None, settings: Settings) -> EmbeddingProvider | None:
     """取 provider：测试注入优先；否则按环境配置惰性构造。
 
     返回 ``None`` 表示未配置（知识库接口返回 503），不会发起网络请求。

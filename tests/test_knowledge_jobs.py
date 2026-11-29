@@ -64,11 +64,7 @@ def create_kb(agent_client, token: str, name: str = "任务测试", visibility: 
 
 
 def upload_jobs(agent_client, token: str, kb_id: str, files: list[tuple[str, bytes]]):
-    data = {
-        "files": [
-            (io.BytesIO(content), filename) for filename, content in files
-        ]
-    }
+    data = {"files": [(io.BytesIO(content), filename) for filename, content in files]}
     return agent_client.post(
         f"/api/knowledge/bases/{kb_id}/documents/jobs",
         data=data,
@@ -129,9 +125,7 @@ def test_batch_validation_all_or_nothing(agent_client, agent_app, token):
         [("ok.md", b"# ok"), ("bad.png", b"fake")],
     )
     assert response.status_code == 400
-    listing = agent_client.get(
-        "/api/knowledge/jobs", headers=auth(token)
-    ).get_json()
+    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token)).get_json()
     assert listing["total"] == 0
 
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), kb_batch_max_files=1)
@@ -142,9 +136,7 @@ def test_batch_validation_all_or_nothing(agent_client, agent_app, token):
     assert response.get_json()["error"] == "batch_too_many"
 
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), kb_batch_max_bytes=10)
-    response = upload_jobs(
-        agent_client, token, kb["id"], [("a.md", b"x" * 20)]
-    )
+    response = upload_jobs(agent_client, token, kb["id"], [("a.md", b"x" * 20)])
     assert response.status_code == 413
 
 
@@ -158,9 +150,7 @@ def test_duplicate_checksum_is_skipped(agent_client, token, fake_embedding):
     body = second.get_json()
     assert body["jobs"] == []
     assert body["skipped"][0]["reason"] == "exists"
-    listing = agent_client.get(
-        "/api/knowledge/jobs", headers=auth(token)
-    ).get_json()
+    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token)).get_json()
     assert listing["total"] == 1
 
 
@@ -177,9 +167,7 @@ def test_list_pagination_filters_and_permissions(
         )
         assert response.status_code == 202
 
-    page = agent_client.get(
-        "/api/knowledge/jobs?limit=2&offset=0", headers=auth(token)
-    ).get_json()
+    page = agent_client.get("/api/knowledge/jobs?limit=2&offset=0", headers=auth(token)).get_json()
     assert len(page["items"]) == 2
     assert page["total"] == 3
     offset = agent_client.get(
@@ -193,19 +181,17 @@ def test_list_pagination_filters_and_permissions(
     assert filtered["total"] == 1
     assert filtered["items"][0]["filename"] == "policy-1.md"
 
-    assert agent_client.get(
-        "/api/knowledge/jobs", headers=auth(token_b)
-    ).get_json()["total"] == 0
-    assert agent_client.get(
-        "/api/knowledge/jobs", headers=auth(admin_token)
-    ).get_json()["total"] == 3
+    assert agent_client.get("/api/knowledge/jobs", headers=auth(token_b)).get_json()["total"] == 0
+    assert (
+        agent_client.get("/api/knowledge/jobs", headers=auth(admin_token)).get_json()["total"] == 3
+    )
 
 
 def test_retry_failed_job(agent_client, agent_app, token, fake_embedding):
     kb = create_kb(agent_client, token)
-    job = upload_jobs(
-        agent_client, token, kb["id"], [("a.md", b"# retry me\n\nbody")]
-    ).get_json()["jobs"][0]
+    job = upload_jobs(agent_client, token, kb["id"], [("a.md", b"# retry me\n\nbody")]).get_json()[
+        "jobs"
+    ][0]
 
     agent_app.config["EMBEDDING_PROVIDER"] = FailingProvider()
     process_next(agent_app)
@@ -213,9 +199,7 @@ def test_retry_failed_job(agent_client, agent_app, token, fake_embedding):
     assert failed["status"] == "failed"
     assert failed["error"]
 
-    retried = agent_client.post(
-        f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token)
-    )
+    retried = agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
     assert retried.status_code == 200
     assert retried.get_json()["status"] == "queued"
 
@@ -232,9 +216,7 @@ def test_cancel_queued_and_running(agent_client, agent_app, token, fake_embeddin
     queued = upload_jobs(
         agent_client, token, kb["id"], [("queued.md", b"# queued\n\nbody")]
     ).get_json()["jobs"][0]
-    response = agent_client.post(
-        f"/api/knowledge/jobs/{queued['id']}/cancel", headers=auth(token)
-    )
+    response = agent_client.post(f"/api/knowledge/jobs/{queued['id']}/cancel", headers=auth(token))
     assert response.status_code == 200
     assert response.get_json()["status"] == "cancelled"
 
@@ -246,9 +228,7 @@ def test_cancel_queued_and_running(agent_client, agent_app, token, fake_embeddin
         assert job is not None
         assert job.id == running["id"]
         running_id = job.id
-    response = agent_client.post(
-        f"/api/knowledge/jobs/{running['id']}/cancel", headers=auth(token)
-    )
+    response = agent_client.post(f"/api/knowledge/jobs/{running['id']}/cancel", headers=auth(token))
     assert response.status_code == 200
     assert response.get_json()["cancel_requested"] is True
     with agent_app.app_context():
@@ -278,18 +258,14 @@ def test_stale_running_job_is_failed(agent_client, agent_app, token, fake_embedd
 
 def test_invalid_state_transitions(agent_client, agent_app, token, fake_embedding):
     kb = create_kb(agent_client, token)
-    job = upload_jobs(
-        agent_client, token, kb["id"], [("ready.md", b"# ready\n\nbody")]
-    ).get_json()["jobs"][0]
+    job = upload_jobs(agent_client, token, kb["id"], [("ready.md", b"# ready\n\nbody")]).get_json()[
+        "jobs"
+    ][0]
     process_next(agent_app)
     payload = job_payload(agent_client, token, job["id"])
     assert payload["status"] == "ready", payload.get("error")
-    retry = agent_client.post(
-        f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token)
-    )
-    cancel = agent_client.post(
-        f"/api/knowledge/jobs/{job['id']}/cancel", headers=auth(token)
-    )
+    retry = agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
+    cancel = agent_client.post(f"/api/knowledge/jobs/{job['id']}/cancel", headers=auth(token))
     assert retry.status_code == 409
     assert cancel.status_code == 409
 
@@ -299,13 +275,14 @@ def test_shared_job_permissions(agent_client, admin_token, token_b, fake_embeddi
     job = upload_jobs(
         agent_client, admin_token, kb["id"], [("shared.md", b"# shared\n\nbody")]
     ).get_json()["jobs"][0]
-    listing = agent_client.get(
-        "/api/knowledge/jobs", headers=auth(token_b)
-    ).get_json()
+    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token_b)).get_json()
     assert any(item["id"] == job["id"] for item in listing["items"])
-    assert agent_client.post(
-        f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token_b)
-    ).status_code == 403
+    assert (
+        agent_client.post(
+            f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token_b)
+        ).status_code
+        == 403
+    )
 
 
 def test_worker_without_embedding(agent_client, agent_app, token):
@@ -323,12 +300,8 @@ def test_worker_without_embedding(agent_client, agent_app, token):
 
 def test_claim_once_per_job(agent_client, agent_app, token, fake_embedding):
     kb = create_kb(agent_client, token)
-    upload_jobs(
-        agent_client, token, kb["id"], [("a.md", b"# a\n\nbody")]
-    )
-    upload_jobs(
-        agent_client, token, kb["id"], [("b.md", b"# b\n\nbody")]
-    )
+    upload_jobs(agent_client, token, kb["id"], [("a.md", b"# a\n\nbody")])
+    upload_jobs(agent_client, token, kb["id"], [("b.md", b"# b\n\nbody")])
     with agent_app.app_context():
         first = claim_job()
         second = claim_job()

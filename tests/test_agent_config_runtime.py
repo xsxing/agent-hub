@@ -126,7 +126,13 @@ def test_no_config_returns_502(agent_client, backend, token, monkeypatch):
     monkeypatch.setattr(
         config_forward_proxy,
         "fetch_backend_config",
-        lambda *a, **k: {"base_url": "", "api_key": "", "model": "", "reasoning_effort": None, "source": "env"},
+        lambda *a, **k: {
+            "base_url": "",
+            "api_key": "",
+            "model": "",
+            "reasoning_effort": None,
+            "source": "env",
+        },
     )
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 

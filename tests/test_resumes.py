@@ -11,11 +11,16 @@ ACCEPT = {"Accept": "application/json, text/event-stream"}
 
 def rpc(client, tokens, name, arguments, msg_id=1):
     """调 tools/call，返回 (isError, 出错文本或解析后的数据)。"""
-    body = {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}}
+    body = {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
     headers = {**ACCEPT, **bearer(tokens)}
-    response = client.post("/mcp", data=json.dumps(body), content_type="application/json",
-                           headers=headers)
+    response = client.post(
+        "/mcp", data=json.dumps(body), content_type="application/json", headers=headers
+    )
     result = response.get_json()["result"]
     text = result["content"][0]["text"]
     return result["isError"], text if result["isError"] else json.loads(text)
@@ -25,16 +30,14 @@ def test_save_resume_idempotent_by_title(client):
     register(client, "alice")
     alice = login(client, "alice")
 
-    is_error, saved = rpc(client, alice, "save_resume",
-                          {"title": "我的简历", "content": "# v1"})
+    is_error, saved = rpc(client, alice, "save_resume", {"title": "我的简历", "content": "# v1"})
     assert not is_error, saved
     assert set(saved) == {"id", "user_id", "title", "content", "created_at", "updated_at"}
     assert (saved["title"], saved["content"]) == ("我的简历", "# v1")
     assert saved["user_id"] == alice["user"]["id"]
 
     # 同名再存不新建：id 不变，内容整体更新
-    is_error, updated = rpc(client, alice, "save_resume",
-                            {"title": "我的简历", "content": "# v2"})
+    is_error, updated = rpc(client, alice, "save_resume", {"title": "我的简历", "content": "# v2"})
     assert not is_error, updated
     assert updated["id"] == saved["id"]
     assert updated["content"] == "# v2"

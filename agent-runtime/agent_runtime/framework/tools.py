@@ -36,13 +36,11 @@ class ToolSource(Protocol):
 
     name: str
 
-    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
-        ...
+    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]: ...
 
     def execute(
         self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
-        ...
+    ) -> Observation: ...
 
 
 ToolExecutor = Callable[[ToolSpec, dict[str, Any], ToolContext], Observation]
@@ -59,9 +57,7 @@ class StaticToolSource:
     def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         return list(self._specs)
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         return self._executor(spec, arguments, ctx)
 
 
@@ -78,9 +74,7 @@ class ResolvedTools:
     def has(self, name: str) -> bool:
         return name in self._by_name
 
-    def execute(
-        self, name: str, arguments: Any, ctx: ToolContext
-    ) -> Observation:
+    def execute(self, name: str, arguments: Any, ctx: ToolContext) -> Observation:
         if name not in self._by_name:
             return Observation(ok=False, text=f"未知工具: {name}")
         if not isinstance(arguments, dict):
@@ -148,9 +142,7 @@ def _extract_error_detail(response: _Any) -> str:
     return ""
 
 
-def _tool_spec_from_fields(
-    name: str, description: str, parameters: _Any, source: str
-) -> ToolSpec:
+def _tool_spec_from_fields(name: str, description: str, parameters: _Any, source: str) -> ToolSpec:
     """把远程发现的工具字段统一转成 ToolSpec。"""
     if not isinstance(parameters, dict) or not parameters:
         parameters = dict(_DEFAULT_PARAMETERS)
@@ -202,9 +194,7 @@ class RestMcpProxySource:
                 timeout=self._timeout,
             )
         except requests.RequestException as e:
-            raise mcp_tools.ToolProxyError(
-                f"工具服务不可达: {e.__class__.__name__}"
-            ) from None
+            raise mcp_tools.ToolProxyError(f"工具服务不可达: {e.__class__.__name__}") from None
 
         if response.status_code == 401:
             raise mcp_tools.ToolAuthError("Tool Bridge拒绝了该令牌，请重新登录")
@@ -235,23 +225,15 @@ class RestMcpProxySource:
             parameters = item.get("inputSchema")
             if parameters is not None and not isinstance(parameters, dict):
                 raise mcp_tools.ToolProxyError("工具服务响应格式异常")
-            specs.append(
-                _tool_spec_from_fields(name, description, parameters, self.name)
-            )
+            specs.append(_tool_spec_from_fields(name, description, parameters, self.name))
 
         self._cache[origin] = (now + self._ttl, specs)
         return list(specs)
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
-        ok, payload = mcp_tools.call_mcp_tool(
-            spec.name, arguments, ctx.token, ctx.tool_bridge_url
-        )
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
+        ok, payload = mcp_tools.call_mcp_tool(spec.name, arguments, ctx.token, ctx.tool_bridge_url)
         if ok:
-            return Observation(
-                ok=True, text=mcp_tools.tool_result_text(payload), data=payload
-            )
+            return Observation(ok=True, text=mcp_tools.tool_result_text(payload), data=payload)
         return Observation(ok=False, text=str(payload))
 
 
@@ -294,9 +276,7 @@ def _translate_fastmcp_error(exc: BaseException, url: str) -> Exception:
     # MCP JSON-RPC 的未认证错误码（与 tool-bridge 的约定一致）
     if getattr(exc, "code", None) == -32001:
         return mcp_tools.ToolAuthError("未通过 MCP 服务认证")
-    return mcp_tools.ToolProxyError(
-        f"无法直连 MCP 服务 {url}: {exc.__class__.__name__}: {exc}"
-    )
+    return mcp_tools.ToolProxyError(f"无法直连 MCP 服务 {url}: {exc.__class__.__name__}: {exc}")
 
 
 def _run_async(coro: _Any) -> _Any:
@@ -374,9 +354,7 @@ class FastMcpSource:
         client = self._client_factory(url, headers)
         async with client as connected:
             # raise_on_error=False：业务失败用 is_error 表达，不抛异常
-            return await connected.call_tool(
-                name, arguments, raise_on_error=False
-            )
+            return await connected.call_tool(name, arguments, raise_on_error=False)
 
     def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         url = self._resolve_url(ctx)
@@ -394,20 +372,14 @@ class FastMcpSource:
             if not isinstance(description, str):
                 description = "" if description is None else str(description)
             specs.append(
-                _tool_spec_from_fields(
-                    name, description, _tool_input_schema(tool), self.name
-                )
+                _tool_spec_from_fields(name, description, _tool_input_schema(tool), self.name)
             )
         return specs
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         url = self._resolve_url(ctx)
         try:
-            result = _run_async(
-                self._acall_tool(url, self._headers(ctx), spec.name, arguments)
-            )
+            result = _run_async(self._acall_tool(url, self._headers(ctx), spec.name, arguments))
         except Exception as exc:
             raise _translate_fastmcp_error(exc, url) from None
 

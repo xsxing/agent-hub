@@ -100,9 +100,7 @@ class KbChunk(db.Model):
 
     __tablename__ = "kb_chunks"
 
-    id: Mapped[int] = mapped_column(
-        BigInteger, Identity(always=True), primary_key=True
-    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     kb_id: Mapped[str] = mapped_column(
         Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
     )
@@ -147,12 +145,8 @@ class KbJob(db.Model):
     )
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'queued'"))
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
-    progress_current: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
-    )
-    progress_total: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0")
-    )
+    progress_current: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    progress_total: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     cancel_requested: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
@@ -161,12 +155,8 @@ class KbJob(db.Model):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    started_at: Mapped[dt.datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    finished_at: Mapped[dt.datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("ix_kb_jobs_status_created", "status", "created_at"),

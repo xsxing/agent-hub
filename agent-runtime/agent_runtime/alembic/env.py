@@ -28,9 +28,7 @@ if config.config_file_name is not None:
 
 target_metadata = db.metadata
 
-DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
-)
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
 
 
 def _resolve_url() -> str:

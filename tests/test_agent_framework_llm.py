@@ -151,9 +151,9 @@ def test_litellm_sends_effort_when_supported(monkeypatch):
 @pytest.mark.parametrize(
     "effort, supports_effort",
     [
-        ("high", False),   # GLM 等不支持思考等级的供应商
-        (None, True),       # 未配置
-        ("medium", True),   # 不在合法集合内
+        ("high", False),  # GLM 等不支持思考等级的供应商
+        (None, True),  # 未配置
+        ("medium", True),  # 不在合法集合内
     ],
 )
 def test_litellm_omits_effort_when_not_applicable(monkeypatch, effort, supports_effort):
@@ -226,9 +226,7 @@ def test_litellm_invalid_tool_arguments_raises_api_error(monkeypatch):
     monkeypatch.setattr(
         litellm,
         "completion",
-        lambda **kwargs: _response(
-            tool_calls=[_tool_call("call_2", "add", "{not json}")]
-        ),
+        lambda **kwargs: _response(tool_calls=[_tool_call("call_2", "add", "{not json}")]),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
@@ -255,9 +253,7 @@ def test_litellm_empty_choices_raises_api_error(monkeypatch):
 
 
 def test_litellm_reports_usage_cost_and_latency(monkeypatch):
-    monkeypatch.setattr(
-        litellm, "completion", lambda **kwargs: _response("ok", usage=_usage())
-    )
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("ok", usage=_usage()))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0123)
 
     result = LitellmGateway().chat([], None, _config())
@@ -271,9 +267,7 @@ def test_litellm_reports_usage_cost_and_latency(monkeypatch):
 
 
 def test_litellm_cost_failure_is_none_but_usage_kept(monkeypatch):
-    monkeypatch.setattr(
-        litellm, "completion", lambda **kwargs: _response("ok", usage=_usage())
-    )
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("ok", usage=_usage()))
 
     def boom(*args, **kwargs):
         raise ValueError("no pricing info")
@@ -352,9 +346,7 @@ class _FakeClient:
         self._error = error
         self.seen = seen if seen is not None else {}
         self.client_args = client_args if client_args is not None else {}
-        self.chat = types.SimpleNamespace(
-            completions=types.SimpleNamespace(create=self._create)
-        )
+        self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
 
     def _create(self, **kwargs):
         self.seen.update(kwargs)
@@ -381,9 +373,7 @@ def test_openai_gateway_passes_model_and_client_args(monkeypatch):
     captured, _ = _install_fake_openai(monkeypatch, response=_response("ok"), seen=seen)
 
     cfg = _config(provider="glm", base_url="https://glm.example/v4", model="glm-4.6")
-    result = OpenAICompatibleGateway().chat(
-        [{"role": "user", "content": "hi"}], None, cfg
-    )
+    result = OpenAICompatibleGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
 
     assert result.content == "ok"
     assert captured == {"api_key": cfg.api_key, "base_url": cfg.base_url}
@@ -395,9 +385,7 @@ def test_openai_gateway_effort_respects_supports_effort(monkeypatch):
     seen = {}
     _install_fake_openai(monkeypatch, response=_response("ok"), seen=seen)
 
-    OpenAICompatibleGateway().chat(
-        [], None, _config(reasoning_effort="high", supports_effort=True)
-    )
+    OpenAICompatibleGateway().chat([], None, _config(reasoning_effort="high", supports_effort=True))
     assert seen["reasoning_effort"] == "high"
 
     seen.clear()
@@ -423,9 +411,7 @@ def test_openai_gateway_passes_tools_and_parses_calls(monkeypatch):
     result = OpenAICompatibleGateway().chat([], tools, _config())
     assert seen["tools"] == tools
     assert seen["tool_choice"] == "auto"
-    assert result.tool_calls == [
-        {"name": "get_resume", "arguments": {"id": "r1"}, "id": "call_9"}
-    ]
+    assert result.tool_calls == [{"name": "get_resume", "arguments": {"id": "r1"}, "id": "call_9"}]
 
 
 def test_openai_gateway_invalid_arguments_raises_api_error(monkeypatch):
@@ -455,9 +441,7 @@ def test_openai_gateway_reports_usage_and_latency(monkeypatch):
     "exc, expected_kind",
     [
         (
-            openai.AuthenticationError(
-                "bad key", response=_fake_httpx_response(401), body=None
-            ),
+            openai.AuthenticationError("bad key", response=_fake_httpx_response(401), body=None),
             "auth",
         ),
         (
@@ -470,9 +454,7 @@ def test_openai_gateway_reports_usage_and_latency(monkeypatch):
         (httpx2.ConnectError("refused"), "network"),
         (OSError("socket down"), "network"),
         (
-            openai.RateLimitError(
-                "limited", response=_fake_httpx_response(429), body=None
-            ),
+            openai.RateLimitError("limited", response=_fake_httpx_response(429), body=None),
             "api",
         ),
     ],
@@ -502,9 +484,7 @@ def test_openai_gateway_error_message_does_not_leak_api_key(monkeypatch):
 
 def test_both_gateways_share_response_shape(monkeypatch):
     """两个实现返回同一 LLMResponse 类型，便于运行时无感切换。"""
-    monkeypatch.setattr(
-        litellm, "completion", lambda **kwargs: _response("a", usage=_usage())
-    )
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("a", usage=_usage()))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
     _install_fake_openai(monkeypatch, response=_response("b", usage=_usage()))
 

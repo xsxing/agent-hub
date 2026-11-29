@@ -15,9 +15,7 @@ _SAFETY_NOTE = (
 )
 
 
-def compose_system_prompt(
-    base_prompt: str, skills: list[Skill], settings: Settings
-) -> str:
+def compose_system_prompt(base_prompt: str, skills: list[Skill], settings: Settings) -> str:
     if not skills:
         return base_prompt
 

@@ -34,10 +34,12 @@ def test_terminal_call_and_result_are_audited(tmp_path):
         agent_name=agent.name,
         workspace=workspace,
     )
-    gateway = FakeGateway([
-        ("", [{"name": "terminal", "arguments": {"command": "echo audit-ok"}, "id": "t1"}]),
-        ("完成", []),
-    ])
+    gateway = FakeGateway(
+        [
+            ("", [{"name": "terminal", "arguments": {"command": "echo audit-ok"}, "id": "t1"}]),
+            ("完成", []),
+        ]
+    )
 
     result = run(agent, [{"role": "user", "content": "执行"}], gateway, CONFIG, ctx)
 
@@ -51,8 +53,6 @@ def test_terminal_call_and_result_are_audited(tmp_path):
     assert "audit-ok" in tool_results[0].text
     assert "exit" in tool_results[0].text.lower()
 
-    dumped = " ".join(
-        str(event.model_dump(mode="json")) for event in result.events
-    )
+    dumped = " ".join(str(event.model_dump(mode="json")) for event in result.events)
     assert "very-secret-token" not in dumped
     assert "sk-secret" not in dumped

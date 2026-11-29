@@ -23,7 +23,9 @@ def create_order(amount: float, status: str = "pending") -> dict:
     return order.as_dict()
 
 
-@tool(description="查询订单列表：普通用户只能看到自己的订单，管理员能看到所有人的。status 留空表示全部")
+@tool(
+    description="查询订单列表：普通用户只能看到自己的订单，管理员能看到所有人的。status 留空表示全部"
+)
 def list_orders(status: str = "", limit: int = 10) -> list:
     if status and status not in _STATUSES:
         raise ToolError(f"status 只能是 {'/'.join(_STATUSES)}")

@@ -124,7 +124,7 @@ def test_zip_rejects_symlink():
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("SKILL.md", MD)
         info = zipfile.ZipInfo("link.md")
-        info.external_attr = (0o120777 << 16)
+        info.external_attr = 0o120777 << 16
         archive.writestr(info, "target")
     with pytest.raises(SkillParseError):
         parse_skill_upload("skill.zip", buffer.getvalue(), Settings())

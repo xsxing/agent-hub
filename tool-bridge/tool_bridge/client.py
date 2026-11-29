@@ -31,9 +31,9 @@ class McpCallError(Exception):
 
 @dataclass
 class ToolResult:
-    text: str          # 工具返回的文本
-    is_error: bool     # True 表示工具执行失败，text 里是失败原因
-    data: Any          # text 能解析成 JSON 时为解析结果，否则为 None
+    text: str  # 工具返回的文本
+    is_error: bool  # True 表示工具执行失败，text 里是失败原因
+    data: Any  # text 能解析成 JSON 时为解析结果，否则为 None
 
 
 @dataclass
@@ -92,7 +92,9 @@ class McpClient:
             result = await session.list_tools()
         return [ToolInfo(t.name, t.description or "", t.input_schema or {}) for t in result.tools]
 
-    async def acall_tool(self, name: str, arguments: dict | None = None, token: str | None = None) -> ToolResult:
+    async def acall_tool(
+        self, name: str, arguments: dict | None = None, token: str | None = None
+    ) -> ToolResult:
         async with self._session(token) as session:
             result = await session.call_tool(name, arguments or {})
         text = "\n".join(c.text for c in result.content if type(c).__name__ == "TextContent")
@@ -107,7 +109,9 @@ class McpClient:
     def list_tools(self, token: str | None = None) -> list[ToolInfo]:
         return self._run(self.alist_tools(token))
 
-    def call_tool(self, name: str, arguments: dict | None = None, token: str | None = None) -> ToolResult:
+    def call_tool(
+        self, name: str, arguments: dict | None = None, token: str | None = None
+    ) -> ToolResult:
         return self._run(self.acall_tool(name, arguments, token))
 
     @staticmethod

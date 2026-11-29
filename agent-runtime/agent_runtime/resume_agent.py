@@ -20,9 +20,7 @@ from .framework.presets.resume import (  # noqa: F401
 from .framework.tools import ToolContext
 from .mcp_tools import call_mcp_tool, resume_tool_definitions, tool_result_text
 
-TOOL_NAMES = frozenset(
-    definition["function"]["name"] for definition in resume_tool_definitions()
-)
+TOOL_NAMES = frozenset(definition["function"]["name"] for definition in resume_tool_definitions())
 
 # 兼容层没有真实模型配置；gateway 由调用方传入的 deepseek callable 决定实际参数。
 _COMPAT_CONFIG = LLMConfig(
@@ -34,9 +32,7 @@ _COMPAT_CONFIG = LLMConfig(
 )
 
 
-def _execute_compat(
-    spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-) -> Observation:
+def _execute_compat(spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
     """在调用时才解析模块级 call_mcp_tool，保留测试 monkeypatch 缝。"""
     ok, payload = call_mcp_tool(spec.name, arguments, ctx.token, ctx.tool_bridge_url)
     if ok:

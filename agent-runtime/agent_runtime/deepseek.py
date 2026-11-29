@@ -32,9 +32,7 @@ class DeepseekClient:
     def __init__(self, api_key: str | None = None, base_url: str = BASE_URL):
         key = api_key or os.environ.get(API_KEY_ENV)
         if not key:
-            raise RuntimeError(
-                f"未设置环境变量 {API_KEY_ENV}，无法调用 DeepSeek"
-            )
+            raise RuntimeError(f"未设置环境变量 {API_KEY_ENV}，无法调用 DeepSeek")
         self._client = openai.OpenAI(api_key=key, base_url=base_url)
 
     def chat(

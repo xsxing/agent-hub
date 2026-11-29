@@ -59,8 +59,7 @@ class LLMGateway(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
-    ) -> LLMResponse:
-        ...
+    ) -> LLMResponse: ...
 
 
 class CallableGateway:
@@ -77,9 +76,7 @@ class CallableGateway:
         self._fn = fn
         self._session_override = session_override
         try:
-            self._accepts_override = (
-                "session_override" in inspect.signature(fn).parameters
-            )
+            self._accepts_override = "session_override" in inspect.signature(fn).parameters
         except (TypeError, ValueError):
             self._accepts_override = False
 
@@ -111,7 +108,9 @@ class FakeGateway:
 
     def __init__(self, script: list[Any] | None = None):
         self.script: list[LLMResponse] = [
-            item if isinstance(item, LLMResponse) else LLMResponse(content=item[0], tool_calls=item[1])
+            item
+            if isinstance(item, LLMResponse)
+            else LLMResponse(content=item[0], tool_calls=item[1])
             for item in (script or [])
         ]
         self.seen: list[dict[str, Any]] = []
@@ -126,7 +125,9 @@ class FakeGateway:
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
     ) -> LLMResponse:
-        self.seen.append({"messages": [dict(m) for m in messages], "tools": tools, "config": config})
+        self.seen.append(
+            {"messages": [dict(m) for m in messages], "tools": tools, "config": config}
+        )
         if not self.script:
             raise AssertionError("FakeGateway 脚本已耗尽")
         return self.script.pop(0)
@@ -257,9 +258,7 @@ def _litellm_error_kind(litellm: Any, exc: BaseException) -> str:
 
     def _classes(*names: str) -> tuple[type, ...]:
         return tuple(
-            cls
-            for cls in (getattr(litellm, name, None) for name in names)
-            if isinstance(cls, type)
+            cls for cls in (getattr(litellm, name, None) for name in names) if isinstance(cls, type)
         )
 
     if isinstance(exc, _classes("AuthenticationError", "PermissionDeniedError")):

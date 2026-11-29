@@ -10,7 +10,10 @@ def test_shipped_tools_have_schema_from_type_hints():
     }
     assert TOOLS["create_order"]["inputSchema"]["required"] == ["amount"]
     assert TOOLS["list_orders"]["inputSchema"]["properties"]["status"] == {"type": "string"}
-    assert TOOLS["add"]["inputSchema"]["properties"] == {"a": {"type": "number"}, "b": {"type": "number"}}
+    assert TOOLS["add"]["inputSchema"]["properties"] == {
+        "a": {"type": "number"},
+        "b": {"type": "number"},
+    }
 
 
 def test_registering_a_tool():
@@ -31,6 +34,7 @@ def test_registering_a_tool():
 
 def test_unsupported_parameter_type_is_rejected():
     with pytest.raises(TypeError):
+
         @tool(description="不支持可选类型")
         def broken(value: "int | None"):
             return value

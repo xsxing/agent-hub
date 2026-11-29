@@ -63,10 +63,20 @@ def test_defaults(monkeypatch):
     assert settings.kb_job_stale_seconds == 1800
 
 
-@pytest.mark.parametrize("raw, expected", [
-    ("1", True), ("true", True), ("TRUE", True), ("yes", True), ("on", True),
-    ("0", False), ("false", False), ("no", False), ("off", False),
-])
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("1", True),
+        ("true", True),
+        ("TRUE", True),
+        ("yes", True),
+        ("on", True),
+        ("0", False),
+        ("false", False),
+        ("no", False),
+        ("off", False),
+    ],
+)
 def test_boolean_parsing(monkeypatch, raw, expected):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", raw)

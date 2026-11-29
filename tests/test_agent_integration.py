@@ -93,7 +93,8 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     # agent 没有自己的 /api/auth/me 路由；它对每个请求都拿令牌去Hub Server
     # GET /api/auth/me。先直接核对该端点给出的身份（agent 拿到的就是它）：
     me = requests.get(
-        f"{agent_app_with_p2.config['HUB_SERVER_URL']}/api/auth/me", headers=auth(alice))
+        f"{agent_app_with_p2.config['HUB_SERVER_URL']}/api/auth/me", headers=auth(alice)
+    )
     assert me.status_code == 200
     assert me.json() == {"id": 1, "username": "alice", "role": "admin"}
 
@@ -114,8 +115,8 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     assert first_reply == "回复：我叫张三。"
 
     second = agent_client.post(
-        "/api/chat", json={"session_id": chat_sid, "message": "我叫什么名字？"},
-        headers=auth(alice))
+        "/api/chat", json={"session_id": chat_sid, "message": "我叫什么名字？"}, headers=auth(alice)
+    )
     assert second.status_code == 200
     assert second.get_json() == {"session_id": chat_sid, "reply": "回复：我叫什么名字？"}
 
@@ -127,15 +128,23 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
 
     # —— 3. 简历 agent：save_resume 经Tool Bridge落进Hub Server ——
     resume_content = "# 张三的简历\n\n- 姓名：张三\n- 期望职位：后端工程师"
-    agent_deepseek.script.append(("好的，我来保存。", [{
-        "name": "save_resume",
-        "arguments": {"title": "张三的简历", "content": resume_content},
-        "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "好的，我来保存。",
+            [
+                {
+                    "name": "save_resume",
+                    "arguments": {"title": "张三的简历", "content": resume_content},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("已保存，可在左侧列表查看。", []))
 
     saved = agent_client.post(
-        "/api/resume/chat", json={"message": "帮我把这份简历存起来"}, headers=auth(alice))
+        "/api/resume/chat", json={"message": "帮我把这份简历存起来"}, headers=auth(alice)
+    )
     assert saved.status_code == 200
     saved_body = saved.get_json()
     resume_sid = saved_body["session_id"]
@@ -196,9 +205,11 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
 
     # —— 7. 用户隔离：bob 的列表为空，也不能用 alice 的聊天会话 ——
     assert agent_client.get("/api/resume/list", headers=auth(bob)).get_json() == {
-        "success": True, "data": []}
+        "success": True,
+        "data": [],
+    }
     hijack = agent_client.post(
-        "/api/chat", json={"session_id": chat_sid, "message": "bob 的消息"},
-        headers=auth(bob))
+        "/api/chat", json={"session_id": chat_sid, "message": "bob 的消息"}, headers=auth(bob)
+    )
     assert hijack.status_code == 404
     assert hijack.get_json() == {"error": "not_found", "message": "会话不存在"}

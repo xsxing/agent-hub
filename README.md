@@ -562,8 +562,7 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 
 ```python
 @tool(description="给订单备注")
-def remark_order(order_id: int, note: str) -> dict:
-    ...
+def remark_order(order_id: int, note: str) -> dict: ...
 ```
 
 参数类型支持 `int`、`float`、`bool`、`str`、`list`、`dict`。在函数里用 `current_user()` 取当前用户，
@@ -635,7 +634,7 @@ uv run pre-commit install          # 安装 git 钩子（只需一次）
 uv run pre-commit run --all-files  # 手动全量检查
 ```
 
-- 每次 `git commit` 前自动运行：基础文件卫生、`ruff check --fix`、`mypy`。
+- 每次 `git commit` 前自动运行：基础文件卫生、`ruff check --fix`、`ruff format`、`mypy`。
 - 单独运行：`uv run ruff check .`、`uv run mypy`。
 - 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子，Flask-SQLAlchemy 的 ORM 模型模块按约定放行 mypy。
 - 紧急情况可 `git commit --no-verify` 跳过，但不建议。

@@ -116,8 +116,11 @@ def verify_user(token: str, auth_url: str) -> dict:
         # 非 JSON 响应体抛的 JSONDecodeError 在当前 requests 版本里
         # 是 RequestException 的子类，与连接失败同归 AuthUnavailable
         raise AuthUnavailable("Hub Server响应不是 JSON") from None
-    if response.status_code != 200 or not isinstance(body, dict) \
-            or not isinstance(body.get("id"), int):
+    if (
+        response.status_code != 200
+        or not isinstance(body, dict)
+        or not isinstance(body.get("id"), int)
+    ):
         raise AuthUnavailable(f"Hub Server响应异常（HTTP {response.status_code}）")
     return body
 
@@ -157,12 +160,18 @@ def create_app(
             from .model_config import build_client, merge
 
             auth_header = request.headers.get("Authorization", "")
-            token = auth_header[len("Bearer "):].strip() if auth_header.startswith("Bearer ") else ""
+            token = (
+                auth_header[len("Bearer ") :].strip() if auth_header.startswith("Bearer ") else ""
+            )
             backend = fetch_backend_config(app.config["TOOL_BRIDGE_URL"], token)
             config = merge(backend, session_override)
             return build_client(config).chat(
-                messages, tools=tools, temperature=temperature,
-                model=config.model, reasoning_effort=config.reasoning_effort)
+                messages,
+                tools=tools,
+                temperature=temperature,
+                model=config.model,
+                reasoning_effort=config.reasoning_effort,
+            )
 
         def _deepseek_entry(messages, tools=None, temperature=0.3, session_override=None):
             from .config_forward_proxy import ConfigFetchError
@@ -185,7 +194,9 @@ def create_app(
         except (TypeError, ValueError):
             accepts = False
         if accepts:
-            return fn(messages, tools=tools, temperature=temperature, session_override=session_override)
+            return fn(
+                messages, tools=tools, temperature=temperature, session_override=session_override
+            )
         return fn(messages, tools=tools, temperature=temperature)
 
     # Agent Runtime自己的库；表结构由 Alembic 管理，这里只连接不建表
@@ -225,20 +236,22 @@ def create_app(
         if not header.startswith("Bearer "):
             return jsonify({"error": "unauthorized"}), 401
         try:
-            g.user = verify_user(header[len("Bearer "):].strip(),
-                                 app.config["HUB_SERVER_URL"])
+            g.user = verify_user(header[len("Bearer ") :].strip(), app.config["HUB_SERVER_URL"])
         except AuthError:
             return jsonify({"error": "unauthorized"}), 401
         except (requests.RequestException, AuthUnavailable):
             # 与 app 级 errorhandler 保持同一响应体：不含令牌、不含 URL 凭据
-            return jsonify({"error": "auth_unavailable",
-                            "message": "登录服务暂时不可用，请稍后再试"}), 502
+            return jsonify(
+                {"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+            ), 502
         return None
 
     @app.errorhandler(DeepseekError)
     def _deepseek_failed(e: DeepseekError):
         """DeepSeek 调用失败统一转 502，不向客户端泄漏内部异常细节。"""
-        return jsonify({"error": "llm_unavailable", "message": "AI 服务暂时不可用，请稍后再试"}), 502
+        return jsonify(
+            {"error": "llm_unavailable", "message": "AI 服务暂时不可用，请稍后再试"}
+        ), 502
 
     @app.errorhandler(ToolProxyError)
     def _proxy_failed(e: ToolProxyError):
@@ -254,7 +267,9 @@ def create_app(
     @app.errorhandler(AuthUnavailable)
     def _auth_unavailable(e: AuthUnavailable):
         """Hub Server异常/不可达不是令牌问题：502，前端不应清掉用户令牌。"""
-        return jsonify({"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}), 502
+        return jsonify(
+            {"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+        ), 502
 
     @app.errorhandler(SkillError)
     def _skill_failed(e: SkillError):
@@ -268,10 +283,12 @@ def create_app(
 
     @app.errorhandler(413)
     def _payload_too_large(e):
-        return jsonify({
-            "error": "payload_too_large",
-            "message": "上传内容过大",
-        }), 413
+        return jsonify(
+            {
+                "error": "payload_too_large",
+                "message": "上传内容过大",
+            }
+        ), 413
 
     @app.get("/health")
     def health():
@@ -303,13 +320,19 @@ def create_app(
         """按注入情况选择网关：显式网关 > 注入的 fake > 生产 litellm。"""
         if app.config.get("LLM_GATEWAY") is not None:
             return app.config["LLM_GATEWAY"], LLMConfig(
-                provider="injected", base_url="", api_key="", model="",
+                provider="injected",
+                base_url="",
+                api_key="",
+                model="",
                 temperature=agent.temperature,
             )
         if app.config.get("DEEPSEEK_INJECTED"):
             # 用 _call_deepseek 做签名适配：旧 fake 可能不接受 session_override
             return _SessionGateway(_call_deepseek, override), LLMConfig(
-                provider="compat", base_url="", api_key="", model="",
+                provider="compat",
+                base_url="",
+                api_key="",
+                model="",
                 temperature=agent.temperature,
             )
         try:
@@ -362,9 +385,7 @@ def create_app(
             allow=allow,
             deny=agent.tools.deny,
         )
-        workspace = Workspace(
-            settings.workspace_root, g.user["id"], session_id, settings
-        )
+        workspace = Workspace(settings.workspace_root, g.user["id"], session_id, settings)
         return agent.model_copy(update={"tools": binding}), workspace
 
     def _handle_agent(agent_name: str):
@@ -390,32 +411,38 @@ def create_app(
             if not isinstance(skill_ids, list) or not all(
                 isinstance(item, str) for item in skill_ids
             ):
-                return jsonify({
-                    "error": "invalid_request",
-                    "message": "skill_ids 必须是字符串数组",
-                }), 400
+                return jsonify(
+                    {
+                        "error": "invalid_request",
+                        "message": "skill_ids 必须是字符串数组",
+                    }
+                ), 400
             if skill_ids and not agent.skills_enabled:
-                return jsonify({
-                    "error": "skills_not_supported",
-                    "message": "该 agent 不支持技能",
-                }), 400
+                return jsonify(
+                    {
+                        "error": "skills_not_supported",
+                        "message": "该 agent 不支持技能",
+                    }
+                ), 400
             requested_skills = resolve_skill_ids(skill_ids, g.user, settings)
 
         kb_ids = body.get("kb_ids")
         requested_kbs = None
         if kb_ids is not None:
-            if not isinstance(kb_ids, list) or not all(
-                isinstance(item, str) for item in kb_ids
-            ):
-                return jsonify({
-                    "error": "invalid_request",
-                    "message": "kb_ids 必须是字符串数组",
-                }), 400
+            if not isinstance(kb_ids, list) or not all(isinstance(item, str) for item in kb_ids):
+                return jsonify(
+                    {
+                        "error": "invalid_request",
+                        "message": "kb_ids 必须是字符串数组",
+                    }
+                ), 400
             if kb_ids and not agent.knowledge_enabled:
-                return jsonify({
-                    "error": "knowledge_not_supported",
-                    "message": "该 agent 不支持知识库",
-                }), 400
+                return jsonify(
+                    {
+                        "error": "knowledge_not_supported",
+                        "message": "该 agent 不支持知识库",
+                    }
+                ), 400
             requested_kbs = resolve_kb_ids(kb_ids, g.user, settings)
 
         session_row = None
@@ -433,10 +460,14 @@ def create_app(
                 set_session_skills(session_id, requested_skills)
             if requested_kbs is not None:
                 set_session_kbs(session_id, requested_kbs)
-        override = {
-            "model": session_row.get("model_override"),
-            "reasoning_effort": session_row.get("effort_override"),
-        } if session_row else None
+        override = (
+            {
+                "model": session_row.get("model_override"),
+                "reasoning_effort": session_row.get("effort_override"),
+            }
+            if session_row
+            else None
+        )
 
         agent, workspace = _agent_with_workspace(agent, session_id)
         bound_skills = (
@@ -457,16 +488,18 @@ def create_app(
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
         # 若先写入再取，同一条 user 消息会进上下文两次
         history_rows = list_messages(session_id)
-        token = request.headers["Authorization"][len("Bearer "):]
+        token = request.headers["Authorization"][len("Bearer ") :]
 
         run_store = RunStore(db.session)  # type: ignore[arg-type]
         try:
             run_id = run_store.start(session_id, agent.name)
         except SessionBusy:
-            return jsonify({
-                "error": "session_busy",
-                "message": "该会话已有运行中的请求，请稍后再试",
-            }), 409
+            return jsonify(
+                {
+                    "error": "session_busy",
+                    "message": "该会话已有运行中的请求，请稍后再试",
+                }
+            ), 409
 
         append_message(session_id, "user", message)
         messages = build_agent_messages(
@@ -507,7 +540,10 @@ def create_app(
                     # build_client 注入与测试 fake 都挂在这条链路上。
                     gateway = _SessionGateway(_call_deepseek, override)
                     config = LLMConfig(
-                        provider="compat", base_url="", api_key="", model="",
+                        provider="compat",
+                        base_url="",
+                        api_key="",
+                        model="",
                         temperature=agent.temperature,
                     )
                 else:
@@ -526,13 +562,25 @@ def create_app(
                 )
                 if agent.name == "planning":
                     result = run_orchestrated(
-                        agent, messages, gateway, config, ctx, AGENTS,
-                        event_sink=sink, run_id=run_id,
+                        agent,
+                        messages,
+                        gateway,
+                        config,
+                        ctx,
+                        AGENTS,
+                        event_sink=sink,
+                        run_id=run_id,
                     )
                 else:
                     result = run_agent_runtime(
-                        agent, messages, gateway, config, ctx,
-                        event_sink=sink, run_id=run_id, cancel_check=cancel_check,
+                        agent,
+                        messages,
+                        gateway,
+                        config,
+                        ctx,
+                        event_sink=sink,
+                        run_id=run_id,
+                        cancel_check=cancel_check,
                     )
             run_store.finish(run_id, result.stop_reason, result.metrics)
         except Exception:
@@ -546,27 +594,27 @@ def create_app(
         append_message(session_id, "assistant", result.reply)
         payload = {"session_id": session_id, "reply": result.reply}
         if agent.suggest_actions:
-            payload["suggested_actions"] = suggest_actions(
-                result.reply, result.executed_tools
-            )
+            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
         return jsonify(payload)
 
     @app.get("/api/agents")
     def agents_list():
-        token = request.headers["Authorization"][len("Bearer "):]
-        return jsonify([
-            {
-                "name": agent.name,
-                "title": agent.title,
-                "description": agent.description,
-                "tools": _agent_tool_names(agent, token),
-                "capabilities": {
-                    "skills": agent.skills_enabled,
-                    "knowledge": agent.knowledge_enabled,
-                },
-            }
-            for agent in list_agents()
-        ])
+        token = request.headers["Authorization"][len("Bearer ") :]
+        return jsonify(
+            [
+                {
+                    "name": agent.name,
+                    "title": agent.title,
+                    "description": agent.description,
+                    "tools": _agent_tool_names(agent, token),
+                    "capabilities": {
+                        "skills": agent.skills_enabled,
+                        "knowledge": agent.knowledge_enabled,
+                    },
+                }
+                for agent in list_agents()
+            ]
+        )
 
     @app.post("/api/agents/<agent_name>/chat")
     def agent_chat(agent_name: str):
@@ -582,20 +630,33 @@ def create_app(
         if session_row is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         if request.method == "GET":
-            return jsonify({
-                "session_id": session_id,
-                "model_override": session_row.get("model_override"),
-                "reasoning_effort_override": session_row.get("effort_override"),
-            })
+            return jsonify(
+                {
+                    "session_id": session_id,
+                    "model_override": session_row.get("model_override"),
+                    "reasoning_effort_override": session_row.get("effort_override"),
+                }
+            )
         body = request.get_json(silent=True) or {}
         if not isinstance(body, dict):
             return jsonify({"error": "invalid_request", "message": "请求体必须是 JSON 对象"}), 400
         model = body.get("model")
         effort = body.get("reasoning_effort")
         if model is not None and (not isinstance(model, str) or not model.strip()):
-            return jsonify({"error": "invalid_request", "message": "model 必须是非空字符串或 null"}), 400
-        if effort is not None and effort != "" and (not isinstance(effort, str) or effort not in ("low", "high", "max")):
-            return jsonify({"error": "invalid_request", "message": "reasoning_effort 只能是 low/high/max 或 null"}), 400
+            return jsonify(
+                {"error": "invalid_request", "message": "model 必须是非空字符串或 null"}
+            ), 400
+        if (
+            effort is not None
+            and effort != ""
+            and (not isinstance(effort, str) or effort not in ("low", "high", "max"))
+        ):
+            return jsonify(
+                {
+                    "error": "invalid_request",
+                    "message": "reasoning_effort 只能是 low/high/max 或 null",
+                }
+            ), 400
         row = db.session.get(ChatSession, session_id)
         if row is None:
             # _owned_session 与 get 之间被删：与"不存在"同形，避免 500
@@ -603,11 +664,13 @@ def create_app(
         row.model_override = model if isinstance(model, str) and model.strip() else None
         row.effort_override = effort if isinstance(effort, str) and effort.strip() else None
         db.session.commit()
-        return jsonify({
-            "session_id": session_id,
-            "model_override": row.model_override,
-            "reasoning_effort_override": row.effort_override,
-        })
+        return jsonify(
+            {
+                "session_id": session_id,
+                "model_override": row.model_override,
+                "reasoning_effort_override": row.effort_override,
+            }
+        )
 
     @app.get("/api/chat/<session_id>/model-config")
     def chat_model_config_get(session_id: str):
@@ -642,10 +705,12 @@ def create_app(
         if agent is None:
             return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
         if not (agent.skills_enabled or agent.knowledge_enabled):
-            return jsonify({
-                "error": "resources_not_supported",
-                "message": "该 agent 不支持技能或知识库",
-            }), 400
+            return jsonify(
+                {
+                    "error": "resources_not_supported",
+                    "message": "该 agent 不支持技能或知识库",
+                }
+            ), 400
         if _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         return jsonify(_resources_payload(session_id))
@@ -656,54 +721,64 @@ def create_app(
         if agent is None:
             return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
         if not (agent.skills_enabled or agent.knowledge_enabled):
-            return jsonify({
-                "error": "resources_not_supported",
-                "message": "该 agent 不支持技能或知识库",
-            }), 400
+            return jsonify(
+                {
+                    "error": "resources_not_supported",
+                    "message": "该 agent 不支持技能或知识库",
+                }
+            ), 400
         if _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
-            return jsonify({
-                "error": "invalid_request",
-                "message": "请求体必须是 JSON 对象",
-            }), 400
+            return jsonify(
+                {
+                    "error": "invalid_request",
+                    "message": "请求体必须是 JSON 对象",
+                }
+            ), 400
         skill_ids = body.get("skill_ids")
         kb_ids = body.get("kb_ids")
         if skill_ids is None and kb_ids is None:
-            return jsonify({
-                "error": "invalid_request",
-                "message": "至少提供 skill_ids 或 kb_ids",
-            }), 400
+            return jsonify(
+                {
+                    "error": "invalid_request",
+                    "message": "至少提供 skill_ids 或 kb_ids",
+                }
+            ), 400
         settings = app.config["AGENT_SETTINGS"]
         if skill_ids is not None:
             if not isinstance(skill_ids, list):
-                return jsonify({
-                    "error": "invalid_request",
-                    "message": "skill_ids 必须是数组",
-                }), 400
+                return jsonify(
+                    {
+                        "error": "invalid_request",
+                        "message": "skill_ids 必须是数组",
+                    }
+                ), 400
             if skill_ids and not agent.skills_enabled:
-                return jsonify({
-                    "error": "skills_not_supported",
-                    "message": "该 agent 不支持技能",
-                }), 400
-            set_session_skills(
-                session_id, resolve_skill_ids(skill_ids, g.user, settings)
-            )
+                return jsonify(
+                    {
+                        "error": "skills_not_supported",
+                        "message": "该 agent 不支持技能",
+                    }
+                ), 400
+            set_session_skills(session_id, resolve_skill_ids(skill_ids, g.user, settings))
         if kb_ids is not None:
             if not isinstance(kb_ids, list):
-                return jsonify({
-                    "error": "invalid_request",
-                    "message": "kb_ids 必须是数组",
-                }), 400
+                return jsonify(
+                    {
+                        "error": "invalid_request",
+                        "message": "kb_ids 必须是数组",
+                    }
+                ), 400
             if kb_ids and not agent.knowledge_enabled:
-                return jsonify({
-                    "error": "knowledge_not_supported",
-                    "message": "该 agent 不支持知识库",
-                }), 400
-            set_session_kbs(
-                session_id, resolve_kb_ids(kb_ids, g.user, settings)
-            )
+                return jsonify(
+                    {
+                        "error": "knowledge_not_supported",
+                        "message": "该 agent 不支持知识库",
+                    }
+                ), 400
+            set_session_kbs(session_id, resolve_kb_ids(kb_ids, g.user, settings))
         return jsonify(_resources_payload(session_id))
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/model-config")
@@ -750,9 +825,13 @@ def create_app(
             after_id = int(request.args.get("after_id", 0))
             limit = int(request.args.get("limit", 100))
         except ValueError:
-            return jsonify({"error": "invalid_request", "message": "after_id/limit 必须是整数"}), 400
+            return jsonify(
+                {"error": "invalid_request", "message": "after_id/limit 必须是整数"}
+            ), 400
         if after_id < 0 or not 1 <= limit <= 500:
-            return jsonify({"error": "invalid_request", "message": "after_id >= 0 且 limit 在 1..500"}), 400
+            return jsonify(
+                {"error": "invalid_request", "message": "after_id >= 0 且 limit 在 1..500"}
+            ), 400
         events = EventStore(db.session).list(session_id, after_id, limit)  # type: ignore[arg-type]
         return jsonify([event.model_dump(mode="json") for event in events])
 
@@ -774,8 +853,11 @@ def create_app(
         统一转 502 / 401。
         """
         ok, payload = mcp_tools.call_mcp_tool(
-            tool_name, arguments, request.headers["Authorization"][len("Bearer "):],
-            app.config["TOOL_BRIDGE_URL"])
+            tool_name,
+            arguments,
+            request.headers["Authorization"][len("Bearer ") :],
+            app.config["TOOL_BRIDGE_URL"],
+        )
         if ok:
             return jsonify({"success": True, "data": payload})
         return jsonify({"success": False, "error": payload})
@@ -799,11 +881,9 @@ def create_app(
             try:
                 limit = int(raw)
             except ValueError:
-                return jsonify(
-                    {"error": "invalid_request", "message": "limit 必须是正整数"}), 400
+                return jsonify({"error": "invalid_request", "message": "limit 必须是正整数"}), 400
             if limit <= 0:
-                return jsonify(
-                    {"error": "invalid_request", "message": "limit 必须是正整数"}), 400
+                return jsonify({"error": "invalid_request", "message": "limit 必须是正整数"}), 400
             arguments["limit"] = limit
         return _forward("list_resumes", arguments)
 

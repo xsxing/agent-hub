@@ -58,9 +58,7 @@ class Message(db.Model):
 
     __tablename__ = "messages"
 
-    id: Mapped[int] = mapped_column(
-        Integer, Identity(always=True), primary_key=True
-    )
+    id: Mapped[int] = mapped_column(Integer, Identity(always=True), primary_key=True)
     session_id: Mapped[str] = mapped_column(
         Text,
         ForeignKey("sessions.session_id", ondelete="CASCADE"),
@@ -112,9 +110,7 @@ class AgentRun(db.Model):
     started_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    finished_at: Mapped[dt.datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     metrics: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
@@ -137,9 +133,7 @@ class AgentEvent(db.Model):
 
     __tablename__ = "agent_events"
 
-    id: Mapped[int] = mapped_column(
-        BigInteger, Identity(always=True), primary_key=True
-    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     session_id: Mapped[str] = mapped_column(
         Text,
         ForeignKey("sessions.session_id", ondelete="CASCADE"),
@@ -153,9 +147,7 @@ class AgentEvent(db.Model):
     agent: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
-    created_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     __table_args__ = (
         # 回放/分页按 (session_id, id) 升序扫描
@@ -182,8 +174,4 @@ class AgentFile(db.Model):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-    __table_args__ = (
-        UniqueConstraint(
-            "session_id", "path", name="uq_agent_files_session_path"
-        ),
-    )
+    __table_args__ = (UniqueConstraint("session_id", "path", name="uq_agent_files_session_path"),)

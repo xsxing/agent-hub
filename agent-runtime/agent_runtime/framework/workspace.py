@@ -180,7 +180,12 @@ def _apply_terminal_limits(settings: Settings) -> list[str]:
     timeout = max(1, int(settings.terminal_timeout))
     file_size = max(1, int(settings.max_file_bytes))
     desired = [
-        ("CPU", getattr(resource, "RLIMIT_CPU", None), timeout, timeout + TERMINAL_CPU_GRACE_SECONDS),
+        (
+            "CPU",
+            getattr(resource, "RLIMIT_CPU", None),
+            timeout,
+            timeout + TERMINAL_CPU_GRACE_SECONDS,
+        ),
         (
             "AS",
             getattr(resource, "RLIMIT_AS", None),
@@ -372,9 +377,7 @@ class Workspace:
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             # 配额统计包含 .git 等目录，避免借忽略目录绕过总量限制
             dirnames[:] = [
-                name
-                for name in dirnames
-                if not os.path.islink(os.path.join(dirpath, name))
+                name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
             ]
             for name in filenames:
                 full = os.path.join(dirpath, name)
@@ -393,9 +396,7 @@ class Workspace:
         """在落盘前检查单文件、会话总量与文件数配额。"""
         max_file = max(1, int(self.settings.max_file_bytes))
         if size > max_file:
-            raise WorkspaceQuotaError(
-                f"文件超过单文件上限 {max_file} 字节（本次 {size} 字节）"
-            )
+            raise WorkspaceQuotaError(f"文件超过单文件上限 {max_file} 字节（本次 {size} 字节）")
         total, count = self.usage()
         existed = target.exists() and target.is_file()
         old_size = target.stat().st_size if existed else 0
@@ -408,9 +409,7 @@ class Workspace:
                 f"会话总大小超过上限 {max_total} 字节（写入后 {new_total} 字节）"
             )
         if new_count > max_files:
-            raise WorkspaceQuotaError(
-                f"会话文件数超过上限 {max_files} 个（写入后 {new_count} 个）"
-            )
+            raise WorkspaceQuotaError(f"会话文件数超过上限 {max_files} 个（写入后 {new_count} 个）")
 
     # -- 文件便捷方法 -----------------------------------------------------
 
@@ -425,9 +424,7 @@ class Workspace:
         max_file = max(1, int(self.settings.max_file_bytes))
         size = target.stat().st_size
         if size > max_file:
-            raise WorkspaceQuotaError(
-                f"文件超过读取上限 {max_file} 字节（实际 {size} 字节）"
-            )
+            raise WorkspaceQuotaError(f"文件超过读取上限 {max_file} 字节（实际 {size} 字节）")
         try:
             return target.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -555,8 +552,7 @@ class WorkspaceToolSource:
                         "insert_line": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "insert 的插入位置：0 表示文件开头，"
-                            "N 表示第 N 行之后",
+                            "description": "insert 的插入位置：0 表示文件开头，N 表示第 N 行之后",
                         },
                     },
                     "required": ["command", "path"],
@@ -619,9 +615,7 @@ class WorkspaceToolSource:
             ),
         ]
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         """分派并执行工具；所有可预期错误都转为错误观察。"""
         workspace = getattr(ctx, "workspace", None)
         if workspace is None:
@@ -973,9 +967,7 @@ class WorkspaceToolSource:
 
     # -- 遍历辅助 ---------------------------------------------------------
 
-    def _iter_files(
-        self, workspace: Workspace, base: Path, pattern: str | None
-    ) -> Iterator[Path]:
+    def _iter_files(self, workspace: Workspace, base: Path, pattern: str | None) -> Iterator[Path]:
         """遍历工作区内普通文件；跳过忽略目录、符号链接与根外路径。
 
         ``pattern`` 为 None 表示不过滤（Grep），否则用 glob 匹配相对 base 的路径。
@@ -990,8 +982,7 @@ class WorkspaceToolSource:
             dirnames[:] = [
                 name
                 for name in dirnames
-                if name not in IGNORED_DIRS
-                and not os.path.islink(os.path.join(dirpath, name))
+                if name not in IGNORED_DIRS and not os.path.islink(os.path.join(dirpath, name))
             ]
             for name in filenames:
                 full = Path(dirpath) / name
@@ -1022,9 +1013,7 @@ class WorkspaceToolSource:
         return any(part in IGNORED_DIRS for part in relative.parts)
 
 
-def build_workspace_source(
-    settings: Settings, enabled: bool
-) -> WorkspaceToolSource | None:
+def build_workspace_source(settings: Settings, enabled: bool) -> WorkspaceToolSource | None:
     """按双重开关构造工作区工具源；默认（任一为假）返回 None。
 
     ``settings.workspace_tools_enabled`` 是部署级开关（环境变量

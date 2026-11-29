@@ -79,14 +79,10 @@ def test_migration_creates_tables_and_indexes(agent_database_url):
         assert running_index["unique"] is True
         assert running_index["column_names"] == ["session_id"]
         # 部分索引：WHERE status = 'running'
-        where = running_index.get("dialect_options", {}).get(
-            "postgresql_where"
-        )
+        where = running_index.get("dialect_options", {}).get("postgresql_where")
         assert where is not None and "running" in where
 
-        event_indexes = {
-            i["name"]: i for i in inspector.get_indexes("agent_events")
-        }
+        event_indexes = {i["name"]: i for i in inspector.get_indexes("agent_events")}
         assert "ix_agent_events_session_id_id" in event_indexes
         assert event_indexes["ix_agent_events_session_id_id"]["column_names"] == [
             "session_id",
@@ -94,9 +90,7 @@ def test_migration_creates_tables_and_indexes(agent_database_url):
         ]
 
         uniques = inspector.get_unique_constraints("agent_files")
-        assert any(
-            u["column_names"] == ["session_id", "path"] for u in uniques
-        )
+        assert any(u["column_names"] == ["session_id", "path"] for u in uniques)
 
         # TIMESTAMPTZ 列
         run_cols = {c["name"]: c for c in inspector.get_columns("agent_runs")}
@@ -285,12 +279,8 @@ def _sample_events(sid: str, run_id: str) -> list:
             **common,
         ),
         ErrorEvent(error_kind="api", message="模型暂时不可用", **common),
-        HandoffEvent(
-            from_agent="planner", to_agent="executor", reason="执行", **common
-        ),
-        FinishEvent(
-            stop_reason="completed", usage=Usage(total_tokens=9), **common
-        ),
+        HandoffEvent(from_agent="planner", to_agent="executor", reason="执行", **common),
+        FinishEvent(stop_reason="completed", usage=Usage(total_tokens=9), **common),
     ]
 
 
@@ -372,16 +362,8 @@ def test_event_store_isolates_sessions(db_session):
     run_b = RunStore(db_session).start(sid_b, "chat")
     store = EventStore(db_session)
 
-    store.append(
-        UserMessageEvent(
-            session_id=sid_a, run_id=run_a, agent="chat", content="A"
-        )
-    )
-    store.append(
-        UserMessageEvent(
-            session_id=sid_b, run_id=run_b, agent="chat", content="B"
-        )
-    )
+    store.append(UserMessageEvent(session_id=sid_a, run_id=run_a, agent="chat", content="A"))
+    store.append(UserMessageEvent(session_id=sid_b, run_id=run_b, agent="chat", content="B"))
 
     events_a = store.list(sid_a)
     events_b = store.list(sid_b)
@@ -395,11 +377,7 @@ def test_event_payload_contains_no_credentials(db_session):
     run_id = RunStore(db_session).start(sid, "chat")
     store = EventStore(db_session)
 
-    store.append(
-        UserMessageEvent(
-            session_id=sid, run_id=run_id, agent="chat", content="普通消息"
-        )
-    )
+    store.append(UserMessageEvent(session_id=sid, run_id=run_id, agent="chat", content="普通消息"))
     store.append(
         ToolCallEvent(
             session_id=sid,
@@ -411,9 +389,7 @@ def test_event_payload_contains_no_credentials(db_session):
         )
     )
 
-    rows = db_session.scalars(
-        select(AgentEvent).where(AgentEvent.session_id == sid)
-    ).all()
+    rows = db_session.scalars(select(AgentEvent).where(AgentEvent.session_id == sid)).all()
     dumped = json.dumps([row.payload for row in rows], ensure_ascii=False)
     assert "sk-" not in dumped
     assert "Bearer" not in dumped

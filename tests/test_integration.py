@@ -22,14 +22,27 @@ def test_list_and_call_tools_over_mcp(mcp, client):
     alice = login(client, "alice")
 
     tools = mcp.list_tools(alice["access_token"])
-    assert [t.name for t in tools] == ["create_order", "list_orders", "query_order", "add",
-                                       "save_resume", "list_resumes", "get_resume", "delete_resume"]
+    assert [t.name for t in tools] == [
+        "create_order",
+        "list_orders",
+        "query_order",
+        "add",
+        "save_resume",
+        "list_resumes",
+        "get_resume",
+        "delete_resume",
+    ]
     assert tools[0].description and tools[0].input_schema["required"] == ["amount"]
 
     created = mcp.call_tool("create_order", {"amount": 9.9}, alice["access_token"])
     assert not created.is_error
-    assert created.data == {"id": 1, "owner_id": 1, "amount": 9.9, "status": "pending",
-                            "created_at": created.data["created_at"]}
+    assert created.data == {
+        "id": 1,
+        "owner_id": 1,
+        "amount": 9.9,
+        "status": "pending",
+        "created_at": created.data["created_at"],
+    }
 
     missing = mcp.call_tool("query_order", {"order_id": 999}, alice["access_token"])
     assert missing.is_error and missing.text == "订单不存在: 999"
@@ -38,12 +51,18 @@ def test_list_and_call_tools_over_mcp(mcp, client):
     assert (added.text, added.data) == ("3.5", 3.5)
 
 
-@pytest.mark.parametrize("token,kind", [
-    (None, "auth"),            # 没带令牌
-    ("garbage", "auth"),       # 令牌无效
-])
+@pytest.mark.parametrize(
+    "token,kind",
+    [
+        (None, "auth"),  # 没带令牌
+        ("garbage", "auth"),  # 令牌无效
+    ],
+)
 def test_auth_failures_are_classified(mcp, token, kind):
-    for call in (lambda: mcp.list_tools(token), lambda: mcp.call_tool("add", {"a": 1, "b": 2}, token)):
+    for call in (
+        lambda: mcp.list_tools(token),
+        lambda: mcp.call_tool("add", {"a": 1, "b": 2}, token),
+    ):
         with pytest.raises(McpCallError) as info:
             call()
         assert info.value.kind == "auth"
@@ -79,23 +98,39 @@ def test_project_two_calls_on_behalf_of_user(api, client):
     alice, bob = two_users(client)
 
     listed = api.get("/api/tools", headers=bearer(alice)).get_json()
-    assert [t["name"] for t in listed] == ["create_order", "list_orders", "query_order", "add",
-                                           "save_resume", "list_resumes", "get_resume", "delete_resume"]
+    assert [t["name"] for t in listed] == [
+        "create_order",
+        "list_orders",
+        "query_order",
+        "add",
+        "save_resume",
+        "list_resumes",
+        "get_resume",
+        "delete_resume",
+    ]
 
     created = api.post("/api/tools/create_order/call", json={"amount": 100}, headers=bearer(alice))
     assert created.status_code == 200
-    assert created.get_json() == {"tool": "create_order", "success": True, "data": created.get_json()["data"]}
+    assert created.get_json() == {
+        "tool": "create_order",
+        "success": True,
+        "data": created.get_json()["data"],
+    }
     order_id = created.get_json()["data"]["id"]
 
     # 同一个接口，换成 bob 的令牌就查不到 alice 的订单：身份由Hub Server根据令牌识别
-    forbidden = api.post("/api/tools/query_order/call", json={"order_id": order_id}, headers=bearer(bob))
+    forbidden = api.post(
+        "/api/tools/query_order/call", json={"order_id": order_id}, headers=bearer(bob)
+    )
     assert forbidden.status_code == 200
     assert forbidden.get_json()["success"] is False
     assert forbidden.get_json()["error"] == f"订单不存在: {order_id}"
 
     # 不带请求体等同于空参数
     assert api.post("/api/tools/list_orders/call", headers=bearer(bob)).get_json()["data"] == []
-    assert api.post("/api/tools/list_orders/call", json=[1, 2], headers=bearer(bob)).status_code == 400
+    assert (
+        api.post("/api/tools/list_orders/call", json=[1, 2], headers=bearer(bob)).status_code == 400
+    )
 
 
 def test_project_two_maps_mcp_errors_to_http(api, client):
@@ -122,7 +157,9 @@ def test_sync_wrapper_refuses_to_run_inside_event_loop(mcp, client):
     with pytest.raises(RuntimeError):
         asyncio.run(inside_loop())
     # 异步接口本身可用
-    assert [t.name for t in asyncio.run(mcp.alist_tools(alice["access_token"]))][:1] == ["create_order"]
+    assert [t.name for t in asyncio.run(mcp.alist_tools(alice["access_token"]))][:1] == [
+        "create_order"
+    ]
 
 
 def test_command_line(live_server, client, monkeypatch, tmp_path, capsys):

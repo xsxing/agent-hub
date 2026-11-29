@@ -19,10 +19,13 @@ DEV_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 
 def _preflight(client, origin):
     """向 /api/chat 发一条 CORS 预检请求。"""
-    return client.options("/api/chat", headers={
-        "Origin": origin,
-        "Access-Control-Request-Method": "POST",
-    })
+    return client.options(
+        "/api/chat",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+        },
+    )
 
 
 def test_cors_only_dev_origin(agent_client):
@@ -39,27 +42,24 @@ def test_cors_only_dev_origin(agent_client):
 
     # 实际请求（非预检）：无令牌仍然 401（鉴权不因 CORS 放松），
     # 白名单来源的 401 也带 CORS 头，前端才能读到错误体
-    denied = agent_client.post("/api/chat", json={"message": "你好"},
-                               headers={"Origin": "http://localhost:5173"})
+    denied = agent_client.post(
+        "/api/chat", json={"message": "你好"}, headers={"Origin": "http://localhost:5173"}
+    )
     assert denied.status_code == 401
     assert denied.get_json() == {"error": "unauthorized"}
     assert denied.headers["Access-Control-Allow-Origin"] == "http://localhost:5173"
 
     # 非白名单来源的实际请求同样不带 CORS 头
-    foreign = agent_client.post("/api/chat", json={"message": "你好"},
-                                headers={"Origin": "http://evil.com"})
+    foreign = agent_client.post(
+        "/api/chat", json={"message": "你好"}, headers={"Origin": "http://evil.com"}
+    )
     assert foreign.status_code == 401
     assert "Access-Control-Allow-Origin" not in foreign.headers
 
 
 # 简历正文里的恶意片段：LLM 输出不可信，后端应原样存取
 XSS_CONTENT = (
-    "# 张三的简历\n"
-    "\n"
-    "<script>alert(1)</script>\n"
-    '<img src=x onerror="alert(1)">\n'
-    "\n"
-    "正文其余部分。\n"
+    '# 张三的简历\n\n<script>alert(1)</script>\n<img src=x onerror="alert(1)">\n\n正文其余部分。\n'
 )
 
 
@@ -73,10 +73,15 @@ def test_resume_preview_xss_covered(client):
 
     def rpc(name, arguments, msg_id):
         """调Hub Server /mcp 的 tools/call，返回工具结果。"""
-        body = {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
-                "params": {"name": name, "arguments": arguments}}
-        response = client.post("/mcp", data=json.dumps(body),
-                               content_type="application/json", headers=headers)
+        body = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+        response = client.post(
+            "/mcp", data=json.dumps(body), content_type="application/json", headers=headers
+        )
         assert response.status_code == 200, response.data
         result = response.get_json()["result"]
         assert not result["isError"], result["content"][0]["text"]

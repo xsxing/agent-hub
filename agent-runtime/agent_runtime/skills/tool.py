@@ -34,9 +34,7 @@ class SkillToolSource:
                 ),
                 parameters={
                     "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "技能名称"}
-                    },
+                    "properties": {"name": {"type": "string", "description": "技能名称"}},
                     "required": ["name"],
                 },
                 source=self.name,
@@ -59,9 +57,7 @@ class SkillToolSource:
             ),
         ]
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         if spec.name == "load_skill":
             return self._load(arguments, ctx)
         if spec.name == "read_skill_file":
@@ -74,9 +70,7 @@ class SkillToolSource:
             return []
         rows = list(
             db.session.scalars(
-                select(Skill).where(
-                    Skill.id.in_(ids), Skill.status == "active"
-                )
+                select(Skill).where(Skill.id.in_(ids), Skill.status == "active")
             ).all()
         )
         order = {skill_id: index for index, skill_id in enumerate(ids)}

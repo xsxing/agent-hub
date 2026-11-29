@@ -72,9 +72,7 @@ class DelegationSource:
     def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         return [DELEGATE_TOOL, HANDOFF_TOOL]
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         agent = arguments.get("agent")
         if not isinstance(agent, str) or not agent.strip():
             return Observation(ok=False, text=f"{spec.name} 需要非空 agent 参数")
@@ -85,9 +83,7 @@ class DelegationSource:
             return self._delegate(agent.strip(), task, ctx)
         if spec.name == "handoff":
             reason = arguments.get("reason")
-            return self._handoff(
-                agent.strip(), reason if isinstance(reason, str) else "", ctx
-            )
+            return self._handoff(agent.strip(), reason if isinstance(reason, str) else "", ctx)
         return Observation(ok=False, text=f"未知编排工具: {spec.name}")
 
 
@@ -167,12 +163,8 @@ def run_orchestrated(
                 if target.name in ("planner", "planning")
                 else {"terminal", "file_editor", "glob", "grep"}
             )
-            child_allow = (
-                None if child_allow is None else child_allow | workspace_names
-            )
-        child_allow = (
-            None if child_allow is None else child_allow | {"delegate", "handoff"}
-        )
+            child_allow = None if child_allow is None else child_allow | workspace_names
+        child_allow = None if child_allow is None else child_allow | {"delegate", "handoff"}
         child_binding = ToolBinding(
             sources=tuple(child_sources) + (source,),
             allow=child_allow,
@@ -192,9 +184,7 @@ def run_orchestrated(
                 cancel_check=ctx.cancel_check,
             )
         except Exception as exc:  # noqa: BLE001 - 子失败作为观察返回父 agent
-            return Observation(
-                ok=False, text=f"子 agent 失败: {exc.__class__.__name__}: {exc}"
-            )
+            return Observation(ok=False, text=f"子 agent 失败: {exc.__class__.__name__}: {exc}")
         budget["llm_calls"] += result.metrics.llm_calls
         extra_events.extend(result.events)
         extra_tools.extend(result.executed_tools)
@@ -212,16 +202,14 @@ def run_orchestrated(
             return Observation(ok=False, text=f"未知 agent: {target_name}")
         budget["handoffs"] += 1
         if budget["handoffs"] > max_handoffs:
-            return Observation(
-                ok=False, text=f"handoff 次数超过上限（{max_handoffs}）"
-            )
+            return Observation(ok=False, text=f"handoff 次数超过上限（{max_handoffs}）")
         ctx.extra["handoff_to"] = target.name
-        return Observation(ok=True, text=f"已交接给 {target.name}" + (f"：{reason}" if reason else ""))
+        return Observation(
+            ok=True, text=f"已交接给 {target.name}" + (f"：{reason}" if reason else "")
+        )
 
     source = DelegationSource(delegate, handoff)
-    allow = None if agent.tools.allow is None else (
-        agent.tools.allow | {"delegate", "handoff"}
-    )
+    allow = None if agent.tools.allow is None else (agent.tools.allow | {"delegate", "handoff"})
     binding = ToolBinding(
         sources=tuple(agent.tools.sources) + (source,),
         allow=allow,

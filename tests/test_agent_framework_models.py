@@ -106,9 +106,7 @@ def test_event_union_round_trip():
         UserMessageEvent(content="你好", **base),
         AssistantMessageEvent(content="你好呀", **base),
         ToolCallEvent(tool_name="list_resumes", arguments={}, tool_call_id="c1", **base),
-        ToolResultEvent(
-            tool_name="list_resumes", tool_call_id="c1", ok=True, text="[]", **base
-        ),
+        ToolResultEvent(tool_name="list_resumes", tool_call_id="c1", ok=True, text="[]", **base),
         ErrorEvent(error_kind="api", message="boom", **base),
         FinishEvent(stop_reason="completed", usage=Usage(total_tokens=3), **base),
         HandoffEvent(from_agent="planner", to_agent="executor", reason="执行", **base),

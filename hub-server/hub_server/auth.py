@@ -70,6 +70,7 @@ def validate_credentials(username: str, password: str):
 
 # ---------- 用户 ----------
 
+
 def create_user(username: str, password: str) -> User:
     # 第一个注册的用户是管理员，其余都是普通用户
     role = "user" if db.session.scalar(select(User).limit(1)) else "admin"
@@ -96,6 +97,7 @@ def authenticate(username: str, password: str) -> User | None:
 
 # ---------- access token ----------
 
+
 def issue_access_token(user: User) -> str:
     now = _now()
     payload = {
@@ -106,15 +108,19 @@ def issue_access_token(user: User) -> str:
         "exp": now + ACCESS_TTL,
         "jti": secrets.token_hex(8),  # 令牌唯一编号，同一秒内签发的令牌也不相同
     }
-    return jwt.encode(payload, current_app.config["JWT_SECRET"], algorithm="HS256",
-                      headers={"typ": "at+jwt"})
+    return jwt.encode(
+        payload, current_app.config["JWT_SECRET"], algorithm="HS256", headers={"typ": "at+jwt"}
+    )
 
 
 def user_from_access_token(token: str) -> User:
     """验签并检查过期，再回库确认用户仍然存在。"""
     try:
         payload = jwt.decode(
-            token, current_app.config["JWT_SECRET"], algorithms=["HS256"], issuer=ISSUER,
+            token,
+            current_app.config["JWT_SECRET"],
+            algorithms=["HS256"],
+            issuer=ISSUER,
             options={"require": ["exp", "iat", "sub"]},
         )
         user_id = int(payload["sub"])
@@ -130,7 +136,7 @@ def _bearer_token() -> str:
     header = request.headers.get("Authorization", "")
     if not header.startswith("Bearer "):
         raise AuthError("缺少 Authorization: Bearer <access_token>")
-    return header[len("Bearer "):].strip()
+    return header[len("Bearer ") :].strip()
 
 
 def current_user() -> User:
@@ -143,6 +149,7 @@ def current_user() -> User:
 
 # ---------- refresh token ----------
 
+
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -151,10 +158,13 @@ def issue_refresh_token(user_id: int) -> str:
     raw = secrets.token_urlsafe(48)
     # 顺手清理该用户已过期的 refresh token
     db.session.execute(
-        delete(RefreshToken).where(RefreshToken.user_id == user_id,
-                                   RefreshToken.expires_at < _now()))
-    db.session.add(RefreshToken(token_hash=_hash(raw), user_id=user_id,
-                                expires_at=_now() + REFRESH_TTL))
+        delete(RefreshToken).where(
+            RefreshToken.user_id == user_id, RefreshToken.expires_at < _now()
+        )
+    )
+    db.session.add(
+        RefreshToken(token_hash=_hash(raw), user_id=user_id, expires_at=_now() + REFRESH_TTL)
+    )
     db.session.commit()
     return raw
 
@@ -177,6 +187,7 @@ def _json_body() -> dict:
 
 
 # ---------- 路由 ----------
+
 
 @auth_bp.post("/register")
 def register():

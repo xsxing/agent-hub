@@ -64,18 +64,16 @@ def assert_error(filename: str, data: bytes, code: str, settings=Settings()):
 
 def test_text_markdown_and_code():
     assert extract_document("note.txt", "纯文本内容".encode(), Settings()).text == "纯文本内容"
-    assert "退款政策" in extract_document(
-        "policy.md", "# 退款政策\n\n15 天".encode(), Settings()
-    ).text
+    assert (
+        "退款政策" in extract_document("policy.md", "# 退款政策\n\n15 天".encode(), Settings()).text
+    )
     code = extract_document("app.py", b"print('hi')", Settings())
     assert code.format == "text"
     assert "print" in code.text
 
 
 def test_json_valid_and_invalid():
-    parsed = extract_document(
-        "policy.json", '{"policy":"退款 15 天"}'.encode(), Settings()
-    )
+    parsed = extract_document("policy.json", '{"policy":"退款 15 天"}'.encode(), Settings())
     assert parsed.format == "json"
     assert "## JSON" in parsed.text
     assert "退款 15 天" in parsed.text
@@ -194,9 +192,7 @@ def test_csv_and_tsv():
     assert "## TSV" in parsed.text
 
     assert_error("empty.csv", b"", "no_text")
-    assert_error(
-        "cols.csv", b"a,b\n", "parse_failed", replace(Settings(), kb_sheet_max_cols=1)
-    )
+    assert_error("cols.csv", b"a,b\n", "parse_failed", replace(Settings(), kb_sheet_max_cols=1))
 
 
 def test_unsupported_and_legacy_extensions():
@@ -217,12 +213,8 @@ def test_binary_text_and_empty():
 
 
 def test_content_type_mapping():
-    docx_type = (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    )
-    xlsx_type = (
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
+    docx_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    xlsx_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     cases = [
         ("a.pdf", pdf_bytes("REFUND"), "application/pdf"),
         ("a.docx", docx_bytes(paragraphs=("正文",)), docx_type),

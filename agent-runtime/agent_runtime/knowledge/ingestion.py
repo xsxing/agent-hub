@@ -25,9 +25,7 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
-def validate_upload(
-    filename: str, data: bytes, settings: Settings
-) -> tuple[str, str, str]:
+def validate_upload(filename: str, data: bytes, settings: Settings) -> tuple[str, str, str]:
     """校验大小/扩展名并返回 (filename, checksum, content_type)；不写库。"""
     if not data:
         raise KnowledgeError("上传文件为空")
@@ -47,9 +45,7 @@ def validate_upload(
 
 def find_existing(kb_id: str, checksum: str) -> KbDocument | None:
     return db.session.scalars(
-        select(KbDocument).where(
-            KbDocument.kb_id == kb_id, KbDocument.checksum == checksum
-        )
+        select(KbDocument).where(KbDocument.kb_id == kb_id, KbDocument.checksum == checksum)
     ).first()
 
 
@@ -98,9 +94,7 @@ def ingest_document(
         db.session.delete(existing)
         db.session.commit()
 
-    doc = build_document(
-        kb, filename, checksum, content_type, data, status="ingesting"
-    )
+    doc = build_document(kb, filename, checksum, content_type, data, status="ingesting")
     db.session.add(doc)
     db.session.commit()
     process_document(doc, settings, provider)
@@ -145,7 +139,7 @@ def process_document(
             if cancel_check is not None and cancel_check():
                 _cancel_document(doc.id)
                 return "cancelled"
-            batch = chunks[start:start + batch_size]
+            batch = chunks[start : start + batch_size]
             vectors = provider.embed([chunk.content for chunk in batch])
             if len(vectors) != len(batch):
                 raise EmbeddingUnavailable("embedding 返回数量与切块数量不一致")

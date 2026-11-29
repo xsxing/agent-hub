@@ -23,17 +23,51 @@ LEGACY_EXTENSIONS = frozenset({".doc", ".xls"})
 
 IMAGE_EXTENSIONS = frozenset(
     {
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
-        ".svg", ".heic", ".avif", ".ico",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".svg",
+        ".heic",
+        ".avif",
+        ".ico",
     }
 )
 
 TEXT_EXTENSIONS = frozenset(
     {
-        ".txt", ".log", ".yaml", ".yml", ".xml", ".ini", ".conf", ".toml",
-        ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".go", ".rs",
-        ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".rb", ".sh",
-        ".sql", ".css", ".scss", ".vue",
+        ".txt",
+        ".log",
+        ".yaml",
+        ".yml",
+        ".xml",
+        ".ini",
+        ".conf",
+        ".toml",
+        ".py",
+        ".js",
+        ".ts",
+        ".jsx",
+        ".tsx",
+        ".java",
+        ".go",
+        ".rs",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".cs",
+        ".php",
+        ".rb",
+        ".sh",
+        ".sql",
+        ".css",
+        ".scss",
+        ".vue",
     }
 )
 
@@ -52,8 +86,16 @@ CONTENT_TYPES = {
 
 SUPPORTED_EXTENSIONS = frozenset(
     {
-        ".pdf", ".docx", ".md", ".markdown", ".xlsx", ".csv", ".tsv",
-        ".html", ".htm", ".json",
+        ".pdf",
+        ".docx",
+        ".md",
+        ".markdown",
+        ".xlsx",
+        ".csv",
+        ".tsv",
+        ".html",
+        ".htm",
+        ".json",
     }
     | TEXT_EXTENSIONS
 )
@@ -69,8 +111,7 @@ def validate_file_type(filename: str) -> str:
     ext = os.path.splitext(filename or "")[1].lower()
     if ext in LEGACY_EXTENSIONS:
         fail(
-            f"旧版 {ext} 不支持，请另存为 "
-            f"{'.docx' if ext == '.doc' else '.xlsx'} 后重试",
+            f"旧版 {ext} 不支持，请另存为 {'.docx' if ext == '.doc' else '.xlsx'} 后重试",
             "legacy_format",
         )
     if ext in IMAGE_EXTENSIONS:
@@ -78,8 +119,7 @@ def validate_file_type(filename: str) -> str:
     if ext not in SUPPORTED_EXTENSIONS:
         shown = ext or "无扩展名"
         fail(
-            f"不支持的文件类型（{shown}）；支持 PDF/DOCX/Markdown/XLSX/"
-            "CSV/TSV/HTML/JSON/纯文本",
+            f"不支持的文件类型（{shown}）；支持 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本",
             "unsupported_file_type",
         )
     return ext

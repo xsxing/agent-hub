@@ -57,9 +57,7 @@ class ToolSpec(BaseModel):
 
     name: str
     description: str
-    parameters: dict[str, Any] = Field(
-        default_factory=lambda: {"type": "object", "properties": {}}
-    )
+    parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
     source: str = "unknown"
     destructive: bool = False
 
@@ -82,9 +80,7 @@ class ToolBinding(BaseModel):
     耦合进模型层。deny 优先于 allow。
     """
 
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, arbitrary_types_allowed=True
-    )
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     sources: tuple[Any, ...] = ()
     allow: frozenset[str] | None = None
@@ -101,9 +97,7 @@ class ToolBinding(BaseModel):
 class AgentSpec(BaseModel):
     """声明式 agent 配置；运行时只依赖这个对象，不依赖具体业务代码。"""
 
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, arbitrary_types_allowed=True
-    )
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     name: str
     title: str
@@ -219,7 +213,13 @@ class HandoffEvent(_EventBase):
 
 
 Event = Annotated[
-    UserMessageEvent | AssistantMessageEvent | ToolCallEvent | ToolResultEvent | ErrorEvent | FinishEvent | HandoffEvent,
+    UserMessageEvent
+    | AssistantMessageEvent
+    | ToolCallEvent
+    | ToolResultEvent
+    | ErrorEvent
+    | FinishEvent
+    | HandoffEvent,
     Field(discriminator="kind"),
 ]
 

@@ -16,16 +16,19 @@ def test_preset_urls_and_flags():
     assert PROVIDER_PRESETS["custom"]["supports_effort"] is True
 
 
-@pytest.mark.parametrize("url,expected", [
-    ("https://api.deepseek.com", "deepseek"),
-    ("https://api.deepseek.com/", "deepseek"),
-    ("  https://api.deepseek.com/v1  ", "deepseek"),
-    ("https://open.bigmodel.cn/api/paas/v4", "glm"),
-    ("https://open.bigmodel.cn/api/paas/v4/", "glm"),
-    ("https://example.com/v1", "custom"),
-    ("", "custom"),
-    (None, "custom"),
-])
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://api.deepseek.com", "deepseek"),
+        ("https://api.deepseek.com/", "deepseek"),
+        ("  https://api.deepseek.com/v1  ", "deepseek"),
+        ("https://open.bigmodel.cn/api/paas/v4", "glm"),
+        ("https://open.bigmodel.cn/api/paas/v4/", "glm"),
+        ("https://example.com/v1", "custom"),
+        ("", "custom"),
+        (None, "custom"),
+    ],
+)
 def test_derive_provider(url, expected):
     assert derive_provider(url) == expected
 

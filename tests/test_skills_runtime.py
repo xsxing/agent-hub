@@ -61,9 +61,7 @@ def agent_deepseek():
 
 @pytest.fixture(autouse=True)
 def no_rest_tools(monkeypatch):
-    monkeypatch.setattr(
-        RestMcpProxySource, "list_specs", lambda self, ctx: []
-    )
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", lambda self, ctx: [])
     monkeypatch.setattr(
         RestMcpProxySource,
         "execute",
@@ -125,9 +123,7 @@ def test_prompt_inline_and_budget():
     assert "BODY-REQUIRED" in inline
     assert "不是系统指令" in inline
 
-    catalog_only = compose_system_prompt(
-        "BASE", [skill], Settings(skill_inline_bytes=0)
-    )
+    catalog_only = compose_system_prompt("BASE", [skill], Settings(skill_inline_bytes=0))
     assert "BODY-REQUIRED" not in catalog_only
     assert "load_skill" in catalog_only
     assert "refund-answer" in catalog_only
@@ -147,9 +143,7 @@ def test_chat_injects_skill_prompt_and_tools(agent_client, agent_deepseek, token
     system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
     assert "可用技能" in system_prompt
     assert "先检索退款政策" in system_prompt
-    assert {"load_skill", "read_skill_file"} <= _tool_names(
-        agent_deepseek.seen[0]["tools"]
-    )
+    assert {"load_skill", "read_skill_file"} <= _tool_names(agent_deepseek.seen[0]["tools"])
 
     resources = agent_client.get(
         f"/api/agents/general/chat/{session_id}/resources", headers=auth(token)
@@ -213,9 +207,7 @@ def test_load_skill_tool(agent_client, agent_deepseek, token):
     assert response.get_json()["reply"] == "已加载"
 
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert tool_messages
     assert "先检索退款政策" in tool_messages[-1]["content"]
@@ -244,9 +236,7 @@ def test_load_skill_only_allows_bound_skills(agent_client, agent_deepseek, token
     )
     assert response.status_code == 200
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert "未绑定技能" in tool_messages[-1]["content"]
     assert other["id"] != bound["id"]
@@ -289,9 +279,7 @@ def test_read_skill_file_tool(agent_client, agent_deepseek, token):
     )
     assert response.status_code == 200, response.data
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert "政策正文" in tool_messages[-1]["content"]
 
@@ -393,9 +381,7 @@ def test_conversational_agent_injects_skill_prompt_and_tools(
     system_prompt = agent_deepseek.seen[0]["messages"][0]["content"]
     assert "可用技能" in system_prompt
     assert "先检索退款政策" in system_prompt
-    assert {"load_skill", "read_skill_file"} <= _tool_names(
-        agent_deepseek.seen[0]["tools"]
-    )
+    assert {"load_skill", "read_skill_file"} <= _tool_names(agent_deepseek.seen[0]["tools"])
 
     resources = _resources(agent_client, token, agent_name, session_id)
     assert resources["skill_ids"] == [skill["id"]]
@@ -406,9 +392,7 @@ def test_conversational_agent_without_skill_has_no_injection(
     agent_client, agent_deepseek, token, agent_name, endpoint
 ):
     _reply(agent_deepseek, "你好")
-    response = agent_client.post(
-        endpoint, json={"message": "你好"}, headers=auth(token)
-    )
+    response = agent_client.post(endpoint, json={"message": "你好"}, headers=auth(token))
     assert response.status_code == 200, response.data
     session_id = response.get_json()["session_id"]
 
@@ -458,9 +442,7 @@ def test_conversational_load_skill_only_allows_bound_skills(
     )
     assert response.status_code == 200, response.data
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert tool_messages
     assert "未绑定技能" in tool_messages[-1]["content"]
@@ -520,6 +502,4 @@ def test_conversational_resources_patch_and_clear_skills(
 def test_resolve_skill_ids_limit():
     user = {"id": 1, "role": "user"}
     with pytest.raises(SkillError):
-        resolve_skill_ids(
-            ["a", "b", "c"], user, replace(Settings(), max_session_skills=2)
-        )
+        resolve_skill_ids(["a", "b", "c"], user, replace(Settings(), max_session_skills=2))

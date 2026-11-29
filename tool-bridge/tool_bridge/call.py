@@ -33,8 +33,11 @@ class CliError(Exception):
 def _request(path: str, payload: dict, auth_url: str) -> dict:
     """调用Hub Server的认证接口，返回解析后的 JSON。"""
     req = urllib.request.Request(
-        auth_url + path, data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
+        auth_url + path,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read() or b"null")
@@ -49,6 +52,7 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
 
 
 # ---------- 本地保存的登录状态 ----------
+
 
 def _credentials_path() -> Path:
     override = os.environ.get("TOOL_BRIDGE_CREDENTIALS")
@@ -101,24 +105,32 @@ def _access_token(auth_url: str) -> str:
         tokens = _request("/api/auth/refresh", {"refresh_token": saved["refresh_token"]}, auth_url)
     except CliError:
         _save_tokens(None)
-        raise CliError("登录已失效，请重新执行: python -m tool_bridge.call login <用户名>") from None
+        raise CliError(
+            "登录已失效，请重新执行: python -m tool_bridge.call login <用户名>"
+        ) from None
     _save_tokens(tokens)
     return tokens["access_token"]
 
 
 # ---------- 子命令 ----------
 
+
 def cmd_register(args):
     password = getpass.getpass("设置密码: ")
     if password != getpass.getpass("再输一次: "):
         raise CliError("两次输入的密码不一致")
-    user = _request("/api/auth/register", {"username": args.username, "password": password}, args.auth_url)
+    user = _request(
+        "/api/auth/register", {"username": args.username, "password": password}, args.auth_url
+    )
     print(f"注册成功: {user['username']}（角色 {user['role']}）")
 
 
 def cmd_login(args):
-    tokens = _request("/api/auth/login", {"username": args.username,
-                                           "password": getpass.getpass("密码: ")}, args.auth_url)
+    tokens = _request(
+        "/api/auth/login",
+        {"username": args.username, "password": getpass.getpass("密码: ")},
+        args.auth_url,
+    )
     _save_tokens(tokens)
     print(f"已登录: {tokens['user']['username']}（角色 {tokens['user']['role']}）")
 
@@ -137,8 +149,10 @@ def cmd_logout(args):
 def cmd_tools(args):
     for t in McpClient(args.server).list_tools(_access_token(args.auth_url)):
         required = t.input_schema.get("required", [])
-        params = ", ".join(f"{name}{'' if name in required else '?'}"
-                           for name in t.input_schema.get("properties", {}))
+        params = ", ".join(
+            f"{name}{'' if name in required else '?'}"
+            for name in t.input_schema.get("properties", {})
+        )
         print(f"{t.name}({params})  {t.description}")
 
 
@@ -167,7 +181,9 @@ def cmd_call(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m tool_bridge.call", description="通过 MCP 调用Hub Server的工具")
+    parser = argparse.ArgumentParser(
+        prog="python -m tool_bridge.call", description="通过 MCP 调用Hub Server的工具"
+    )
     default_server = os.environ.get("HUB_SERVER_MCP_URL", "http://127.0.0.1:8001/mcp")
     parser.add_argument("--server", default=default_server, help="Hub Server的 MCP 地址")
     parser.add_argument("--auth-url", help="Hub Server的认证接口地址，默认与 MCP 地址同源")
@@ -184,8 +200,13 @@ def main(argv=None) -> int:
 
     parts = urlsplit(args.server)
     args.auth_url = args.auth_url or f"{parts.scheme}://{parts.netloc}"
-    handlers = {"register": cmd_register, "login": cmd_login, "logout": cmd_logout,
-                "tools": cmd_tools, "call": cmd_call}
+    handlers = {
+        "register": cmd_register,
+        "login": cmd_login,
+        "logout": cmd_logout,
+        "tools": cmd_tools,
+        "call": cmd_call,
+    }
     try:
         return handlers[args.command](args) or 0
     except (CliError, McpCallError) as e:

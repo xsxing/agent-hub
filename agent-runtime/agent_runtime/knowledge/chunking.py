@@ -30,13 +30,9 @@ def chunk_text(text: str, settings: Settings) -> list[Chunk]:
     chunks: list[Chunk] = []
     for heading_path, section in _sections(normalized):
         for content in _pack(section, settings):
-            chunks.append(
-                Chunk(content=content, heading_path=heading_path, seq=len(chunks))
-            )
+            chunks.append(Chunk(content=content, heading_path=heading_path, seq=len(chunks)))
             if len(chunks) > settings.kb_max_chunks:
-                raise ChunkingError(
-                    f"文档切块数超过上限（{settings.kb_max_chunks}），请拆分文件"
-                )
+                raise ChunkingError(f"文档切块数超过上限（{settings.kb_max_chunks}），请拆分文件")
     if not chunks:
         raise ChunkingError("文档没有可索引的正文")
     return chunks
@@ -115,7 +111,7 @@ def _split_sentences(text: str) -> list[str]:
 
 def _windows(text: str, limit: int, step: int) -> list[str]:
     return [
-        text[start:start + limit].strip()
+        text[start : start + limit].strip()
         for start in range(0, len(text), step)
-        if text[start:start + limit].strip()
+        if text[start : start + limit].strip()
     ]

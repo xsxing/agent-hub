@@ -9,9 +9,7 @@ from .prompt import compose_system_prompt
 from .tool import SkillToolSource
 
 
-def apply_skills(
-    agent: AgentSpec, skills: list[Skill], settings: Settings
-) -> AgentSpec:
+def apply_skills(agent: AgentSpec, skills: list[Skill], settings: Settings) -> AgentSpec:
     """返回带技能提示词与工具的新 AgentSpec；没有绑定技能时原样返回。"""
     if not skills or not agent.skills_enabled:
         return agent
@@ -26,6 +24,4 @@ def apply_skills(
         allow=allow,
         deny=agent.tools.deny,
     )
-    return agent.model_copy(
-        update={"system_prompt": system_prompt, "tools": binding}
-    )
+    return agent.model_copy(update={"system_prompt": system_prompt, "tools": binding})

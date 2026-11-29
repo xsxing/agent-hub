@@ -36,8 +36,11 @@ def test_forwards_success(client, monkeypatch):
 
         def json(self):
             return {
-                "base_url": "https://mock", "api_key": "k", "model": "mock-pro",
-                "reasoning_effort": "high", "source": "db",
+                "base_url": "https://mock",
+                "api_key": "k",
+                "model": "mock-pro",
+                "reasoning_effort": "high",
+                "source": "db",
             }
 
     calls = {}

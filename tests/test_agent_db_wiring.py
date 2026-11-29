@@ -30,9 +30,7 @@ def test_agent_app_wires_migrated_database(agent_app, agent_database_url):
         assert [r["content"] for r in rows] == ["来自应用上下文的写入"]
 
 
-def test_agent_db_fixture_targets_the_test_database(
-    agent_app, agent_db, agent_database_url
-):
+def test_agent_db_fixture_targets_the_test_database(agent_app, agent_db, agent_database_url):
     """agent_db 的连接确确实实指向 agent_database_url 那个库，且是独立引擎。"""
     engine = agent_db.get_bind()
     # SQLAlchemy 的 URL repr 会把密码打码，比较时去掉密码字段
@@ -45,9 +43,7 @@ def test_agent_db_fixture_targets_the_test_database(
             assert engine is not app_engine
 
 
-def test_startup_selfcheck_fails_on_unmigrated_database(
-    monkeypatch, agent_database_url
-):
+def test_startup_selfcheck_fails_on_unmigrated_database(monkeypatch, agent_database_url):
     """库还没迁移（没有 alembic_version 表）时 create_app 直接报错退出。"""
     # 新建一个空库（不迁移），指向它
     import psycopg

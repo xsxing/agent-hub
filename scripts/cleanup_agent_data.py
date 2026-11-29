@@ -26,9 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agent_runtime.framework.config import Settings  # noqa: E402
 from agent_runtime.framework.persistence import purge_older_than  # noqa: E402
 
-DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
-)
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
 
 
 def cleanup_workspaces(root: Path, cutoff: dt.datetime) -> int:
@@ -54,9 +52,7 @@ def cleanup_workspaces(root: Path, cutoff: dt.datetime) -> int:
 
 def main() -> int:
     settings = Settings.from_env()
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(
-        days=settings.retention_days
-    )
+    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=settings.retention_days)
     url = os.environ.get("AGENT_RUNTIME_DATABASE_URL") or DEFAULT_DATABASE_URL
     engine = create_engine(url)
     try:

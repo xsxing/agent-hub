@@ -20,6 +20,7 @@ repos:
     hooks:
       - id: ruff
         args: [--fix]
+      - id: ruff-format
 
   # mypy 使用项目自己的 uv 环境，确保能解析 flask/sqlalchemy 等依赖；
   # pyproject.toml 的 [tool.mypy] 已限定 files/exclude。

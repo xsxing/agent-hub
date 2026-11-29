@@ -17,9 +17,7 @@ TEXT = """# 退款政策
 
 
 def test_headings_and_length_limit():
-    settings = replace(
-        Settings(), kb_chunk_chars=40, kb_chunk_overlap=5, kb_max_chunks=100
-    )
+    settings = replace(Settings(), kb_chunk_chars=40, kb_chunk_overlap=5, kb_max_chunks=100)
     chunks = chunk_text(TEXT, settings)
     assert chunks
     assert any(chunk.heading_path == "退款政策" for chunk in chunks)
@@ -29,9 +27,7 @@ def test_headings_and_length_limit():
 
 
 def test_hard_split_has_overlap():
-    settings = replace(
-        Settings(), kb_chunk_chars=50, kb_chunk_overlap=10, kb_max_chunks=100
-    )
+    settings = replace(Settings(), kb_chunk_chars=50, kb_chunk_overlap=10, kb_max_chunks=100)
     chunks = chunk_text("甲" * 200, settings)
     assert len(chunks) >= 4
     assert all(len(chunk.content) <= 50 for chunk in chunks)
@@ -44,8 +40,6 @@ def test_empty_text_rejected():
 
 
 def test_chunk_count_limit():
-    settings = replace(
-        Settings(), kb_chunk_chars=10, kb_chunk_overlap=0, kb_max_chunks=2
-    )
+    settings = replace(Settings(), kb_chunk_chars=10, kb_chunk_overlap=0, kb_max_chunks=2)
     with pytest.raises(ChunkingError):
         chunk_text("甲" * 100, settings)

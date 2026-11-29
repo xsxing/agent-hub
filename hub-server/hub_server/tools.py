@@ -11,7 +11,14 @@ logger = logging.getLogger(__name__)
 
 TOOLS: dict[str, dict[str, Any]] = {}
 
-_JSON_TYPES = {int: "integer", float: "number", bool: "boolean", str: "string", list: "array", dict: "object"}
+_JSON_TYPES = {
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
 
 
 class ToolError(Exception):
@@ -37,9 +44,14 @@ def tool(description: str):
             "description": description,
             "inputSchema": {
                 "type": "object",
-                "properties": {name: _param_schema(hints[name]) for name in parameters},  # 按定义顺序
-                "required": [name for name in parameters
-                             if parameters[name].default is inspect.Parameter.empty],
+                "properties": {
+                    name: _param_schema(hints[name]) for name in parameters
+                },  # 按定义顺序
+                "required": [
+                    name
+                    for name in parameters
+                    if parameters[name].default is inspect.Parameter.empty
+                ],
             },
             "handler": fn,
         }

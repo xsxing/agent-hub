@@ -60,9 +60,7 @@ def _select_rows(*columns):
     )
 
 
-def job_payload(
-    job: KbJob, kb: KnowledgeBase, doc: KbDocument
-) -> dict:
+def job_payload(job: KbJob, kb: KnowledgeBase, doc: KbDocument) -> dict:
     return {
         "id": job.id,
         "kb_id": job.kb_id,
@@ -123,33 +121,33 @@ def create_jobs(
     try:
         for name, checksum, content_type, data in validated:
             if checksum in seen:
-                skipped.append({
-                    "filename": name,
-                    "reason": "duplicate_in_batch",
-                })
+                skipped.append(
+                    {
+                        "filename": name,
+                        "reason": "duplicate_in_batch",
+                    }
+                )
                 continue
             seen.add(checksum)
             existing = db.session.scalars(
-                select(KbDocument).where(
-                    KbDocument.kb_id == kb.id, KbDocument.checksum == checksum
-                )
+                select(KbDocument).where(KbDocument.kb_id == kb.id, KbDocument.checksum == checksum)
             ).first()
             if existing is not None:
                 job = db.session.scalars(
                     select(KbJob).where(KbJob.document_id == existing.id)
                 ).first()
-                skipped.append({
-                    "document_id": existing.id,
-                    "job_id": job.id if job else None,
-                    "filename": existing.filename,
-                    "status": job.status if job else existing.status,
-                    "reason": "exists",
-                })
+                skipped.append(
+                    {
+                        "document_id": existing.id,
+                        "job_id": job.id if job else None,
+                        "filename": existing.filename,
+                        "status": job.status if job else existing.status,
+                        "reason": "exists",
+                    }
+                )
                 continue
 
-            doc = build_document(
-                kb, name, checksum, content_type, data, status="queued"
-            )
+            doc = build_document(kb, name, checksum, content_type, data, status="queued")
             job = KbJob(
                 id=str(uuid.uuid4()),
                 kb_id=kb.id,
@@ -173,10 +171,7 @@ def create_jobs(
         raise KnowledgeError("创建入库任务失败", 502, "job_create_failed") from None
 
     return {
-        "jobs": [
-            job_payload(job, kb, doc)
-            for job, doc in zip(created, created_docs, strict=True)
-        ],
+        "jobs": [job_payload(job, kb, doc) for job, doc in zip(created, created_docs, strict=True)],
         "skipped": skipped,
     }
 
@@ -293,9 +288,7 @@ def recover_stale_jobs(settings: Settings) -> int:
     cutoff = _now() - dt.timedelta(seconds=settings.kb_job_stale_seconds)
     jobs = list(
         db.session.scalars(
-            select(KbJob).where(
-                KbJob.status == "running", KbJob.started_at < cutoff
-            )
+            select(KbJob).where(KbJob.status == "running", KbJob.started_at < cutoff)
         ).all()
     )
     if not jobs:
@@ -307,9 +300,7 @@ def recover_stale_jobs(settings: Settings) -> int:
         job.finished_at = now
         doc = db.session.get(KbDocument, job.document_id)
         if doc is not None:
-            db.session.execute(
-                delete(KbChunk).where(KbChunk.document_id == doc.id)
-            )
+            db.session.execute(delete(KbChunk).where(KbChunk.document_id == doc.id))
             doc.status = "failed"
             doc.chunk_count = 0
             doc.error = "worker 处理超时"

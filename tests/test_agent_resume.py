@@ -88,16 +88,24 @@ def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_serve
 def test_resume_agent_calls_save_tool(agent_app_with_p2, agent_deepseek, second_server, token):
     """save_resume 经真实链路落进Hub Server；工具结果以 role=tool 回传给下一次 LLM 调用。"""
     content = "# 张三\n\n- 邮箱：zhangsan@example.com"
-    agent_deepseek.script.append(("好的，我来保存。", [{
-        "name": "save_resume",
-        "arguments": {"title": "张三的简历", "content": content},
-        "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "好的，我来保存。",
+            [
+                {
+                    "name": "save_resume",
+                    "arguments": {"title": "张三的简历", "content": content},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("已保存", []))
 
     client = agent_app_with_p2.test_client()
     response = client.post(
-        "/api/resume/chat", json={"message": "帮我把这份简历存起来"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "帮我把这份简历存起来"}, headers=auth(token)
+    )
     assert response.status_code == 200
     assert response.get_json()["reply"] == "已保存"
 
@@ -114,15 +122,18 @@ def test_resume_agent_calls_save_tool(agent_app_with_p2, agent_deepseek, second_
     assert agent_deepseek.seen[1][-2] == {
         "role": "assistant",
         "content": "好的，我来保存。",
-        "tool_calls": [{
-            "id": "call-1",
-            "type": "function",
-            "function": {
-                "name": "save_resume",
-                "arguments": json.dumps(
-                    {"title": "张三的简历", "content": content}, ensure_ascii=False),
-            },
-        }],
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {
+                    "name": "save_resume",
+                    "arguments": json.dumps(
+                        {"title": "张三的简历", "content": content}, ensure_ascii=False
+                    ),
+                },
+            }
+        ],
     }
     tool_message = agent_deepseek.seen[1][-1]
     assert tool_message["role"] == "tool"
@@ -147,7 +158,8 @@ def test_resume_agent_loop_cap(agent_client, agent_deepseek, token, monkeypatch)
     monkeypatch.setattr(resume_agent, "call_mcp_tool", fake_proxy)
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "帮我列简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "帮我列简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     assert "未能完成" in response.get_json()["reply"]
     assert len(agent_deepseek.seen) == 9  # 最多 9 次 LLM 调用
@@ -156,11 +168,18 @@ def test_resume_agent_loop_cap(agent_client, agent_deepseek, token, monkeypatch)
 
 def test_resume_tool_business_failure_fed_back(agent_client, agent_deepseek, token, monkeypatch):
     """工具业务失败不抛出：错误文本作为 tool 消息回传，循环继续到最终回复。"""
-    agent_deepseek.script.append(("好的", [{
-        "name": "save_resume",
-        "arguments": {"title": "t", "content": "c"},
-        "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "好的",
+            [
+                {
+                    "name": "save_resume",
+                    "arguments": {"title": "t", "content": "c"},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("保存失败，请检查标题后重试。", []))
 
     def failing(name, arguments, tok, mcp_url):
@@ -169,7 +188,8 @@ def test_resume_tool_business_failure_fed_back(agent_client, agent_deepseek, tok
     monkeypatch.setattr(resume_agent, "call_mcp_tool", failing)
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "保存简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "保存简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     assert response.get_json()["reply"] == "保存失败，请检查标题后重试。"
     tool_message = agent_deepseek.seen[1][-1]
@@ -178,9 +198,18 @@ def test_resume_tool_business_failure_fed_back(agent_client, agent_deepseek, tok
 
 def test_resume_tool_proxy_error_502(agent_client, agent_deepseek, token, monkeypatch):
     """Tool Bridge不可达（ToolProxyError）→ 502 mcp_unavailable，且不再进行下一次 LLM 调用。"""
-    agent_deepseek.script.append(("", [{
-        "name": "list_resumes", "arguments": {}, "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "list_resumes",
+                    "arguments": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
 
     def down(name, arguments, tok, mcp_url):
         raise ToolProxyError("工具服务不可达")
@@ -188,7 +217,8 @@ def test_resume_tool_proxy_error_502(agent_client, agent_deepseek, token, monkey
     monkeypatch.setattr(resume_agent, "call_mcp_tool", down)
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "列出简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "列出简历"}, headers=auth(token)
+    )
     assert response.status_code == 502
     assert response.get_json()["error"] == "mcp_unavailable"
     assert len(agent_deepseek.seen) == 1
@@ -196,14 +226,24 @@ def test_resume_tool_proxy_error_502(agent_client, agent_deepseek, token, monkey
 
 def test_resume_content_and_tool_calls_continue(agent_client, agent_deepseek, token, monkeypatch):
     """content 与 tool_calls 同时出现：执行工具继续循环，content 保留在 assistant 消息里。"""
-    agent_deepseek.script.append(("我先看看您已有的简历。", [{
-        "name": "list_resumes", "arguments": {}, "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "我先看看您已有的简历。",
+            [
+                {
+                    "name": "list_resumes",
+                    "arguments": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("您目前还没有保存过简历。", []))
     monkeypatch.setattr(resume_agent, "call_mcp_tool", lambda n, a, t, u: (True, []))
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "我有哪些简历？"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "我有哪些简历？"}, headers=auth(token)
+    )
     assert response.status_code == 200
     assert response.get_json()["reply"] == "您目前还没有保存过简历。"
 
@@ -216,9 +256,18 @@ def test_resume_content_and_tool_calls_continue(agent_client, agent_deepseek, to
 
 def test_resume_unknown_tool_reported_to_llm(agent_client, agent_deepseek, token, monkeypatch):
     """模型点了不存在的工具：不发代理请求，错误文本作为 tool 消息回传让模型自纠。"""
-    agent_deepseek.script.append(("", [{
-        "name": "delete_all_resumes", "arguments": {}, "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "delete_all_resumes",
+                    "arguments": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("抱歉，我没有删除全部简历的工具。", []))
 
     def must_not_call(name, arguments, tok, mcp_url):
@@ -227,7 +276,8 @@ def test_resume_unknown_tool_reported_to_llm(agent_client, agent_deepseek, token
     monkeypatch.setattr(resume_agent, "call_mcp_tool", must_not_call)
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "删光我的简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "删光我的简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     assert response.get_json()["reply"] == "抱歉，我没有删除全部简历的工具。"
     tool_message = agent_deepseek.seen[1][-1]
@@ -237,9 +287,18 @@ def test_resume_unknown_tool_reported_to_llm(agent_client, agent_deepseek, token
 
 def test_resume_bad_arguments_not_sent_to_proxy(agent_client, agent_deepseek, token, monkeypatch):
     """模型给的参数不是 JSON 对象：同样不发代理请求，tool 消息让模型自纠。"""
-    agent_deepseek.script.append(("", [{
-        "name": "save_resume", "arguments": ["not", "a", "dict"], "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "save_resume",
+                    "arguments": ["not", "a", "dict"],
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("参数有误，请换个说法。", []))
 
     def must_not_call(name, arguments, tok, mcp_url):
@@ -248,24 +307,38 @@ def test_resume_bad_arguments_not_sent_to_proxy(agent_client, agent_deepseek, to
     monkeypatch.setattr(resume_agent, "call_mcp_tool", must_not_call)
 
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "保存简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "保存简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     tool_message = agent_deepseek.seen[1][-1]
     assert tool_message["role"] == "tool"
     assert tool_message["content"] == "未知工具: save_resume"
 
 
-def test_resume_history_stores_only_final_messages(agent_client, agent_deepseek, token, monkeypatch):
+def test_resume_history_stores_only_final_messages(
+    agent_client, agent_deepseek, token, monkeypatch
+):
     """history 只存最终 user/assistant 两条，工具中间消息不落库；接口形状同聊天历史。"""
-    agent_deepseek.script.append(("", [{
-        "name": "list_resumes", "arguments": {}, "id": "call-1",
-    }]))
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "list_resumes",
+                    "arguments": {},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
     agent_deepseek.script.append(("您有一份简历：旧简历。", []))
     monkeypatch.setattr(
-        resume_agent, "call_mcp_tool", lambda n, a, t, u: (True, [{"title": "旧简历"}]))
+        resume_agent, "call_mcp_tool", lambda n, a, t, u: (True, [{"title": "旧简历"}])
+    )
 
     first = agent_client.post(
-        "/api/resume/chat", json={"message": "列出我的简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "列出我的简历"}, headers=auth(token)
+    )
     sid = first.get_json()["session_id"]
 
     response = agent_client.get(f"/api/resume/chat/{sid}/messages", headers=auth(token))
@@ -293,7 +366,8 @@ def test_resume_chat_rest(agent_client, agent_deepseek, token):
     """POST /api/resume/chat 与 /api/chat 同形：{"session_id", "reply"}。"""
     agent_deepseek.script.append(("这是你的简历初稿，请补充工作经历。", []))
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "帮我写简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "帮我写简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     data = response.get_json()
     assert data["session_id"]
@@ -314,7 +388,8 @@ def test_resume_chat_history_isolated(agent_client, agent_deepseek, token_a, tok
     """b 不能用 a 的简历会话发消息或读历史（404，不泄漏存在性），b 的消息不落库。"""
     agent_deepseek.script.append(("a 的简历", []))
     first = agent_client.post(
-        "/api/resume/chat", json={"message": "a 的消息"}, headers=auth(token_a))
+        "/api/resume/chat", json={"message": "a 的消息"}, headers=auth(token_a)
+    )
     sid = first.get_json()["session_id"]
 
     hijack = agent_client.post(
@@ -327,8 +402,10 @@ def test_resume_chat_history_isolated(agent_client, agent_deepseek, token_a, tok
 
     history = agent_client.get(f"/api/resume/chat/{sid}/messages", headers=auth(token_a))
     assert all(row["content"] != "b 的消息" for row in history.get_json())
-    assert agent_client.get(
-        f"/api/resume/chat/{sid}/messages", headers=auth(token_b)).status_code == 404
+    assert (
+        agent_client.get(f"/api/resume/chat/{sid}/messages", headers=auth(token_b)).status_code
+        == 404
+    )
 
 
 def test_resume_rejects_chat_kind_session(agent_client, agent_app, token):
@@ -380,12 +457,15 @@ def test_resume_chat_missing_body_400(agent_client, token):
 
 def test_resume_chat_response_includes_suggested_actions(agent_client, agent_deepseek, token):
     """/api/resume/chat 的响应带 suggested_actions：生成简历 → 保存/排版/润色建议。"""
-    agent_deepseek.script.append((
-        "这是为您生成的简历：\n\n```markdown\n# 张三\n\n## 工作经历\n\n- 重构订单接口，QPS 提升 3 倍\n```\n\n请查看。",
-        [],
-    ))
+    agent_deepseek.script.append(
+        (
+            "这是为您生成的简历：\n\n```markdown\n# 张三\n\n## 工作经历\n\n- 重构订单接口，QPS 提升 3 倍\n```\n\n请查看。",
+            [],
+        )
+    )
     response = agent_client.post(
-        "/api/resume/chat", json={"message": "帮我写份简历"}, headers=auth(token))
+        "/api/resume/chat", json={"message": "帮我写份简历"}, headers=auth(token)
+    )
     assert response.status_code == 200
     body = response.get_json()
     assert body["reply"].startswith("这是为您生成的简历")
@@ -398,7 +478,6 @@ def test_resume_chat_response_includes_suggested_actions(agent_client, agent_dee
 def test_resume_chat_response_plain_reply_no_actions(agent_client, agent_deepseek, token):
     """/api/resume/chat 的响应带 suggested_actions：普通问答 → 空数组。"""
     agent_deepseek.script.append(("你好，请问想从哪里开始？", []))
-    response = agent_client.post(
-        "/api/resume/chat", json={"message": "你好"}, headers=auth(token))
+    response = agent_client.post("/api/resume/chat", json={"message": "你好"}, headers=auth(token))
     assert response.status_code == 200
     assert response.get_json()["suggested_actions"] == []

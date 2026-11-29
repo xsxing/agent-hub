@@ -50,7 +50,9 @@ def test_auth_server_down_502(agent_app, monkeypatch):
     response = client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
     assert response.status_code == 502
     assert response.get_json() == {
-        "error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+        "error": "auth_unavailable",
+        "message": "登录服务暂时不可用，请稍后再试",
+    }
 
 
 def _stub_auth_me(monkeypatch, status, payload=None, raw=None):
@@ -77,14 +79,17 @@ def test_verify_upstream_5xx_is_not_unauthorized(agent_client, monkeypatch):
     response = agent_client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
     assert response.status_code == 502
     assert response.get_json() == {
-        "error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}
+        "error": "auth_unavailable",
+        "message": "登录服务暂时不可用，请稍后再试",
+    }
 
 
 def test_verify_upstream_5xx_via_errorhandler_message(agent_app):
     """app 级 errorhandler 兜底：AuthUnavailable 即使绕过 before_request 也是 502。"""
     with agent_app.test_request_context():
         response = agent_app.handle_user_exception(
-            AuthUnavailable("Hub Server响应异常（HTTP 500）"))
+            AuthUnavailable("Hub Server响应异常（HTTP 500）")
+        )
     assert response.status_code == 502
     assert response.get_json()["error"] == "auth_unavailable"
 
@@ -92,10 +97,10 @@ def test_verify_upstream_5xx_via_errorhandler_message(agent_app):
 def test_verify_upstream_200_with_malformed_body_502(agent_client, monkeypatch):
     """Hub Server回 200 但响应体不是含整数 id 的 JSON 对象：同样 502。"""
     cases = [
-        ["id", 1],          # JSON 数组
+        ["id", 1],  # JSON 数组
         {"username": "x"},  # 对象但没有 id
-        {"id": "1"},        # id 不是整数
-        "plain text",       # JSON 标量（由 raw 分支覆盖）
+        {"id": "1"},  # id 不是整数
+        "plain text",  # JSON 标量（由 raw 分支覆盖）
     ]
     for payload in cases:
         if isinstance(payload, str):
@@ -103,7 +108,8 @@ def test_verify_upstream_200_with_malformed_body_502(agent_client, monkeypatch):
         else:
             _stub_auth_me(monkeypatch, 200, payload=payload)
         response = agent_client.get(
-            "/api/resume/list", headers={"Authorization": "Bearer whatever"})
+            "/api/resume/list", headers={"Authorization": "Bearer whatever"}
+        )
         assert response.status_code == 502, payload
         assert response.get_json()["error"] == "auth_unavailable", payload
 
@@ -170,7 +176,9 @@ def test_create_app_starts_without_api_key_config_checked_lazily(monkeypatch, ag
 def test_explicit_urls_override_env(monkeypatch, agent_database_url):
     monkeypatch.setenv("HUB_SERVER_URL", "http://from-env:9999")
     monkeypatch.setenv("TOOL_BRIDGE_URL", "http://from-env:8888")
-    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
+    monkeypatch.setenv(
+        "AGENT_RUNTIME_DATABASE_URL", agent_database_url
+    )  # 库须已迁移，启动自检才能过
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     app = create_app(auth_url="http://explicit-auth:1", mcp_url="http://explicit-mcp:2")
     assert app.config["HUB_SERVER_URL"] == "http://explicit-auth:1"
@@ -179,7 +187,9 @@ def test_explicit_urls_override_env(monkeypatch, agent_database_url):
 
 def test_injected_deepseek_is_stored(monkeypatch, agent_database_url):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # 注入 fake 时不应要求真实 Key
-    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
+    monkeypatch.setenv(
+        "AGENT_RUNTIME_DATABASE_URL", agent_database_url
+    )  # 库须已迁移，启动自检才能过
     fake = lambda messages, tools=None, temperature=0.3: ("ok", [])  # noqa: E731
     app = create_app(deepseek=fake)
     assert app.config["DEEPSEEK"] is fake

@@ -38,9 +38,7 @@ def _table_lines(table: Table) -> list[str]:
     lines: list[str] = []
     rows = list(table.rows)
     for index, row in enumerate(rows):
-        cells = [
-            cell.text.strip().replace("\n", " ") for cell in row.cells
-        ]
+        cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
         if not any(cells):
             continue
         lines.append("| " + " | ".join(cells) + " |")

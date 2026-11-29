@@ -37,8 +37,7 @@ class KnowledgeToolSource:
                 name="search_knowledge",
                 description=(
                     "在会话绑定的知识库中做语义检索，返回带编号的原文片段。"
-                    "回答政策、产品文档、资料类问题时先调用它，不要编造。"
-                    + suffix
+                    "回答政策、产品文档、资料类问题时先调用它，不要编造。" + suffix
                 ),
                 parameters={
                     "type": "object",
@@ -59,9 +58,7 @@ class KnowledgeToolSource:
             )
         ]
 
-    def execute(
-        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
-    ) -> Observation:
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         if spec.name != "search_knowledge":
             return Observation(ok=False, text=f"未知工具: {spec.name}")
         kb_ids = ctx.extra.get("kb_ids") or []

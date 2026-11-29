@@ -77,14 +77,10 @@ def test_upload_list_detail_delete(agent_client, token):
     listing = agent_client.get("/api/skills", headers=auth(token)).get_json()
     assert [item["name"] for item in listing] == ["refund-answer"]
 
-    detail = agent_client.get(
-        f"/api/skills/{skill['id']}", headers=auth(token)
-    ).get_json()
+    detail = agent_client.get(f"/api/skills/{skill['id']}", headers=auth(token)).get_json()
     assert "先检索退款政策" in detail["body"]
 
-    deleted = agent_client.delete(
-        f"/api/skills/{skill['id']}", headers=auth(token)
-    )
+    deleted = agent_client.delete(f"/api/skills/{skill['id']}", headers=auth(token))
     assert deleted.status_code == 200
     assert agent_client.get("/api/skills", headers=auth(token)).get_json() == []
 
@@ -109,9 +105,7 @@ def test_duplicate_name_and_replace(agent_client, token):
     )
     assert replaced.status_code == 201
     assert replaced.get_json()["id"] == first["id"]
-    detail = agent_client.get(
-        f"/api/skills/{first['id']}", headers=auth(token)
-    ).get_json()
+    detail = agent_client.get(f"/api/skills/{first['id']}", headers=auth(token)).get_json()
     assert "新的正文" in detail["body"]
 
 
@@ -119,12 +113,10 @@ def test_private_skill_is_isolated(agent_client, token, token_b):
     skill = upload(agent_client, token).get_json()
 
     assert agent_client.get("/api/skills", headers=auth(token_b)).get_json() == []
-    assert agent_client.get(
-        f"/api/skills/{skill['id']}", headers=auth(token_b)
-    ).status_code == 404
-    assert agent_client.delete(
-        f"/api/skills/{skill['id']}", headers=auth(token_b)
-    ).status_code == 404
+    assert agent_client.get(f"/api/skills/{skill['id']}", headers=auth(token_b)).status_code == 404
+    assert (
+        agent_client.delete(f"/api/skills/{skill['id']}", headers=auth(token_b)).status_code == 404
+    )
 
 
 def test_non_admin_cannot_create_shared(agent_client, token):
@@ -134,25 +126,19 @@ def test_non_admin_cannot_create_shared(agent_client, token):
 
 def test_shared_skill_publish_and_fork(agent_client, admin_token, token_b):
     private = upload(agent_client, admin_token).get_json()
-    published = agent_client.post(
-        f"/api/skills/{private['id']}/publish", headers=auth(admin_token)
-    )
+    published = agent_client.post(f"/api/skills/{private['id']}/publish", headers=auth(admin_token))
     assert published.status_code == 201
     shared = published.get_json()
     assert shared["shared"] is True
 
     listing = agent_client.get("/api/skills", headers=auth(token_b)).get_json()
     assert any(item["id"] == shared["id"] for item in listing)
-    assert agent_client.get(
-        f"/api/skills/{shared['id']}", headers=auth(token_b)
-    ).status_code == 200
-    assert agent_client.delete(
-        f"/api/skills/{shared['id']}", headers=auth(token_b)
-    ).status_code == 404
-
-    forked = agent_client.post(
-        f"/api/skills/{shared['id']}/fork", headers=auth(token_b)
+    assert agent_client.get(f"/api/skills/{shared['id']}", headers=auth(token_b)).status_code == 200
+    assert (
+        agent_client.delete(f"/api/skills/{shared['id']}", headers=auth(token_b)).status_code == 404
     )
+
+    forked = agent_client.post(f"/api/skills/{shared['id']}/fork", headers=auth(token_b))
     assert forked.status_code == 201
     copy = forked.get_json()
     assert copy["owned"] is True
@@ -161,9 +147,10 @@ def test_shared_skill_publish_and_fork(agent_client, admin_token, token_b):
 
 def test_non_admin_cannot_publish(agent_client, token):
     skill = upload(agent_client, token).get_json()
-    assert agent_client.post(
-        f"/api/skills/{skill['id']}/publish", headers=auth(token)
-    ).status_code == 403
+    assert (
+        agent_client.post(f"/api/skills/{skill['id']}/publish", headers=auth(token)).status_code
+        == 403
+    )
 
 
 def test_disabled_shared_skill_is_hidden(agent_client, admin_token, token_b):
@@ -178,9 +165,7 @@ def test_disabled_shared_skill_is_hidden(agent_client, admin_token, token_b):
         headers=auth(admin_token),
     )
     assert patched.status_code == 200
-    assert agent_client.get(
-        f"/api/skills/{shared['id']}", headers=auth(token_b)
-    ).status_code == 404
+    assert agent_client.get(f"/api/skills/{shared['id']}", headers=auth(token_b)).status_code == 404
     assert agent_client.get("/api/skills", headers=auth(token_b)).get_json() == []
 
 
@@ -200,9 +185,7 @@ def test_zip_reference_and_binary_file(agent_client, token):
     )
     assert response.status_code == 201, response.data
     skill = response.get_json()
-    detail = agent_client.get(
-        f"/api/skills/{skill['id']}", headers=auth(token)
-    ).get_json()
+    detail = agent_client.get(f"/api/skills/{skill['id']}", headers=auth(token)).get_json()
     paths = {item["path"] for item in detail["files"]}
     assert {"references/policy.md", "assets/blob.bin"} <= paths
 

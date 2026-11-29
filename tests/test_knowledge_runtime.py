@@ -144,9 +144,7 @@ def test_chat_injects_knowledge_prompt_and_tool(
     assert resources["knowledge_bases"][0]["name"] == "退款政策"
 
 
-def test_search_tool_returns_citations(
-    agent_client, agent_deepseek, keyword_embedding, token
-):
+def test_search_tool_returns_citations(agent_client, agent_deepseek, keyword_embedding, token):
     kb = create_kb(agent_client, token)
     upload(agent_client, token, kb["id"])
     agent_deepseek.script.append(
@@ -171,9 +169,7 @@ def test_search_tool_returns_citations(
     assert response.get_json()["reply"] == "已检索"
 
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert tool_messages
     assert "[1]" in tool_messages[-1]["content"]
@@ -210,9 +206,7 @@ def test_cross_user_binding_is_rejected(agent_client, token, token_b):
     assert response.get_json()["error"] == "knowledge_not_available"
 
 
-def test_resources_patch_and_clear(
-    agent_client, agent_deepseek, keyword_embedding, token
-):
+def test_resources_patch_and_clear(agent_client, agent_deepseek, keyword_embedding, token):
     kb = create_kb(agent_client, token)
     upload(agent_client, token, kb["id"])
     agent_deepseek.script.append(("创建", []))
@@ -281,16 +275,12 @@ def test_search_tool_without_embedding(
     )
     assert response.status_code == 200, response.data
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert "未配置" in tool_messages[-1]["content"]
 
 
-def test_pdf_and_excel_citations(
-    agent_client, agent_deepseek, keyword_embedding, token
-):
+def test_pdf_and_excel_citations(agent_client, agent_deepseek, keyword_embedding, token):
     pdf_kb = create_kb(agent_client, token, name="PDF 政策")
     upload(
         agent_client,
@@ -319,9 +309,7 @@ def test_pdf_and_excel_citations(
     )
     assert response.status_code == 200, response.data
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[-1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[-1]["messages"] if message.get("role") == "tool"
     ]
     assert "第 1 页" in tool_messages[-1]["content"]
     assert "REFUND POLICY" in tool_messages[-1]["content"]
@@ -331,9 +319,7 @@ def test_pdf_and_excel_citations(
         agent_client,
         token,
         excel_kb["id"],
-        content=xlsx_bytes(
-            {"退款规则": [["退款类型", "天数"], ["退款", "15"]]}
-        ),
+        content=xlsx_bytes({"退款规则": [["退款类型", "天数"], ["退款", "15"]]}),
         filename="rules.xlsx",
     )
     agent_deepseek.script.append(
@@ -356,9 +342,7 @@ def test_pdf_and_excel_citations(
     )
     assert response.status_code == 200, response.data
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[-1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[-1]["messages"] if message.get("role") == "tool"
     ]
     assert "Sheet: 退款规则" in tool_messages[-1]["content"]
 
@@ -409,9 +393,7 @@ def test_conversational_agent_without_knowledge_has_no_injection(
     agent_client, agent_deepseek, keyword_embedding, token, agent_name, endpoint
 ):
     agent_deepseek.script.append(("你好", []))
-    response = agent_client.post(
-        endpoint, json={"message": "你好"}, headers=auth(token)
-    )
+    response = agent_client.post(endpoint, json={"message": "你好"}, headers=auth(token))
     assert response.status_code == 200, response.data
     session_id = response.get_json()["session_id"]
 
@@ -455,9 +437,7 @@ def test_conversational_resources_patch_and_clear_knowledge(
     )
     assert patched.status_code == 200, patched.data
     assert patched.get_json()["kb_ids"] == [kb["id"]]
-    assert _resources(agent_client, token, agent_name, session_id)["kb_ids"] == [
-        kb["id"]
-    ]
+    assert _resources(agent_client, token, agent_name, session_id)["kb_ids"] == [kb["id"]]
 
     agent_deepseek.script.append(("已绑定", []))
     agent_client.post(
@@ -512,9 +492,7 @@ def test_chat_knowledge_tool_call_returns_citations(
     session_id = response.get_json()["session_id"]
 
     tool_messages = [
-        message
-        for message in agent_deepseek.seen[1]["messages"]
-        if message.get("role") == "tool"
+        message for message in agent_deepseek.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert tool_messages
     assert "[1]" in tool_messages[-1]["content"]

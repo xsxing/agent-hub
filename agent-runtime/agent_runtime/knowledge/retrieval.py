@@ -26,9 +26,7 @@ def search(
     if not query or not kb_ids:
         return []
     if provider is None:
-        raise KnowledgeError(
-            "知识库未配置 embedding 服务", 503, "embedding_not_configured"
-        )
+        raise KnowledgeError("知识库未配置 embedding 服务", 503, "embedding_not_configured")
     if kb_id is not None and kb_id not in kb_ids:
         raise KnowledgeError("该知识库未绑定到当前会话", 400, "kb_not_available")
 

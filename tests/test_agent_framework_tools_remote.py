@@ -210,9 +210,7 @@ def test_rest_source_malformed_payload_is_proxy_error(payload, json_error):
 
 
 def test_rest_source_non_json_body_is_proxy_error():
-    source = RestMcpProxySource(
-        session=FakeSession(FakeResponse(200, None, json_error=True))
-    )
+    source = RestMcpProxySource(session=FakeSession(FakeResponse(200, None, json_error=True)))
     with pytest.raises(ToolProxyError):
         source.list_specs(_ctx())
 
@@ -237,9 +235,7 @@ def test_rest_source_execute_success_uses_call_mcp_tool(monkeypatch):
 
 
 def test_rest_source_execute_business_failure_is_observation(monkeypatch):
-    monkeypatch.setattr(
-        mcp_tools, "call_mcp_tool", lambda *a, **k: (False, "订单不存在: 9")
-    )
+    monkeypatch.setattr(mcp_tools, "call_mcp_tool", lambda *a, **k: (False, "订单不存在: 9"))
     source = RestMcpProxySource(session=FakeSession(FakeResponse(200, [])))
     spec = ToolSpec(name="query_order", description="", source="mcp-rest")
 
@@ -428,8 +424,14 @@ def test_fastmcp_source_lists_tools_with_bearer(monkeypatch):
         seen["url"] = url
         seen["headers"] = headers
         return FakeMcpClient(
-            [FakeTool("create_order", "创建订单", {"type": "object", "properties": {"amount": {"type": "number"}}}),
-             FakeTool("delete_resume", "删除简历")]
+            [
+                FakeTool(
+                    "create_order",
+                    "创建订单",
+                    {"type": "object", "properties": {"amount": {"type": "number"}}},
+                ),
+                FakeTool("delete_resume", "删除简历"),
+            ]
         )
 
     source = FastMcpSource(url="http://p1.local/mcp", client_factory=factory)

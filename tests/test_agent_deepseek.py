@@ -50,10 +50,12 @@ def test_chat_parses_tool_calls(monkeypatch):
     def fake_create(**kwargs):
         assert kwargs["model"] == "deepseek-chat"
         assert kwargs["temperature"] == 0.3
-        return _Response(_Message(
-            content="",
-            tool_calls=[_ToolCall("call_1", "create_resume", '{"title": "x"}')],
-        ))
+        return _Response(
+            _Message(
+                content="",
+                tool_calls=[_ToolCall("call_1", "create_resume", '{"title": "x"}')],
+            )
+        )
 
     monkeypatch.setattr(client._client.chat.completions, "create", fake_create)
     content, tool_calls = client.chat([{"role": "user", "content": "hi"}])
@@ -71,7 +73,9 @@ def test_chat_passes_tools_and_temperature(monkeypatch):
 
     monkeypatch.setattr(client._client.chat.completions, "create", fake_create)
     tools = [{"type": "function", "function": {"name": "add"}}]
-    content, tool_calls = client.chat([{"role": "user", "content": "1+1"}], tools=tools, temperature=0.7)
+    content, tool_calls = client.chat(
+        [{"role": "user", "content": "1+1"}], tools=tools, temperature=0.7
+    )
     assert content == "好的"
     assert tool_calls == []
     assert seen["tools"] == tools
@@ -82,11 +86,14 @@ def test_chat_returns_content_and_tool_calls_together(monkeypatch):
     """content 与 tool_calls 同时非空时原样返回两者。"""
     client = DeepseekClient(api_key="fake")
     monkeypatch.setattr(
-        client._client.chat.completions, "create",
-        lambda **_: _Response(_Message(
-            content="我先查一下",
-            tool_calls=[_ToolCall("call_2", "list_orders", "[]")],
-        )),
+        client._client.chat.completions,
+        "create",
+        lambda **_: _Response(
+            _Message(
+                content="我先查一下",
+                tool_calls=[_ToolCall("call_2", "list_orders", "[]")],
+            )
+        ),
     )
     content, tool_calls = client.chat([{"role": "user", "content": "看下订单"}])
     assert content == "我先查一下"
@@ -96,10 +103,14 @@ def test_chat_returns_content_and_tool_calls_together(monkeypatch):
 def test_invalid_arguments_json_raises_api_error(monkeypatch):
     client = DeepseekClient(api_key="fake")
     monkeypatch.setattr(
-        client._client.chat.completions, "create",
-        lambda **_: _Response(_Message(
-            content="", tool_calls=[_ToolCall("call_3", "add", "{not json}")],
-        )),
+        client._client.chat.completions,
+        "create",
+        lambda **_: _Response(
+            _Message(
+                content="",
+                tool_calls=[_ToolCall("call_3", "add", "{not json}")],
+            )
+        ),
     )
     with pytest.raises(DeepseekError) as info:
         client.chat([{"role": "user", "content": "hi"}])
@@ -112,9 +123,7 @@ def test_empty_choices_raises_api_error(monkeypatch):
 
     response = _Response(_Message(content="", tool_calls=None))
     response.choices = []
-    monkeypatch.setattr(
-        client._client.chat.completions, "create", lambda **_: response
-    )
+    monkeypatch.setattr(client._client.chat.completions, "create", lambda **_: response)
     with pytest.raises(DeepseekError) as info:
         client.chat([{"role": "user", "content": "hi"}])
     assert info.value.kind == "api"
@@ -126,8 +135,7 @@ def test_exceptions_are_classified(monkeypatch, exc_kind):
 
     def fake_create(**kwargs):
         if exc_kind == "auth":
-            raise openai.AuthenticationError(
-                "bad key", response=_fake_response(401), body={})
+            raise openai.AuthenticationError("bad key", response=_fake_response(401), body={})
         if exc_kind == "network":
             raise openai.APIConnectionError(request=_fake_request())
         if exc_kind == "httpx":
@@ -137,8 +145,10 @@ def test_exceptions_are_classified(monkeypatch, exc_kind):
     monkeypatch.setattr(client._client.chat.completions, "create", fake_create)
     with pytest.raises(DeepseekError) as info:
         client.chat([{"role": "user", "content": "hi"}])
-    assert info.value.kind == {"auth": "auth", "network": "network",
-                               "httpx": "network", "api": "api"}[exc_kind]
+    assert (
+        info.value.kind
+        == {"auth": "auth", "network": "network", "httpx": "network", "api": "api"}[exc_kind]
+    )
 
 
 def _fake_request():

@@ -73,9 +73,7 @@ def agent_deepseek():
     return fake
 
 
-def test_agent_survives_database_restart(
-    agent_client, agent_database_url, database_url, client
-):
+def test_agent_survives_database_restart(agent_client, agent_database_url, database_url, client):
     """agent：库重启后聊天请求自动重建连接（修复前 500 或 401）。
 
     Hub Server与 agent 两个库同时"重启"：鉴权透传（经 live_server 走Hub Server
@@ -93,7 +91,8 @@ def test_agent_survives_database_restart(
     _terminate_backends(agent_database_url)
 
     second = agent_client.post(
-        "/api/chat", json={"message": "第二条", "session_id": session_id},
+        "/api/chat",
+        json={"message": "第二条", "session_id": session_id},
         headers=headers,
     )
     assert second.status_code == 200, second.data

@@ -39,11 +39,7 @@ def can_read(skill: Skill, user: dict[str, Any]) -> bool:
         return True
     if skill.owner_user_id == user["id"]:
         return True
-    return (
-        skill.owner_user_id is None
-        and skill.visibility == "shared"
-        and skill.status == "active"
-    )
+    return skill.owner_user_id is None and skill.visibility == "shared" and skill.status == "active"
 
 
 def can_write(skill: Skill, user: dict[str, Any]) -> bool:
@@ -254,9 +250,7 @@ def files_for(skill_id: str) -> list[SkillFile]:
 
 
 def get_file(skill_id: str, path: str) -> SkillFile | None:
-    stmt = select(SkillFile).where(
-        SkillFile.skill_id == skill_id, SkillFile.path == path
-    )
+    stmt = select(SkillFile).where(SkillFile.skill_id == skill_id, SkillFile.path == path)
     return db.session.scalars(stmt).first()
 
 
@@ -267,9 +261,7 @@ def resolve_skill_ids(
     if not isinstance(skill_ids, list):
         raise SkillError("skill_ids 必须是数组")
     if len(skill_ids) > settings.max_session_skills:
-        raise SkillError(
-            f"一个会话最多绑定 {settings.max_session_skills} 个技能"
-        )
+        raise SkillError(f"一个会话最多绑定 {settings.max_session_skills} 个技能")
     ordered: list[str] = []
     seen: set[str] = set()
     for raw in skill_ids:
@@ -299,21 +291,13 @@ def resolve_skill_ids(
 
 
 def set_session_skills(session_id: str, skills: list[Skill]) -> None:
-    db.session.execute(
-        delete(SessionSkill).where(SessionSkill.session_id == session_id)
-    )
+    db.session.execute(delete(SessionSkill).where(SessionSkill.session_id == session_id))
     for position, skill in enumerate(skills):
-        db.session.add(
-            SessionSkill(
-                session_id=session_id, skill_id=skill.id, position=position
-            )
-        )
+        db.session.add(SessionSkill(session_id=session_id, skill_id=skill.id, position=position))
     db.session.commit()
 
 
-def get_bound_skills(
-    session_id: str, user: dict[str, Any], settings: Settings
-) -> list[Skill]:
+def get_bound_skills(session_id: str, user: dict[str, Any], settings: Settings) -> list[Skill]:
     stmt = (
         select(Skill, SessionSkill.position)
         .join(SessionSkill, SessionSkill.skill_id == Skill.id)

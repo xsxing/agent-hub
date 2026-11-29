@@ -183,9 +183,7 @@ def upload_document_endpoint(kb_id: str):
             503,
             "embedding_not_configured",
         )
-    doc = ingest_document(
-        kb, uploaded.filename or "document.md", data, settings, provider
-    )
+    doc = ingest_document(kb, uploaded.filename or "document.md", data, settings, provider)
     return jsonify(document_payload(doc)), 201
 
 
@@ -245,12 +243,14 @@ def list_jobs_endpoint():
         limit=limit,
         offset=offset,
     )
-    return jsonify({
-        "items": items,
-        "total": total,
-        "limit": max(1, min(limit, 100)),
-        "offset": max(0, offset),
-    })
+    return jsonify(
+        {
+            "items": items,
+            "total": total,
+            "limit": max(1, min(limit, 100)),
+            "offset": max(0, offset),
+        }
+    )
 
 
 @bp.get("/jobs/<job_id>")

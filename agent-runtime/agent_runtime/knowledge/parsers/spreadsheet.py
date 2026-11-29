@@ -19,9 +19,7 @@ def _cell_text(value) -> str:
 
 def parse_xlsx(data: bytes, settings: Settings) -> str:
     try:
-        workbook = load_workbook(
-            io.BytesIO(data), read_only=True, data_only=True
-        )
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception:
         fail("Excel 文档无法解析（文件损坏或不是 .xlsx）", "parse_failed")
 
