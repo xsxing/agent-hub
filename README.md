@@ -1,20 +1,21 @@
 # Agent Hub（agent-hub）：Hub Server + Tool Bridge + Agent Runtime + Web Console
 
-单仓库内的三个后端服务与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
+单仓库内的三个后端服务、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
 Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
-支持事件持久化、工作区工具与 planner/executor 编排。
+支持事件持久化、工作区工具（按会话容器隔离执行）与 planner/executor 编排。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
 | `hub-server/` | Hub Server：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
 | `tool-bridge/` | Tool Bridge：调用方，调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
 | `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
+| `sandbox/` | 工作区沙箱：按会话创建隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
 | `web-console/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
 | `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
 
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
 > Tool Bridge=`tool-bridge/` / `tool_bridge`，Agent Runtime=`agent-runtime/` / `agent_runtime`，
-> Web Console=`web-console/`，Gateway=`gateway/`。
+> Sandbox=`sandbox/`，Web Console=`web-console/`，Gateway=`gateway/`。
 > JWT `issuer` 与 MCP `serverInfo.name` 统一为 `hub-server`；升级后旧令牌失效，需要重新登录。
 
 ## 界面预览
@@ -72,6 +73,13 @@ gateway/nginx :8080
                                                    └──────────────────────┘
 ```
 
+> **工作区沙箱**：启用工作区工具时，`agent-runtime` 不再在自身进程内执行 Terminal/FileEditor/
+> Glob/Grep，而是带内部令牌调用 `sandbox` 服务（`http://sandbox:8000`）。`sandbox` 是唯一挂载
+> `/var/run/docker.sock` 的服务：它为每个 `(user_id, session_id)` 创建/复用一个隔离容器
+> （`--network none`、只读根、非 root、cap-drop、pids/内存/CPU 限制），只把当前会话的 workspace
+> 子目录挂进容器。`sandbox` 不发布宿主机端口，也不被 gateway 反向代理；`agent-runtime` 不持有
+> Docker socket。Docker socket 是高权限接口，只应在受信任的宿主机部署。
+
 ### 模块设计
 
 ```
@@ -84,7 +92,7 @@ agent-runtime/agent_runtime/
 │   ├── llm.py           LLMGateway：litellm / OpenAI 兼容 / Callable / Fake
 │   ├── tools.py         ToolSource：静态 / Tool Bridge REST / fastmcp 直连
 │   ├── persistence.py   RunStore / EventStore / FileStore / 过期清理
-│   ├── workspace.py     会话工作区 + Terminal / FileEditor / Glob / Grep
+│   ├── workspace.py     会话工作区 + 工作区工具 sandbox 客户端（沙箱容器内执行）
 │   ├── orchestration.py delegate / handoff / planner-executor
 │   └── presets/         chat / resume / general / planning
 ├── chat_agent.py        旧聊天兼容薄层（build_messages）
@@ -145,6 +153,12 @@ general agent（默认工具源）：
     └── POST /api/tools/<name>/call   ──▶ tool-bridge ──▶ hub-server /mcp（执行）
   可选：AGENT_MCP_DIRECT=1 时增加 fastmcp 直连 hub-server /mcp
 
+workspace 工具（默认关闭）：
+  WorkspaceToolSource（sandbox facade）
+    └── POST http://sandbox:8000/v1/tools/<tool>（X-Sandbox-Token）
+         └── sandbox 服务在会话容器内执行 terminal / file_editor / glob / grep
+              （容器：--network none、只读根、非 root、仅挂当前会话 workspace）
+
 planning 编排：
   planner（只读工具）
       │ delegate(agent=executor, task=...)
@@ -192,19 +206,20 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 ### 方式 A：Docker Compose（推荐，一条命令）
 
-需要 Docker。PostgreSQL、三个后端、前端都由 `deploy/docker-compose.yml` 编排。
+需要 Docker。PostgreSQL、三个后端、工作区沙箱、前端都由 `deploy/docker-compose.yml` 编排。
 
 ```bash
 cd deploy
 cp .env.example .env      # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
 docker compose up -d --build
-docker compose ps         # 等 db/hub-server/tool-bridge/agent-runtime 变为 healthy
+docker compose ps         # 等 db/hub-server/tool-bridge/sandbox/agent-runtime 变为 healthy
 ```
 
 打开 `http://localhost:8080`（gateway 唯一入口），登录后可从顶栏进入 `/agents`。
 
 - 启动顺序：`db` → 一次性 `migrate-hub-server` / `migrate-agent-runtime`（自动执行 Alembic）→
-  `hub-server` / `tool-bridge` / `agent-runtime` → `gateway`。
+  `hub-server` / `tool-bridge` → `agent-runtime` / `sandbox`（并行）→ `gateway`。
+- `sandbox` 需要访问宿主机 Docker（挂 `/var/run/docker.sock`）；工作区工具默认关闭时不创建任何会话容器。
 - **依赖或迁移有变化时必须加 `--build`**（例如 `requirements.txt` / Dockerfile 变更），
   否则旧镜像里可能缺新包。
 - 服务组成、日志、停止方式见下方「Docker Compose 部署」。
@@ -602,7 +617,20 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `TOOL_BRIDGE_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
 | `HUB_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
 | `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | Agent Runtime | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | Agent Runtime | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep；开启后由 sandbox 容器执行 |
+| `AGENT_WORKSPACE_SANDBOX_URL` | Agent Runtime | 无（compose 为 `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必须配置 |
+| `AGENT_WORKSPACE_SANDBOX_TOKEN` | Agent Runtime | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
+| `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | Agent Runtime | `30` | 调用 sandbox 内部 API 的 HTTP 超时（秒） |
+| `SANDBOX_TOKEN` | Sandbox | `change-me-in-production`（compose） | sandbox 内部服务令牌；生产必须改成随机值 |
+| `SANDBOX_IMAGE` | Sandbox | `agent-hub-sandbox:local` | 会话容器固定镜像 |
+| `WORKSPACE_VOLUME` | Sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按会话挂子目录） |
+| `SANDBOX_MAX_CONTAINERS` | Sandbox | `20` | 同时存在的会话容器上限，超出按 LRU 回收 |
+| `SANDBOX_IDLE_SECONDS` | Sandbox | `900` | 容器空闲回收时间（秒） |
+| `SANDBOX_MEMORY_MB` | Sandbox | `256` | 每个会话容器内存上限（MB） |
+| `SANDBOX_CPUS` | Sandbox | `1` | 每个会话容器 CPU 上限 |
+| `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个会话容器进程数上限 |
+| `SANDBOX_EXEC_TIMEOUT` | Sandbox | `30` | 单次命令/工具执行超时（秒） |
+| `SANDBOX_OUTPUT_LIMIT` | Sandbox | `65536` | 命令输出截断字节数 |
 | `AGENT_MCP_DIRECT` | Agent Runtime | `false` | 是否启用 fastmcp 直连 Hub Server `/mcp`（演示/排障） |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/工作区保留天数 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
@@ -704,6 +732,9 @@ agent-hub/
 │       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       └── call.py          命令行
+├── sandbox/                 工作区沙箱服务（uv workspace 成员）：会话容器编排与内部工具 API
+│   ├── Dockerfile           会话容器镜像（bash/coreutils/grep/find/python3 + workspace_ops.py）
+│   └── ...
 ├── agent-runtime/                   Agent Runtime（uv workspace 成员）：聊天与简历 agent
 │   ├── Dockerfile
 │   ├── pyproject.toml
@@ -781,6 +812,7 @@ cd deploy && docker compose up -d --no-build gateway
 | `hub-server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
 | `tool-bridge` | Tool Bridge：调用 MCP 的一方 | 不开放 |
 | `agent-runtime` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `sandbox` | 工作区沙箱：按会话创建隔离容器执行工作区工具；唯一挂载 Docker socket 的服务 | 不开放 |
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
@@ -789,8 +821,14 @@ cd deploy && docker compose up -d --no-build gateway
 其余 `/api` 转给 `agent-runtime`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
-`agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到容器
-`/data/workspaces`，默认不启用工作区工具）。
+`agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime
+容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按
+`volume-subpath=<user_id>/<session_id>` 只把当前会话子目录挂进会话容器，其他会话目录不可见。
+
+`sandbox` 与 `agent-runtime` 独立启动；sandbox 不可达时工作区工具返回错误，聊天/知识库/技能继续。
+`sandbox` 不向宿主机发布端口，只允许 compose 网络内
+携带 `X-Sandbox-Token` 的请求；它挂载 `/var/run/docker.sock` 以创建会话容器，这是高权限接口
+（等同于宿主机 Docker 控制权），只应在受信任的宿主机部署。`agent-runtime` 本身不持有 Docker socket。
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
 `proxy_read_timeout` / `proxy_send_timeout` 300s。异步入库由 `kb-worker` 执行，页面只创建任务；
@@ -879,9 +917,13 @@ uv run python scripts/cleanup_agent_data.py
   需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
 - Tool Bridge每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
-- 工作区工具（Terminal / FileEditor / Glob / Grep）默认关闭；开启后终端在进程内执行，
-  只做 cwd 限定、环境变量白名单与资源限制，**不能阻止命令访问工作区外文件系统**，
-  也不做网络隔离；生产环境应改用容器沙箱。
+- 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**。开启后不再在 agent-runtime
+  进程内执行，而是由 `sandbox` 服务在按会话创建的隔离容器内执行：`--network none`（无网络）、
+  只读根文件系统 + tmpfs、非 root、cap-drop、no-new-privileges，并限制 pids/内存/CPU/超时/输出；
+  容器只挂当前会话的 workspace 子目录，不能访问其他会话或宿主文件系统。仍需注意：`sandbox`
+  服务挂载 `/var/run/docker.sock`（高权限），且这是单机 Docker 容器隔离，不是 VM/Firecracker
+  级多租户隔离；生产启用前应完成网络/文件系统/资源隔离的安全验证。
+  关闭时 sandbox 不创建任何会话容器。
 - `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS`
   定期运行 `scripts/cleanup_agent_data.py`。
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，

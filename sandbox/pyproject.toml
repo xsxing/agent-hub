@@ -1,0 +1,24 @@
+[project]
+name = "sandbox"
+version = "0.1.0"
+description = "Agent Hub 工作区沙箱服务（按会话创建隔离容器执行工作区工具）"
+requires-python = ">=3.11"
+dependencies = [
+    "Flask==3.1.3",
+    "docker==7.2.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# 本子项目沿用仓库既有布局：源码就在 sandbox/ 目录本身（sandbox/service.py、
+# sandbox/docker_sandbox.py、sandbox/runtime/workspace_ops.py），而不是再套一层
+# 同名包目录。editable 安装时 hatchling 会直接把项目根映射成 `sandbox` 包；
+# 构建 wheel 时用 force-include 把根目录下的文件放进 wheel 的 sandbox/ 前缀。
+[tool.hatch.build.targets.wheel.force-include]
+"__init__.py" = "sandbox/__init__.py"
+"service.py" = "sandbox/service.py"
+"docker_sandbox.py" = "sandbox/docker_sandbox.py"
+"runtime/__init__.py" = "sandbox/runtime/__init__.py"
+"runtime/workspace_ops.py" = "sandbox/runtime/workspace_ops.py"

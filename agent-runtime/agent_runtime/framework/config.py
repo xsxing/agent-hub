@@ -63,6 +63,13 @@ class Settings:
 
     workspace_root: str = "/tmp/agent-hub-workspaces"
     workspace_tools_enabled: bool = False
+    # 工作区工具的执行后端：启用工作区工具时必须配置 sandbox URL，禁止
+    # 静默回退到进程内执行。token 只经请求头传给 sandbox，不进入日志。
+    workspace_sandbox_url: str = ""
+    workspace_sandbox_token: str = ""
+    # HTTP 客户端超时下限；实际超时取 max(本值, terminal_timeout + 余量)，
+    # 保证服务端终端超时先于客户端超时发生，能拿到完整的 timeout 结果。
+    workspace_sandbox_timeout: int = 30
     mcp_direct: bool = False
     retention_days: int = 30
 
@@ -120,6 +127,15 @@ class Settings:
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
             workspace_tools_enabled=_env_bool(
                 "AGENT_WORKSPACE_TOOLS_ENABLED", cls.workspace_tools_enabled
+            ),
+            workspace_sandbox_url=_env_str(
+                "AGENT_WORKSPACE_SANDBOX_URL", cls.workspace_sandbox_url
+            ),
+            workspace_sandbox_token=_env_str(
+                "AGENT_WORKSPACE_SANDBOX_TOKEN", cls.workspace_sandbox_token
+            ),
+            workspace_sandbox_timeout=_env_int(
+                "AGENT_WORKSPACE_SANDBOX_TIMEOUT", cls.workspace_sandbox_timeout
             ),
             mcp_direct=_env_bool("AGENT_MCP_DIRECT", cls.mcp_direct),
             retention_days=_env_int("AGENT_RETENTION_DAYS", cls.retention_days),

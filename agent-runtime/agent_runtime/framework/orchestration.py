@@ -24,7 +24,7 @@ from .models import (
     Usage,
 )
 from .tools import ToolContext
-from .workspace import WorkspaceToolSource
+from .workspace import build_workspace_source
 
 DELEGATE_TOOL = ToolSpec(
     name="delegate",
@@ -157,13 +157,16 @@ def run_orchestrated(
         child_allow = target.tools.allow
         if parent_ctx.workspace is not None and target.workspace_tools:
             # 子 agent 与父 agent 共享同一会话工作区；按角色限制可见工具。
-            child_sources.append(WorkspaceToolSource(parent_ctx.workspace.settings))
-            workspace_names = (
-                {"glob", "grep"}
-                if target.name in ("planner", "planning")
-                else {"terminal", "file_editor", "glob", "grep"}
-            )
-            child_allow = None if child_allow is None else child_allow | workspace_names
+            # 与父 agent 一样必须走 sandbox，不能回退到进程内工具源。
+            workspace_source = build_workspace_source(parent_ctx.workspace.settings, True)
+            if workspace_source is not None:
+                child_sources.append(workspace_source)
+                workspace_names = (
+                    {"glob", "grep"}
+                    if target.name in ("planner", "planning")
+                    else {"terminal", "file_editor", "glob", "grep"}
+                )
+                child_allow = None if child_allow is None else child_allow | workspace_names
         child_allow = None if child_allow is None else child_allow | {"delegate", "handoff"}
         child_binding = ToolBinding(
             sources=tuple(child_sources) + (source,),

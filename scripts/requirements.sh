@@ -11,6 +11,7 @@ members=(
     "hub-server:hub-server"
     "tool-bridge:tool-bridge"
     "agent-runtime:agent-runtime"
+    "sandbox:sandbox"
 )
 
 for item in "${members[@]}"; do

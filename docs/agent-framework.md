@@ -14,7 +14,7 @@ agent-runtime/agent_runtime/
 │   ├── tools.py          ToolSource 协议、静态/REST/fastmcp 工具源、绑定解析
 │   ├── llm.py            LLMGateway 协议、litellm 实现、OpenAI 兼容兜底
 │   ├── persistence.py    RunStore / EventStore / FileStore / 过期清理
-│   ├── workspace.py      会话工作区与 Terminal / FileEditor / Glob / Grep
+│   ├── workspace.py      会话工作区 + 工作区工具的 sandbox 客户端（容器内执行）
 │   ├── orchestration.py  delegate / handoff / planner-executor
 │   └── presets/          chat / resume / general / planning
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
@@ -105,8 +105,10 @@ resume agent：
     └── save_resume / list_resumes ──▶ client REST ──▶ server /mcp
 
 workspace 工具（默认关闭）：
-  WorkspaceToolSource
-    └── terminal / file_editor / glob / grep
+  WorkspaceToolSource（sandbox facade）
+    └── POST http://sandbox:8000/v1/tools/<tool>（X-Sandbox-Token）
+         └── sandbox 服务在会话容器内执行 terminal / file_editor / glob / grep
+              （--network none、只读根、非 root、仅挂当前会话 workspace）
         只在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 preset 显式启用时出现
 ```
 
@@ -237,11 +239,55 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - 目录：`<AGENT_WORKSPACE_ROOT>/<user_id>/<session_id>`，0700。
 - 路径必须 resolve 后位于会话根内；拒绝绝对路径、`..`、符号链接逃逸。
 - 单文件 / 单会话总量 / 文件数有配额。
-- `terminal` 的 cwd 固定在会话根，环境变量白名单，超时、输出截断、`resource`
-  限制；但它**不能阻止命令访问工作区外的文件系统，也不做网络隔离**（进程内
-  执行没有 mount namespace / seccomp）。因此默认关闭，生产环境必须改用容器沙箱。
 - **默认关闭**：`AGENT_WORKSPACE_TOOLS_ENABLED=true` 且 agent preset 显式启用时
   才向模型暴露；chat/resume 永不启用。
+
+### 5.1 通过 sandbox 容器执行（启用时）
+
+启用工作区工具后，**进程内执行不再是生产执行路径**。`WorkspaceToolSource` 只做
+facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服务
+（`POST http://sandbox:8000/v1/tools/<tool>`，带内部 `X-Sandbox-Token`），由 sandbox
+在会话专属容器内执行 Terminal / FileEditor / Glob / Grep。
+
+- 服务与网络：sandbox 是独立 compose 服务，不发布宿主机端口，只监听 compose 网络；
+  未被 gateway 反向代理。
+- 容器规格：固定镜像 `agent-hub-sandbox:local`；`--network none`（无互联网、无
+  compose 服务、无宿主机端口）、`--read-only` 根 + `--tmpfs /tmp`、非 root
+  （1000:1000）、`--cap-drop ALL`、`no-new-privileges`，并限制 pids / 内存 / CPU /
+  单次执行超时 / 输出大小。
+- 文件系统：只挂当前会话的 workspace 子目录（`volume-subpath=<user_id>/<session_id>`），
+  不挂宿主目录、其他会话目录或 Docker socket；文件工具仍拒绝 `..`、绝对路径和符号
+  链接越界。
+- 生命周期：按 `(user_id, session_id)` 复用容器；空闲超过 `SANDBOX_IDLE_SECONDS`
+  回收，超过 `SANDBOX_MAX_CONTAINERS` 按 LRU 回收；容器带 user/session labels，
+  便于会话删除/保留期清理。不同会话不共享容器。
+- 安全边界：只有 sandbox 服务持有 `/var/run/docker.sock`（高权限，等同宿主机 Docker
+  控制权），agent-runtime 不持有；Docker socket 只应在受信任的宿主机部署。
+- 失败降级：sandbox 不可达、容器启动失败或 Docker API 出错时，工作区工具返回可读的
+  `ok=false` 观察，聊天 / 知识库 / 技能主流程继续可用；**不会静默回退到进程内执行**，
+  也不允许在未配置 sandbox URL 时启用工作区工具（启动失败）。
+
+配置（compose 已注入）：
+
+| 变量 | 服务 | 默认 | 说明 |
+|---|---|---|---|
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | agent-runtime | `false` | 总开关；开启后走 sandbox |
+| `AGENT_WORKSPACE_SANDBOX_URL` | agent-runtime | 无（compose `http://sandbox:8000`） | sandbox 内部 API 地址 |
+| `AGENT_WORKSPACE_SANDBOX_TOKEN` | agent-runtime | 无 | 内部令牌，须与 `SANDBOX_TOKEN` 一致 |
+| `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | agent-runtime | `30` | 调用 sandbox 的 HTTP 超时（秒） |
+| `SANDBOX_TOKEN` | sandbox | `change-me-in-production` | 内部服务令牌；生产必须改随机值 |
+| `SANDBOX_IMAGE` | sandbox | `agent-hub-sandbox:local` | 会话容器固定镜像 |
+| `WORKSPACE_VOLUME` | sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名 |
+| `SANDBOX_MAX_CONTAINERS` | sandbox | `20` | 会话容器上限 |
+| `SANDBOX_IDLE_SECONDS` | sandbox | `900` | 空闲回收秒数 |
+| `SANDBOX_MEMORY_MB` | sandbox | `256` | 每容器内存上限 |
+| `SANDBOX_CPUS` | sandbox | `1` | 每容器 CPU 上限 |
+| `SANDBOX_PIDS_LIMIT` | sandbox | `128` | 每容器进程数上限 |
+| `SANDBOX_EXEC_TIMEOUT` | sandbox | `30` | 单次执行超时（秒） |
+| `SANDBOX_OUTPUT_LIMIT` | sandbox | `65536` | 输出截断字节数 |
+
+> 仍非 VM/Firecracker 级多租户隔离；无网络的容器无法 `curl`/`wget`/访问外部服务，
+> 需要联网的操作应改用 Tool Bridge / MCP 工具。
 
 ## 6. 编排
 
@@ -256,7 +302,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录；compose 挂卷 |
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关 |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关；开启后由 sandbox 容器执行 |
+| `AGENT_WORKSPACE_SANDBOX_URL` | 无（compose `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必填 |
+| `AGENT_WORKSPACE_SANDBOX_TOKEN` | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
+| `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | `30` | 调用 sandbox 的 HTTP 超时（秒） |
 | `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连Hub Server |
 | `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
 | `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
@@ -345,10 +394,13 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 cd deploy
 cp .env.example .env        # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
 docker compose up -d --build
-docker compose ps           # 等 db/hub-server/tool-bridge/agent-runtime 变 healthy
+docker compose ps           # 等 db/hub-server/tool-bridge/sandbox/agent-runtime 变 healthy
 ```
 
 - 迁移由一次性服务 `migrate-hub-server` / `migrate-agent-runtime` 自动执行。
+- `sandbox` 服务挂载 `/var/run/docker.sock`（高权限，只应在受信任宿主机部署），
+  不发布宿主机端口；`agent-runtime` 通过 `http://sandbox:8000` 调用它，自身不挂 socket。
+- 工作区工具默认关闭；关闭时 sandbox 不创建会话容器，开启后按会话懒创建并复用。
 - 只改 agent 代码时：
 
 ```bash
@@ -402,7 +454,8 @@ docker compose exec -T agent-runtime python -c \
 - 多 worker：运行互斥与事件顺序由数据库保证；FileStore 默认使用数据库实现。
 - 超过 15 分钟的 `running` 运行会在下次 `RunStore.start` 时自动置为 `error`，
   避免进程崩溃后会话永久 409。
-- 终端工具仅建议在受信任的演示环境开启；生产环境应迁移到容器沙箱（后续 change）。
+- 工作区工具默认关闭；启用时走 `sandbox` 会话容器（无网络、只读根、非 root、仅挂当前会话
+  workspace）。sandbox 挂载 Docker socket，属于高权限服务，启用前请完成隔离与安全验证。
 
 ## 10. 性能观测（本机实测）
 

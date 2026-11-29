@@ -17,7 +17,9 @@ from agent_runtime.framework.config import Settings
 from agent_runtime.framework.tools import ToolContext
 from agent_runtime.framework.workspace import (
     RESULT_LIMIT,
+    SandboxToolSource,
     Workspace,
+    WorkspaceConfigError,
     WorkspaceError,
     WorkspacePathError,
     WorkspaceQuotaError,
@@ -44,10 +46,8 @@ def make_workspace(
 
 
 def make_source(settings: Settings | None = None) -> WorkspaceToolSource:
-    settings = settings or Settings()
-    source = build_workspace_source(replace(settings, workspace_tools_enabled=True), True)
-    assert source is not None
-    return source
+    """本地工具源：这些用例验证进程内实现本身，直接构造而不经过 sandbox 选择。"""
+    return WorkspaceToolSource(settings or Settings())
 
 
 def make_ctx(
@@ -568,15 +568,26 @@ def test_terminal_resource_limits_applied(tmp_path):
 
 
 def test_build_workspace_source_default_off(tmp_path):
-    disabled = make_settings(workspace_tools_enabled=False)
+    disabled = make_settings(
+        workspace_tools_enabled=False, workspace_sandbox_url="http://sandbox:8000"
+    )
     assert build_workspace_source(disabled, True) is None
     assert build_workspace_source(disabled, False) is None
 
     enabled = make_settings(workspace_tools_enabled=True)
     assert build_workspace_source(enabled, False) is None
 
-    source = build_workspace_source(enabled, True)
-    assert isinstance(source, WorkspaceToolSource)
+    # 部署开关与 agent 开关同时为真但缺少 sandbox URL：fail fast，不回退进程内实现
+    with pytest.raises(WorkspaceConfigError, match="AGENT_WORKSPACE_SANDBOX_URL"):
+        build_workspace_source(enabled, True)
+
+    sandbox_settings = make_settings(
+        workspace_tools_enabled=True,
+        workspace_sandbox_url="http://sandbox:8000",
+        workspace_sandbox_token="tok",
+    )
+    source = build_workspace_source(sandbox_settings, True)
+    assert isinstance(source, SandboxToolSource)
     assert source.name == "workspace"
     names = [spec.name for spec in source.list_specs(make_ctx(None))]
     assert names == ["file_editor", "glob", "grep", "terminal"] or names == [

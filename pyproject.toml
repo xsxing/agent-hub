@@ -7,6 +7,7 @@ dependencies = [
     "hub-server",
     "tool-bridge",
     "agent-runtime",
+    "sandbox",
 ]
 
 [dependency-groups]
@@ -26,12 +27,14 @@ package = false
 hub-server = { workspace = true }
 tool-bridge = { workspace = true }
 agent-runtime = { workspace = true }
+sandbox = { workspace = true }
 
 [tool.uv.workspace]
 members = [
     "hub-server",
     "tool-bridge",
     "agent-runtime",
+    "sandbox",
 ]
 
 [tool.ruff]
@@ -47,7 +50,7 @@ ignore = ["B008"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["hub-server/hub_server", "tool-bridge/tool_bridge", "agent-runtime/agent_runtime"]
+files = ["hub-server/hub_server", "tool-bridge/tool_bridge", "agent-runtime/agent_runtime", "sandbox"]
 exclude = ["/alembic/versions/"]
 ignore_missing_imports = true
 check_untyped_defs = true

@@ -14,12 +14,15 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import os
 import re
 import stat as stat_module
 import subprocess
 import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path, PurePath
 from typing import Any
@@ -61,6 +64,10 @@ TERMINAL_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TERM")
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DEFAULT_LANG = "C.UTF-8"
 DEFAULT_TERM = "dumb"
+# sandbox 内部 API 接受的工作区工具名（与本地 WorkspaceToolSource 一致）
+SANDBOX_TOOL_NAMES = frozenset({"terminal", "file_editor", "glob", "grep"})
+# 客户端 HTTP 超时相对终端超时的余量：服务端先超时并返回结果，客户端不要先断开
+SANDBOX_TIMEOUT_OVERHEAD_SECONDS = 5
 
 
 class WorkspaceError(Exception):
@@ -73,6 +80,10 @@ class WorkspacePathError(WorkspaceError, ValueError):
 
 class WorkspaceQuotaError(WorkspaceError, ValueError):
     """文件大小、会话总量或文件数超过配额。"""
+
+
+class WorkspaceConfigError(WorkspaceError):
+    """工作区工具配置错误：启用但未配置 sandbox，启动/构造时 fail fast。"""
 
 
 # ---------------------------------------------------------------------------
@@ -1013,21 +1024,191 @@ class WorkspaceToolSource:
         return any(part in IGNORED_DIRS for part in relative.parts)
 
 
-def build_workspace_source(settings: Settings, enabled: bool) -> WorkspaceToolSource | None:
+class SandboxToolSource:
+    """通过 sandbox 内部 HTTP API 执行工作区工具。
+
+    对外暴露与 :class:`WorkspaceToolSource` 相同的四个工具、描述与参数，但
+    执行统一转发到 ``POST {AGENT_WORKSPACE_SANDBOX_URL}/v1/tools/<tool>``，
+    由该会话的隔离容器处理。所有传输/HTTP/超时错误都转为
+    ``Observation(ok=False)``，不会把异常抛给 agent 循环；错误文本与日志不
+    包含内部令牌、命令文本或文件内容。
+    """
+
+    name = "workspace"
+
+    def __init__(self, settings: Settings) -> None:
+        base_url = (settings.workspace_sandbox_url or "").strip().rstrip("/")
+        if not base_url:
+            raise WorkspaceConfigError(
+                "工作区工具已启用，但未配置 AGENT_WORKSPACE_SANDBOX_URL；拒绝回退到进程内执行"
+            )
+        self.settings = settings
+        self.base_url = base_url
+        self._token = settings.workspace_sandbox_token
+        # sandbox 是 compose 内部服务，不能继承开发者/系统 HTTP(S)_PROXY；
+        # 否则 127/sandbox 可能被代理转发并返回 502。
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        terminal_timeout = max(1, int(settings.terminal_timeout))
+        configured = max(1, int(settings.workspace_sandbox_timeout))
+        # 客户端必须比服务端终端超时更晚超时，才能拿到 timeout 结果而不是
+        # 在服务端仍在终止进程时提前断开连接。
+        self.timeout = max(configured, terminal_timeout + SANDBOX_TIMEOUT_OVERHEAD_SECONDS)
+
+    # -- ToolSource 协议 --------------------------------------------------
+
+    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+        """返回与本地实现完全一致的 4 个工具定义（描述、参数、顺序不变）。"""
+        return WorkspaceToolSource(self.settings).list_specs(ctx)
+
+    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
+        """把一次工具调用转发给 sandbox；所有可预期错误都转为错误观察。"""
+        if spec.name not in SANDBOX_TOOL_NAMES:
+            return Observation(ok=False, text=f"未知的工作区工具: {spec.name}")
+        if not isinstance(arguments, dict):
+            return Observation(ok=False, text="工具参数必须是 JSON 对象")
+        workspace = getattr(ctx, "workspace", None)
+        if workspace is None:
+            return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
+        # 防止把 A 会话的工作区对象误用于 B 会话
+        if (
+            getattr(workspace, "user_id", None) != ctx.user_id
+            or getattr(workspace, "session_id", None) != ctx.session_id
+        ):
+            return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
+
+        try:
+            # 会话目录必须先存在：sandbox 的 volume-subpath 要求子目录已创建
+            workspace.ensure()
+        except WorkspaceError as exc:
+            return Observation(ok=False, text=str(exc))
+        except (OSError, ValueError) as exc:
+            return Observation(ok=False, text=f"工作区准备失败: {exc}")
+
+        payload = {
+            "user_id": ctx.user_id,
+            "session_id": ctx.session_id,
+            "arguments": arguments,
+        }
+        try:
+            return self._post(spec.name, payload)
+        except Exception as exc:  # noqa: BLE001 - 工具边界不允许把异常抛给运行时
+            logger.warning(
+                "sandbox 工作区工具调用失败: tool=%s error=%s",
+                spec.name,
+                type(exc).__name__,
+            )
+            return Observation(ok=False, text=f"sandbox 工具执行失败: {type(exc).__name__}")
+
+    # -- HTTP -------------------------------------------------------------
+
+    def _post(self, tool: str, payload: dict[str, Any]) -> Observation:
+        """POST 到 sandbox 内部 API，并把结果映射为 Observation。"""
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return Observation(ok=False, text="工具参数无法序列化为 JSON")
+        headers = {
+            "Content-Type": "application/json",
+            "X-Sandbox-Token": self._token,
+        }
+        request = urllib.request.Request(
+            f"{self.base_url}/v1/tools/{tool}",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                status = getattr(response, "status", None)
+                if status is None:  # pragma: no cover - 兼容旧 HTTPResponse 形态
+                    status = response.getcode()
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            return Observation(ok=False, text=self._http_error_text(exc))
+        except TimeoutError:
+            return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, TimeoutError):
+                return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
+            return Observation(
+                ok=False,
+                text=f"sandbox 服务不可达: {type(reason or exc).__name__}",
+            )
+        except (OSError, ValueError) as exc:
+            return Observation(ok=False, text=f"sandbox 请求失败: {type(exc).__name__}")
+
+        try:
+            status_code = int(status)
+        except (TypeError, ValueError):
+            return Observation(ok=False, text="sandbox 响应状态异常")
+        if not 200 <= status_code < 300:
+            return Observation(ok=False, text=f"sandbox 服务返回异常状态（HTTP {status_code}）")
+
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return Observation(ok=False, text="sandbox 响应不是合法 JSON")
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("ok"), bool)
+            or not isinstance(result.get("text"), str)
+        ):
+            return Observation(ok=False, text="sandbox 响应格式异常")
+        return Observation(ok=result["ok"], text=result["text"], data=result.get("data"))
+
+    @staticmethod
+    def _http_error_text(exc: urllib.error.HTTPError) -> str:
+        """把 HTTP 错误转成可读文本；401 不区分令牌缺失/错误，避免泄漏细节。"""
+        status = exc.code
+        if status == 401:
+            return "sandbox 服务认证失败（HTTP 401）：内部令牌无效或未配置"
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                candidate = parsed.get("text") or parsed.get("message")
+                if isinstance(candidate, str):
+                    detail = " ".join(candidate.split())[:300]
+        except Exception:  # noqa: BLE001 - 错误响应不可解析时只返回状态码
+            detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        suffix = f": {detail}" if detail else ""
+        return f"sandbox 服务返回异常状态（HTTP {status}）{suffix}"
+
+
+def build_workspace_source(
+    settings: Settings, enabled: bool
+) -> WorkspaceToolSource | SandboxToolSource | None:
     """按双重开关构造工作区工具源；默认（任一为假）返回 None。
 
     ``settings.workspace_tools_enabled`` 是部署级开关（环境变量
     ``AGENT_WORKSPACE_TOOLS_ENABLED``）；``enabled`` 是 agent preset 的显式
     开关。只有两者同时为真时才向模型暴露工具。
+
+    启用后必须配置 ``AGENT_WORKSPACE_SANDBOX_URL``：返回 ``SandboxToolSource``；
+    缺少配置时抛 :class:`WorkspaceConfigError` fail fast，禁止静默回退到
+    进程内 :class:`WorkspaceToolSource`。
     """
-    if settings.workspace_tools_enabled and enabled:
-        return WorkspaceToolSource(settings)
-    return None
+    if not (settings.workspace_tools_enabled and enabled):
+        return None
+    if not (settings.workspace_sandbox_url or "").strip():
+        raise WorkspaceConfigError(
+            "工作区工具已启用，但未配置 AGENT_WORKSPACE_SANDBOX_URL；拒绝回退到进程内执行"
+        )
+    return SandboxToolSource(settings)
 
 
 __all__ = [
     "IGNORED_DIRS",
     "RESULT_LIMIT",
+    "SANDBOX_TOOL_NAMES",
+    "SandboxToolSource",
+    "WorkspaceConfigError",
     "Workspace",
     "WorkspaceError",
     "WorkspacePathError",

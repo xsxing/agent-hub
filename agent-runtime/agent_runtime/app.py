@@ -30,7 +30,11 @@ from .framework.models import ToolBinding
 from .framework.orchestration import run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.tools import ToolContext, resolve_tools
-from .framework.workspace import Workspace, build_workspace_source
+from .framework.workspace import (
+    Workspace,
+    WorkspaceConfigError,
+    build_workspace_source,
+)
 from .history import append_message, create_session, get_session_row, list_messages
 from .knowledge.api import bp as knowledge_bp
 from .knowledge.prompt import apply_knowledge
@@ -138,6 +142,17 @@ def create_app(
     app.config["EMBEDDING_PROVIDER"] = embedding_provider
     app.config["DEEPSEEK_INJECTED"] = deepseek is not None
     app.config["AGENT_SETTINGS"] = Settings.from_env()
+    # 工作区工具启用后只允许走 sandbox；缺少配置时在启动阶段 fail fast，
+    # 而不是每个请求报错或静默回退到进程内执行。
+    agent_settings = app.config["AGENT_SETTINGS"]
+    if (
+        agent_settings.workspace_tools_enabled
+        and not (agent_settings.workspace_sandbox_url or "").strip()
+    ):
+        raise WorkspaceConfigError(
+            "已启用工作区工具（AGENT_WORKSPACE_TOOLS_ENABLED=true），"
+            "但未配置 AGENT_WORKSPACE_SANDBOX_URL；拒绝使用进程内实现"
+        )
     app.config["TOOL_BRIDGE_URL"] = mcp_url or os.environ.get(
         "TOOL_BRIDGE_URL", DEFAULT_TOOL_BRIDGE_URL
     )

@@ -6,7 +6,9 @@
 #   访问 http://localhost:8080
 #
 # 端口约定：只有 gateway（8080）和 db（127.0.0.1:5432）向宿主机发布端口；
-# 三个后端服务只在 compose 网络内通过服务名互通（容器内都是 8000）。
+# 三个后端服务和 sandbox 只在 compose 网络内通过服务名互通（容器内都是 8000）。
+# 安全边界：只有 sandbox 服务挂载 /var/run/docker.sock（用于创建按会话隔离的容器，
+# 是高权限接口）；agent-runtime 不持有 Docker socket，sandbox 不发布宿主机端口。
 
 # Compose 项目名：容器/网络/数据卷统一用 agent-hub 前缀
 name: agent-hub
@@ -104,6 +106,40 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # 工作区沙箱：Terminal/FileEditor/Glob/Grep 的执行服务。
+  # 按 (user_id, session_id) 创建/复用隔离容器（--network none、只读根、非 root、
+  # cap-drop、资源限制），只挂当前会话的 workspace 子目录。
+  # 只有本服务挂 Docker socket；不发布宿主机端口，只监听 compose 网络，要求内部令牌。
+  # 注意：挂载 docker.sock 等于把宿主机 Docker 控制权交给本服务，只应在受信任的宿主机部署。
+  sandbox:
+    image: agent-hub-sandbox:local
+    build:
+      context: ..
+      dockerfile: sandbox/Dockerfile
+    environment:
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:-change-me-in-production}
+      SANDBOX_IMAGE: agent-hub-sandbox:local
+      # compose 项目名 agent-hub + 卷名 agent-runtime-workspaces
+      WORKSPACE_VOLUME: agent-hub_agent-runtime-workspaces
+      SANDBOX_MAX_CONTAINERS: ${SANDBOX_MAX_CONTAINERS:-20}
+      SANDBOX_IDLE_SECONDS: ${SANDBOX_IDLE_SECONDS:-900}
+      SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-256}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-1}
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-128}
+      SANDBOX_EXEC_TIMEOUT: ${SANDBOX_EXEC_TIMEOUT:-30}
+      SANDBOX_OUTPUT_LIMIT: ${SANDBOX_OUTPUT_LIMIT:-65536}
+    volumes:
+      # 高权限：仅此服务可控制宿主机 Docker；不要挂到 agent-runtime
+      - /var/run/docker.sock:/var/run/docker.sock
+    # 不发布 ports：只允许 compose 网络内的 agent-runtime 访问
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
   agent-runtime:
     image: agent-hub-agent-runtime:local
     build:
@@ -115,7 +151,11 @@ services:
       AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       AGENT_WORKSPACE_ROOT: /data/workspaces
+      # 工作区工具默认关闭；开启后通过 sandbox 服务在隔离容器内执行（不再进程内执行）
       AGENT_WORKSPACE_TOOLS_ENABLED: ${AGENT_WORKSPACE_TOOLS_ENABLED:-false}
+      AGENT_WORKSPACE_SANDBOX_URL: http://sandbox:8000
+      AGENT_WORKSPACE_SANDBOX_TOKEN: ${SANDBOX_TOKEN:-change-me-in-production}
+      AGENT_WORKSPACE_SANDBOX_TIMEOUT: ${AGENT_WORKSPACE_SANDBOX_TIMEOUT:-30}
       AGENT_MCP_DIRECT: ${AGENT_MCP_DIRECT:-false}
       AGENT_RETENTION_DAYS: ${AGENT_RETENTION_DAYS:-30}
       AGENT_MAX_SESSION_SKILLS: ${AGENT_MAX_SESSION_SKILLS:-10}

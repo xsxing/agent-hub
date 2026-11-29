@@ -189,6 +189,8 @@ def test_workspace_tools_gated_by_env_and_preset(
 ):
     _patch_rest_source(monkeypatch, [])
     monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", "true")
+    # 启用工作区工具后必须配置 sandbox；本用例只列工具，不执行网络调用
+    monkeypatch.setenv("AGENT_WORKSPACE_SANDBOX_URL", "http://sandbox:8000")
     monkeypatch.setenv("AGENT_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("HUB_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
