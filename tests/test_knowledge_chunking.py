@@ -3,7 +3,6 @@
 from dataclasses import replace
 
 import pytest
-
 from agent_runtime.framework.config import Settings
 from agent_runtime.knowledge.chunking import ChunkingError, chunk_text
 

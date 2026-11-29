@@ -10,14 +10,14 @@ import threading
 from datetime import datetime
 
 import pytest
-from werkzeug.serving import make_server
-
 from agent_runtime import resume_agent
 from agent_runtime.app import create_app, verify_user
 from agent_runtime.history import create_session
 from agent_runtime.mcp_tools import ToolProxyError, call_mcp_tool
 from agent_runtime.resume_agent import SYSTEM_PROMPT
 from tool_bridge.app import create_app as create_client_app
+from werkzeug.serving import make_server
+
 from tests.conftest import login, register
 
 

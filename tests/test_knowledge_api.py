@@ -6,11 +6,11 @@ import io
 from dataclasses import replace
 
 import pytest
-
 from agent_runtime.framework.config import Settings
 from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
 from agent_runtime.knowledge.models import KB_VECTOR_DIM
 from agent_runtime.knowledge.service import resolve_readable_kb_ids
+
 from tests.conftest import login, register
 from tests.test_knowledge_parsers import docx_bytes, pdf_bytes, xlsx_bytes
 

@@ -3,10 +3,10 @@
 import threading
 
 import pytest
-from werkzeug.serving import make_server
-
 from agent_runtime.app import create_app as create_agent_app
 from tool_bridge.app import create_app as create_client_app
+from werkzeug.serving import make_server
+
 from tests.conftest import login, register
 
 

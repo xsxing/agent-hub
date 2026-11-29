@@ -11,11 +11,12 @@ from .ingestion import ingest_document
 from .jobs import (
     cancel_job,
     create_jobs,
-    get_job as get_job_payload,
     list_jobs,
     retry_job,
 )
-from .models import KbDocument
+from .jobs import (
+    get_job as get_job_payload,
+)
 from .service import (
     KnowledgeError,
     create_kb,

@@ -7,10 +7,10 @@ fake deepseek 覆盖 conftest 的 agent_deepseek 注入；鉴权用 live_server
 from datetime import datetime
 
 import pytest
-from sqlalchemy import select
-
 from agent_runtime.chat_agent import MAX_HISTORY, SYSTEM_PROMPT, build_messages
 from agent_runtime.deepseek import DeepseekError
+from sqlalchemy import select
+
 from tests.conftest import login, register
 
 
@@ -122,8 +122,8 @@ def test_chat_unknown_session_404(agent_client, token):
 
 def test_chat_rejects_resume_kind_session(agent_client, agent_app, token):
     """chat 端点只认 kind="chat" 的会话；resume 会话同样 404（归属+种类一起校验）。"""
-    from agent_runtime.history import create_session
     from agent_runtime.app import verify_user
+    from agent_runtime.history import create_session
 
     user_id = verify_user(token, agent_app.config["HUB_SERVER_URL"])["id"]
     with agent_app.app_context():

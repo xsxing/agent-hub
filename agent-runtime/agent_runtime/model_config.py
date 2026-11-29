@@ -9,7 +9,7 @@
 import os
 from dataclasses import dataclass
 
-from .deepseek import DeepseekClient, MODEL
+from .deepseek import MODEL, DeepseekClient
 
 # reasoning_effort 合法值；None/空 = 用模型默认
 VALID_EFFORTS = ("low", "high", "max")

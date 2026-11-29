@@ -13,8 +13,6 @@ import threading
 
 import pytest
 import requests
-from werkzeug.serving import make_server
-
 from agent_runtime import mcp_tools
 from agent_runtime.framework.config import Settings
 from agent_runtime.framework.models import ToolSpec
@@ -26,6 +24,8 @@ from agent_runtime.framework.tools import (
 )
 from agent_runtime.mcp_tools import ToolAuthError, ToolProxyError
 from tool_bridge.app import create_app as create_client_app
+from werkzeug.serving import make_server
+
 from tests.conftest import login, register
 
 DEAD_P1 = "http://127.0.0.1:1/mcp"

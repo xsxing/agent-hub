@@ -10,15 +10,13 @@ import httpx2
 import litellm
 import openai
 import pytest
-
 from agent_runtime.framework.llm import (
+    LitellmGateway,
     LLMConfig,
     LLMGatewayError,
     LLMResponse,
-    LitellmGateway,
     OpenAICompatibleGateway,
 )
-
 
 # ---------------------------------------------------------------------------
 # 测试替身

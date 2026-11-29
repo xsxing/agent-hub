@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -26,7 +26,7 @@ EventKind = Literal[
 
 
 def _utc_now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 class Action(BaseModel):
@@ -219,15 +219,7 @@ class HandoffEvent(_EventBase):
 
 
 Event = Annotated[
-    Union[
-        UserMessageEvent,
-        AssistantMessageEvent,
-        ToolCallEvent,
-        ToolResultEvent,
-        ErrorEvent,
-        FinishEvent,
-        HandoffEvent,
-    ],
+    UserMessageEvent | AssistantMessageEvent | ToolCallEvent | ToolResultEvent | ErrorEvent | FinishEvent | HandoffEvent,
     Field(discriminator="kind"),
 ]
 

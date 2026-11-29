@@ -3,7 +3,6 @@
 import datetime as dt
 
 import pytest
-
 from agent_runtime.history import (
     append_message,
     create_session,

@@ -627,6 +627,19 @@ def remark_order(order_id: int, note: str) -> dict:
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
 > 一次性生成、不要每次重新生成，原因见「快速开始 · 方式 B」。
 
+## 代码检查（pre-commit）
+
+```bash
+uv sync
+uv run pre-commit install          # 安装 git 钩子（只需一次）
+uv run pre-commit run --all-files  # 手动全量检查
+```
+
+- 每次 `git commit` 前自动运行：基础文件卫生、`ruff check --fix`、`mypy`。
+- 单独运行：`uv run ruff check .`、`uv run mypy`。
+- 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子，Flask-SQLAlchemy 的 ORM 模型模块按约定放行 mypy。
+- 紧急情况可 `git commit --no-verify` 跳过，但不建议。
+
 ## 测试
 
 ```bash

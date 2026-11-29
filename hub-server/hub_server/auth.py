@@ -38,7 +38,7 @@ class ValidationError(ValueError):
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 # ---------- 密码 ----------
@@ -192,8 +192,13 @@ def register():
 @auth_bp.post("/login")
 def login():
     data = _json_body()
-    user = authenticate(data.get("username"), data.get("password")) \
-        if isinstance(data.get("username"), str) and isinstance(data.get("password"), str) else None
+    username = data.get("username")
+    password = data.get("password")
+    user = (
+        authenticate(username, password)
+        if isinstance(username, str) and isinstance(password, str)
+        else None
+    )
     if user is None:
         raise AuthError("用户名或密码错误")
     return jsonify(_token_response(user))

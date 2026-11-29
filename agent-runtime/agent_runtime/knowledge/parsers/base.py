@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from typing import NoReturn
 
 from ...framework.config import Settings
 from ..service import KnowledgeError
@@ -58,7 +59,7 @@ SUPPORTED_EXTENSIONS = frozenset(
 )
 
 
-def fail(message: str, code: str = "parse_failed") -> None:
+def fail(message: str, code: str = "parse_failed") -> NoReturn:
     """抛出 400 业务错误；调用方无需再判断异常类型。"""
     raise KnowledgeError(message, 400, code)
 

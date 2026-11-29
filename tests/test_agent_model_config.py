@@ -1,7 +1,6 @@
 """model_config.resolve 的单元测试：合并、覆盖、回退。"""
 
 import pytest
-
 from agent_runtime.model_config import EffectiveConfig, ModelConfigError, merge
 
 

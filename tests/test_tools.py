@@ -1,7 +1,5 @@
 import pytest
-
-from hub_server import tools
-from hub_server.tools import ToolError, TOOLS, call_tool, tool
+from hub_server.tools import TOOLS, ToolError, call_tool, tool
 
 
 def test_shipped_tools_have_schema_from_type_hints():

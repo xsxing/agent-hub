@@ -13,10 +13,9 @@ import os
 
 from alembic import context
 
-from hub_server.extensions import db
-
 # 导入全部定义模型的模块，autogenerate 才能看到完整 metadata
 from hub_server import models  # noqa: F401
+from hub_server.extensions import db
 
 target_metadata = db.metadata
 

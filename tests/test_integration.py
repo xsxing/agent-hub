@@ -3,10 +3,10 @@
 import json
 
 import pytest
-
 from tool_bridge import call as cli
 from tool_bridge.app import create_app as create_client_app
 from tool_bridge.client import McpCallError, McpClient
+
 from tests.conftest import PASSWORD, bearer, login, register
 
 DEAD_URL = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口
@@ -88,7 +88,7 @@ def test_project_two_calls_on_behalf_of_user(api, client):
     order_id = created.get_json()["data"]["id"]
 
     # 同一个接口，换成 bob 的令牌就查不到 alice 的订单：身份由Hub Server根据令牌识别
-    forbidden = api.post(f"/api/tools/query_order/call", json={"order_id": order_id}, headers=bearer(bob))
+    forbidden = api.post("/api/tools/query_order/call", json={"order_id": order_id}, headers=bearer(bob))
     assert forbidden.status_code == 200
     assert forbidden.get_json()["success"] is False
     assert forbidden.get_json()["error"] == f"订单不存在: {order_id}"

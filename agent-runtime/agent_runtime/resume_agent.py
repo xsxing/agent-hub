@@ -7,10 +7,11 @@ monkeypatch 缝，现有端点与测试无需改写。
 
 from typing import Any
 
-from .framework.agent import LOOP_CAP_TEXT, run as run_agent
+from .framework.agent import LOOP_CAP_TEXT  # noqa: F401
+from .framework.agent import run as run_agent
 from .framework.llm import CallableGateway, LLMConfig
 from .framework.models import AgentSpec, Observation, ToolSpec
-from .framework.presets.resume import (
+from .framework.presets.resume import (  # noqa: F401
     MAX_LOOPS,
     RESUME_AGENT,
     SYSTEM_PROMPT,

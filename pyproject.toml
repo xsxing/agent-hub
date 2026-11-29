@@ -11,8 +11,11 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
     "pytest==9.2.0",
     "reportlab>=4",
+    "ruff>=0.17.6",
 ]
 
 [tool.uv]
@@ -30,3 +33,35 @@ members = [
     "tool-bridge",
     "agent-runtime",
 ]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["**/alembic/versions/**", "web-console", "node_modules", ".venv"]
+
+[tool.ruff.lint]
+# 先启用核心错误、导入排序、pyupgrade 与 bugbear；后续可按需加规则。
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+# B008：测试里大量使用 Settings() 作为默认参数，属于有意写法。
+ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["hub-server/hub_server", "tool-bridge/tool_bridge", "agent-runtime/agent_runtime"]
+exclude = ["/alembic/versions/"]
+ignore_missing_imports = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# Flask-SQLAlchemy 的 db.Model 是运行时动态基类，mypy 无法解析；
+# 模型模块单独放行，避免把 ORM 声明误报成语法错误。
+[[tool.mypy.overrides]]
+module = [
+    "hub_server.models",
+    "agent_runtime.models",
+    "agent_runtime.skills.models",
+    "agent_runtime.knowledge.models",
+]
+ignore_errors = true

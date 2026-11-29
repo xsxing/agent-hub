@@ -1,7 +1,6 @@
 """框架环境配置：默认值、布尔/整数解析与非法值 fail fast。"""
 
 import pytest
-
 from agent_runtime.framework.config import ConfigError, Settings
 
 

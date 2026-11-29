@@ -18,7 +18,7 @@ _TERMINAL = ("ready", "failed", "cancelled")
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def _access_filter(user: dict):
@@ -175,7 +175,7 @@ def create_jobs(
     return {
         "jobs": [
             job_payload(job, kb, doc)
-            for job, doc in zip(created, created_docs)
+            for job, doc in zip(created, created_docs, strict=True)
         ],
         "skipped": skipped,
     }

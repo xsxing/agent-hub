@@ -11,11 +11,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, inspect, select
-from sqlalchemy.orm import Session
-
 from agent_runtime.framework.models import (
     AssistantMessageEvent,
     ErrorEvent,
@@ -36,6 +31,10 @@ from agent_runtime.framework.persistence import (
 )
 from agent_runtime.history import create_session
 from agent_runtime.models import AgentEvent, AgentFile, AgentRun
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, select
+from sqlalchemy.orm import Session
 
 AGENT_INI = "agent-runtime/agent_runtime/alembic.ini"
 NEW_TABLES = {"agent_runs", "agent_events", "agent_files"}
@@ -470,9 +469,9 @@ def test_db_file_store_isolation_upsert_and_missing(db_session):
     assert isinstance(rows[0].updated_at, dt.datetime)
 
     # B 写同名路径不会覆盖 A
-    store.write(sid_b, "notes/a.txt", "B 的内容".encode("utf-8"))
+    store.write(sid_b, "notes/a.txt", "B 的内容".encode())
     assert store.read(sid_a, "notes/a.txt") == b"hello v2"
-    assert store.read(sid_b, "notes/a.txt") == "B 的内容".encode("utf-8")
+    assert store.read(sid_b, "notes/a.txt") == "B 的内容".encode()
 
     # 缺失与删除
     assert store.read(sid_a, "nope.txt") is None

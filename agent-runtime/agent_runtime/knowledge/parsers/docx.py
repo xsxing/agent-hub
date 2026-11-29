@@ -6,7 +6,6 @@ import io
 import re
 
 from docx import Document
-from docx.document import Document as _Document
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table

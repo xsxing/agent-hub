@@ -2,8 +2,6 @@
 
 import datetime as dt
 
-from sqlalchemy import select, update
-
 from agent_runtime.framework.models import UserMessageEvent
 from agent_runtime.framework.persistence import (
     DbFileStore,
@@ -13,10 +11,11 @@ from agent_runtime.framework.persistence import (
 )
 from agent_runtime.history import create_session
 from agent_runtime.models import AgentEvent, AgentFile, AgentRun
+from sqlalchemy import select, update
 
 
 def _old() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=60)
+    return dt.datetime.now(dt.UTC) - dt.timedelta(days=60)
 
 
 def test_start_recovers_stale_running(agent_db):
@@ -67,7 +66,7 @@ def test_purge_older_than_deletes_expired_only(agent_db):
     )
     DbFileStore(agent_db).write(fresh_sid, "fresh.txt", b"fresh")
 
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
+    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(days=30)
     result = purge_older_than(agent_db, cutoff)
 
     assert result == {"runs": 1, "events": 1, "files": 1}

@@ -1,7 +1,6 @@
 """供应商预设目录与 provider 推导的单元测试。"""
 
 import pytest
-
 from hub_server.model_config import PROVIDER_PRESETS, derive_provider
 
 

@@ -12,8 +12,8 @@ import json
 
 import pytest
 import requests
-
 from agent_runtime.app import AuthError, AuthUnavailable, create_app, verify_user
+
 from tests.conftest import login, register
 
 DEAD_AUTH_URL = "http://127.0.0.1:1"  # 没有服务在监听的端口

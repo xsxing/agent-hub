@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from agent_runtime.framework.agent import LOOP_CAP_TEXT, build_messages, run
 from agent_runtime.framework.llm import (
     CallableGateway,
@@ -14,7 +13,6 @@ from agent_runtime.framework.llm import (
 )
 from agent_runtime.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
 from agent_runtime.framework.tools import (
-    ResolvedTools,
     StaticToolSource,
     ToolContext,
     resolve_tools,

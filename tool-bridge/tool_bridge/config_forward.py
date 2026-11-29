@@ -40,7 +40,7 @@ def fetch_model_config(server_url: str, token: str, timeout: float = 5.0) -> dic
         raise ConfigForwardError(f"配置服务返回异常状态（HTTP {response.status_code}）")
     try:
         data = response.json()
-    except ValueError as e:
+    except ValueError:
         raise ConfigForwardError("配置服务响应格式异常") from None
     if not isinstance(data, dict):
         raise ConfigForwardError("配置服务响应格式异常")

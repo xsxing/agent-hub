@@ -15,7 +15,6 @@ session 参数约定（所有函数相同）：
 """
 
 import uuid
-from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,12 +33,12 @@ def _kinds() -> tuple[str, ...]:
     return tuple(AGENTS)
 
 
-def _resolve(session: Optional[Session]):
+def _resolve(session: Session | None):
     """session 为 None 时回退到当前应用上下文的 db.session。"""
     return session if session is not None else db.session
 
 
-def create_session(user_id: int, kind: str, session: Optional[Session] = None) -> str:
+def create_session(user_id: int, kind: str, session: Session | None = None) -> str:
     """新建一个会话，返回 uuid4 生成的 session_id。kind 为 "chat" 或 "resume"。"""
     kinds = _kinds()
     if kind not in kinds:
@@ -51,8 +50,8 @@ def create_session(user_id: int, kind: str, session: Optional[Session] = None) -
 
 
 def get_session_row(
-    session_id: str, session: Optional[Session] = None
-) -> Optional[dict]:
+    session_id: str, session: Session | None = None
+) -> dict | None:
     """按 session_id 查会话；不存在返回 None。
 
     返回 dict 的键：session_id, user_id, kind, created_at。
@@ -66,7 +65,7 @@ def append_message(
     session_id: str,
     role: str,
     content: str,
-    session: Optional[Session] = None,
+    session: Session | None = None,
 ) -> None:
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。"""
     if role not in ROLES:
@@ -78,7 +77,7 @@ def append_message(
 
 
 def list_messages(
-    session_id: str, limit: int = 200, session: Optional[Session] = None
+    session_id: str, limit: int = 200, session: Session | None = None
 ) -> list[dict]:
     """按 id 升序返回会话的最近 limit 条消息。
 

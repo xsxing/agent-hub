@@ -7,7 +7,6 @@ import zipfile
 from dataclasses import replace
 
 import pytest
-
 from agent_runtime.framework.config import Settings
 from agent_runtime.skills.package import SkillParseError, parse_skill_upload
 

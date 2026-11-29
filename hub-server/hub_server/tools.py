@@ -54,7 +54,7 @@ def _to_text(value) -> str:
 
     def serialize(item):
         if isinstance(item, dt.datetime):  # 时间统一输出 UTC 的 "YYYY-MM-DD HH:MM:SS"
-            moment = item if item.tzinfo is None else item.astimezone(dt.timezone.utc)
+            moment = item if item.tzinfo is None else item.astimezone(dt.UTC)
             return moment.strftime("%Y-%m-%d %H:%M:%S")
         if isinstance(item, Decimal):  # 数值列（如订单金额）按数字输出，不带引号
             return float(item)

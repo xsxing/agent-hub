@@ -6,13 +6,15 @@ import secrets
 from flask import Flask, jsonify
 from sqlalchemy import create_engine, inspect
 
-from . import orders  # noqa: F401  导入即注册工具
+from . import (
+    orders,  # noqa: F401  导入即注册工具
+    resumes,  # noqa: F401  导入即注册工具
+)
 from .admin import admin_bp
-from .model_config_admin import config_bp
-from . import resumes  # noqa: F401  导入即注册工具
 from .auth import auth_bp
 from .extensions import db
 from .mcp_endpoint import mcp_bp
+from .model_config_admin import config_bp
 
 # 与 alembic/env.py 保持一致的开发默认值（本地 compose 的 db 服务）
 DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server"

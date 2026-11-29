@@ -6,14 +6,13 @@ import io
 from dataclasses import replace
 
 import pytest
+from agent_runtime.framework.config import Settings
+from agent_runtime.knowledge.parsers import extract_document, validate_file_type
+from agent_runtime.knowledge.service import KnowledgeError
 from docx import Document
 from openpyxl import Workbook
 from reportlab.lib import pdfencrypt
 from reportlab.pdfgen import canvas
-
-from agent_runtime.framework.config import Settings
-from agent_runtime.knowledge.parsers import extract_document, validate_file_type
-from agent_runtime.knowledge.service import KnowledgeError
 
 
 def pdf_bytes(text: str = "退款政策 15 天", pages: int = 1, encrypt: bool = False) -> bytes:
@@ -91,7 +90,7 @@ def test_html_removes_scripts_and_styles():
       <iframe src="x"></iframe>
       <h1>退款政策</h1><p>15 天可退</p>
     </body></html>
-    """.encode("utf-8")
+    """.encode()
     parsed = extract_document("policy.html", html, Settings())
     assert parsed.format == "html"
     assert "退款政策" in parsed.text

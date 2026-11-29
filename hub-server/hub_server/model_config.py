@@ -195,13 +195,13 @@ def save_config(
         raise ConfigError("更换供应商后请重新填写 API Key")
     if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
-        row.model_options = None
+        row.model_options = None  # type: ignore[assignment]
     row.base_url = resolved_base_url
     row.provider = provider_id
     if api_key:  # 空值 = 保持旧密文
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
     row.model = model
-    row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None
+    row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
     db.session.add(row)
     db.session.commit()
     return row

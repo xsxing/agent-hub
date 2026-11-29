@@ -55,7 +55,10 @@ def _dispatch(method: str, params: dict) -> dict:
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             raise _RpcError(-32602, "Invalid params: arguments 必须是对象")
-        text, is_error = call_tool(params.get("name"), arguments)
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise _RpcError(-32602, "Invalid params: name 必须是字符串")
+        text, is_error = call_tool(name, arguments)
         return {"content": [{"type": "text", "text": text}], "isError": is_error}
     raise _RpcError(-32601, "Method not found")
 

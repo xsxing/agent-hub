@@ -1,6 +1,6 @@
 """管理员用户管理接口的测试。"""
 
-from tests.conftest import PASSWORD, bearer, login, register
+from tests.conftest import bearer, login, register
 
 
 def _setup(app_client):
@@ -122,11 +122,10 @@ def test_delete_user_cascades_and_revokes_tokens(client):
 
 def test_last_admin_helper_is_defense_in_depth(client, app):
     """最后一个管理员保护：API 层只能靠"改/删自己"先拦截，helper 是纵深防御。"""
-    from sqlalchemy import select
-
     from hub_server.admin import _is_last_admin
     from hub_server.extensions import db
     from hub_server.models import User
+    from sqlalchemy import select
 
     register(client, "solo")  # 首个用户 = 唯一管理员
     with app.app_context():

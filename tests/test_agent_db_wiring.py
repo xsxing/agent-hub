@@ -1,7 +1,6 @@
 """create_app 数据库接线的集成测试：走 create_app()，验证连接串、时区与启动自检。"""
 
 import pytest
-
 from agent_runtime.app import create_app
 
 
@@ -23,7 +22,6 @@ def test_agent_app_wires_migrated_database(agent_app, agent_database_url):
 
     # 走应用自身的 db.session 落一条数据，确认引擎连的就是用例库
     from agent_runtime import history
-    from agent_runtime.extensions import db
 
     with agent_app.app_context():
         sid = history.create_session(42, "chat")  # session=None → db.session

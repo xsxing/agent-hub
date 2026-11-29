@@ -11,14 +11,13 @@ import threading
 import bcrypt
 import psycopg
 import pytest
+from agent_runtime.app import create_app as _agent_create_app
 from alembic import command
 from alembic.config import Config
+from hub_server.app import create_app
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from werkzeug.serving import make_server
-
-from agent_runtime.app import create_app as _agent_create_app
-from hub_server.app import create_app
 
 PASSWORD = "password123"
 

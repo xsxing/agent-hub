@@ -23,7 +23,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, scoped_session
 
 from ..models import AgentEvent, AgentFile, AgentRun
 from .models import Event, Usage
@@ -47,7 +47,7 @@ STALE_RUN_AFTER = dt.timedelta(minutes=15)
 
 def _utc_now() -> dt.datetime:
     """当前 UTC 时间（带时区），用于结束时间/updated_at。"""
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def _metrics_json(metrics: dict | Usage | None) -> dict | None:
@@ -66,7 +66,7 @@ class RunStore:
     并发开始运行时数据库只允许一个成功，其余抛 :class:`SessionBusy`。
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session | scoped_session[Session]):
         self._session = session
 
     def start(self, session_id: str, agent: str) -> str:
@@ -143,7 +143,7 @@ class RunStore:
             .values(cancel_requested=True)
         )
         self._session.commit()
-        return result.rowcount > 0
+        return result.rowcount > 0  # type: ignore[attr-defined]
 
     def is_cancelled(self, run_id: str) -> bool:
         """读取取消标记；运行不存在时返回 False。"""
@@ -217,13 +217,13 @@ def purge_older_than(session: Session, cutoff: dt.datetime) -> dict[str, int]:
     if run_ids:
         events = session.execute(
             delete(AgentEvent).where(AgentEvent.run_id.in_(run_ids))
-        ).rowcount
+        ).rowcount  # type: ignore[attr-defined]
         runs = session.execute(
             delete(AgentRun).where(AgentRun.id.in_(run_ids))
-        ).rowcount
+        ).rowcount  # type: ignore[attr-defined]
     files = session.execute(
         delete(AgentFile).where(AgentFile.updated_at < cutoff)
-    ).rowcount
+    ).rowcount  # type: ignore[attr-defined]
     session.commit()
     return {"runs": runs, "events": events, "files": files}
 
@@ -231,7 +231,7 @@ def purge_older_than(session: Session, cutoff: dt.datetime) -> dict[str, int]:
 class EventStore:
     """事件流存储：追加事件、按会话分页读取并反序列化回 Event。"""
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session | scoped_session[Session]):
         self._session = session
 
     def append(self, event: Event) -> int:
@@ -321,7 +321,7 @@ class DbFileStore:
     多个 worker 同时写同一路径时不会因唯一约束报错。
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session | scoped_session[Session]):
         self._session = session
 
     def read(self, session_id: str, path: str) -> bytes | None:
@@ -385,7 +385,7 @@ class DbFileStore:
             )
         )
         self._session.commit()
-        return result.rowcount > 0
+        return result.rowcount > 0  # type: ignore[attr-defined]
 
     def exists(self, session_id: str, path: str) -> bool:
         found = self._session.scalar(

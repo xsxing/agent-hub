@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from .agent import run as run_agent
 from .llm import LLMConfig, LLMGateway
@@ -22,7 +23,7 @@ from .models import (
     ToolSpec,
     Usage,
 )
-from .tools import ToolContext, ToolSource
+from .tools import ToolContext
 from .workspace import WorkspaceToolSource
 
 DELEGATE_TOOL = ToolSpec(

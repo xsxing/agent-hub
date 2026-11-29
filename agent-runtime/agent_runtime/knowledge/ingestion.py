@@ -22,7 +22,7 @@ from .service import KnowledgeError
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def validate_upload(
@@ -149,7 +149,7 @@ def process_document(
             vectors = provider.embed([chunk.content for chunk in batch])
             if len(vectors) != len(batch):
                 raise EmbeddingUnavailable("embedding 返回数量与切块数量不一致")
-            for chunk, vector in zip(batch, vectors):
+            for chunk, vector in zip(batch, vectors, strict=True):
                 db.session.add(
                     KbChunk(
                         kb_id=doc.kb_id,

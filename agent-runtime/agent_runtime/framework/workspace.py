@@ -20,8 +20,9 @@ import re
 import stat as stat_module
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path, PurePath
-from typing import Any, Iterable, Iterator
+from typing import Any
 
 try:  # Linux/POSIX 才有 resource；导入失败时终端资源限制自动降级
     import resource
@@ -870,7 +871,10 @@ class WorkspaceToolSource:
     # -- glob -------------------------------------------------------------
 
     def _glob(self, workspace: Workspace, arguments: dict[str, Any]) -> Observation:
-        pattern = _validate_pattern(arguments.get("pattern"), tool="glob")
+        pattern = arguments.get("pattern")
+        if not isinstance(pattern, str):
+            return Observation(ok=False, text="glob 的 pattern 必须是字符串")
+        pattern = _validate_pattern(pattern, tool="glob")
         start = arguments.get("path", ".")
         if start is None:
             start = "."

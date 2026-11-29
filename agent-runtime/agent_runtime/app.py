@@ -20,12 +20,12 @@ from sqlalchemy import inspect
 from . import mcp_tools, resume_agent
 from .agents import AGENTS, get_agent, list_agents
 from .config_forward_proxy import ConfigFetchError, fetch_backend_config
-from .deepseek import DeepseekError, _default_deepseek
+from .deepseek import DeepseekError
 from .extensions import db
 from .framework.agent import build_messages as build_agent_messages
 from .framework.agent import run as run_agent_runtime
 from .framework.config import Settings
-from .framework.llm import LLMConfig, LLMResponse, LitellmGateway
+from .framework.llm import LitellmGateway, LLMConfig, LLMResponse
 from .framework.models import ToolBinding
 from .framework.orchestration import run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
@@ -42,7 +42,7 @@ from .knowledge.service import (
     set_session_kbs,
 )
 from .mcp_tools import ToolAuthError, ToolProxyError
-from .model_config import ModelConfigError, merge
+from .model_config import merge
 from .models import ChatSession
 from .skills.api import bp as skills_bp
 from .skills.runtime import apply_skills
@@ -459,7 +459,7 @@ def create_app(
         history_rows = list_messages(session_id)
         token = request.headers["Authorization"][len("Bearer "):]
 
-        run_store = RunStore(db.session)
+        run_store = RunStore(db.session)  # type: ignore[arg-type]
         try:
             run_id = run_store.start(session_id, agent.name)
         except SessionBusy:
@@ -472,13 +472,13 @@ def create_app(
         messages = build_agent_messages(
             history_rows, message, agent.system_prompt, agent.history_limit
         )
-        event_store = EventStore(db.session)
+        event_store = EventStore(db.session)  # type: ignore[arg-type]
 
         def sink(event):
             event_store.append(event)
 
         def cancel_check() -> bool:
-            return RunStore(db.session).is_cancelled(run_id)
+            return RunStore(db.session).is_cancelled(run_id)  # type: ignore[arg-type]
 
         try:
             if agent.name == "resume":
@@ -738,7 +738,7 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None or _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
-        cancelled = RunStore(db.session).request_cancel(session_id)
+        cancelled = RunStore(db.session).request_cancel(session_id)  # type: ignore[arg-type]
         return jsonify({"session_id": session_id, "cancelled": cancelled})
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/events")
@@ -753,7 +753,7 @@ def create_app(
             return jsonify({"error": "invalid_request", "message": "after_id/limit 必须是整数"}), 400
         if after_id < 0 or not 1 <= limit <= 500:
             return jsonify({"error": "invalid_request", "message": "after_id >= 0 且 limit 在 1..500"}), 400
-        events = EventStore(db.session).list(session_id, after_id, limit)
+        events = EventStore(db.session).list(session_id, after_id, limit)  # type: ignore[arg-type]
         return jsonify([event.model_dump(mode="json") for event in events])
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/usage")
@@ -761,7 +761,7 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None or _owned_session(session_id, agent.name) is None:
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
-        return jsonify({"session_id": session_id, **RunStore(db.session).usage(session_id)})
+        return jsonify({"session_id": session_id, **RunStore(db.session).usage(session_id)})  # type: ignore[arg-type]
 
     # —— 简历转发端点：转发到Tool Bridge的简历工具，身份由请求头令牌经链路传递 ——
 

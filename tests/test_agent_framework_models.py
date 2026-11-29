@@ -1,8 +1,6 @@
 """框架 pydantic 模型：校验、序列化与事件判别联合。"""
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
-
 from agent_runtime.framework.models import (
     Action,
     AgentResult,
@@ -20,6 +18,7 @@ from agent_runtime.framework.models import (
     Usage,
     UserMessageEvent,
 )
+from pydantic import TypeAdapter, ValidationError
 
 
 def test_action_and_observation_round_trip():

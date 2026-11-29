@@ -115,7 +115,7 @@ class Settings:
     embedding_batch_size: int = 32
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
             workspace_tools_enabled=_env_bool(

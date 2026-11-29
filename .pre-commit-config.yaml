@@ -1,0 +1,33 @@
+# 本地提交前检查：基础文件卫生 + ruff + mypy。
+# 安装：uv run pre-commit install
+# 全量运行：uv run pre-commit run --all-files
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: '(^|/)alembic/versions/'
+      - id: end-of-file-fixer
+        exclude: '(^|/)alembic/versions/'
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff
+        args: [--fix]
+
+  # mypy 使用项目自己的 uv 环境，确保能解析 flask/sqlalchemy 等依赖；
+  # pyproject.toml 的 [tool.mypy] 已限定 files/exclude。
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: uv run mypy
+        language: system
+        types: [python]
+        pass_filenames: false

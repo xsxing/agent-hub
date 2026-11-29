@@ -49,9 +49,10 @@ def _user_dict(user: User) -> dict:
 
 
 def _admin_count() -> int:
-    return db.session.scalar(
+    count = db.session.scalar(
         select(func.count()).select_from(User).where(User.role == "admin")
     )
+    return int(count or 0)
 
 
 def _is_last_admin(target: User) -> bool:

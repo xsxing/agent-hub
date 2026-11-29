@@ -11,8 +11,9 @@ from __future__ import annotations
 import inspect
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 import httpx2
 import openai
@@ -115,7 +116,7 @@ class FakeGateway:
         ]
         self.seen: list[dict[str, Any]] = []
 
-    def add(self, content: str, tool_calls: list[dict[str, Any]] | None = None) -> "FakeGateway":
+    def add(self, content: str, tool_calls: list[dict[str, Any]] | None = None) -> FakeGateway:
         self.script.append(LLMResponse(content=content, tool_calls=tool_calls or []))
         return self
 

@@ -5,7 +5,6 @@
 """
 
 import pytest
-
 import tool_bridge.config_forward as config_forward
 from tool_bridge.app import create_app
 

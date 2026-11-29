@@ -54,7 +54,7 @@ def cleanup_workspaces(root: Path, cutoff: dt.datetime) -> int:
 
 def main() -> int:
     settings = Settings.from_env()
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(
+    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(
         days=settings.retention_days
     )
     url = os.environ.get("AGENT_RUNTIME_DATABASE_URL") or DEFAULT_DATABASE_URL

@@ -1,14 +1,12 @@
 import datetime as dt
-import json
-
-import jwt
-import pytest
-
-from sqlalchemy import select
 
 import hub_server.auth as auth
+import jwt
+import pytest
 from hub_server.extensions import db
 from hub_server.models import User
+from sqlalchemy import select
+
 from tests.conftest import PASSWORD, bearer, login, register
 
 
@@ -100,7 +98,7 @@ def test_mcp_requires_valid_token(client):
 
     assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": "Bearer garbage"}).status_code == 401
 
-    forged = jwt.encode({"iss": auth.ISSUER, "sub": "1", "exp": dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)},
+    forged = jwt.encode({"iss": auth.ISSUER, "sub": "1", "exp": dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)},
                         "another-secret-" * 4, algorithm="HS256")
     assert client.post("/mcp", json=rpc, headers={**accept, "Authorization": f"Bearer {forged}"}).status_code == 401
 

@@ -31,7 +31,7 @@ def is_admin(user: dict[str, Any]) -> bool:
 
 
 def _now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+    return dt.datetime.now(dt.UTC)
 
 
 def can_read(skill: Skill, user: dict[str, Any]) -> bool:

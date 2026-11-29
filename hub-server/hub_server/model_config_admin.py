@@ -4,6 +4,7 @@ import requests as http_requests
 from flask import Blueprint, jsonify, request
 
 from .auth import AuthError, user_from_access_token
+from .extensions import db
 from .model_config import (
     PROVIDER_PRESETS,
     VALID_EFFORTS,
@@ -20,7 +21,6 @@ from .model_config import (
     save_model_options,
     stored_model_options,
 )
-from .extensions import db
 
 config_bp = Blueprint("model_config", __name__, url_prefix="/api")
 

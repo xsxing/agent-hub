@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Callable, Protocol
+from collections.abc import Callable
+from typing import Any, Protocol
 
 from ..framework.config import Settings
 from .models import KB_VECTOR_DIM

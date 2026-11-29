@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx2
-from mcp.shared.exceptions import MCPError as McpError
 from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError as McpError
 
 # 与服务端约定：未通过认证时返回的 JSON-RPC 错误码
 UNAUTHORIZED = -32001
@@ -81,7 +81,9 @@ class McpClient:
             return McpCallError("protocol", f"MCP 服务返回错误 [{exc.code}]: {exc.message}")
         if isinstance(exc, (httpx2.HTTPError, OSError)):
             return McpCallError("network", f"连不上 MCP 服务 {self.url}: {exc}")
-        return exc
+        if isinstance(exc, Exception):
+            return exc
+        return McpCallError("protocol", f"未知异常: {exc}")
 
     # ---------- 异步接口 ----------
 

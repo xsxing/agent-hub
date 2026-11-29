@@ -1,9 +1,8 @@
 """多 agent 编排：delegate、handoff、事件归属与深度限制。"""
 
-import pytest
 
 from agent_runtime.framework.llm import FakeGateway, LLMConfig
-from agent_runtime.framework.models import AgentSpec, ToolBinding
+from agent_runtime.framework.models import AgentSpec
 from agent_runtime.framework.orchestration import run_orchestrated
 from agent_runtime.framework.tools import ToolContext
 

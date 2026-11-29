@@ -64,8 +64,10 @@ def _read_upload() -> tuple[str, bytes, str, bool]:
     content = body.get("content")
     if not isinstance(content, str) or not content.strip():
         raise SkillError("content 必须是非空字符串")
-    filename = body.get("filename") if isinstance(body.get("filename"), str) else "SKILL.md"
-    visibility = body.get("visibility") if isinstance(body.get("visibility"), str) else "private"
+    raw_filename = body.get("filename")
+    filename = raw_filename if isinstance(raw_filename, str) else "SKILL.md"
+    raw_visibility = body.get("visibility")
+    visibility = raw_visibility if isinstance(raw_visibility, str) else "private"
     replace = bool(body.get("replace"))
     return filename, content.encode("utf-8"), visibility, replace
 

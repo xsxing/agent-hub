@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tests.conftest import PASSWORD, bearer, login, register
+from tests.conftest import bearer, login, register
 
 CFG_URL = "/api/admin/model-config"
 TEST_URL = "/api/admin/model-config/test"

@@ -7,13 +7,13 @@ import io
 from dataclasses import replace
 
 import pytest
-
 from agent_runtime.extensions import db
 from agent_runtime.framework.config import Settings
 from agent_runtime.kb_worker import process_claimed_job
 from agent_runtime.knowledge.embeddings import EmbeddingUnavailable, FakeEmbeddingProvider
 from agent_runtime.knowledge.jobs import claim_job, recover_stale_jobs
-from agent_runtime.knowledge.models import KbDocument, KbJob
+from agent_runtime.knowledge.models import KbJob
+
 from tests.conftest import login, register
 
 
@@ -267,7 +267,7 @@ def test_stale_running_job_is_failed(agent_client, agent_app, token, fake_embedd
     with agent_app.app_context():
         job = claim_job()
         assert job is not None
-        job.started_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        job.started_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
         db.session.commit()
         recovered = recover_stale_jobs(replace(Settings(), kb_job_stale_seconds=1))
         assert recovered == 1
