@@ -368,7 +368,7 @@ uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 uv run alembic -c agent-runtime/agent_runtime/alembic.ini heads
 
 # 按保留天数清理运行/事件/文件/工作区
-AGENT_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent' \
+AGENT_RUNTIME_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 

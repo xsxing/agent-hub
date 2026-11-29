@@ -1,10 +1,10 @@
 # agent-hub gateway：nginx 配置模板
 # 部署形态下 nginx 是整套应用的唯一入口：浏览器只访问该服务。
 # 部署路由以本文件为准；web-console/vite.config.js 的 dev 代理仅用于本地开发，规则需保持一致：
-#   /api/auth、/api/admin → $UPSTREAM_SERVER（Hub Server，hub-server，认证 + 管理）
-#   /api/model-config/options、/api/model-config/providers → $UPSTREAM_SERVER
+#   /api/auth、/api/admin → $UPSTREAM_HUB_SERVER（Hub Server，hub-server，认证 + 管理）
+#   /api/model-config/options、/api/model-config/providers → $UPSTREAM_HUB_SERVER
 #     （模型选项 / 供应商预设，登录用户可读，不含 key）
-#   其余 /api → $UPSTREAM_AGENT（Agent Runtime，agent，聊天/简历接口）
+#   其余 /api → $UPSTREAM_AGENT_RUNTIME（Agent Runtime，agent，聊天/简历接口）
 # 注意：/api/model-config/current 含明文 Key，仅供 agent 内部转发，不在此暴露。
 # 由 nginx 官方镜像的 /etc/nginx/templates 机制用 envsubst 渲染
 # （只替换 ${VAR}，nginx 自身的 $variable 不受影响），见 gateway/Dockerfile。
@@ -31,7 +31,7 @@ server {
 
     # 认证相关接口 → Hub Server（与 vite.config.js 的 /api/auth 规则一致）
     location /api/auth {
-        set $auth_upstream ${UPSTREAM_SERVER};
+        set $auth_upstream ${UPSTREAM_HUB_SERVER};
         proxy_pass $auth_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -42,7 +42,7 @@ server {
 
     # 管理员接口（用户管理 / 模型配置）→ Hub Server
     location /api/admin {
-        set $admin_upstream ${UPSTREAM_SERVER};
+        set $admin_upstream ${UPSTREAM_HUB_SERVER};
         proxy_pass $admin_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -53,7 +53,7 @@ server {
 
     # 模型选项 / 供应商预设（登录用户可读，不含 key）→ Hub Server；精确匹配，避免暴露 /current
     location = /api/model-config/options {
-        set $options_upstream ${UPSTREAM_SERVER};
+        set $options_upstream ${UPSTREAM_HUB_SERVER};
         proxy_pass $options_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -63,7 +63,7 @@ server {
     }
 
     location = /api/model-config/providers {
-        set $providers_upstream ${UPSTREAM_SERVER};
+        set $providers_upstream ${UPSTREAM_HUB_SERVER};
         proxy_pass $providers_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -74,7 +74,7 @@ server {
 
     # 其余 API（聊天/简历等）→ Agent Runtime（与 vite.config.js 的 /api 规则一致）
     location /api {
-        set $api_upstream ${UPSTREAM_AGENT};
+        set $api_upstream ${UPSTREAM_AGENT_RUNTIME};
         proxy_pass $api_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host $host;

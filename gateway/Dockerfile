@@ -32,7 +32,7 @@ RUN npm run build
 FROM nginx:1.27-alpine
 
 # nginx 官方镜像启动时用 envsubst 渲染 templates/*.template 到 conf.d/
-# UPSTREAM_SERVER / UPSTREAM_AGENT 由 compose 注入
+# UPSTREAM_HUB_SERVER / UPSTREAM_AGENT_RUNTIME 由 compose 注入
 COPY gateway/nginx/default.conf.template /etc/nginx/templates/default.conf.template
 COPY gateway/nginx/10-check-upstream-env.sh /docker-entrypoint.d/10-check-upstream-env.sh
 RUN chmod +x /docker-entrypoint.d/10-check-upstream-env.sh

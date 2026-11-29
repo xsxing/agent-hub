@@ -51,7 +51,7 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
 # ---------- 本地保存的登录状态 ----------
 
 def _credentials_path() -> Path:
-    return Path(os.environ.get("MCP_CLIENT_CREDENTIALS")
+    return Path(os.environ.get("TOOL_BRIDGE_CREDENTIALS")
                 or Path.home() / ".agent_hub_credentials.json")
 
 
@@ -159,7 +159,7 @@ def cmd_call(args) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tool_bridge.call", description="通过 MCP 调用Hub Server的工具")
-    default_server = os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
+    default_server = os.environ.get("HUB_SERVER_MCP_URL", "http://127.0.0.1:8001/mcp")
     parser.add_argument("--server", default=default_server, help="Hub Server的 MCP 地址")
     parser.add_argument("--auth-url", help="Hub Server的认证接口地址，默认与 MCP 地址同源")
     sub = parser.add_subparsers(dest="command", required=True)

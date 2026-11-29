@@ -44,7 +44,7 @@ def test_invalid_token_401(agent_client):
 
 
 def test_auth_server_down_502(agent_app, monkeypatch):
-    monkeypatch.setenv("AUTH_SERVER_URL", DEAD_AUTH_URL)
+    monkeypatch.setenv("HUB_SERVER_URL", DEAD_AUTH_URL)
     app = create_app()
     client = app.test_client()
     response = client.get("/api/resume/list", headers={"Authorization": "Bearer whatever"})
@@ -140,18 +140,18 @@ def test_valid_token_passes(agent_app, live_server, client):
     token = tokens["access_token"]
 
     with agent_app.test_request_context():
-        user = verify_user(token, current_app.config["AUTH_SERVER_URL"])
+        user = verify_user(token, current_app.config["HUB_SERVER_URL"])
         assert user == {"id": 1, "username": "alice", "role": "admin"}
 
     # 令牌无效时 verify_user 抛 AuthError
     with agent_app.test_request_context():
         with pytest.raises(AuthError):
-            verify_user("garbage", agent_app.config["AUTH_SERVER_URL"])
+            verify_user("garbage", agent_app.config["HUB_SERVER_URL"])
 
 
 def test_config_defaults(agent_app):
-    assert agent_app.config["AUTH_SERVER_URL"].startswith("http://127.0.0.1:")
-    assert agent_app.config["MCP_CLIENT_URL"] == "http://127.0.0.1:8002"
+    assert agent_app.config["HUB_SERVER_URL"].startswith("http://127.0.0.1:")
+    assert agent_app.config["TOOL_BRIDGE_URL"] == "http://127.0.0.1:8002"
     assert callable(agent_app.config["DEEPSEEK"])
 
 
@@ -162,24 +162,24 @@ def test_create_app_starts_without_api_key_config_checked_lazily(monkeypatch, ag
     （此前是启动即 RuntimeError，见 openspec change add-user-management-and-model-config）。
     """
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     app = create_app()
     assert app.config["DEEPSEEK"] is not None
 
 
 def test_explicit_urls_override_env(monkeypatch, agent_database_url):
-    monkeypatch.setenv("AUTH_SERVER_URL", "http://from-env:9999")
-    monkeypatch.setenv("MCP_CLIENT_URL", "http://from-env:8888")
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
+    monkeypatch.setenv("HUB_SERVER_URL", "http://from-env:9999")
+    monkeypatch.setenv("TOOL_BRIDGE_URL", "http://from-env:8888")
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     app = create_app(auth_url="http://explicit-auth:1", mcp_url="http://explicit-mcp:2")
-    assert app.config["AUTH_SERVER_URL"] == "http://explicit-auth:1"
-    assert app.config["MCP_CLIENT_URL"] == "http://explicit-mcp:2"
+    assert app.config["HUB_SERVER_URL"] == "http://explicit-auth:1"
+    assert app.config["TOOL_BRIDGE_URL"] == "http://explicit-mcp:2"
 
 
 def test_injected_deepseek_is_stored(monkeypatch, agent_database_url):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)  # 注入 fake 时不应要求真实 Key
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 库须已迁移，启动自检才能过
     fake = lambda messages, tools=None, temperature=0.3: ("ok", [])  # noqa: E731
     app = create_app(deepseek=fake)
     assert app.config["DEEPSEEK"] is fake

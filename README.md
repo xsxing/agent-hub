@@ -15,7 +15,7 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
 > Tool Bridge=`tool-bridge/` / `tool_bridge`，Agent Runtime=`agent-runtime/` / `agent_runtime`，
 > Web Console=`web-console/`，Gateway=`gateway/`。
-> 内部稳定标识 `JWT issuer` 与 MCP `serverInfo.name` 仍为 `agent-hub-server`，避免历史令牌和 MCP 客户端失效。
+> 内部稳定标识 `JWT issuer` 与 MCP `serverInfo.name` 仍为 `agent-hub-hub-server`，避免历史令牌和 MCP 客户端失效。
 
 ```
 浏览器
@@ -57,8 +57,8 @@ gateway/nginx :8080
               │ client :8002    │◀─────────┘              ▼
               │ REST 工具代理   │  工具发现/执行   ┌──────────────────────┐
               └─────────────────┘                  │ PostgreSQL            │
-                                                   │  agent_hub             │
-                                                   │  agent_hub_agent       │
+                                                   │  agent_hub_hub_server             │
+                                                   │  agent_hub_agent_runtime       │
                                                    └──────────────────────┘
                                                    ┌──────────────────────┐
                                                    │ workspace 命名卷      │
@@ -227,7 +227,7 @@ uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 if [ ! -f .env.local ]; then
   cat > .env.local <<EOF
 JWT_SECRET=$(uv run python -c 'import secrets; print(secrets.token_hex(32))')
-AGENT_DATABASE_URL=postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent
+AGENT_RUNTIME_DATABASE_URL=postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime
 # DEEPSEEK_API_KEY=sk-...   # 可选：不在 /settings 配置时的回退 Key
 EOF
   chmod 600 .env.local
@@ -249,11 +249,11 @@ set -a; source .env.local; set +a
 uv run gunicorn -w 4 -b 0.0.0.0:8001 \
   --access-logfile - --error-logfile - hub_server.wsgi:app
 
-# 终端 2：Tool Bridge（默认 MCP_SERVER_URL 指向 127.0.0.1:8001/mcp）
+# 终端 2：Tool Bridge（默认 HUB_SERVER_MCP_URL 指向 127.0.0.1:8001/mcp）
 uv run gunicorn -w 4 -b 0.0.0.0:8002 \
   --access-logfile - --error-logfile - tool_bridge.wsgi:app
 
-# 终端 3：agent（读 AGENT_DATABASE_URL；Key 可在 /settings 配）
+# 终端 3：agent（读 AGENT_RUNTIME_DATABASE_URL；Key 可在 /settings 配）
 set -a; source .env.local; set +a
 uv run gunicorn -w 4 -b 0.0.0.0:8003 \
   --access-logfile - --error-logfile - agent_runtime.wsgi:app
@@ -277,8 +277,8 @@ uv run python -m flask --app tool_bridge.wsgi run --port 8002
 uv run python -m flask --app agent_runtime.wsgi run --port 8003
 ```
 
-数据库连接串：Hub Server `DATABASE_URL`（默认连本机 `agent_hub`），agent `AGENT_DATABASE_URL`
-（默认 `agent_hub_agent`）。
+数据库连接串：Hub Server `HUB_SERVER_DATABASE_URL`（默认连本机 `agent_hub_hub_server`），agent `AGENT_RUNTIME_DATABASE_URL`
+（默认 `agent_hub_agent_runtime`）。
 
 ### 首次配置（两种方式相同）
 
@@ -556,28 +556,28 @@ def remark_order(order_id: int, note: str) -> dict:
 - PostgreSQL 17 + pgvector，由 `deploy/docker-compose.yml` 的 `db` 服务提供
   （镜像 `pgvector/pgvector:pg17`，`127.0.0.1:5432`，数据放命名卷；与 `postgres:17`
   同主版本，换镜像不丢数据；知识库 RAG 需要 `vector` 扩展）。
-  Hub Server用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
-  `agent_hub_agent` 库（给后续的 agent 子项目）。
+  Hub Server用 `agent_hub_hub_server` 库；`deploy/postgres/init/01-create-agent-runtime-db.sql` 会在首次初始化时额外建出
+  `agent_hub_agent_runtime` 库（给 Agent Runtime）。
 - 表结构由 Alembic 管理（`hub-server/hub_server/alembic.ini` + `alembic/`），应用启动不再建表，
   只检查 `alembic_version` 表存在，没有就报错退出，提示先执行迁移。
 - 改了模型后用 `uv run alembic -c hub-server/hub_server/alembic.ini revision --autogenerate -m "…"`
-  生成迁移，人工检查后提交；连接串可用 `-x url=…` 覆盖（其次 `DATABASE_URL` 环境变量，最后默认值）。
+  生成迁移，人工检查后提交；连接串可用 `-x url=…` 覆盖（其次 `HUB_SERVER_DATABASE_URL` 环境变量，最后默认值）。
 
 ## 环境变量
 
 | 变量 | 服务 | 默认值 | 说明 |
 |---|---|---|---|
 | `JWT_SECRET` | Hub Server | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
-| `DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub` | SQLAlchemy 连接串 |
+| `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server` | SQLAlchemy 连接串 |
 | `MCP_PATH` | Hub Server | `/mcp` | MCP 端点路径 |
-| `MCP_SERVER_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
-| `MCP_CLIENT_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
+| `HUB_SERVER_MCP_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
+| `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
-| `AGENT_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent` | agent 库的 SQLAlchemy 连接串 |
+| `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
 | `PROVIDER_PRESET_BASE_URLS` | Hub Server | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
-| `MCP_CLIENT_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
-| `AUTH_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
+| `TOOL_BRIDGE_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
+| `HUB_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
 | `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
 | `AGENT_WORKSPACE_TOOLS_ENABLED` | Agent Runtime | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
 | `AGENT_MCP_DIRECT` | Agent Runtime | `false` | 是否启用 fastmcp 直连 Hub Server `/mcp`（演示/排障） |
@@ -605,7 +605,7 @@ def remark_order(order_id: int, note: str) -> dict:
 | `AGENT_KB_WORKER_POLL_SECONDS` | Agent Runtime | `2` | worker 空队列轮询间隔 |
 | `AGENT_KB_JOB_STALE_SECONDS` | Agent Runtime | `1800` | running 任务超过该秒数视为超时并失败 |
 
-> 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
+> 本地开发推荐把 `JWT_SECRET`、`AGENT_RUNTIME_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
 > 一次性生成、不要每次重新生成，原因见「快速开始 · 方式 B」。
 
@@ -729,7 +729,7 @@ cd deploy && docker compose up -d --no-build gateway
 
 | 服务 | 说明 | 宿主机端口 |
 |---|---|---|
-| `db` | PostgreSQL 17，两个库：`agent_hub`（Hub Server）、`agent_hub_agent`（Agent Runtime） | 127.0.0.1:5432 |
+| `db` | PostgreSQL 17，两个库：`agent_hub_hub_server`（Hub Server）、`agent_hub_agent_runtime`（Agent Runtime） | 127.0.0.1:5432 |
 | `migrate-hub-server` / `migrate-agent-runtime` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
 | `server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
 | `client` | Tool Bridge：调用 MCP 的一方 | 不开放 |
@@ -742,7 +742,7 @@ cd deploy && docker compose up -d --no-build gateway
 其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
-`agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
+`agent_hub_agent_runtime` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
@@ -817,7 +817,7 @@ docker compose exec -T agent-runtime python -c \
 
 ```bash
 # 在仓库根执行
-AGENT_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent' \
+AGENT_RUNTIME_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 ```

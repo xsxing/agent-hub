@@ -77,8 +77,8 @@ def second_server(live_server):
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server, agent_deepseek):
     """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用脚本化 fake。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=agent_deepseek)
 
 
@@ -333,7 +333,7 @@ def test_resume_chat_history_isolated(agent_client, agent_deepseek, token_a, tok
 
 def test_resume_rejects_chat_kind_session(agent_client, agent_app, token):
     """resume 端点只认 kind="resume" 的会话；chat 会话同样 404（归属+种类一起校验）。"""
-    user_id = verify_user(token, agent_app.config["AUTH_SERVER_URL"])["id"]
+    user_id = verify_user(token, agent_app.config["HUB_SERVER_URL"])["id"]
     with agent_app.app_context():
         chat_sid = create_session(user_id, "chat")
 

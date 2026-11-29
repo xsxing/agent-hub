@@ -125,7 +125,7 @@ def test_chat_rejects_resume_kind_session(agent_client, agent_app, token):
     from agent_runtime.history import create_session
     from agent_runtime.app import verify_user
 
-    user_id = verify_user(token, agent_app.config["AUTH_SERVER_URL"])["id"]
+    user_id = verify_user(token, agent_app.config["HUB_SERVER_URL"])["id"]
     with agent_app.app_context():
         resume_sid = create_session(user_id, "resume")
 
@@ -170,8 +170,8 @@ def test_deepseek_failure_maps_to_502(monkeypatch, live_server, agent_database_u
     def failing(messages, tools=None, temperature=0.3):
         raise DeepseekError("api", "内部错误细节不应外泄")
 
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     app = create_app(deepseek=failing)
     fail_client = app.test_client()
 

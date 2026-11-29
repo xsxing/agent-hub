@@ -7,7 +7,7 @@ autogenerate 才能看到完整的表结构。
 1. config.attributes["url"] —— 测试/调用方用 alembic_upgrade() 注入
    （Task 0 约定的机制：cfg.attributes["url"] = url）；
 2. 命令行 -x url=<连接串>；
-3. 环境变量 AGENT_DATABASE_URL；
+3. 环境变量 AGENT_RUNTIME_DATABASE_URL；
 4. 默认值（与 agent_runtime.app 的默认连接串保持一致，复制一份避免循环导入）。
 """
 
@@ -30,7 +30,7 @@ if config.config_file_name is not None:
 target_metadata = db.metadata
 
 DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
+    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime"
 )
 
 
@@ -42,7 +42,7 @@ def _resolve_url() -> str:
     url = context.get_x_argument(as_dictionary=True).get("url")
     if url:
         return url
-    url = os.environ.get("AGENT_DATABASE_URL")
+    url = os.environ.get("AGENT_RUNTIME_DATABASE_URL")
     if url:
         return url
     return DEFAULT_DATABASE_URL

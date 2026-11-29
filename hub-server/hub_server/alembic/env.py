@@ -3,7 +3,7 @@
 连接串的取值优先级（从高到低）：
 1. ``config.attributes["url"]``——测试通过 conftest 的 ``alembic_upgrade()`` 传入；
 2. 命令行 ``-x url=...``；
-3. 环境变量 ``DATABASE_URL``；
+3. 环境变量 ``HUB_SERVER_DATABASE_URL``；
 4. 默认值（本地 compose 的 db 服务）。
 
 这样测试可以为每个用例指定独立的库，容器/本地开发则用环境变量或默认值。
@@ -21,7 +21,7 @@ from hub_server import models  # noqa: F401
 target_metadata = db.metadata
 
 # 与 app.py 保持一致的开发默认值
-DEFAULT_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub"
+DEFAULT_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server"
 
 
 def _database_url() -> str:
@@ -31,7 +31,7 @@ def _database_url() -> str:
     x_arguments = context.get_x_argument(as_dictionary=True)
     if x_arguments.get("url"):
         return x_arguments["url"]
-    return os.environ.get("DATABASE_URL") or DEFAULT_URL
+    return os.environ.get("HUB_SERVER_DATABASE_URL") or DEFAULT_URL
 
 
 def run_migrations_offline() -> None:

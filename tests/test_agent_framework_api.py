@@ -207,8 +207,8 @@ def test_workspace_tools_gated_by_env_and_preset(
     _patch_rest_source(monkeypatch, [])
     monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", "true")
     monkeypatch.setenv("AGENT_WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     app = create_app(deepseek=agent_deepseek)
     test_client = app.test_client()
 

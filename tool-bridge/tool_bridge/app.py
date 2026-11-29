@@ -13,7 +13,7 @@ from .client import McpCallError, McpClient
 
 def create_app(mcp_url: str | None = None) -> Flask:
     app = Flask(__name__)
-    resolved_mcp_url = mcp_url or os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
+    resolved_mcp_url = mcp_url or os.environ.get("HUB_SERVER_MCP_URL", "http://127.0.0.1:8001/mcp")
     client = McpClient(resolved_mcp_url)
 
     @app.before_request

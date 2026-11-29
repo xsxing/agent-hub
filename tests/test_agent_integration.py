@@ -11,7 +11,7 @@
 说明：agent 服务没有 /api/auth/me 路由——它的透传鉴权是 before_request
 拿请求头令牌去Hub Server GET /api/auth/me 换用户信息。带真实令牌的 agent 请求
 成功、无令牌 401，即为"经 agent 用真实Hub Server完成鉴权"的证明；用例同时直接
-调一次 agent 所配 AUTH_SERVER_URL 的 /api/auth/me，核对 agent 实际拿到的身份。
+调一次 agent 所配 HUB_SERVER_URL 的 /api/auth/me，核对 agent 实际拿到的身份。
 """
 
 import threading
@@ -77,8 +77,8 @@ def agent_deepseek():
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server, agent_deepseek):
     """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用脚本化 fake。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=agent_deepseek)
 
 
@@ -93,7 +93,7 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     # agent 没有自己的 /api/auth/me 路由；它对每个请求都拿令牌去Hub Server
     # GET /api/auth/me。先直接核对该端点给出的身份（agent 拿到的就是它）：
     me = requests.get(
-        f"{agent_app_with_p2.config['AUTH_SERVER_URL']}/api/auth/me", headers=auth(alice))
+        f"{agent_app_with_p2.config['HUB_SERVER_URL']}/api/auth/me", headers=auth(alice))
     assert me.status_code == 200
     assert me.json() == {"id": 1, "username": "alice", "role": "admin"}
 

@@ -56,9 +56,9 @@ from .skills.service import (
 from .suggest_actions import suggest_actions
 
 # 环境变量默认值（见全局约束）
-DEFAULT_MCP_CLIENT_URL = "http://127.0.0.1:8002"
-DEFAULT_AUTH_SERVER_URL = "http://127.0.0.1:8001"
-DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
+DEFAULT_TOOL_BRIDGE_URL = "http://127.0.0.1:8002"
+DEFAULT_HUB_SERVER_URL = "http://127.0.0.1:8001"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime"
 
 
 class AuthError(Exception):
@@ -135,11 +135,11 @@ def create_app(
     app.config["EMBEDDING_PROVIDER"] = embedding_provider
     app.config["DEEPSEEK_INJECTED"] = deepseek is not None
     app.config["AGENT_SETTINGS"] = Settings.from_env()
-    app.config["MCP_CLIENT_URL"] = mcp_url or os.environ.get(
-        "MCP_CLIENT_URL", DEFAULT_MCP_CLIENT_URL
+    app.config["TOOL_BRIDGE_URL"] = mcp_url or os.environ.get(
+        "TOOL_BRIDGE_URL", DEFAULT_TOOL_BRIDGE_URL
     )
-    app.config["AUTH_SERVER_URL"] = auth_url or os.environ.get(
-        "AUTH_SERVER_URL", DEFAULT_AUTH_SERVER_URL
+    app.config["HUB_SERVER_URL"] = auth_url or os.environ.get(
+        "HUB_SERVER_URL", DEFAULT_HUB_SERVER_URL
     )
     # 技能包/文档上传经 nginx 到达 agent；限制请求体，避免大包拖垮进程。
     # 知识库单文档上限 20MB，multipart 开销留余量到 25MB。
@@ -158,7 +158,7 @@ def create_app(
 
             auth_header = request.headers.get("Authorization", "")
             token = auth_header[len("Bearer "):].strip() if auth_header.startswith("Bearer ") else ""
-            backend = fetch_backend_config(app.config["MCP_CLIENT_URL"], token)
+            backend = fetch_backend_config(app.config["TOOL_BRIDGE_URL"], token)
             config = merge(backend, session_override)
             return build_client(config).chat(
                 messages, tools=tools, temperature=temperature,
@@ -190,7 +190,7 @@ def create_app(
 
     # Agent Runtime自己的库；表结构由 Alembic 管理，这里只连接不建表
     app.config["SQLALCHEMY_DATABASE_URI"] = (
-        os.environ.get("AGENT_DATABASE_URL") or DEFAULT_DATABASE_URL
+        os.environ.get("AGENT_RUNTIME_DATABASE_URL") or DEFAULT_DATABASE_URL
     )
     # 会话时区固定为 UTC，TIMESTAMPTZ 列的读写不受服务器时区影响
     # pool_pre_ping：数据库容器可能在应用运行中被重启，取连接前先探活，
@@ -226,7 +226,7 @@ def create_app(
             return jsonify({"error": "unauthorized"}), 401
         try:
             g.user = verify_user(header[len("Bearer "):].strip(),
-                                 app.config["AUTH_SERVER_URL"])
+                                 app.config["HUB_SERVER_URL"])
         except AuthError:
             return jsonify({"error": "unauthorized"}), 401
         except (requests.RequestException, AuthUnavailable):
@@ -313,7 +313,7 @@ def create_app(
                 temperature=agent.temperature,
             )
         try:
-            backend = fetch_backend_config(app.config["MCP_CLIENT_URL"], token)
+            backend = fetch_backend_config(app.config["TOOL_BRIDGE_URL"], token)
             effective = merge(backend, override)
         except (ModelConfigError, ConfigFetchError) as e:
             raise DeepseekError(e.kind, str(e)) from None
@@ -334,7 +334,7 @@ def create_app(
         try:
             ctx = ToolContext(
                 token=token,
-                tool_bridge_url=app.config["MCP_CLIENT_URL"],
+                tool_bridge_url=app.config["TOOL_BRIDGE_URL"],
                 user_id=g.user["id"],
                 session_id="",
                 agent_name=agent.name,
@@ -485,7 +485,7 @@ def create_app(
                 result = resume_agent.run_result(
                     messages,
                     token,
-                    app.config["MCP_CLIENT_URL"],
+                    app.config["TOOL_BRIDGE_URL"],
                     _call_deepseek,
                     session_override=override,
                     event_sink=sink,
@@ -507,7 +507,7 @@ def create_app(
                     gateway, config = _gateway_for(agent, override, token)
                 ctx = ToolContext(
                     token=token,
-                    tool_bridge_url=app.config["MCP_CLIENT_URL"],
+                    tool_bridge_url=app.config["TOOL_BRIDGE_URL"],
                     user_id=g.user["id"],
                     session_id=session_id,
                     agent_name=agent.name,
@@ -768,7 +768,7 @@ def create_app(
         """
         ok, payload = mcp_tools.call_mcp_tool(
             tool_name, arguments, request.headers["Authorization"][len("Bearer "):],
-            app.config["MCP_CLIENT_URL"])
+            app.config["TOOL_BRIDGE_URL"])
         if ok:
             return jsonify({"success": True, "data": payload})
         return jsonify({"success": False, "error": payload})

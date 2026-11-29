@@ -24,7 +24,7 @@ def test_initialize_lists_capabilities(client):
     result = response.get_json()["result"]
     assert result["protocolVersion"] == "2025-03-26"
     assert result["capabilities"] == {"tools": {}}
-    assert result["serverInfo"]["name"] == "agent-hub-server"
+    assert result["serverInfo"]["name"] == "agent-hub-hub-server"
 
     # 不认识的协议版本时回落到服务端支持的最新版本
     unknown = rpc(client, alice, "initialize", {"protocolVersion": "1999-01-01"}, msg_id=2)

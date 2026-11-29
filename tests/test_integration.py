@@ -127,7 +127,7 @@ def test_sync_wrapper_refuses_to_run_inside_event_loop(mcp, client):
 
 def test_command_line(live_server, client, monkeypatch, tmp_path, capsys):
     credentials = tmp_path / "credentials.json"
-    monkeypatch.setenv("MCP_CLIENT_CREDENTIALS", str(credentials))
+    monkeypatch.setenv("TOOL_BRIDGE_CREDENTIALS", str(credentials))
     monkeypatch.setattr(cli.getpass, "getpass", lambda *a, **k: PASSWORD)
     server = ["--server", live_server + "/mcp"]
 

@@ -45,9 +45,9 @@ def agent_deepseek():
 
 @pytest.fixture
 def agent_client(monkeypatch, live_server, second_server, agent_database_url, agent_deepseek):
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
-    monkeypatch.setenv("MCP_CLIENT_URL", second_server)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("TOOL_BRIDGE_URL", second_server)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     app = create_agent_app(
         mcp_url=second_server, auth_url=live_server, deepseek=agent_deepseek

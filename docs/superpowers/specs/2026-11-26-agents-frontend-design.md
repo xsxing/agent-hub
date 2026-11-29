@@ -124,7 +124,7 @@ agent-hub/
 │       ├── chat_agent.py     聊天 agent：多轮上下文，无工具
 │       ├── resume_agent.py   简历 agent：工具调用（经Tool Bridge REST）
 │       ├── mcp_tools.py      Tool Bridge REST 的工具代理（调 /api/tools/<name>/call）
-│       ├── history.py        会话与消息存储（PostgreSQL，Agent Runtime自己的库 agent_hub_agent）
+│       ├── history.py        会话与消息存储（PostgreSQL，Agent Runtime自己的库 agent_hub_agent_runtime）
 │       ├── extensions.py     db = SQLAlchemy() 实例
 │       ├── models.py         模型：ChatSession、Message
 │       ├── alembic.ini       Agent Runtime数据库的 Alembic 配置
@@ -203,11 +203,11 @@ agent-hub/
 | DELETE | /api/resume/<id> | 删除简历 |
 | GET  | /health | 健康检查 |
 
-session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 PostgreSQL（Agent Runtime自己的库 `agent_hub_agent`），
+session_id 由服务端生成（uuid4），首次请求可不带。会话与消息存 PostgreSQL（Agent Runtime自己的库 `agent_hub_agent_runtime`），
 同一 session 的消息按时间排序作为上下文。会话归属用户，A 用户拿不到 B 用户的会话/简历。
-Agent Runtime访问Tool Bridge的基础地址由环境变量 `MCP_CLIENT_URL` 控制，默认 `http://127.0.0.1:8002`；
-访问Hub Server `AUTH_SERVER_URL`，默认 `http://127.0.0.1:8001`；
-Agent Runtime的库由 `AGENT_DATABASE_URL` 指定，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`。
+Agent Runtime访问Tool Bridge的基础地址由环境变量 `TOOL_BRIDGE_URL` 控制，默认 `http://127.0.0.1:8002`；
+访问Hub Server `HUB_SERVER_URL`，默认 `http://127.0.0.1:8001`；
+Agent Runtime的库由 `AGENT_RUNTIME_DATABASE_URL` 指定，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime`。
 
 **错误约定**（沿用Tool Bridge风格）：未带令牌/令牌失效 401；Hub Server/Tool Bridge不可达 502；
 DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失败 200 + success:false。
@@ -216,9 +216,9 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 **数据库**：全部改用 PostgreSQL（镜像 `postgres:17`，由 Docker Compose 管理），Python 驱动用 psycopg 3。
 
-- 两个库：`agent_hub` 给Hub Server（users、refresh_tokens、orders、resumes），`agent_hub_agent` 给Agent Runtime（sessions、messages）。
+- 两个库：`agent_hub_hub_server` 给Hub Server（users、refresh_tokens、orders、resumes），`agent_hub_agent_runtime` 给Agent Runtime（sessions、messages）。
   Agent Runtime不碰Hub Server的库，反过来也一样。
-- 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：Hub Server `DATABASE_URL`，Agent Runtime `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
+- 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：Hub Server `HUB_SERVER_DATABASE_URL`，Agent Runtime `AGENT_RUNTIME_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
 - **ORM**：应用代码一律用 Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db = SQLAlchemy()`、模型继承 `db.Model`
   （`hub-server/hub_server/models.py`、`agent-runtime/agent_runtime/models.py`）、会话 `db.session`（每个请求一个，随应用上下文结束关闭），
   查询一律走表达式 API（`select()` / `db.session.execute()` / `db.session.add()` 等），不写原生 SQL。
@@ -235,7 +235,7 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 
 | 服务 | 内容 | 宿主机端口 |
 |---|---|---|
-| db | postgres:17，数据放命名卷；初始化时额外建出 `agent_hub_agent` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
+| db | postgres:17，数据放命名卷；初始化时额外建出 `agent_hub_agent_runtime` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
 | migrate-hub-server / migrate-agent-runtime | 一次性服务：把两套 Alembic 迁移各升到 head，成功结束后才启动应用 | — |
 | server | Hub Server（gunicorn + hub_server.wsgi:app，容器内 8000） | 不对外开放 |
 | client | Tool Bridge（gunicorn + tool_bridge.wsgi:app，容器内 8000） | 不对外开放 |
@@ -245,7 +245,7 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 - 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录，
   依赖用该子项目目录下由 uv.lock 导出的 `requirements.txt` 安装（`pip install --require-hashes`），镜像里不装 uv。
 - 前端镜像由 `gateway/Dockerfile` + `gateway/nginx/`（配置模板）构建（node 构建静态产物 → nginx 托管），反向代理的上游地址
-  通过环境变量 `UPSTREAM_SERVER` / `UPSTREAM_AGENT` 注入。
+  通过环境变量 `UPSTREAM_HUB_SERVER` / `UPSTREAM_AGENT_RUNTIME` 注入。
 - **nginx 是唯一入口**：浏览器只访问 `http://localhost:8080`，所有 API 请求由 nginx 转发；三个后端服务只在 compose 网络内可达，
   不向宿主机开放端口（因此部署形态下不依赖 CORS）。
 - 密钥（`DEEPSEEK_API_KEY`、`JWT_SECRET`、数据库密码）放 `deploy/.env`（不入库，提供 `deploy/.env.example`）。

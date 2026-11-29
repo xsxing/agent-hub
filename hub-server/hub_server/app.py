@@ -15,13 +15,13 @@ from .extensions import db
 from .mcp_endpoint import mcp_bp
 
 # 与 alembic/env.py 保持一致的开发默认值（本地 compose 的 db 服务）
-DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server"
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
     app.config["MCP_PATH"] = os.environ.get("MCP_PATH", "/mcp")
-    app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL") or DEFAULT_DATABASE_URL
+    app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("HUB_SERVER_DATABASE_URL") or DEFAULT_DATABASE_URL
     # 会话时区固定为 UTC，时间列统一按 UTC 存取
     # pool_pre_ping：数据库容器可能在应用运行中被重启，取连接前先探活，
     # 池里的死连接（如重启后的 AdminShutdown）自动重建，避免头几个请求 500

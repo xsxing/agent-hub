@@ -19,16 +19,16 @@ services:
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent_hub}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_hub_dev}
-      POSTGRES_DB: ${POSTGRES_DB:-agent_hub}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_hub_hub_server}
     ports:
       # 只绑定本机回环，供宿主机上的开发/测试用（pytest conftest）
       - "127.0.0.1:5432:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
-      # 首次初始化数据卷时执行：创建 agent_hub_agent 库（01-create-agent-db.sql 由仓库提供）
+      # 首次初始化数据卷时执行：创建 agent_hub_agent_runtime 库（01-create-agent-runtime-db.sql 由仓库提供）
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_hub} -d ${POSTGRES_DB:-agent_hub}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agent_hub} -d ${POSTGRES_DB:-agent_hub_hub_server}"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -45,7 +45,7 @@ services:
     entrypoint: []
     command: ["python", "-m", "alembic", "-c", "hub_server/alembic.ini", "upgrade", "head"]
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub}
+      HUB_SERVER_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub_hub_server}
     depends_on:
       db:
         condition: service_healthy
@@ -59,7 +59,7 @@ services:
       dockerfile: agent-runtime/Dockerfile
     command: ["python", "-m", "alembic", "-c", "agent_runtime/alembic.ini", "upgrade", "head"]
     environment:
-      AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
+      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent_runtime
     depends_on:
       db:
         condition: service_healthy
@@ -71,7 +71,7 @@ services:
       context: ..
       dockerfile: hub-server/Dockerfile
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub}
+      HUB_SERVER_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub_hub_server}
       JWT_SECRET: ${JWT_SECRET}
     depends_on:
       db:
@@ -92,7 +92,7 @@ services:
       context: ..
       dockerfile: tool-bridge/Dockerfile
     environment:
-      MCP_SERVER_URL: http://hub-server:8000/mcp
+      HUB_SERVER_MCP_URL: http://hub-server:8000/mcp
     depends_on:
       hub-server:
         condition: service_healthy
@@ -110,9 +110,9 @@ services:
       context: ..
       dockerfile: agent-runtime/Dockerfile
     environment:
-      MCP_CLIENT_URL: http://tool-bridge:8000
-      AUTH_SERVER_URL: http://hub-server:8000
-      AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
+      TOOL_BRIDGE_URL: http://tool-bridge:8000
+      HUB_SERVER_URL: http://hub-server:8000
+      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent_runtime
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       AGENT_WORKSPACE_ROOT: /data/workspaces
       AGENT_WORKSPACE_TOOLS_ENABLED: ${AGENT_WORKSPACE_TOOLS_ENABLED:-false}
@@ -162,7 +162,7 @@ services:
       dockerfile: agent-runtime/Dockerfile
     command: ["python", "-m", "agent_runtime.kb_worker"]
     environment:
-      AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
+      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent_runtime
       AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
       AGENT_EMBEDDING_API_KEY: ${AGENT_EMBEDDING_API_KEY:-}
       AGENT_EMBEDDING_MODEL: ${AGENT_EMBEDDING_MODEL:-bge-m3}
@@ -195,8 +195,8 @@ services:
       context: ..
       dockerfile: gateway/Dockerfile
     environment:
-      UPSTREAM_SERVER: http://hub-server:8000
-      UPSTREAM_AGENT: http://agent-runtime:8000
+      UPSTREAM_HUB_SERVER: http://hub-server:8000
+      UPSTREAM_AGENT_RUNTIME: http://agent-runtime:8000
     ports:
       - "8080:80"
     depends_on:

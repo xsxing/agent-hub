@@ -8,14 +8,14 @@ from agent_runtime.app import create_app
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server, agent_database_url):
     """与 tests/test_agent_app.py 的同名 fixture 相同：真Hub Server + 已迁移的用例库。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     return create_app()
 
 
 def test_agent_app_wires_migrated_database(agent_app, agent_database_url):
-    """create_app 用 AGENT_DATABASE_URL 建引擎，且自检通过了（app 建得出来）。"""
+    """create_app 用 AGENT_RUNTIME_DATABASE_URL 建引擎，且自检通过了（app 建得出来）。"""
     assert agent_app.config["SQLALCHEMY_DATABASE_URI"] == agent_database_url
     # 会话时区固定为 UTC
     options = agent_app.config["SQLALCHEMY_ENGINE_OPTIONS"]
@@ -60,7 +60,7 @@ def test_startup_selfcheck_fails_on_unmigrated_database(
         conn.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
         conn.execute(f'CREATE DATABASE "{dbname}"')
     monkeypatch.setenv(
-        "AGENT_DATABASE_URL",
+        "AGENT_RUNTIME_DATABASE_URL",
         agent_database_url.rsplit("/", 1)[0] + f"/{dbname}",
     )
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")  # 排除 DeepSeek fail fast 干扰，聚焦数据库自检

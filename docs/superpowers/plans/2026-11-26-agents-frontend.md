@@ -15,8 +15,8 @@
 - Python 3.11+，风格与现有 hub_server/tool_bridge 一致（中文 docstring、create_app 工厂模式）。
 - DeepSeek：`base_url=https://api.deepseek.com`，模型 `deepseek-chat`，`DEEPSEEK_API_KEY` 环境变量，未配置时启动 fail fast。
 - Agent Runtime调工具必须走Tool Bridge REST `/api/tools/<name>/call`，不直连Hub Server /mcp。
-- 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
-- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub` 给Hub Server，`agent_hub_agent` 给Agent Runtime。连接串用 SQLAlchemy 格式：Hub Server `DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），Agent Runtime `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`）。
+- 环境变量：`TOOL_BRIDGE_URL`（默认 `http://127.0.0.1:8002`）、`HUB_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
+- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub_hub_server` 给Hub Server，`agent_hub_agent_runtime` 给Agent Runtime。连接串用 SQLAlchemy 格式：Hub Server `HUB_SERVER_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server`），Agent Runtime `AGENT_RUNTIME_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime`）。
 - （2026-11-27 修订）仓库布局：`/mnt/d/work/agent-hub` 是单一 git 仓库，内含四个子项目 `hub-server/`（Hub Server，包 `hub_server`）、`tool-bridge/`（Tool Bridge，包 `tool_bridge`）、`agent-runtime/`（Agent Runtime，包 `agent_runtime`）、`web-console/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
 - （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-hub-server`、`migrate-agent-runtime`、`hub-server`、`tool-bridge`、`agent-runtime`、`gateway`；`gateway`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `gateway/Dockerfile` + `gateway/nginx/default.conf.template` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
 - agent 服务端口 8003；前端 dev 端口 5173。
@@ -60,12 +60,12 @@
   - `extensions.py`：`db = SQLAlchemy(session_options={"expire_on_commit": False})`——models 与 app 都从这里导入同一个实例。`app.py` 用 `db.init_app(app)` 初始化，每个 app 各有自己的引擎，会话随应用上下文结束自动关闭。
   - `models.py`：`class User(db.Model)`（表 `users`）、`RefreshToken`（表 `refresh_tokens`）、`Order`（表 `orders`）——`__tablename__` 显式写出，列与约束同现状：自增主键 `mapped_column(Identity(always=True), primary_key=True)`（`Identity` 从 `sqlalchemy` 导入），时间列 `mapped_column(DateTime(timezone=True), server_default=func.now())`，`users.username` 唯一，外键保留 `ondelete="CASCADE"`。每个模型提供 `as_dict() -> dict`，供工具结果序列化。
   - **应用代码不写原生 SQL**：查询与写入一律走 SQLAlchemy 2.1 表达式 API（`select()`、`update()`、`delete()`、`db.session.execute()`、`db.session.add()`），不出现 `text()` / `exec_driver_sql()` / 手写 SQL 字符串。
-  - 环境变量 `DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），存入 `app.config["SQLALCHEMY_DATABASE_URI"]`；会话时区固定为 UTC（`app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}`）。
+  - 环境变量 `HUB_SERVER_DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server`），存入 `app.config["SQLALCHEMY_DATABASE_URI"]`；会话时区固定为 UTC（`app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}`）。
   - 启动自检：`create_app` 里连一次数据库，用 `sqlalchemy.inspect(conn).has_table("alembic_version")` 确认已迁移，不存在则抛 `RuntimeError`，中文提示先执行 `alembic -c hub-server/hub_server/alembic.ini upgrade head`。
-  - Alembic：`hub-server/hub_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 里 `from hub_server.extensions import db` 并导入全部定义模型的模块，`target_metadata = db.metadata`；连接串优先取命令行 `-x url=...`，其次环境变量 `DATABASE_URL`，最后用上面的默认值；迁移用 `alembic -c hub-server/hub_server/alembic.ini revision --autogenerate -m "…"` 生成后人工检查。升级命令（仓库根目录执行）：`alembic -c hub-server/hub_server/alembic.ini upgrade head`。
-  - conftest：fixture `database_url`（Hub Server用例库）和 `agent_database_url`（Agent Runtime用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
+  - Alembic：`hub-server/hub_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 里 `from hub_server.extensions import db` 并导入全部定义模型的模块，`target_metadata = db.metadata`；连接串优先取命令行 `-x url=...`，其次环境变量 `HUB_SERVER_DATABASE_URL`，最后用上面的默认值；迁移用 `alembic -c hub-server/hub_server/alembic.ini revision --autogenerate -m "…"` 生成后人工检查。升级命令（仓库根目录执行）：`alembic -c hub-server/hub_server/alembic.ini upgrade head`。
+  - conftest：fixture `database_url`（Hub Server用例库）和 `agent_database_url`（Agent Runtime用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `HUB_SERVER_DATABASE_URL` 指向 `database_url`。
   - `scripts/requirements.sh`：对每个已存在的后端 workspace 成员执行 `uv export --frozen --no-dev --no-emit-workspace --format requirements.txt --package <包名> --output-file <子项目目录>/requirements.txt --quiet`（当前是 hub-server、tool-bridge；包名与目录的对应关系写在脚本里，agent 子项目出现后自动包含）。产物带精确版本与哈希；Docker 构建用 `pip install --require-hashes -r requirements.txt` 安装，镜像里不需要 uv。依赖一变就重新导出并一起提交。
-  - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=agent_hub`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `agent_hub_agent` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
+  - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=agent_hub`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `agent_hub_agent_runtime` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
 
 - [ ] **Step 1: 起数据库并写 fixture（RED）**
 
@@ -76,7 +76,7 @@ cd deploy && cp .env.example .env && docker compose up -d db && cd ..
 
 在 `tests/conftest.py` 写 `database_url` / `agent_database_url` fixture 与 `alembic_upgrade` helper，并让 `app` fixture 使用 `database_url`。
 Run: `pytest tests/test_auth.py -v`
-Expected: FAIL（现有实现还是 SQLite：没人读 `DATABASE_URL`，库是空的）
+Expected: FAIL（现有实现还是 SQLite：没人读 `HUB_SERVER_DATABASE_URL`，库是空的）
 
 - [ ] **Step 2: Implement**
 
@@ -92,7 +92,7 @@ Expected: 38 PASS，输出干净（无警告）
 
 - [ ] **Step 4: README**
 
-安装依赖改为 `uv sync`（不再有 `pip install -r requirements-dev.txt`），并说明各子项目的 `requirements.txt` 由 `scripts/requirements.sh` 从 `uv.lock` 导出、只给 Docker 构建用、不要手改；环境变量表 `DATABASE` → `DATABASE_URL`；快速开始改为：`uv sync` → `cd deploy && cp .env.example .env && docker compose up -d db` → `alembic -c hub-server/hub_server/alembic.ini upgrade head` → 启动服务；目录结构与命令路径按单仓库布局更新（`python -m tool_bridge.call` 可直接执行，因为 `uv sync` 已把各子项目装进环境）；已知限制注明“不迁移 SQLite 历史数据”。
+安装依赖改为 `uv sync`（不再有 `pip install -r requirements-dev.txt`），并说明各子项目的 `requirements.txt` 由 `scripts/requirements.sh` 从 `uv.lock` 导出、只给 Docker 构建用、不要手改；环境变量表 `DATABASE` → `HUB_SERVER_DATABASE_URL`；快速开始改为：`uv sync` → `cd deploy && cp .env.example .env && docker compose up -d db` → `alembic -c hub-server/hub_server/alembic.ini upgrade head` → 启动服务；目录结构与命令路径按单仓库布局更新（`python -m tool_bridge.call` 可直接执行，因为 `uv sync` 已把各子项目装进环境）；已知限制注明“不迁移 SQLite 历史数据”。
 
 - [ ] **Step 5: Commit**
 
@@ -218,8 +218,8 @@ def test_chat_parses_tool_calls(monkeypatch):
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server):
     # 复用 conftest.live_server（Hub Server真跑起来）做鉴权后端：
-    # monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    # monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # conftest 提供的按用例隔离的库
+    # monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    # monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # conftest 提供的按用例隔离的库
     # monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     # return create_app()
 
@@ -272,20 +272,20 @@ git commit -m "feat: agent 服务骨架：JWT 透传鉴权 + DeepSeek 客户端�
 - Test: `tests/test_agent_history.py`
 
 **Interfaces:**
-- Consumes: PostgreSQL（Agent Runtime自己的库，连接串 `AGENT_DATABASE_URL`）；Task 0 的 conftest helper `alembic_upgrade(url, ini_path, revision)`。
+- Consumes: PostgreSQL（Agent Runtime自己的库，连接串 `AGENT_RUNTIME_DATABASE_URL`）；Task 0 的 conftest helper `alembic_upgrade(url, ini_path, revision)`。
 - Produces:
   - `extensions.py`：`db = SQLAlchemy(session_options={"expire_on_commit": False})`（写法与 `hub_server/extensions.py` 一致，两个子项目各自一个实例）。
   - `models.py`：`class ChatSession(db.Model)`（表 `sessions`）、`class Message(db.Model)`（表 `messages`），列与约束：
     `sessions(session_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`、
     `messages(id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY, session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`。每个模型提供 `as_dict() -> dict`。
-  - `create_app`：`app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("AGENT_DATABASE_URL") or <默认连接串>`（默认值见 Global Constraints），会话时区固定为 UTC（写法同 Task 0），调用 `db.init_app(app)`，并做启动自检（`alembic_version` 表不存在则抛 `RuntimeError`，中文提示执行下面的升级命令；测试传入的库已迁移，所以自检在测试里自然通过）。
+  - `create_app`：`app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("AGENT_RUNTIME_DATABASE_URL") or <默认连接串>`（默认值见 Global Constraints），会话时区固定为 UTC（写法同 Task 0），调用 `db.init_app(app)`，并做启动自检（`alembic_version` 表不存在则抛 `RuntimeError`，中文提示执行下面的升级命令；测试传入的库已迁移，所以自检在测试里自然通过）。
   - history 函数都带可选参数 `session: Session | None = None`，为 None 时用当前应用上下文里的 `db.session`（请求内使用）；单元测试直接传入绑定到测试引擎的 `Session`：
     - `create_session(user_id: int, kind: str, session: Session | None = None) -> str`（返回 uuid4 session_id；kind 为 "chat" 或 "resume"）
     - `get_session_row(session_id: str, session: Session | None = None) -> dict | None`（键：`session_id, user_id, kind, created_at`）
     - `append_message(session_id: str, role: str, content: str, session: Session | None = None) -> None`（role: "user"/"assistant"/"tool"）
     - `list_messages(session_id: str, limit: int = 200, session: Session | None = None) -> list[dict]`（按 id 升序，键：`id, session_id, role, content, created_at`）
   - 应用代码不写原生 SQL（同 Global Constraints）。时间列返回给接口/LLM 时用 ISO 字符串（UTC）。
-  - Alembic：`agent-runtime/agent_runtime/alembic.ini`（`script_location = %(here)s/alembic`），`env.py` 里 `from agent_runtime.extensions import db` 并导入全部模型模块，`target_metadata = db.metadata`，连接串优先级：命令行 `-x url=` → 环境变量 `AGENT_DATABASE_URL` → 默认值。升级命令（仓库根目录执行）：`alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head`。
+  - Alembic：`agent-runtime/agent_runtime/alembic.ini`（`script_location = %(here)s/alembic`），`env.py` 里 `from agent_runtime.extensions import db` 并导入全部模型模块，`target_metadata = db.metadata`，连接串优先级：命令行 `-x url=` → 环境变量 `AGENT_RUNTIME_DATABASE_URL` → 默认值。升级命令（仓库根目录执行）：`alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head`。
   - conftest：`agent_database_url` 改为建库后用 Alembic 迁移到 head；另提供 fixture `agent_db`，返回绑定到该库（独立引擎）的 `Session`，供单元测试使用。
 
 - [ ] **Step 1: Write the failing tests**
@@ -505,7 +505,7 @@ git commit -m "feat: 简历生成 agent（DeepSeek 工具循环，经Tool Bridge
 
 **Interfaces:**
 - Consumes: 全部前序任务的成品。
-- Produces: 端到端验证（Hub Server真跑 + Tool Bridge真跑 + agent app test_client + fake DeepSeek）；README 新增Agent Runtime/Web Console章节、环境变量表补 `DEEPSEEK_API_KEY`/`MCP_CLIENT_URL`/`AUTH_SERVER_URL`/`AGENT_DATABASE_URL`、启动命令（含 `cd deploy && docker compose up -d db` 与两条 Alembic 升级命令）；依赖已由 uv workspace 管理（Task 2 已把 agent 加为成员）。
+- Produces: 端到端验证（Hub Server真跑 + Tool Bridge真跑 + agent app test_client + fake DeepSeek）；README 新增Agent Runtime/Web Console章节、环境变量表补 `DEEPSEEK_API_KEY`/`TOOL_BRIDGE_URL`/`HUB_SERVER_URL`/`AGENT_RUNTIME_DATABASE_URL`、启动命令（含 `cd deploy && docker compose up -d db` 与两条 Alembic 升级命令）；依赖已由 uv workspace 管理（Task 2 已把 agent 加为成员）。
 
 - [ ] **Step 1: Write the failing test**
 
@@ -547,7 +547,7 @@ git commit -m "feat: agent 端到端集成测试与文档"
 - Modify: 无（后端子项目在本任务不动）
 
 **Interfaces:**
-- Consumes: Hub Server `/api/auth/register|login|refresh`；`AUTH_SERVER_URL`。
+- Consumes: Hub Server `/api/auth/register|login|refresh`；`HUB_SERVER_URL`。
 - Produces:
   - `web-console/src/api.js`：`request(path, {method, body, auth}) -> Promise<any>`，自动带 Bearer、401 时尝试 refresh 一次后重放、再失败清 token 并 `router.push("/login")`。
   - `web-console/src/stores/auth.js`（Pinia）：`state: {accessToken, refreshToken, user}`，`actions: login(username, password), register(username, password), logout()`，持久化 localStorage（key：`agent_hub_auth`）。
@@ -660,7 +660,7 @@ git commit -m "feat: agent CORS 白名单与安全收尾"
 
 **Files:**
 - Create: `hub-server/Dockerfile`、`tool-bridge/Dockerfile`、`agent-runtime/Dockerfile`（三个镜像同一种写法：多阶段构建，基础镜像 `python:3.14-slim`——构建阶段先 `pip install --require-hashes -r requirements.txt` 安装该子项目由 uv.lock 导出的依赖，再拷入子项目代码；运行阶段只带安装好的依赖与代码，镜像里不装 uv；启动 gunicorn 监听容器内 `0.0.0.0:8000`；入口分别是 `hub_server.wsgi:app`、`tool_bridge.wsgi:app`、`agent.wsgi:app`。若某个依赖在 Python 3.14 上装不上，退到 `python:3.12-slim` 并在报告里说明）
-- Create: `gateway/Dockerfile`（node 构建静态产物 → nginx 托管 + 反向代理）、`gateway/nginx/default.conf.template`（`/api/auth` → `$UPSTREAM_SERVER`，其余 `/api` → `$UPSTREAM_AGENT`，与 `vite.config.js` 同规则；上游地址用官方 nginx 镜像的 `/etc/nginx/templates` 模板机制由环境变量注入；前端路由用 `try_files … /index.html` 兜底）、`.dockerignore（仓库根）`
+- Create: `gateway/Dockerfile`（node 构建静态产物 → nginx 托管 + 反向代理）、`gateway/nginx/default.conf.template`（`/api/auth` → `$UPSTREAM_HUB_SERVER`，其余 `/api` → `$UPSTREAM_AGENT_RUNTIME`，与 `vite.config.js` 同规则；上游地址用官方 nginx 镜像的 `/etc/nginx/templates` 模板机制由环境变量注入；前端路由用 `try_files … /index.html` 兜底）、`.dockerignore（仓库根）`
 - Create: `hub-server/.dockerignore`、`tool-bridge/.dockerignore`、`agent-runtime/.dockerignore`
 - Modify: `deploy/docker-compose.yml`（加 `migrate-hub-server`、`migrate-agent-runtime`、`hub-server`、`tool-bridge`、`agent-runtime`、`gateway`）、`deploy/.env.example`、`README.md`、`web-console/README.md`
 
@@ -668,10 +668,10 @@ git commit -m "feat: agent CORS 白名单与安全收尾"
 - Consumes: 全部前序任务的成品；compose 的 `db` 服务。
 - Produces: 在 `deploy/` 目录执行 `docker compose up -d --build` 一条命令起全套：
   - `migrate-hub-server` / `migrate-agent-runtime`：一次性服务，分别用 hub-server、agent-runtime 的镜像执行各自的 `alembic -c … upgrade head`；`depends_on: db`（healthy）。`hub-server`、`agent-runtime` 依赖对应的迁移服务成功结束（`condition: service_completed_successfully`）。
-  - `hub-server`：容器内 8000，不对宿主机开放端口；环境变量 `DATABASE_URL`、`JWT_SECRET`（来自 `deploy/.env`，未设置则拒绝启动，给中文提示）。
-  - `tool-bridge`：容器内 8000，不对宿主机开放端口；`MCP_SERVER_URL=http://hub-server:8000/mcp`；`depends_on: hub-server`（healthy）。
-  - `agent-runtime`：容器内 8000，不对宿主机开放端口；`MCP_CLIENT_URL=http://tool-bridge:8000`、`AUTH_SERVER_URL=http://hub-server:8000`、`AGENT_DATABASE_URL`、`DEEPSEEK_API_KEY`（来自 `deploy/.env`）；`depends_on: db`（healthy）、`tool-bridge`（healthy）。
-  - `gateway`：由 `web-console/` 构建的 nginx 镜像，环境变量 `UPSTREAM_SERVER=http://hub-server:8000`、`UPSTREAM_AGENT=http://agent-runtime:8000`；宿主机 8080 → 容器 80，是整套应用的唯一入口；`depends_on: hub-server`、`agent-runtime`（healthy）。
+  - `hub-server`：容器内 8000，不对宿主机开放端口；环境变量 `HUB_SERVER_DATABASE_URL`、`JWT_SECRET`（来自 `deploy/.env`，未设置则拒绝启动，给中文提示）。
+  - `tool-bridge`：容器内 8000，不对宿主机开放端口；`HUB_SERVER_MCP_URL=http://hub-server:8000/mcp`；`depends_on: hub-server`（healthy）。
+  - `agent-runtime`：容器内 8000，不对宿主机开放端口；`TOOL_BRIDGE_URL=http://tool-bridge:8000`、`HUB_SERVER_URL=http://hub-server:8000`、`AGENT_RUNTIME_DATABASE_URL`、`DEEPSEEK_API_KEY`（来自 `deploy/.env`）；`depends_on: db`（healthy）、`tool-bridge`（healthy）。
+  - `gateway`：由 `web-console/` 构建的 nginx 镜像，环境变量 `UPSTREAM_HUB_SERVER=http://hub-server:8000`、`UPSTREAM_AGENT_RUNTIME=http://agent-runtime:8000`；宿主机 8080 → 容器 80，是整套应用的唯一入口；`depends_on: hub-server`、`agent-runtime`（healthy）。
   - 三个后端服务各带 `/health` healthcheck；各 `.dockerignore` 排除 `__pycache__`、`.venv`、`node_modules`、`dist`、测试与文档。
   - README 新增“Docker Compose 部署”一节（`cd deploy && cp .env.example .env` → 填 `DEEPSEEK_API_KEY` / `JWT_SECRET` → `docker compose up -d --build` → 访问 `http://localhost:8080`）；`web-console/README.md` 补镜像构建与 `UPSTREAM_*` 说明。
 

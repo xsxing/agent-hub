@@ -57,16 +57,16 @@ def _fake_deepseek():
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server):
     """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用假实现。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=_fake_deepseek())
 
 
 @pytest.fixture
 def agent_app_with_broken_p2(monkeypatch, live_server, agent_database_url, broken_second_server):
     """agent 服务指向"背后的Hub Server不可达"的Tool Bridge。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=broken_second_server, deepseek=_fake_deepseek())
 
 

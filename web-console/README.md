@@ -49,8 +49,8 @@ cd deploy && docker compose up -d --build gateway
 
 gateway 上游由 compose 注入：
 
-- `UPSTREAM_SERVER`：Hub Server 认证服务地址，例如 `http://hub-server:8000`；
-- `UPSTREAM_AGENT`：Agent Runtime 服务地址，例如 `http://agent-runtime:8000`。
+- `UPSTREAM_HUB_SERVER`：Hub Server 认证服务地址，例如 `http://hub-server:8000`；
+- `UPSTREAM_AGENT_RUNTIME`：Agent Runtime 服务地址，例如 `http://agent-runtime:8000`。
 
 gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放端口，部署形态下前后端同源，
 不依赖 CORS。

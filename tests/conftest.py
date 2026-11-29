@@ -53,7 +53,7 @@ def alembic_upgrade(url: str, ini_path: str, revision: str = "head") -> None:
     """把 url 指向的库迁移到 revision（默认 head）。
 
     连接串通过 config.attributes["url"] 传给 env.py（而非命令行 -x），
-    env.py 的取值优先级：config.attributes["url"] > -x url= > DATABASE_URL > 默认值。
+    env.py 的取值优先级：config.attributes["url"] > -x url= > HUB_SERVER_DATABASE_URL > 默认值。
     """
     cfg = Config(ini_path)
     cfg.attributes["url"] = url
@@ -102,7 +102,7 @@ def fast_bcrypt(monkeypatch):
 @pytest.fixture
 def app(database_url, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret-" * 4)
-    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("HUB_SERVER_DATABASE_URL", database_url)
     monkeypatch.delenv("MCP_PATH", raising=False)
     return create_app()
 
@@ -159,8 +159,8 @@ def agent_deepseek():
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_deepseek):
     """复用 conftest.live_server（Hub Server真跑起来）做鉴权后端；库用已迁移的用例库。"""
-    monkeypatch.setenv("AUTH_SERVER_URL", live_server)
-    monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     return _agent_create_app(deepseek=agent_deepseek)
 

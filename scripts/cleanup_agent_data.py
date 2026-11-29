@@ -2,7 +2,7 @@
 """清理过期的 agent 运行、事件、FileStore 文件与工作区目录。
 
 用法（仓库根）：
-    AGENT_DATABASE_URL=postgresql+psycopg://... uv run python scripts/cleanup_agent_data.py
+    AGENT_RUNTIME_DATABASE_URL=postgresql+psycopg://... uv run python scripts/cleanup_agent_data.py
 
 保留天数由 AGENT_RETENTION_DAYS 控制（默认 30）；工作区根目录由
 AGENT_WORKSPACE_ROOT 控制。清理只删除早于保留期的数据，未过期会话不受影响。
@@ -27,7 +27,7 @@ from agent_runtime.framework.config import Settings  # noqa: E402
 from agent_runtime.framework.persistence import purge_older_than  # noqa: E402
 
 DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"
+    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime"
 )
 
 
@@ -57,7 +57,7 @@ def main() -> int:
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(
         days=settings.retention_days
     )
-    url = os.environ.get("AGENT_DATABASE_URL") or DEFAULT_DATABASE_URL
+    url = os.environ.get("AGENT_RUNTIME_DATABASE_URL") or DEFAULT_DATABASE_URL
     engine = create_engine(url)
     try:
         with Session(engine) as session:
