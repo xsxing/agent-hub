@@ -13,7 +13,9 @@ name: agent-hub
 
 services:
   db:
-    image: postgres:17
+    # pgvector 版 PostgreSQL 17：知识库 RAG 需要 vector 扩展；
+    # 与 postgres:17 同主版本，数据目录兼容，换镜像不丢数据。
+    image: pgvector/pgvector:pg17
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-agent_hub}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent_hub_dev}

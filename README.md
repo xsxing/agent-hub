@@ -514,7 +514,9 @@ def remark_order(order_id: int, note: str) -> dict:
 
 ## 数据库
 
-- PostgreSQL 17，由 `deploy/docker-compose.yml` 的 `db` 服务提供（`127.0.0.1:5432`，数据放命名卷）。
+- PostgreSQL 17 + pgvector，由 `deploy/docker-compose.yml` 的 `db` 服务提供
+  （镜像 `pgvector/pgvector:pg17`，`127.0.0.1:5432`，数据放命名卷；与 `postgres:17`
+  同主版本，换镜像不丢数据；知识库 RAG 需要 `vector` 扩展）。
   项目一用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
   `agent_hub_agent` 库（给后续的 agent 子项目）。
 - 表结构由 Alembic 管理（`mcp-server/mcp_server/alembic.ini` + `alembic/`），应用启动不再建表，
