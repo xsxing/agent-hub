@@ -4,16 +4,16 @@ import json
 
 import pytest
 
-from agent.framework.agent import LOOP_CAP_TEXT, build_messages, run
-from agent.framework.llm import (
+from agent_runtime.framework.agent import LOOP_CAP_TEXT, build_messages, run
+from agent_runtime.framework.llm import (
     CallableGateway,
     FakeGateway,
     LLMConfig,
     LLMGatewayError,
     LLMResponse,
 )
-from agent.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
-from agent.framework.tools import (
+from agent_runtime.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
+from agent_runtime.framework.tools import (
     ResolvedTools,
     StaticToolSource,
     ToolContext,
@@ -28,7 +28,7 @@ CONFIG = LLMConfig(
 )
 CTX = ToolContext(
     token="tok",
-    mcp_client_url="http://client",
+    tool_bridge_url="http://client",
     user_id=1,
     session_id="s1",
     agent_name="test",

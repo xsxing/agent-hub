@@ -15,17 +15,17 @@ import pytest
 import requests
 from werkzeug.serving import make_server
 
-from agent import mcp_tools
-from agent.framework.config import Settings
-from agent.framework.models import ToolSpec
-from agent.framework.tools import (
+from agent_runtime import mcp_tools
+from agent_runtime.framework.config import Settings
+from agent_runtime.framework.models import ToolSpec
+from agent_runtime.framework.tools import (
     FastMcpSource,
     RestMcpProxySource,
     ToolContext,
     direct_mcp_enabled,
 )
-from agent.mcp_tools import ToolAuthError, ToolProxyError
-from mcp_client.app import create_app as create_client_app
+from agent_runtime.mcp_tools import ToolAuthError, ToolProxyError
+from tool_bridge.app import create_app as create_client_app
 from tests.conftest import login, register
 
 DEAD_P1 = "http://127.0.0.1:1/mcp"
@@ -64,10 +64,10 @@ def token(client):
     return login(client, "frameworkremote")["access_token"]
 
 
-def _ctx(mcp_client_url="http://127.0.0.1:8002", token="tok", **kwargs):
+def _ctx(tool_bridge_url="http://127.0.0.1:8002", token="tok", **kwargs):
     return ToolContext(
         token=token,
-        mcp_client_url=mcp_client_url,
+        tool_bridge_url=tool_bridge_url,
         user_id=1,
         session_id="sess-1",
         agent_name="general",
@@ -137,7 +137,7 @@ def test_rest_source_discovers_and_converts_specs():
     session = FakeSession(FakeResponse(200, TOOLS_PAYLOAD))
     source = RestMcpProxySource(ttl=60, timeout=7, session=session)
 
-    specs = source.list_specs(_ctx(mcp_client_url="http://p2.local:8002/", token="abc"))
+    specs = source.list_specs(_ctx(tool_bridge_url="http://p2.local:8002/", token="abc"))
 
     assert [s.name for s in specs] == ["create_order", "list_resumes", "delete_resume"]
     assert all(s.source == "mcp-rest" for s in specs)
@@ -156,10 +156,10 @@ def test_rest_source_caches_by_origin_for_ttl():
     session = FakeSession(FakeResponse(200, TOOLS_PAYLOAD))
     source = RestMcpProxySource(ttl=60, session=session)
 
-    source.list_specs(_ctx(mcp_client_url="http://p2.local:8002"))
+    source.list_specs(_ctx(tool_bridge_url="http://p2.local:8002"))
     # 同一 origin 的尾斜杠 / 附带 /api 视为同一缓存键
-    source.list_specs(_ctx(mcp_client_url="http://p2.local:8002/"))
-    source.list_specs(_ctx(mcp_client_url="http://p2.local:8002/api"))
+    source.list_specs(_ctx(tool_bridge_url="http://p2.local:8002/"))
+    source.list_specs(_ctx(tool_bridge_url="http://p2.local:8002/api"))
 
     assert len(session.calls) == 1
 
@@ -228,7 +228,7 @@ def test_rest_source_execute_success_uses_call_mcp_tool(monkeypatch):
     source = RestMcpProxySource(session=FakeSession(FakeResponse(200, [])))
     spec = ToolSpec(name="create_order", description="", source="mcp-rest")
 
-    result = source.execute(spec, {"amount": 9.9}, _ctx(token="tok", mcp_client_url="http://p2"))
+    result = source.execute(spec, {"amount": 9.9}, _ctx(token="tok", tool_bridge_url="http://p2"))
 
     assert result.ok is True
     assert result.data == {"id": 1, "amount": 9.9}
@@ -271,7 +271,7 @@ def test_rest_source_execute_propagates_transport_errors(monkeypatch, error):
 
 def test_rest_source_real_project_two_discovers_and_executes(second_server, token):
     source = RestMcpProxySource()
-    ctx = _ctx(mcp_client_url=second_server, token=token)
+    ctx = _ctx(tool_bridge_url=second_server, token=token)
 
     specs = source.list_specs(ctx)
     names = {s.name for s in specs}
@@ -299,13 +299,13 @@ def test_rest_source_real_project_two_discovers_and_executes(second_server, toke
 def test_rest_source_real_project_two_bad_token(second_server):
     source = RestMcpProxySource()
     with pytest.raises(ToolAuthError):
-        source.list_specs(_ctx(mcp_client_url=second_server, token="garbage"))
+        source.list_specs(_ctx(tool_bridge_url=second_server, token="garbage"))
 
 
 def test_rest_source_real_project_one_down(broken_second_server, token):
     source = RestMcpProxySource()
     with pytest.raises(ToolProxyError):
-        source.list_specs(_ctx(mcp_client_url=broken_second_server, token=token))
+        source.list_specs(_ctx(tool_bridge_url=broken_second_server, token=token))
 
 
 # ---------------------------------------------------------------------------
@@ -315,14 +315,14 @@ def test_rest_source_real_project_one_down(broken_second_server, token):
 
 def test_rest_source_through_resolved_tools(second_server, token):
     """经 resolve_tools 的 allow/deny 过滤后仍能执行，证明与绑定层兼容。"""
-    from agent.framework.models import ToolBinding
-    from agent.framework.tools import resolve_tools
+    from agent_runtime.framework.models import ToolBinding
+    from agent_runtime.framework.tools import resolve_tools
 
     binding = ToolBinding(
         sources=(RestMcpProxySource(),),
         deny=frozenset({"delete_resume"}),
     )
-    ctx = _ctx(mcp_client_url=second_server, token=token)
+    ctx = _ctx(tool_bridge_url=second_server, token=token)
 
     resolved = resolve_tools(binding, ctx)
 
@@ -433,7 +433,7 @@ def test_fastmcp_source_lists_tools_with_bearer(monkeypatch):
         )
 
     source = FastMcpSource(url="http://p1.local/mcp", client_factory=factory)
-    ctx = _ctx(token="abc", mcp_server_url="http://ignored/mcp")
+    ctx = _ctx(token="abc", hub_server_url="http://ignored/mcp")
 
     specs = source.list_specs(ctx)
 
@@ -455,7 +455,7 @@ def test_fastmcp_source_uses_ctx_url_when_constructed_without_url():
         return FakeMcpClient([FakeTool("add")])
 
     source = FastMcpSource(client_factory=factory)
-    specs = source.list_specs(_ctx(mcp_server_url="http://ctx.local/mcp"))
+    specs = source.list_specs(_ctx(hub_server_url="http://ctx.local/mcp"))
 
     assert seen["url"] == "http://ctx.local/mcp"
     assert [s.name for s in specs] == ["add"]
@@ -520,7 +520,7 @@ def test_fastmcp_source_classifies_errors(error, expected):
 def test_fastmcp_source_requires_url():
     source = FastMcpSource(client_factory=lambda url, headers: FakeMcpClient([]))
     with pytest.raises(ToolProxyError):
-        source.list_specs(_ctx(mcp_server_url=None))
+        source.list_specs(_ctx(hub_server_url=None))
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +537,7 @@ def test_fastmcp_source_real_direct_connection(monkeypatch, live_server, token):
     assert direct_mcp_enabled() is True
 
     source = FastMcpSource(url=live_server + "/mcp")
-    ctx = _ctx(token=token, mcp_server_url=live_server + "/mcp")
+    ctx = _ctx(token=token, hub_server_url=live_server + "/mcp")
     try:
         specs = source.list_specs(ctx)
     except (ToolAuthError, ToolProxyError) as exc:

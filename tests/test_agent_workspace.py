@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
-from agent.framework.config import Settings
-from agent.framework.tools import ToolContext
-from agent.framework.workspace import (
+from agent_runtime.framework.config import Settings
+from agent_runtime.framework.tools import ToolContext
+from agent_runtime.framework.workspace import (
     RESULT_LIMIT,
     Workspace,
     WorkspaceError,
@@ -56,7 +56,7 @@ def make_ctx(workspace: Workspace | None, *, user_id: int | None = None,
              session_id: str | None = None) -> ToolContext:
     return ToolContext(
         token="tok",
-        mcp_client_url="http://client",
+        tool_bridge_url="http://client",
         user_id=workspace.user_id if user_id is None and workspace else (user_id or 1),
         session_id=(
             workspace.session_id if session_id is None and workspace else (session_id or "s1")

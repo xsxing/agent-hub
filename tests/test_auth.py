@@ -6,9 +6,9 @@ import pytest
 
 from sqlalchemy import select
 
-import mcp_server.auth as auth
-from mcp_server.extensions import db
-from mcp_server.models import User
+import hub_server.auth as auth
+from hub_server.extensions import db
+from hub_server.models import User
 from tests.conftest import PASSWORD, bearer, login, register
 
 

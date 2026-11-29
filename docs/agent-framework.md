@@ -7,7 +7,7 @@ agent 由**系统提示词 + 工具集 + 模型配置**声明，运行时负责�
 ## 1. 分层
 
 ```
-agent/agent/
+agent-runtime/agent_runtime/
 ├── framework/
 │   ├── models.py         pydantic: Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
 │   ├── agent.py          通用循环 run() + build_messages()
@@ -19,7 +19,7 @@ agent/agent/
 │   └── presets/          chat / resume / general / planning
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
 ├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge
-├── kb_worker.py          异步入库 worker（python -m agent.kb_worker）
+├── kb_worker.py          异步入库 worker（python -m agent_runtime.kb_worker）
 ├── agents.py             AGENTS 注册表
 └── app.py                Flask 端点（薄封装）
 ```
@@ -312,10 +312,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 ## 9. 运维与部署
 
-- `kb-worker` 是独立 compose 服务（同 agent 镜像，入口 `python -m agent.kb_worker`），不暴露端口；
+- `kb-worker` 是独立 compose 服务（同 Agent Runtime 镜像，入口 `python -m agent_runtime.kb_worker`），不暴露端口；
   平台启动不依赖它，worker 挂掉时任务停留在 queued，恢复后继续领取。
 - worker 启动时及每轮会回收超过 `AGENT_KB_JOB_STALE_SECONDS` 的 running 任务，标记失败并清理切块。
-- 运维命令：`docker compose build agent kb-worker && docker compose up -d kb-worker`，
+- 运维命令：`docker compose build agent-runtime kb-worker && docker compose up -d kb-worker`，
   日志看 `docker compose logs -f kb-worker`。
 
 ### 9.1 Docker Compose（推荐）
@@ -324,17 +324,17 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 cd deploy
 cp .env.example .env        # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
 docker compose up -d --build
-docker compose ps           # 等 db/server/client/agent 变 healthy
+docker compose ps           # 等 db/hub-server/tool-bridge/agent-runtime 变 healthy
 ```
 
-- 迁移由一次性服务 `migrate-server` / `migrate-agent` 自动执行。
+- 迁移由一次性服务 `migrate-hub-server` / `migrate-agent-runtime` 自动执行。
 - 只改 agent 代码时：
 
 ```bash
 cd deploy
-docker compose build agent
-docker compose up -d agent
-docker compose logs -f agent
+docker compose build agent-runtime
+docker compose up -d agent-runtime
+docker compose logs -f agent-runtime
 ```
 
 - 重启后保留数据：`db-data`（数据库）与 `agent-workspaces`（工作区）都是命名卷。
@@ -351,21 +351,21 @@ cd frontend && npm install && cd ..
 cd deploy && docker compose up -d db && cd ..
 
 # 迁移（Hub Server + Agent Runtime）
-uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head
-uv run alembic -c agent/agent/alembic.ini upgrade head
+uv run alembic -c hub-server/hub_server/alembic.ini upgrade head
+uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 
 # agent 服务
 set -a; source .env.local; set +a
 uv run gunicorn -w 2 -b 0.0.0.0:8003 \
-  --access-logfile - --error-logfile - agent.wsgi:app
+  --access-logfile - --error-logfile - agent_runtime.wsgi:app
 ```
 
 ### 9.3 迁移、清理与排障
 
 ```bash
 # 迁移
-uv run alembic -c agent/agent/alembic.ini upgrade head
-uv run alembic -c agent/agent/alembic.ini heads
+uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
+uv run alembic -c agent-runtime/agent_runtime/alembic.ini heads
 
 # 按保留天数清理运行/事件/文件/工作区
 AGENT_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent' \
@@ -373,7 +373,7 @@ AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 
 # 健康检查（容器内）
-docker compose exec -T agent python -c \
+docker compose exec -T agent-runtime python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
 ```
 
@@ -388,7 +388,7 @@ docker compose exec -T agent python -c \
 | 指标 | 实测值 | 说明 |
 |---|---|---|
 | agent 镜像大小 | ~923 MB | litellm / fastmcp / tokenizers 等依赖；比改造前的 Flask 镜像大很多 |
-| `import agent.app` | ~0.7 s | litellm 惰性导入，不在启动路径 |
+| `import agent_runtime.app` | ~0.7 s | litellm 惰性导入，不在启动路径 |
 | 首次 `import litellm` | ~1.9 s | 第一次真实模型调用时发生 |
 | 工具发现缓存 | 60 s | `AGENT_TOOL_CACHE_TTL`；按Tool Bridge origin 缓存 |
 | gunicorn `--timeout` | 120 s | 与 nginx `proxy_read_timeout` 对齐；单次编排最多 32 次模型调用，长任务需关注 |

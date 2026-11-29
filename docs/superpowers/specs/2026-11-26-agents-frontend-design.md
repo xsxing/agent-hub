@@ -2,7 +2,7 @@
 
 日期：2026-11-26
 状态：已批准（用户确认按推荐方案实施）
-修订：2026-11-27 仓库布局调整：`agent-hub` 为单一 git 仓库，含 mcp-server / mcp-client / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
+修订：2026-11-27 仓库布局调整：`agent-hub` 为单一 git 仓库，含 hub-server / tool-bridge / agent / frontend / deploy 子项目（用户确认，详见“目录结构”）
 修订：2026-11-27 数据库全部改用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic 管理结构），依赖改用 uv 管理，应用与数据库统一由 Docker Compose 部署、nginx 为唯一入口（用户确认，详见“数据存储与部署”）
 
 ## 意图与背景
@@ -18,7 +18,7 @@ agent-hub 目前是"Hub Server（MCP 服务端 + 用户系统）+ Tool Bridge（
 - **产出形式：Markdown + 在线预览**（前端渲染，不写 Word/PDF 导出）。
 - **简历存储：作为 MCP 工具入库**（Hub Server注册 save_resume / list_resumes 等工具，存 PostgreSQL，按用户隔离）。
 - **前端：独立 Vue 项目**（Web Console），不做 Flask 托管的单页 HTML。
-  （2026-11-27 修订：仓库拆成四个子项目——`mcp-server`、`mcp-client`、`agent`、`frontend`，放在同一个 git 仓库里。）
+  （2026-11-27 修订：仓库拆成四个子项目——`hub-server`、`tool-bridge`、`agent-runtime`、`web-console`，放在同一个 git 仓库里。）
 
 方案 A 的整体形态（用户在四个选项中选了 A，即本文档描述的方案）：
 
@@ -70,12 +70,12 @@ Agent Runtime的两个 agent：
   用 `openai` Python SDK 访问，API Key 从环境变量 `DEEPSEEK_API_KEY` 读取，代码里不落盘。
 - Agent Runtime调用 MCP 工具时**通过Tool Bridge的 REST 接口**（`/api/tools/<name>/call`），
   不直接连Hub Server的 /mcp——保持"Agent Runtime是Tool Bridge的又一个消费者"这个演示叙事。
-- 前端 Vue 3 + Vite，是仓库里的独立子项目 `frontend/`，独立构建部署，产物由 nginx 托管。
+- 前端 Vue 3 + Vite，是仓库里的独立子项目 `web-console/`，产物由 `gateway/` 的 nginx 托管。
 - 仓库布局（2026-11-27 修订）：`/mnt/d/work/agent-hub` 是单一 git 仓库，四个子项目各占一个目录、各自可独立构建；
   所有测试集中在仓库根的 `tests/`（含跨服务集成测试）。
 - 应用代码用 ORM（2026-11-27 修订）：Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db.Model` 声明式模型 + 表达式 API，不写原生 SQL。
 - 数据库结构用 Alembic 管理（2026-11-27 修订）：Hub Server、Agent Runtime各有一套迁移
-  （`mcp-server/mcp_server/alembic/`、`agent/agent/alembic/`），`target_metadata` 指向各自的 `db.metadata`，应用启动时不建表。
+  （`hub-server/hub_server/alembic/`、`agent-runtime/agent_runtime/alembic/`），`target_metadata` 指向各自的 `db.metadata`，应用启动时不建表。
 - 聊天消息/简历内容在 DeepSeek 与Agent Runtime之间传输属于第三方 API 调用，文档中注明数据出境到 DeepSeek。
 
 ## 备选方案（已讨论后选定 A）
@@ -97,27 +97,27 @@ Agent Runtime的两个 agent：
 
 ```
 agent-hub/
-├── mcp-server/               Hub Server：MCP 服务端 + 用户系统（Flask，端口 8001）
+├── hub-server/               Hub Server：MCP 服务端 + 用户系统（Flask，端口 8001）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明（uv workspace 成员）
 │   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
-│   └── mcp_server/           Python 包
+│   └── hub_server/           Python 包
 │       ├── app.py / auth.py / mcp_endpoint.py / orders.py
 │       ├── extensions.py     db = SQLAlchemy() 实例
 │       ├── models.py         模型：User、RefreshToken、Order
 │       ├── resumes.py        简历工具（本次新增）
 │       ├── alembic.ini       Hub Server数据库的 Alembic 配置
 │       └── alembic/          迁移脚本（env.py、script.py.mako、versions/）
-├── mcp-client/               Tool Bridge：调用 MCP 的一方（Flask，端口 8002）
+├── tool-bridge/               Tool Bridge：调用 MCP 的一方（Flask，端口 8002）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明
 │   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
-│   └── mcp_client/           Python 包（app.py、client.py、call.py、wsgi.py）
-├── agent/                    Agent Runtime：agent 服务（Flask，端口 8003）
+│   └── tool_bridge/           Python 包（app.py、client.py、call.py、wsgi.py）
+├── agent-runtime/                    Agent Runtime：agent 服务（Flask，端口 8003）
 │   ├── Dockerfile
 │   ├── pyproject.toml       子项目依赖声明
 │   ├── requirements.txt     由 uv.lock 导出，供 Docker 构建使用
-│   └── agent/                Python 包
+│   └── agent-runtime/                Python 包
 │       ├── app.py            应用入口：路由、CORS、错误处理
 │       ├── wsgi.py           gunicorn 入口
 │       ├── deepseek.py       DeepSeek 客户端封装（openai SDK，兼容协议）
@@ -129,7 +129,7 @@ agent-hub/
 │       ├── models.py         模型：ChatSession、Message
 │       ├── alembic.ini       Agent Runtime数据库的 Alembic 配置
 │       └── alembic/          迁移脚本
-├── frontend/                 前端应用（Vue 3 + Vite）
+├── web-console/                 前端应用（Vue 3 + Vite）
 │   ├── Dockerfile            node 构建静态产物 → nginx 托管 + 反向代理
 │   ├── nginx/                nginx 配置模板与启动检查脚本
 │   ├── vite.config.js        dev 代理 /api → 8001（认证）/ 8003（agent）
@@ -182,7 +182,7 @@ agent-hub/
 - `get_resume(resume_id: int) -> dict`：取一份简历全文。
 - `delete_resume(resume_id: int) -> dict`：删除自己的简历。
 - 表：`resumes(id, user_id, title, content, created_at, updated_at, UNIQUE(user_id, title))`，
-  由Hub Server Alembic 的一条新增迁移建出（接在初始迁移之后）；`mcp_server/app.py` 里补一行 `from . import resumes` 以触发工具注册。
+  由Hub Server Alembic 的一条新增迁移建出（接在初始迁移之后）；`hub_server/app.py` 里补一行 `from . import resumes` 以触发工具注册。
   PostgreSQL 写法：自增主键 `GENERATED ALWAYS AS IDENTITY`，时间列 `TIMESTAMPTZ DEFAULT now()`，
   同名更新用 `INSERT ... ON CONFLICT (user_id, title) DO UPDATE ... RETURNING *`。
 
@@ -220,12 +220,12 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
   Agent Runtime不碰Hub Server的库，反过来也一样。
 - 连接串走环境变量（SQLAlchemy 格式，`postgresql+psycopg://…`）：Hub Server `DATABASE_URL`，Agent Runtime `AGENT_DATABASE_URL`；默认值均指向本机 5432（开发用默认账号密码，可覆盖）。
 - **ORM**：应用代码一律用 Flask-SQLAlchemy 3.1（底层 SQLAlchemy 2.1）——`db = SQLAlchemy()`、模型继承 `db.Model`
-  （`mcp-server/mcp_server/models.py`、`agent/agent/models.py`）、会话 `db.session`（每个请求一个，随应用上下文结束关闭），
+  （`hub-server/hub_server/models.py`、`agent-runtime/agent_runtime/models.py`）、会话 `db.session`（每个请求一个，随应用上下文结束关闭），
   查询一律走表达式 API（`select()` / `db.session.execute()` / `db.session.add()` 等），不写原生 SQL。
   （`select()` / `session.execute()` / `session.add()` 等），不写原生 SQL。每个请求一个 `Session`，随请求关闭。
 - 结构由 **Alembic** 管理，Hub Server、Agent Runtime各一套迁移
   只连自己的库；`target_metadata` 指向各自的 `db.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。升级命令（仓库根目录执行）：
-  `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`、`alembic -c agent/agent/alembic.ini upgrade head`。
+  `alembic -c hub-server/hub_server/alembic.ini upgrade head`、`alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head`。
 - 应用启动时**不再建表**，只检查 `alembic_version` 表是否存在，不存在就报错退出并提示先执行升级命令（fail fast）。
 - Hub Server的 HTTP / MCP 接口与行为不变，只换存储实现；不做 SQLite 历史数据迁移，仓库里不残留 SQLite。
 - 测试：每个用例在同一个 PostgreSQL 实例上新建一个独立数据库，用 Alembic 迁移到 head（也可以先停在某个历史版本再升级），
@@ -236,11 +236,11 @@ DeepSeek 调用失败 502 且带 `{"error": "llm_unavailable", ...}`；业务失
 | 服务 | 内容 | 宿主机端口 |
 |---|---|---|
 | db | postgres:17，数据放命名卷；初始化时额外建出 `agent_hub_agent` 库 | 127.0.0.1:5432（仅本机，供开发与测试） |
-| migrate-server / migrate-agent | 一次性服务：把两套 Alembic 迁移各升到 head，成功结束后才启动应用 | — |
-| server | Hub Server（gunicorn + mcp_server.wsgi:app，容器内 8000） | 不对外开放 |
-| client | Tool Bridge（gunicorn + mcp_client.wsgi:app，容器内 8000） | 不对外开放 |
+| migrate-hub-server / migrate-agent-runtime | 一次性服务：把两套 Alembic 迁移各升到 head，成功结束后才启动应用 | — |
+| server | Hub Server（gunicorn + hub_server.wsgi:app，容器内 8000） | 不对外开放 |
+| client | Tool Bridge（gunicorn + tool_bridge.wsgi:app，容器内 8000） | 不对外开放 |
 | agent | Agent Runtime（gunicorn + agent.wsgi:app，容器内 8000） | 不对外开放 |
-| web | nginx：托管前端静态产物 + 反向代理（与 vite dev 代理同规则：`/api/auth` → server，其余 `/api` → agent） | 8080 → 80 |
+| gateway | nginx：托管前端静态产物 + 反向代理（与 vite dev 代理同规则：`/api/auth` → hub-server，其余 `/api` → agent-runtime） | 8080 → 80 |
 
 - 每个子项目自带 `Dockerfile`，可独立构建；后端三个镜像各自只包含自己的包，在容器内以子项目目录为工作目录，
   依赖用该子项目目录下由 uv.lock 导出的 `requirements.txt` 安装（`pip install --require-hashes`），镜像里不装 uv。

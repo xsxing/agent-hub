@@ -1,11 +1,11 @@
-# agent-hub 全套服务：数据库 + 一次性迁移 + 三个后端 + 前端（nginx 唯一入口）
+# agent-hub 全套服务：数据库 + 一次性迁移 + Hub Server / Tool Bridge / Agent Runtime + Web Console（gateway 唯一入口）
 #
 # 用法（在本目录执行）：
 #   cp .env.example .env         # 首次：填好 JWT_SECRET / DEEPSEEK_API_KEY
 #   docker compose up -d --build # 一条命令起全套
 #   访问 http://localhost:8080
 #
-# 端口约定：只有 web（8080）和 db（127.0.0.1:5432）向宿主机发布端口；
+# 端口约定：只有 gateway（8080）和 db（127.0.0.1:5432）向宿主机发布端口；
 # 三个后端服务只在 compose 网络内通过服务名互通（容器内都是 8000）。
 
 # Compose 项目名：容器/网络/数据卷统一用 agent-hub 前缀
@@ -35,15 +35,15 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 一次性服务：把Hub Server的库迁移到 head，成功结束后 server 才启动
-  migrate-server:
-    image: agent-hub-server:local
+  # 一次性服务：把Hub Server的库迁移到 head，成功结束后 hub-server 才启动
+  migrate-hub-server:
+    image: agent-hub-hub-server:local
     build:
       context: ..
-      dockerfile: mcp-server/Dockerfile
+      dockerfile: hub-server/Dockerfile
     # server 镜像的 ENTRYPOINT 会强制检查 JWT_SECRET；迁移用不到该密钥，清掉
     entrypoint: []
-    command: ["python", "-m", "alembic", "-c", "mcp_server/alembic.ini", "upgrade", "head"]
+    command: ["python", "-m", "alembic", "-c", "hub_server/alembic.ini", "upgrade", "head"]
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub}
     depends_on:
@@ -51,13 +51,13 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # 一次性服务：把Agent Runtime的库迁移到 head，成功结束后 agent 才启动
-  migrate-agent:
-    image: agent-hub-agent:local
+  # 一次性服务：把Agent Runtime的库迁移到 head，成功结束后 agent-runtime 才启动
+  migrate-agent-runtime:
+    image: agent-hub-agent-runtime:local
     build:
       context: ..
-      dockerfile: agent/Dockerfile
-    command: ["python", "-m", "alembic", "-c", "agent/alembic.ini", "upgrade", "head"]
+      dockerfile: agent-runtime/Dockerfile
+    command: ["python", "-m", "alembic", "-c", "agent_runtime/alembic.ini", "upgrade", "head"]
     environment:
       AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
     depends_on:
@@ -65,18 +65,18 @@ services:
         condition: service_healthy
     restart: "no"
 
-  server:
-    image: agent-hub-server:local
+  hub-server:
+    image: agent-hub-hub-server:local
     build:
       context: ..
-      dockerfile: mcp-server/Dockerfile
+      dockerfile: hub-server/Dockerfile
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-agent_hub}
       JWT_SECRET: ${JWT_SECRET}
     depends_on:
       db:
         condition: service_healthy
-      migrate-server:
+      migrate-hub-server:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
@@ -86,14 +86,15 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  client:
+  tool-bridge:
+    image: agent-hub-tool-bridge:local
     build:
       context: ..
-      dockerfile: mcp-client/Dockerfile
+      dockerfile: tool-bridge/Dockerfile
     environment:
-      MCP_SERVER_URL: http://server:8000/mcp
+      MCP_SERVER_URL: http://hub-server:8000/mcp
     depends_on:
-      server:
+      hub-server:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
@@ -103,14 +104,14 @@ services:
       start_period: 5s
     restart: unless-stopped
 
-  agent:
-    image: agent-hub-agent:local
+  agent-runtime:
+    image: agent-hub-agent-runtime:local
     build:
       context: ..
-      dockerfile: agent/Dockerfile
+      dockerfile: agent-runtime/Dockerfile
     environment:
-      MCP_CLIENT_URL: http://client:8000
-      AUTH_SERVER_URL: http://server:8000
+      MCP_CLIENT_URL: http://tool-bridge:8000
+      AUTH_SERVER_URL: http://hub-server:8000
       AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       AGENT_WORKSPACE_ROOT: /data/workspaces
@@ -141,9 +142,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      client:
+      tool-bridge:
         condition: service_healthy
-      migrate-agent:
+      migrate-agent-runtime:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
@@ -153,13 +154,13 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 异步入库 worker：与 agent 同镜像，无端口；平台不依赖它启动。
+  # 异步入库 worker：与 Agent Runtime 同镜像，无端口；平台不依赖它启动。
   kb-worker:
-    image: agent-hub-agent:local
+    image: agent-hub-agent-runtime:local
     build:
       context: ..
-      dockerfile: agent/Dockerfile
-    command: ["python", "-m", "agent.kb_worker"]
+      dockerfile: agent-runtime/Dockerfile
+    command: ["python", "-m", "agent_runtime.kb_worker"]
     environment:
       AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
       AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
@@ -184,7 +185,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      migrate-agent:
+      migrate-agent-runtime:
         condition: service_completed_successfully
     restart: unless-stopped
 
@@ -194,14 +195,14 @@ services:
       context: ..
       dockerfile: gateway/Dockerfile
     environment:
-      UPSTREAM_SERVER: http://server:8000
-      UPSTREAM_AGENT: http://agent:8000
+      UPSTREAM_SERVER: http://hub-server:8000
+      UPSTREAM_AGENT: http://agent-runtime:8000
     ports:
       - "8080:80"
     depends_on:
-      server:
+      hub-server:
         condition: service_healthy
-      agent:
+      agent-runtime:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]

@@ -2,16 +2,16 @@
 
 import pytest
 
-from agent.framework.llm import FakeGateway, LLMConfig
-from agent.framework.models import AgentSpec, ToolBinding
-from agent.framework.orchestration import run_orchestrated
-from agent.framework.tools import ToolContext
+from agent_runtime.framework.llm import FakeGateway, LLMConfig
+from agent_runtime.framework.models import AgentSpec, ToolBinding
+from agent_runtime.framework.orchestration import run_orchestrated
+from agent_runtime.framework.tools import ToolContext
 
 CONFIG = LLMConfig(
     provider="deepseek", base_url="", api_key="k", model="m", temperature=0.3
 )
 CTX = ToolContext(
-    token="t", mcp_client_url="http://client", user_id=1, session_id="s1",
+    token="t", tool_bridge_url="http://client", user_id=1, session_id="s1",
     agent_name="planning",
 )
 

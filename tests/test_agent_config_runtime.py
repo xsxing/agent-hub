@@ -23,7 +23,7 @@ def token(client):
 @pytest.fixture
 def backend(monkeypatch):
     """替换Tool Bridge转发，返回固定的全局配置。"""
-    import agent.config_forward_proxy as config_forward_proxy
+    import agent_runtime.config_forward_proxy as config_forward_proxy
 
     calls = {"fetch": 0}
 
@@ -44,7 +44,7 @@ def backend(monkeypatch):
 @pytest.fixture
 def fake_client(monkeypatch):
     """替换 build_client，记录真正的 chat 参数（不联网）。"""
-    import agent.model_config as model_config
+    import agent_runtime.model_config as model_config
 
     calls = []
 
@@ -75,8 +75,8 @@ def test_build_client_returns_client_with_callable_chat(monkeypatch):
     裸 openai.OpenAI 的 .chat 是资源对象（.chat.completions.create），不可调用；
     生产路径直接 client.chat(...) 会 TypeError。用 fake OpenAI 验证行为而不联网。
     """
-    import agent.deepseek as deepseek_module
-    from agent.model_config import EffectiveConfig, build_client
+    import agent_runtime.deepseek as deepseek_module
+    from agent_runtime.model_config import EffectiveConfig, build_client
 
     recorded = {}
 
@@ -121,7 +121,7 @@ def test_build_client_returns_client_with_callable_chat(monkeypatch):
 
 def test_no_config_returns_502(agent_client, backend, token, monkeypatch):
     """无库配置且无环境变量：生产路径返回 502 llm_unavailable（不是 500）。"""
-    import agent.config_forward_proxy as config_forward_proxy
+    import agent_runtime.config_forward_proxy as config_forward_proxy
 
     monkeypatch.setattr(
         config_forward_proxy,

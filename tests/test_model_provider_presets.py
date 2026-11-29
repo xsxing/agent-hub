@@ -2,7 +2,7 @@
 
 import pytest
 
-from mcp_server.model_config import PROVIDER_PRESETS, derive_provider
+from hub_server.model_config import PROVIDER_PRESETS, derive_provider
 
 
 def test_presets_have_three_providers():

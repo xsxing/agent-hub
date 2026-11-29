@@ -16,7 +16,7 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import Session
 
-from agent.framework.models import (
+from agent_runtime.framework.models import (
     AssistantMessageEvent,
     ErrorEvent,
     FinishEvent,
@@ -26,7 +26,7 @@ from agent.framework.models import (
     Usage,
     UserMessageEvent,
 )
-from agent.framework.persistence import (
+from agent_runtime.framework.persistence import (
     DbFileStore,
     EventStore,
     FileStore,
@@ -34,10 +34,10 @@ from agent.framework.persistence import (
     RunStore,
     SessionBusy,
 )
-from agent.history import create_session
-from agent.models import AgentEvent, AgentFile, AgentRun
+from agent_runtime.history import create_session
+from agent_runtime.models import AgentEvent, AgentFile, AgentRun
 
-AGENT_INI = "agent/agent/alembic.ini"
+AGENT_INI = "agent-runtime/agent_runtime/alembic.ini"
 NEW_TABLES = {"agent_runs", "agent_events", "agent_files"}
 
 

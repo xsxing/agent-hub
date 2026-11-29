@@ -124,9 +124,9 @@ def test_last_admin_helper_is_defense_in_depth(client, app):
     """最后一个管理员保护：API 层只能靠"改/删自己"先拦截，helper 是纵深防御。"""
     from sqlalchemy import select
 
-    from mcp_server.admin import _is_last_admin
-    from mcp_server.extensions import db
-    from mcp_server.models import User
+    from hub_server.admin import _is_last_admin
+    from hub_server.extensions import db
+    from hub_server.models import User
 
     register(client, "solo")  # 首个用户 = 唯一管理员
     with app.app_context():

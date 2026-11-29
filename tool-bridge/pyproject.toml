@@ -1,0 +1,19 @@
+[project]
+name = "tool-bridge"
+version = "0.1.0"
+description = "Tool Bridge：调用 MCP 的一方（Flask REST 服务 + 命令行）"
+requires-python = ">=3.11"
+dependencies = [
+    "Flask==3.1.3",
+    "mcp==2.3.0",
+    "gunicorn==27.0.1; sys_platform != 'win32'",
+    # config_forward 用 requests 读Hub Server的模型配置（Docker 镜像只装本文件）
+    "requests==2.34.2",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tool_bridge"]

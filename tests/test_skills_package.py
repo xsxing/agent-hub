@@ -8,8 +8,8 @@ from dataclasses import replace
 
 import pytest
 
-from agent.framework.config import Settings
-from agent.skills.package import SkillParseError, parse_skill_upload
+from agent_runtime.framework.config import Settings
+from agent_runtime.skills.package import SkillParseError, parse_skill_upload
 
 MD = """---
 name: refund-answer

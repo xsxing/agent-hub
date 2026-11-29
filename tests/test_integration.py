@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from mcp_client import call as cli
-from mcp_client.app import create_app as create_client_app
-from mcp_client.client import McpCallError, McpClient
+from tool_bridge import call as cli
+from tool_bridge.app import create_app as create_client_app
+from tool_bridge.client import McpCallError, McpClient
 from tests.conftest import PASSWORD, bearer, login, register
 
 DEAD_URL = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口

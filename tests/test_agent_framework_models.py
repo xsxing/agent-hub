@@ -3,7 +3,7 @@
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from agent.framework.models import (
+from agent_runtime.framework.models import (
     Action,
     AgentResult,
     AgentSpec,

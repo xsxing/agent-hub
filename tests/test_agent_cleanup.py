@@ -4,15 +4,15 @@ import datetime as dt
 
 from sqlalchemy import select, update
 
-from agent.framework.models import UserMessageEvent
-from agent.framework.persistence import (
+from agent_runtime.framework.models import UserMessageEvent
+from agent_runtime.framework.persistence import (
     DbFileStore,
     EventStore,
     RunStore,
     purge_older_than,
 )
-from agent.history import create_session
-from agent.models import AgentEvent, AgentFile, AgentRun
+from agent_runtime.history import create_session
+from agent_runtime.models import AgentEvent, AgentFile, AgentRun
 
 
 def _old() -> dt.datetime:

@@ -270,8 +270,8 @@ def test_invalid_provider_rejected(client, admin_and_user):
 
 
 def test_historical_config_derives_provider(client, admin_and_user, app):
-    from mcp_server.extensions import db
-    from mcp_server.models import ModelConfig
+    from hub_server.extensions import db
+    from hub_server.models import ModelConfig
 
     admin_tokens, _ = admin_and_user
     client.post(CFG_URL, json={

@@ -6,9 +6,9 @@ import io
 
 import pytest
 
-from agent.framework.models import Observation
-from agent.framework.tools import RestMcpProxySource
-from agent.knowledge.embeddings import FakeEmbeddingProvider
+from agent_runtime.framework.models import Observation
+from agent_runtime.framework.tools import RestMcpProxySource
+from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
 from tests.conftest import login, register
 from tests.test_knowledge_parsers import pdf_bytes, xlsx_bytes
 

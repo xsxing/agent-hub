@@ -1,7 +1,7 @@
 # agent-hub gateway：nginx 配置模板
 # 部署形态下 nginx 是整套应用的唯一入口：浏览器只访问该服务。
-# 部署路由以本文件为准；frontend/vite.config.js 的 dev 代理仅用于本地开发，规则需保持一致：
-#   /api/auth、/api/admin → $UPSTREAM_SERVER（Hub Server，mcp-server，认证 + 管理）
+# 部署路由以本文件为准；web-console/vite.config.js 的 dev 代理仅用于本地开发，规则需保持一致：
+#   /api/auth、/api/admin → $UPSTREAM_SERVER（Hub Server，hub-server，认证 + 管理）
 #   /api/model-config/options、/api/model-config/providers → $UPSTREAM_SERVER
 #     （模型选项 / 供应商预设，登录用户可读，不含 key）
 #   其余 /api → $UPSTREAM_AGENT（Agent Runtime，agent，聊天/简历接口）

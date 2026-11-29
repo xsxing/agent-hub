@@ -5,8 +5,8 @@ import threading
 import pytest
 from werkzeug.serving import make_server
 
-from agent.app import create_app as create_agent_app
-from mcp_client.app import create_app as create_client_app
+from agent_runtime.app import create_app as create_agent_app
+from tool_bridge.app import create_app as create_client_app
 from tests.conftest import login, register
 
 

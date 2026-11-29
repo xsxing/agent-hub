@@ -11,9 +11,9 @@ resolution-markers = [
 [manifest]
 members = [
     "agent-hub",
-    "mcp-agent",
-    "mcp-client",
-    "mcp-server",
+    "agent-runtime",
+    "hub-server",
+    "tool-bridge",
 ]
 
 [[package]]
@@ -21,9 +21,9 @@ name = "agent-hub"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "mcp-agent" },
-    { name = "mcp-client" },
-    { name = "mcp-server" },
+    { name = "agent-runtime" },
+    { name = "hub-server" },
+    { name = "tool-bridge" },
 ]
 
 [package.dev-dependencies]
@@ -34,15 +34,62 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp-agent", editable = "agent" },
-    { name = "mcp-client", editable = "mcp-client" },
-    { name = "mcp-server", editable = "mcp-server" },
+    { name = "agent-runtime", editable = "agent-runtime" },
+    { name = "hub-server", editable = "hub-server" },
+    { name = "tool-bridge", editable = "tool-bridge" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = "==9.2.0" },
     { name = "reportlab", specifier = ">=4" },
+]
+
+[[package]]
+name = "agent-runtime"
+version = "0.1.0"
+source = { editable = "agent-runtime" }
+dependencies = [
+    { name = "alembic" },
+    { name = "fastmcp" },
+    { name = "flask" },
+    { name = "flask-cors" },
+    { name = "flask-sqlalchemy" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'" },
+    { name = "html2text" },
+    { name = "httpx2" },
+    { name = "litellm" },
+    { name = "openai" },
+    { name = "openpyxl" },
+    { name = "pgvector" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "pydantic" },
+    { name = "pypdf" },
+    { name = "python-docx" },
+    { name = "pyyaml" },
+    { name = "requests" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "alembic", specifier = "==1.20.1" },
+    { name = "fastmcp", specifier = ">=4.2,<5" },
+    { name = "flask", specifier = "==3.1.3" },
+    { name = "flask-cors", specifier = "==6.0.1" },
+    { name = "flask-sqlalchemy", specifier = "==3.1.1" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
+    { name = "html2text", specifier = ">=2024.2" },
+    { name = "httpx2", specifier = "==2.16.2" },
+    { name = "litellm", specifier = ">=1.108,<2" },
+    { name = "openai", specifier = "==3.60.0" },
+    { name = "openpyxl", specifier = ">=3.1" },
+    { name = "pgvector", specifier = ">=0.3" },
+    { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
+    { name = "pydantic", specifier = ">=2" },
+    { name = "pypdf", specifier = ">=5" },
+    { name = "python-docx", specifier = ">=1.1" },
+    { name = "pyyaml", specifier = ">=6" },
+    { name = "requests", specifier = "==2.34.2" },
 ]
 
 [[package]]
@@ -1301,6 +1348,35 @@ wheels = [
 ]
 
 [[package]]
+name = "hub-server"
+version = "0.1.0"
+source = { editable = "hub-server" }
+dependencies = [
+    { name = "alembic" },
+    { name = "bcrypt" },
+    { name = "cryptography" },
+    { name = "flask" },
+    { name = "flask-sqlalchemy" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "pyjwt" },
+    { name = "requests" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "alembic", specifier = "==1.20.1" },
+    { name = "bcrypt", specifier = "==5.0.0" },
+    { name = "cryptography", specifier = "==50.0.2" },
+    { name = "flask", specifier = "==3.1.3" },
+    { name = "flask-sqlalchemy", specifier = "==3.1.1" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
+    { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
+    { name = "pyjwt", specifier = "==2.15.1" },
+    { name = "requests", specifier = "==2.34.2" },
+]
+
+[[package]]
 name = "huggingface-hub"
 version = "2.5.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1909,101 +1985,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/9d/8d/e0d339616f4810e9051d4aba6887afab289ab1f81875fe908b606cdfd0e3/mcp-2.3.0.tar.gz", hash = "sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8", size = 4171955, upload-time = "2026-10-02T22:06:56.091Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/20/d7/4a2878f128df729db3ca04e71bfce26405cc2e0c9ebe19c592feeb4c61b9/mcp-2.3.0-py3-none-any.whl", hash = "sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377", size = 368664, upload-time = "2026-10-02T22:06:52.119Z" },
-]
-
-[[package]]
-name = "mcp-agent"
-version = "0.1.0"
-source = { editable = "agent" }
-dependencies = [
-    { name = "alembic" },
-    { name = "fastmcp" },
-    { name = "flask" },
-    { name = "flask-cors" },
-    { name = "flask-sqlalchemy" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'" },
-    { name = "html2text" },
-    { name = "httpx2" },
-    { name = "litellm" },
-    { name = "openai" },
-    { name = "openpyxl" },
-    { name = "pgvector" },
-    { name = "psycopg", extra = ["binary"] },
-    { name = "pydantic" },
-    { name = "pypdf" },
-    { name = "python-docx" },
-    { name = "pyyaml" },
-    { name = "requests" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "alembic", specifier = "==1.20.1" },
-    { name = "fastmcp", specifier = ">=4.2,<5" },
-    { name = "flask", specifier = "==3.1.3" },
-    { name = "flask-cors", specifier = "==6.0.1" },
-    { name = "flask-sqlalchemy", specifier = "==3.1.1" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
-    { name = "html2text", specifier = ">=2024.2" },
-    { name = "httpx2", specifier = "==2.16.2" },
-    { name = "litellm", specifier = ">=1.108,<2" },
-    { name = "openai", specifier = "==3.60.0" },
-    { name = "openpyxl", specifier = ">=3.1" },
-    { name = "pgvector", specifier = ">=0.3" },
-    { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
-    { name = "pydantic", specifier = ">=2" },
-    { name = "pypdf", specifier = ">=5" },
-    { name = "python-docx", specifier = ">=1.1" },
-    { name = "pyyaml", specifier = ">=6" },
-    { name = "requests", specifier = "==2.34.2" },
-]
-
-[[package]]
-name = "mcp-client"
-version = "0.1.0"
-source = { editable = "mcp-client" }
-dependencies = [
-    { name = "flask" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'" },
-    { name = "mcp" },
-    { name = "requests" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "flask", specifier = "==3.1.3" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
-    { name = "mcp", specifier = "==2.3.0" },
-    { name = "requests", specifier = "==2.34.2" },
-]
-
-[[package]]
-name = "mcp-server"
-version = "0.1.0"
-source = { editable = "mcp-server" }
-dependencies = [
-    { name = "alembic" },
-    { name = "bcrypt" },
-    { name = "cryptography" },
-    { name = "flask" },
-    { name = "flask-sqlalchemy" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'" },
-    { name = "psycopg", extra = ["binary"] },
-    { name = "pyjwt" },
-    { name = "requests" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "alembic", specifier = "==1.20.1" },
-    { name = "bcrypt", specifier = "==5.0.0" },
-    { name = "cryptography", specifier = "==50.0.2" },
-    { name = "flask", specifier = "==3.1.3" },
-    { name = "flask-sqlalchemy", specifier = "==3.1.1" },
-    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
-    { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
-    { name = "pyjwt", specifier = "==2.15.1" },
-    { name = "requests", specifier = "==2.34.2" },
 ]
 
 [[package]]
@@ -3534,6 +3515,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/1e/1d/41a697d0c193a320b243fbd68b2057b6eb2f01ecf80899e1a16e646ff699/tokenizers-0.23.3-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:acd5c57b4bd3e56e246e2731a3a3a6825a7a7d89b7e3b761ba80bc521710f04b", size = 9945973, upload-time = "2026-10-09T10:16:49.326Z" },
     { url = "https://files.pythonhosted.org/packages/37/e9/b56e619fcd583000a2b1254bb46af8dc6a174d3ba3329f454ad5a95a2be2/tokenizers-0.23.3-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:82eb480f6f1c21cea3349dec32cf1a6384c6c1e775f00f83b0d51197bc013687", size = 10237491, upload-time = "2026-10-09T10:16:51.943Z" },
     { url = "https://files.pythonhosted.org/packages/6f/68/f58b3beb95f3b62816e91e5e768e684cd63e58f9cbece22036dae3b1c971/tokenizers-0.23.3-cp314-cp314t-win_amd64.whl", hash = "sha256:1554a6eed34d9d6a78d23360f4e06df8dffab1ae08c7e8488e0b3e3b36cc266f", size = 2847654, upload-time = "2026-10-09T10:16:54.166Z" },
+]
+
+[[package]]
+name = "tool-bridge"
+version = "0.1.0"
+source = { editable = "tool-bridge" }
+dependencies = [
+    { name = "flask" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'" },
+    { name = "mcp" },
+    { name = "requests" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "flask", specifier = "==3.1.3" },
+    { name = "gunicorn", marker = "sys_platform != 'win32'", specifier = "==27.0.1" },
+    { name = "mcp", specifier = "==2.3.0" },
+    { name = "requests", specifier = "==2.34.2" },
 ]
 
 [[package]]

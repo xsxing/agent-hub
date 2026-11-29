@@ -12,10 +12,10 @@ import pytest
 import requests
 from werkzeug.serving import make_server
 
-from agent import mcp_tools
-from agent.app import create_app
-from agent.mcp_tools import ToolAuthError, ToolProxyError, call_mcp_tool, resume_tool_definitions
-from mcp_client.app import create_app as create_client_app
+from agent_runtime import mcp_tools
+from agent_runtime.app import create_app
+from agent_runtime.mcp_tools import ToolAuthError, ToolProxyError, call_mcp_tool, resume_tool_definitions
+from tool_bridge.app import create_app as create_client_app
 from tests.conftest import login, register
 
 DEAD_P1 = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口（Hub Server不可达）
@@ -124,7 +124,7 @@ def test_call_mcp_tool_bad_token(second_server):
 
 @pytest.fixture
 def fake_p2_post(monkeypatch):
-    """把 agent.mcp_tools 用的 requests.post 换成返回预设假 Response 的实现。"""
+    """把 agent_runtime.mcp_tools 用的 requests.post 换成返回预设假 Response 的实现。"""
     def _install(text, status_code=200, content_type="application/json"):
         response = requests.Response()
         response.status_code = status_code

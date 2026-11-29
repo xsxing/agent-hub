@@ -12,12 +12,12 @@ from datetime import datetime
 import pytest
 from werkzeug.serving import make_server
 
-from agent import resume_agent
-from agent.app import create_app, verify_user
-from agent.history import create_session
-from agent.mcp_tools import ToolProxyError, call_mcp_tool
-from agent.resume_agent import SYSTEM_PROMPT
-from mcp_client.app import create_app as create_client_app
+from agent_runtime import resume_agent
+from agent_runtime.app import create_app, verify_user
+from agent_runtime.history import create_session
+from agent_runtime.mcp_tools import ToolProxyError, call_mcp_tool
+from agent_runtime.resume_agent import SYSTEM_PROMPT
+from tool_bridge.app import create_app as create_client_app
 from tests.conftest import login, register
 
 

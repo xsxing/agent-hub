@@ -1,6 +1,6 @@
 """suggest_actions：规则推导建议动作的矩阵测试。"""
 
-from agent.suggest_actions import suggest_actions
+from agent_runtime.suggest_actions import suggest_actions
 
 RESUME = "# 张三\n\n## 工作经历\n\n- 用 Flask 重构订单接口，QPS 提升 3 倍"
 

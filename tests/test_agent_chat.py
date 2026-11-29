@@ -9,8 +9,8 @@ from datetime import datetime
 import pytest
 from sqlalchemy import select
 
-from agent.chat_agent import MAX_HISTORY, SYSTEM_PROMPT, build_messages
-from agent.deepseek import DeepseekError
+from agent_runtime.chat_agent import MAX_HISTORY, SYSTEM_PROMPT, build_messages
+from agent_runtime.deepseek import DeepseekError
 from tests.conftest import login, register
 
 
@@ -122,8 +122,8 @@ def test_chat_unknown_session_404(agent_client, token):
 
 def test_chat_rejects_resume_kind_session(agent_client, agent_app, token):
     """chat 端点只认 kind="chat" 的会话；resume 会话同样 404（归属+种类一起校验）。"""
-    from agent.history import create_session
-    from agent.app import verify_user
+    from agent_runtime.history import create_session
+    from agent_runtime.app import verify_user
 
     user_id = verify_user(token, agent_app.config["AUTH_SERVER_URL"])["id"]
     with agent_app.app_context():
@@ -163,9 +163,9 @@ def test_chat_missing_body_400(agent_client, token):
 
 def test_deepseek_failure_maps_to_502(monkeypatch, live_server, agent_database_url, client):
     """DeepseekError → 502 {"error": "llm_unavailable"}；用户消息已落库、无 assistant 回复。"""
-    from agent.app import create_app
-    from agent.extensions import db
-    from agent.models import ChatSession, Message
+    from agent_runtime.app import create_app
+    from agent_runtime.extensions import db
+    from agent_runtime.models import ChatSession, Message
 
     def failing(messages, tools=None, temperature=0.3):
         raise DeepseekError("api", "内部错误细节不应外泄")

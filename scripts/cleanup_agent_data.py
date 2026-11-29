@@ -23,8 +23,8 @@ from sqlalchemy.orm import Session
 # 允许直接从仓库根执行脚本
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.framework.config import Settings  # noqa: E402
-from agent.framework.persistence import purge_older_than  # noqa: E402
+from agent_runtime.framework.config import Settings  # noqa: E402
+from agent_runtime.framework.persistence import purge_older_than  # noqa: E402
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent"

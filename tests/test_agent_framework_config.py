@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent.framework.config import ConfigError, Settings
+from agent_runtime.framework.config import ConfigError, Settings
 
 
 def _clear(monkeypatch):

@@ -6,14 +6,15 @@ Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent �
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
-| `mcp-server/` | Hub Server：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
-| `mcp-client/` | Tool Bridge：调用方，调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
-| `agent/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
-| `frontend/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
+| `hub-server/` | Hub Server：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
+| `tool-bridge/` | Tool Bridge：调用方，调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
+| `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
+| `web-console/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
 | `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
 
-> 展示名与目录/包名分离：Hub Server=`mcp-server/`，Tool Bridge=`mcp-client/`，Agent Runtime=`agent/`，
-> Web Console=`frontend/`，Gateway=`gateway/`。目录和 Python 包名保持不变，避免破坏 import、镜像与已有部署路径。
+> 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
+> Tool Bridge=`tool-bridge/` / `tool_bridge`，Agent Runtime=`agent-runtime/` / `agent_runtime`，
+> Web Console=`web-console/`，Gateway=`gateway/`。
 
 ```
 浏览器
@@ -67,7 +68,7 @@ gateway/nginx :8080
 ### 模块设计
 
 ```
-agent/agent/
+agent-runtime/agent_runtime/
 ├── app.py               Flask 端点：鉴权、参数校验、会话归属、事件落库
 ├── agents.py            Agent 注册表：name -> AgentSpec
 ├── framework/
@@ -190,12 +191,12 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 cd deploy
 cp .env.example .env      # 至少填 JWT_SECRET；DEEPSEEK_API_KEY 可留空
 docker compose up -d --build
-docker compose ps         # 等 db/server/client/agent 变为 healthy
+docker compose ps         # 等 db/hub-server/tool-bridge/agent-runtime 变为 healthy
 ```
 
 打开 `http://localhost:8080`（gateway 唯一入口），登录后可从顶栏进入 `/agents`。
 
-- 启动顺序：`db` → 一次性 `migrate-server` / `migrate-agent`（自动执行 Alembic）→
+- 启动顺序：`db` → 一次性 `migrate-hub-server` / `migrate-agent-runtime`（自动执行 Alembic）→
   `server` / `client` / `agent` → `gateway`。
 - **依赖或迁移有变化时必须加 `--build`**（例如 `requirements.txt` / Dockerfile 变更），
   否则旧镜像里可能缺新包。
@@ -209,14 +210,14 @@ docker compose ps         # 等 db/server/client/agent 变为 healthy
 ```bash
 # 1) 依赖
 uv sync
-cd frontend && npm install && cd ..
+cd web-console && npm install && cd ..
 
 # 2) 只起数据库
 cd deploy && docker compose up -d db && cd ..
 
 # 3) 迁移（新库、拉代码后、升级后都要执行）
-uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head
-uv run alembic -c agent/agent/alembic.ini upgrade head
+uv run alembic -c hub-server/hub_server/alembic.ini upgrade head
+uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 ```
 
 **4) 准备一份固定的本地环境文件（只生成一次，不要每次重新生成）**：
@@ -245,22 +246,22 @@ fi
 # 终端 1：Hub Server（读 JWT_SECRET）
 set -a; source .env.local; set +a
 uv run gunicorn -w 4 -b 0.0.0.0:8001 \
-  --access-logfile - --error-logfile - mcp_server.wsgi:app
+  --access-logfile - --error-logfile - hub_server.wsgi:app
 
 # 终端 2：Tool Bridge（默认 MCP_SERVER_URL 指向 127.0.0.1:8001/mcp）
 uv run gunicorn -w 4 -b 0.0.0.0:8002 \
-  --access-logfile - --error-logfile - mcp_client.wsgi:app
+  --access-logfile - --error-logfile - tool_bridge.wsgi:app
 
 # 终端 3：agent（读 AGENT_DATABASE_URL；Key 可在 /settings 配）
 set -a; source .env.local; set +a
 uv run gunicorn -w 4 -b 0.0.0.0:8003 \
-  --access-logfile - --error-logfile - agent.wsgi:app
+  --access-logfile - --error-logfile - agent_runtime.wsgi:app
 ```
 
 前端（另开终端）：
 
 ```bash
-cd frontend
+cd web-console
 npm run dev        # http://localhost:5173
 # 从别的机器/容器访问时：
 # npm run dev -- --host 0.0.0.0 --port 5173
@@ -270,9 +271,9 @@ npm run dev        # http://localhost:5173
 
 ```bash
 set -a; source .env.local; set +a
-uv run python -m flask --app mcp_server.wsgi run --port 8001
-uv run python -m flask --app mcp_client.wsgi run --port 8002
-uv run python -m flask --app agent.wsgi run --port 8003
+uv run python -m flask --app hub_server.wsgi run --port 8001
+uv run python -m flask --app tool_bridge.wsgi run --port 8002
+uv run python -m flask --app agent_runtime.wsgi run --port 8003
 ```
 
 数据库连接串：Hub Server `DATABASE_URL`（默认连本机 `agent_hub`），agent `AGENT_DATABASE_URL`
@@ -410,13 +411,13 @@ curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
 `uv sync` 已把三个子项目以可编辑方式装进 `.venv`，命令行可直接执行：
 
 ```bash
-uv run python -m mcp_client.call register alice          # 注册
-uv run python -m mcp_client.call login alice             # 登录，令牌存在 ~/.agent_hub_credentials.json
-uv run python -m mcp_client.call tools                   # 列出工具
-uv run python -m mcp_client.call call create_order amount=99.5 status=paid
-uv run python -m mcp_client.call call query_order order_id=1
-uv run python -m mcp_client.call call list_orders --json '{"status": "paid"}'
-uv run python -m mcp_client.call logout
+uv run python -m tool_bridge.call register alice          # 注册
+uv run python -m tool_bridge.call login alice             # 登录，令牌存在 ~/.agent_hub_credentials.json
+uv run python -m tool_bridge.call tools                   # 列出工具
+uv run python -m tool_bridge.call call create_order amount=99.5 status=paid
+uv run python -m tool_bridge.call call query_order order_id=1
+uv run python -m tool_bridge.call call list_orders --json '{"status": "paid"}'
+uv run python -m tool_bridge.call logout
 ```
 
 access token 过期后会自动用 refresh token 续期。`--server` 指定Hub Server 的 MCP 地址。
@@ -435,7 +436,7 @@ curl -X POST localhost:8002/api/tools/create_order/call -H "Authorization: Beare
 ### 4. 直接调 MCP（任何 MCP 客户端）
 
 MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求头带 `Authorization: Bearer <access_token>`。
-用代码调时可以直接复用Tool Bridge里的 `mcp_client.client.McpClient`。
+用代码调时可以直接复用Tool Bridge里的 `tool_bridge.client.McpClient`。
 
 ## 接口清单
 
@@ -538,7 +539,7 @@ Agent Runtime（agent，所有接口除 `/health` 外都要求 `Authorization: B
 
 ## 新增一个工具
 
-在 `mcp-server/mcp_server/orders.py` 里照着写一个带类型注解的函数即可，入参 schema 会自动生成：
+在 `hub-server/hub_server/orders.py` 里照着写一个带类型注解的函数即可，入参 schema 会自动生成：
 
 ```python
 @tool(description="给订单备注")
@@ -556,9 +557,9 @@ def remark_order(order_id: int, note: str) -> dict:
   同主版本，换镜像不丢数据；知识库 RAG 需要 `vector` 扩展）。
   Hub Server用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
   `agent_hub_agent` 库（给后续的 agent 子项目）。
-- 表结构由 Alembic 管理（`mcp-server/mcp_server/alembic.ini` + `alembic/`），应用启动不再建表，
+- 表结构由 Alembic 管理（`hub-server/hub_server/alembic.ini` + `alembic/`），应用启动不再建表，
   只检查 `alembic_version` 表存在，没有就报错退出，提示先执行迁移。
-- 改了模型后用 `uv run alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"`
+- 改了模型后用 `uv run alembic -c hub-server/hub_server/alembic.ini revision --autogenerate -m "…"`
   生成迁移，人工检查后提交；连接串可用 `-x url=…` 覆盖（其次 `DATABASE_URL` 环境变量，最后默认值）。
 
 ## 环境变量
@@ -634,10 +635,10 @@ Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/�
 
 ```
 agent-hub/
-├── mcp-server/              Hub Server（uv workspace 成员）
+├── hub-server/              Hub Server（uv workspace 成员）
 │   ├── pyproject.toml
 │   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
-│   └── mcp_server/
+│   └── hub_server/
 │       ├── app.py           应用入口：配置、注册蓝图、连接数据库并自检
 │       ├── wsgi.py          gunicorn 入口
 │       ├── auth.py          用户系统、JWT 签发与校验、/api/auth/*
@@ -648,25 +649,25 @@ agent-hub/
 │       ├── mcp_endpoint.py  /mcp：Streamable HTTP 传输层（JSON-RPC）
 │       ├── tools.py         工具注册表
 │       └── orders.py        订单工具
-├── mcp-client/              Tool Bridge（uv workspace 成员）
+├── tool-bridge/              Tool Bridge（uv workspace 成员）
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
-│   └── mcp_client/
+│   └── tool_bridge/
 │       ├── app.py           REST 服务：校验令牌格式后转发
 │       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       └── call.py          命令行
-├── agent/                   Agent Runtime（uv workspace 成员）：聊天与简历 agent
+├── agent-runtime/                   Agent Runtime（uv workspace 成员）：聊天与简历 agent
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
-│   └── agent/
+│   └── agent_runtime/
 │       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 agent 端点）
 │       ├── agents.py        agent 注册表（chat/resume/general/planning）
 │       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
 │       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
 │       ├── knowledge/       知识库/RAG：jobs 任务、文档入库、pgvector 检索、search_knowledge
-│       ├── kb_worker.py     异步入库 worker（python -m agent.kb_worker）
+│       ├── kb_worker.py     异步入库 worker（python -m agent_runtime.kb_worker）
 │       ├── chat_agent.py    日常聊天兼容薄层
 │       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
@@ -676,9 +677,9 @@ agent-hub/
 │       ├── alembic.ini      Agent Runtime自己的 Alembic 配置
 │       └── alembic/         Agent Runtime迁移环境与版本文件
 ├── gateway/                 nginx 网关：静态/SPA + /api 反向代理（唯一入口）
-│   ├── Dockerfile           多阶段：构建 frontend/ 静态产物 → nginx runtime
+│   ├── Dockerfile           多阶段：构建 web-console/ 静态产物 → nginx runtime
 │   └── nginx/               配置模板与启动检查脚本
-├── frontend/                Vue 3 前端源码（Vite + Pinia + vue-router，详见 frontend/README.md）
+├── web-console/                Vue 3 前端源码（Vite + Pinia + vue-router，详见 web-console/README.md）
 │   └── src/                 页面（登录/聊天/简历工作台/知识库/入库任务）、Pinia store、API 封装
 ├── deploy/                  docker-compose.yml（全套服务）、docker-compose.embedding.yml（可选 GPU 向量化）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
@@ -703,7 +704,7 @@ docker compose up -d --build
 
 然后访问 `http://localhost:8080`（前端，整套应用的唯一入口）。
 
-- 首次启动会自动执行两个库的 Alembic 迁移（`migrate-server` / `migrate-agent`）。
+- 首次启动会自动执行两个库的 Alembic 迁移（`migrate-hub-server` / `migrate-agent-runtime`）。
 - `requirements.txt`、Dockerfile 或依赖有变化时必须加 `--build`，否则旧镜像可能缺新包。
 - 注册第一个用户（管理员）后，进 `/settings` 配置模型供应商与 API Key，再打开 `/agents` 试用。
 - **受限网络构建前端**：gateway 镜像里的 npm 阶段如果需要代理或私有源，可给 gateway 构建传
@@ -728,11 +729,11 @@ cd deploy && docker compose up -d --no-build gateway
 | 服务 | 说明 | 宿主机端口 |
 |---|---|---|
 | `db` | PostgreSQL 17，两个库：`agent_hub`（Hub Server）、`agent_hub_agent`（Agent Runtime） | 127.0.0.1:5432 |
-| `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
+| `migrate-hub-server` / `migrate-agent-runtime` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
 | `server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
 | `client` | Tool Bridge：调用 MCP 的一方 | 不开放 |
 | `agent` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
-| `kb-worker` | 知识库异步入库 worker（同 agent 镜像，`python -m agent.kb_worker`） | 不开放 |
+| `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
@@ -749,7 +750,7 @@ worker 启动失败或 embedding 未配置不会阻塞 `gateway`/`agent` 启动�
 常用运维：
 
 ```bash
-docker compose build agent kb-worker
+docker compose build agent-runtime kb-worker
 docker compose up -d kb-worker
 docker compose logs -f --tail=50 kb-worker
 ```
@@ -757,7 +758,7 @@ docker compose logs -f --tail=50 kb-worker
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 
 知识库/RAG 使用独立的 BGE-M3 embedding 服务。它是**可选依赖**：平台启动不连接、
-不探测、不阻塞；没有 GPU 或服务不可达时，同步接口返回 503、异步入库任务置 failed，agent / 技能照常工作。
+不探测、不阻塞；没有 GPU 或服务不可达时，同步接口返回 503、异步入库任务置 failed，Agent Runtime / 技能照常工作。
 
 前置条件：宿主机有 NVIDIA 驱动和 NVIDIA Container Toolkit，且：
 
@@ -798,16 +799,16 @@ docker compose exec ollama sh -c \
 
 ```bash
 docker compose up -d db                        # 只起数据库（本地开发/跑测试用）
-docker compose logs -f server client agent gateway # 看日志（gunicorn 默认不带 access log）
+docker compose logs -f hub-server tool-bridge agent-runtime gateway # 看日志（gunicorn 默认不带 access log）
 docker compose down                            # 停止并删除容器（数据卷保留）
 docker compose down -v                         # 连数据卷一起删（清空全部数据）
 
-# 只改 agent 时：重建并重启 agent
-docker compose build agent && docker compose up -d agent
-docker compose logs -f agent
+# 只改 agent 时：重建并重启 agent-runtime
+docker compose build agent-runtime && docker compose up -d agent-runtime
+docker compose logs -f agent-runtime
 
 # 健康检查（容器内）
-docker compose exec -T agent python -c \
+docker compose exec -T agent-runtime python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
 ```
 
@@ -840,6 +841,6 @@ uv run python scripts/cleanup_agent_data.py
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
 - LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
-  （替换点在 `agent/agent/deepseek.py`）。
+  （替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
 - **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/agent_hub.db` 里的数据不会
   被带走，需要保留时请自行导出重放。

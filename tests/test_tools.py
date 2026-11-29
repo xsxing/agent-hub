@@ -1,7 +1,7 @@
 import pytest
 
-from mcp_server import tools
-from mcp_server.tools import ToolError, TOOLS, call_tool, tool
+from hub_server import tools
+from hub_server.tools import ToolError, TOOLS, call_tool, tool
 
 
 def test_shipped_tools_have_schema_from_type_hints():

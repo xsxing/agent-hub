@@ -1,11 +1,11 @@
 """工作区工具审计：终端命令与结果进入事件流，且不含凭据。"""
 
-from agent.framework.agent import run
-from agent.framework.config import Settings
-from agent.framework.llm import FakeGateway, LLMConfig
-from agent.framework.models import AgentSpec, ToolBinding
-from agent.framework.tools import ToolContext
-from agent.framework.workspace import Workspace, WorkspaceToolSource
+from agent_runtime.framework.agent import run
+from agent_runtime.framework.config import Settings
+from agent_runtime.framework.llm import FakeGateway, LLMConfig
+from agent_runtime.framework.models import AgentSpec, ToolBinding
+from agent_runtime.framework.tools import ToolContext
+from agent_runtime.framework.workspace import Workspace, WorkspaceToolSource
 
 CONFIG = LLMConfig(
     provider="deepseek", base_url="", api_key="sk-secret", model="m", temperature=0.3
@@ -28,7 +28,7 @@ def test_terminal_call_and_result_are_audited(tmp_path):
     )
     ctx = ToolContext(
         token="Bearer very-secret-token",
-        mcp_client_url="http://client",
+        tool_bridge_url="http://client",
         user_id=1,
         session_id="audit-session",
         agent_name=agent.name,

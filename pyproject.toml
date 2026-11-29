@@ -1,12 +1,12 @@
 [project]
 name = "agent-hub"
 version = "0.1.0"
-description = "Agent Hub：MCP 服务端（mcp-server）、调用方（mcp-client）、agent 服务、前端，Docker Compose 部署"
+description = "Agent Hub：Hub Server、Tool Bridge、Agent Runtime、Web Console，Docker Compose 部署"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp-server",
-    "mcp-client",
-    "mcp-agent",
+    "hub-server",
+    "tool-bridge",
+    "agent-runtime",
 ]
 
 [dependency-groups]
@@ -20,13 +20,13 @@ dev = [
 package = false
 
 [tool.uv.sources]
-mcp-server = { workspace = true }
-mcp-client = { workspace = true }
-mcp-agent = { workspace = true }
+hub-server = { workspace = true }
+tool-bridge = { workspace = true }
+agent-runtime = { workspace = true }
 
 [tool.uv.workspace]
 members = [
-    "mcp-server",
-    "mcp-client",
-    "agent",
+    "hub-server",
+    "tool-bridge",
+    "agent-runtime",
 ]

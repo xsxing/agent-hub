@@ -4,8 +4,8 @@ from dataclasses import replace
 
 import pytest
 
-from agent.framework.config import Settings
-from agent.knowledge.chunking import ChunkingError, chunk_text
+from agent_runtime.framework.config import Settings
+from agent_runtime.knowledge.chunking import ChunkingError, chunk_text
 
 TEXT = """# 退款政策
 

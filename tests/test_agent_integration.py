@@ -20,9 +20,9 @@ import pytest
 import requests
 from werkzeug.serving import make_server
 
-from agent.app import create_app
-from agent.resume_agent import SYSTEM_PROMPT as RESUME_SYSTEM_PROMPT
-from mcp_client.app import create_app as create_client_app
+from agent_runtime.app import create_app
+from agent_runtime.resume_agent import SYSTEM_PROMPT as RESUME_SYSTEM_PROMPT
+from tool_bridge.app import create_app as create_client_app
 from tests.conftest import login, register
 
 

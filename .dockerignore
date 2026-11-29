@@ -10,11 +10,11 @@
 **/*.pyc
 
 # 前端构建产物与依赖
-frontend/node_modules
+web-console/node_modules
 **/node_modules
-frontend/dist
+web-console/dist
 **/dist
-frontend/.vite
+web-console/.vite
 
 # 本地环境变量（含密钥）
 deploy/.env

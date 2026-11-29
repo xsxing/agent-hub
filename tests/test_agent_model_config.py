@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent.model_config import EffectiveConfig, ModelConfigError, merge
+from agent_runtime.model_config import EffectiveConfig, ModelConfigError, merge
 
 
 def test_merge_global_only():

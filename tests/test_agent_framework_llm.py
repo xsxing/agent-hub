@@ -11,7 +11,7 @@ import litellm
 import openai
 import pytest
 
-from agent.framework.llm import (
+from agent_runtime.framework.llm import (
     LLMConfig,
     LLMGatewayError,
     LLMResponse,

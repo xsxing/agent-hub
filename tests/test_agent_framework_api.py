@@ -2,12 +2,12 @@
 
 import pytest
 
-from agent import resume_agent
-from agent.app import create_app
-from agent.framework.models import Observation, ToolSpec
-from agent.framework.persistence import RunStore
-from agent.framework.tools import RestMcpProxySource
-from agent.history import create_session
+from agent_runtime import resume_agent
+from agent_runtime.app import create_app
+from agent_runtime.framework.models import Observation, ToolSpec
+from agent_runtime.framework.persistence import RunStore
+from agent_runtime.framework.tools import RestMcpProxySource
+from agent_runtime.history import create_session
 from tests.conftest import login, register
 
 

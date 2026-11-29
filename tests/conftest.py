@@ -17,16 +17,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from werkzeug.serving import make_server
 
-from agent.app import create_app as _agent_create_app
-from mcp_server.app import create_app
+from agent_runtime.app import create_app as _agent_create_app
+from hub_server.app import create_app
 
 PASSWORD = "password123"
 
 # 连到始终存在的 postgres 维护库，专门用来建库/删库
 TEST_DATABASE_URL = "postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres"
-SERVER_INI = "mcp-server/mcp_server/alembic.ini"
+SERVER_INI = "hub-server/hub_server/alembic.ini"
 # agent 子项目自己的 Alembic 配置（相对仓库根执行）
-AGENT_INI = "agent/agent/alembic.ini"
+AGENT_INI = "agent-runtime/agent_runtime/alembic.ini"
 
 
 def _admin_url() -> str:

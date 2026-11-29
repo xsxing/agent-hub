@@ -1,10 +1,10 @@
-"""会话与消息存储（agent.history）的单元测试：直接传绑定测试库的 Session。"""
+"""会话与消息存储（agent_runtime.history）的单元测试：直接传绑定测试库的 Session。"""
 
 import datetime as dt
 
 import pytest
 
-from agent.history import (
+from agent_runtime.history import (
     append_message,
     create_session,
     get_session_row,

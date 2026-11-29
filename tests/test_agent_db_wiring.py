@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent.app import create_app
+from agent_runtime.app import create_app
 
 
 @pytest.fixture
@@ -22,8 +22,8 @@ def test_agent_app_wires_migrated_database(agent_app, agent_database_url):
     assert options["connect_args"]["options"] == "-c timezone=utc"
 
     # 走应用自身的 db.session 落一条数据，确认引擎连的就是用例库
-    from agent import history
-    from agent.extensions import db
+    from agent_runtime import history
+    from agent_runtime.extensions import db
 
     with agent_app.app_context():
         sid = history.create_session(42, "chat")  # session=None → db.session
@@ -40,7 +40,7 @@ def test_agent_db_fixture_targets_the_test_database(
     # SQLAlchemy 的 URL repr 会把密码打码，比较时去掉密码字段
     assert str(engine.url).replace("***", "agent_hub_dev") == agent_database_url
     # agent_db 的引擎和 Flask-SQLAlchemy 为 app 建的引擎不是同一个对象
-    from agent.extensions import db
+    from agent_runtime.extensions import db
 
     with agent_app.app_context():
         for app_engine in db.engines.values():  # flask_sqlalchemy 3.1：{key: engine}

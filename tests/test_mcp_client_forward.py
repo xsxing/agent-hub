@@ -6,8 +6,8 @@
 
 import pytest
 
-import mcp_client.config_forward as config_forward
-from mcp_client.app import create_app
+import tool_bridge.config_forward as config_forward
+from tool_bridge.app import create_app
 
 
 @pytest.fixture(autouse=True)
@@ -86,9 +86,9 @@ def test_network_error_maps_to_502(client, monkeypatch):
     assert client.get("/api/model-config/current", headers=_auth()).status_code == 502
 
 
-def test_mcp_client_ignores_env_proxies(monkeypatch):
+def test_tool_bridge_ignores_env_proxies(monkeypatch):
     """MCP 客户端不能继承代理环境变量，否则 127.0.0.1 会被代理转成 502。"""
-    import mcp_client.client as client_module
+    import tool_bridge.client as client_module
 
     captured = {}
 

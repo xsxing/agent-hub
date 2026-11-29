@@ -4,7 +4,7 @@ import httpx2
 import openai
 import pytest
 
-from agent.deepseek import DeepseekClient, DeepseekError
+from agent_runtime.deepseek import DeepseekClient, DeepseekError
 
 
 class _Function:
