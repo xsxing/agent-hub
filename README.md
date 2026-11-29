@@ -645,7 +645,7 @@ uv run pre-commit run --all-files  # 手动全量检查
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-464 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+502 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
 工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
 MCP 客户端的代理环境隔离）、集成测试
 （把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），
@@ -716,6 +716,7 @@ agent-hub/
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
 ├── docs/                    设计文档（含 agent-framework.md）与开发计划
+├── .pre-commit-config.yaml 提交前钩子（ruff / ruff-format / mypy）
 ├── pyproject.toml           workspace 定义与 dev 依赖
 ├── uv.lock
 └── README.md
@@ -870,8 +871,13 @@ uv run python scripts/cleanup_agent_data.py
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，
   共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
-- LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
   （替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
+- LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
+- 知识库检索是纯向量 top-k（pgvector 余弦相似度，`top_k` 1-10），没有 rerank、混合检索或 OCR；
+  片段质量取决于切块和 BGE-M3，且只返回 `ready` 文档。embedding 不可用时直接检索返回 503，
+  聊天/简历的 `search_knowledge` 会报错并降级为不检索。
+- 聊天/简历的知识库与技能绑定是会话级的：`/skill` 只把技能加入当前会话选择（一次一个），
+  多技能请用多选面板；`/` 只在输入开头解析，未知 `/xxx` 按普通文本发送。
 - **不迁移 SQLite 历史数据**：存储层已切换到 PostgreSQL，旧 `instance/agent_hub.db` 里的数据不会
   被带走，需要保留时请自行导出重放。
