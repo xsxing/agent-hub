@@ -11,6 +11,8 @@ from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError as McpError
 
+from .pool import McpConnectionPool, Operation, get_pool
+
 # 与服务端约定：未通过认证时返回的 JSON-RPC 错误码
 UNAUTHORIZED = -32001
 
@@ -50,10 +52,37 @@ def _unwrap(exc: BaseException) -> BaseException:
     return exc
 
 
+async def _list_tools_operation(session: ClientSession) -> list[ToolInfo]:
+    result = await session.list_tools()
+    return [ToolInfo(t.name, t.description or "", t.input_schema or {}) for t in result.tools]
+
+
+def _call_tool_operation(name: str, arguments: dict | None):
+    async def operation(session: ClientSession) -> ToolResult:
+        result = await session.call_tool(name, arguments or {})
+        text = "\n".join(
+            getattr(c, "text", "") for c in result.content if type(c).__name__ == "TextContent"
+        )
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        return ToolResult(text=text, is_error=result.is_error, data=data)
+
+    return operation
+
+
 class McpClient:
-    def __init__(self, url: str, timeout: float = 10.0):
+    def __init__(
+        self,
+        url: str,
+        timeout: float = 10.0,
+        pool: McpConnectionPool | None = None,
+    ):
         self.url = url
         self.timeout = timeout
+        # 默认使用进程内单例池；测试可注入独立池以隔离状态。
+        self._pool = pool if pool is not None else get_pool()
 
     @asynccontextmanager
     async def _session(self, token: str | None):
@@ -89,36 +118,39 @@ class McpClient:
 
     async def alist_tools(self, token: str | None = None) -> list[ToolInfo]:
         async with self._session(token) as session:
-            result = await session.list_tools()
-        return [ToolInfo(t.name, t.description or "", t.input_schema or {}) for t in result.tools]
+            return await _list_tools_operation(session)
 
     async def acall_tool(
         self, name: str, arguments: dict | None = None, token: str | None = None
     ) -> ToolResult:
         async with self._session(token) as session:
-            result = await session.call_tool(name, arguments or {})
-        text = "\n".join(c.text for c in result.content if type(c).__name__ == "TextContent")
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-        return ToolResult(text=text, is_error=result.is_error, data=data)
+            return await _call_tool_operation(name, arguments)(session)
 
     # ---------- 同步接口（Flask 视图里直接用）----------
 
     def list_tools(self, token: str | None = None) -> list[ToolInfo]:
-        return self._run(self.alist_tools(token))
+        return self._run_pool(token, _list_tools_operation)
 
     def call_tool(
         self, name: str, arguments: dict | None = None, token: str | None = None
     ) -> ToolResult:
-        return self._run(self.acall_tool(name, arguments, token))
+        return self._run_pool(token, _call_tool_operation(name, arguments))
+
+    def _run_pool(self, token: str | None, operation: Operation) -> Any:
+        self._ensure_not_in_event_loop()
+        try:
+            return self._pool.run(self.url, token, operation, self.timeout)
+        except TimeoutError as exc:
+            raise McpCallError("network", f"调用 MCP 服务超时 {self.url}: {exc}") from None
+        except Exception as exc:
+            raise self._translate(_unwrap(exc)) from None
+        except BaseException as exc:
+            raise self._translate(_unwrap(exc)) from None
 
     @staticmethod
-    def _run(coro):
+    def _ensure_not_in_event_loop() -> None:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(coro)
-        coro.close()  # 协程已经创建但不执行，需要关掉，否则会有 "never awaited" 告警
+            return
         raise RuntimeError("已经在事件循环里，请改用 alist_tools / acall_tool")
