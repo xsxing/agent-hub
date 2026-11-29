@@ -1,0 +1,34 @@
+# 可选：BGE-M3 embedding 服务（NVIDIA GPU）
+#
+# 用法（在 deploy/ 下，与主 compose 叠加）：
+#   docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d
+#
+# 平台不依赖该服务：没有 GPU、没有启动 embedding、或服务不可达时，
+# agent / 技能主流程照常启动；知识库接口在请求时返回 503。
+#
+# 前置条件：宿主机已安装 NVIDIA 驱动与 NVIDIA Container Toolkit，
+# 且 `docker run --gpus all ... nvidia-smi` 可用。
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    environment:
+      # 常驻显存，避免 4 分钟空闲后卸载、下一次请求重新加载
+      OLLAMA_KEEP_ALIVE: "-1"
+    volumes:
+      # 固定卷名，便于和手工 docker run 的模型缓存复用
+      - ollama:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ollama:
+    name: ollama

@@ -117,6 +117,11 @@ services:
       AGENT_RETENTION_DAYS: ${AGENT_RETENTION_DAYS:-30}
       AGENT_MAX_SESSION_SKILLS: ${AGENT_MAX_SESSION_SKILLS:-10}
       AGENT_SKILL_INLINE_BYTES: ${AGENT_SKILL_INLINE_BYTES:-16384}
+      # 可选 embedding 服务（docker-compose.embedding.yml）；空 = 知识库功能不可用，
+      # 但 agent 启动不连接、不阻塞。
+      AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
+      AGENT_EMBEDDING_MODEL: ${AGENT_EMBEDDING_MODEL:-bge-m3}
+      AGENT_EMBEDDING_DIM: ${AGENT_EMBEDDING_DIM:-1024}
     volumes:
       - agent-workspaces:/data/workspaces
     depends_on:

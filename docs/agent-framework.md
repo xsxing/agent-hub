@@ -218,6 +218,9 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `AGENT_SKILL_MAX_FILE_BYTES` | `1048576` | 技能包单文件上限 |
 | `AGENT_SKILL_MAX_FILES` | `50` | 技能包文件数上限 |
 | `AGENT_SKILL_MAX_UNCOMPRESSED_BYTES` | `10485760` | 技能包解压后总大小上限 |
+| `AGENT_EMBEDDING_BASE_URL` | 空 | 可选 embedding 服务地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，但启动不阻塞 |
+| `AGENT_EMBEDDING_MODEL` | `bge-m3` | embedding 模型名 |
+| `AGENT_EMBEDDING_DIM` | `1024` | BGE-M3 向量维度 |
 
 ## 8. API
 

@@ -545,6 +545,9 @@ def remark_order(order_id: int, note: str) -> dict:
 | `AGENT_MAX_HANDOFFS` | 三 | `3` | 单次编排 handoff 上限 |
 | `AGENT_MAX_SESSION_SKILLS` | 三 | `10` | 单会话最多绑定技能数 |
 | `AGENT_SKILL_INLINE_BYTES` | 三 | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
+| `AGENT_EMBEDDING_BASE_URL` | 三 | 空 | 可选 embedding 地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，不阻塞启动 |
+| `AGENT_EMBEDDING_MODEL` | 三 | `bge-m3` | embedding 模型名 |
+| `AGENT_EMBEDDING_DIM` | 三 | `1024` | BGE-M3 向量维度 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -620,7 +623,7 @@ agent-hub/
 │   ├── Dockerfile           nginx 托管静态产物 + 反向代理（整套应用的唯一入口）
 │   ├── nginx/               nginx 配置模板与启动检查脚本
 │   └── src/                 页面（登录/聊天/简历工作台）、Pinia store、API 封装
-├── deploy/                  docker-compose.yml（全套服务）、.env.example、postgres 初始化脚本
+├── deploy/                  docker-compose.yml（全套服务）、docker-compose.embedding.yml（可选 GPU 向量化）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
 ├── docs/                    设计文档（含 agent-framework.md）与开发计划
@@ -682,6 +685,42 @@ cd ../deploy && docker compose up -d --no-build
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
+
+### 可选：BGE-M3 embedding（NVIDIA GPU）
+
+知识库/RAG 使用独立的 BGE-M3 embedding 服务。它是**可选依赖**：平台启动不连接、
+不探测、不阻塞；没有 GPU 或服务不可达时，知识库接口在请求时返回 503，agent / 技能照常工作。
+
+前置条件：宿主机有 NVIDIA 驱动和 NVIDIA Container Toolkit，且：
+
+```bash
+docker run --rm --gpus all nvidia/cuda:12.4.0-base-ubuntu22.04 nvidia-smi
+```
+
+启动 embedding 服务（与主 compose 叠加，服务名 `ollama`）：
+
+```bash
+cd deploy
+docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d
+docker compose exec ollama ollama pull bge-m3
+docker compose exec ollama sh -c \
+  'curl -s http://127.0.0.1:11434/v1/embeddings -H "Content-Type: application/json" \
+   -d "{\"model\":\"bge-m3\",\"input\":\"测试\"}" | head -c 200'
+```
+
+- 默认 `OLLAMA_KEEP_ALIVE=-1`，模型常驻显存（BGE-M3 Q8 约 400MB）。
+- 官方 Ollama 源在某些网络下会把 Cloudflare R2 重定向解析成非公网地址；可改用 HF GGUF 导入：
+
+```bash
+curl -L -o /tmp/bge-m3-Q8_0.gguf \
+  https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q8_0.gguf
+docker compose cp /tmp/bge-m3-Q8_0.gguf ollama:/tmp/bge-m3-Q8_0.gguf
+docker compose exec ollama sh -c \
+  'printf "FROM /tmp/bge-m3-Q8_0.gguf\n" > /tmp/Modelfile && ollama create bge-m3 -f /tmp/Modelfile'
+```
+
+- 容器内地址：`http://ollama:11434/v1`；`AGENT_EMBEDDING_MODEL=bge-m3`、`AGENT_EMBEDDING_DIM=1024`。
+- 首次请求会加载模型（约几十秒），之后为毫秒级；知识库客户端需要给首次调用留足超时。
 
 常用操作（都在 `deploy/` 下执行）：
 
