@@ -628,13 +628,23 @@ def remark_order(order_id: int, note: str) -> dict: ...
 
 ## 代码检查（pre-commit）
 
+新机器 / 新 clone 首次安装（`.git/hooks/` 是本地的，不随仓库分发，每个 clone 都要执行一次）：
+
 ```bash
 uv sync
-uv run pre-commit install          # 安装 git 钩子（只需一次）
-uv run pre-commit run --all-files  # 手动全量检查
+uv run pre-commit install                    # 写入本仓库的 .git/hooks/pre-commit
+uv run pre-commit install --install-hooks    # 可选：提前下载钩子环境
 ```
 
-- 每次 `git commit` 前自动运行：基础文件卫生、`ruff check --fix`、`ruff format`、`mypy`。
+安装后 `git commit` 会自动触发钩子（只检查本次 staged 的文件）。手动全量检查：
+
+```bash
+uv run pre-commit run --all-files
+```
+
+- 钩子：基础文件卫生、`ruff check --fix`、`ruff format`、`mypy`。
+- `mypy` 通过 `uv run mypy` 使用项目环境，需先 `uv sync` 且 `uv` 在 PATH 中。
+- CI 不需要 install，直接 `uv run pre-commit run --all-files`。
 - 单独运行：`uv run ruff check .`、`uv run mypy`。
 - 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子，Flask-SQLAlchemy 的 ORM 模型模块按约定放行 mypy。
 - 紧急情况可 `git commit --no-verify` 跳过，但不建议。
