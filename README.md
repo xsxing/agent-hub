@@ -756,38 +756,6 @@ docker compose up -d kb-worker
 docker compose logs -f --tail=50 kb-worker
 ```
 
-### 从旧命名升级（已有数据卷）
-
-已有部署的数据卷里是旧库名 `agent_hub_hub_server` / `agent_hub_agent_runtime`。升级前先备份，
-再原地改名，避免丢数据：
-
-```bash
-cd deploy
-
-# 1) 逻辑备份（容器内已有 POSTGRES_USER / POSTGRES_PASSWORD）
-docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dumpall -U "$POSTGRES_USER"' > backup.sql
-
-# 2) 停应用，保留 db
-docker compose stop hub-server tool-bridge agent-runtime kb-worker gateway
-
-# 3) 原地重命名数据库（已经是新库名的跳过）
-docker compose exec -T db psql -U agent_hub -d postgres -c 'ALTER DATABASE agent_hub_hub_server RENAME TO hub_server;'
-docker compose exec -T db psql -U agent_hub -d postgres -c 'ALTER DATABASE agent_hub_agent_runtime RENAME TO agent_runtime;'
-
-# 4) 更新 .env 的 POSTGRES_DB
-sed -i 's/^POSTGRES_DB=.*/POSTGRES_DB=hub_server/' .env
-
-# 5) 重建并启动
-docker compose up -d --build
-```
-
-- 自定义过 `POSTGRES_USER` 的，把命令里的 `agent_hub` 换掉。
-- 使用 embedding overlay 的，把第 2、5 步的 `docker compose` 换成
-  `docker compose -f docker-compose.yml -f docker-compose.embedding.yml`。
-- JWT issuer 已改为 `hub-server`，旧令牌全部失效，用户需要重新登录。
-- localStorage 键已改为 `hub_server_auth` / `agent_runtime_*`；旧键不再读取，未结束的会话不会恢复。
-- 不需要保留数据时，也可以 `docker compose down -v` 后按全新环境启动。
-
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 
 知识库/RAG 使用独立的 BGE-M3 embedding 服务。它是**可选依赖**：平台启动不连接、

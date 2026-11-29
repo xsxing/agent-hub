@@ -193,7 +193,6 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - 任务中心：`/knowledge/tasks` 支持状态/知识库/文件名筛选、limit/offset 分页、进度/错误/尝试次数、
   3s 轮询（页面隐藏暂停）、单条/批量重试/取消和跳转知识库。
 - 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。
-- 从旧命名升级（库名、JWT issuer、localStorage 键变更）见 README 的「从旧命名升级」小节。
 
 ## 4. 数据表（Alembic）
 
