@@ -413,7 +413,7 @@ curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
 
 ```bash
 uv run python -m tool_bridge.call register alice          # 注册
-uv run python -m tool_bridge.call login alice             # 登录，令牌存在 ~/.agent_hub_credentials.json
+uv run python -m tool_bridge.call login alice             # 登录，令牌存在 ~/.agent_hub_tool_bridge_credentials.json
 uv run python -m tool_bridge.call tools                   # 列出工具
 uv run python -m tool_bridge.call call create_order amount=99.5 status=paid
 uv run python -m tool_bridge.call call query_order order_id=1
@@ -571,7 +571,7 @@ def remark_order(order_id: int, note: str) -> dict:
 | `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server` | SQLAlchemy 连接串 |
 | `MCP_PATH` | Hub Server | `/mcp` | MCP 端点路径 |
 | `HUB_SERVER_MCP_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
-| `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
+| `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_tool_bridge_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 | `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
@@ -742,7 +742,7 @@ cd deploy && docker compose up -d --no-build gateway
 其余 `/api` 转给 `agent`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
-`agent_hub_agent_runtime` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
+`agent_hub_agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
@@ -822,7 +822,7 @@ AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 ```
 
-> compose 的工作区在命名卷 `agent-workspaces` 内；脚本默认清理
+> compose 的工作区在命名卷 `agent-runtime-workspaces` 内；脚本默认清理
 > `AGENT_WORKSPACE_ROOT` 指向的宿主机目录。要清理容器卷内工作区，需把
 > `AGENT_WORKSPACE_ROOT` 指向可访问的宿主机路径，或在容器内运行同一脚本。
 

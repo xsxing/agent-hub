@@ -337,7 +337,7 @@ docker compose up -d agent-runtime
 docker compose logs -f agent-runtime
 ```
 
-- 重启后保留数据：`db-data`（数据库）与 `agent-workspaces`（工作区）都是命名卷。
+- 重启后保留数据：`db-data`（数据库）与 `agent-runtime-workspaces`（工作区）都是命名卷。
 - 受限网络（代理/自签名 CA/私有 npm 源）构建 gateway 时，给 `docker build` 传
   `NODE_USE_ENV_PROXY=1`、`PROXY_CA_CERT_B64`、`NPM_REGISTRY`；普通环境不用。
   具体命令见根 README「Docker Compose 部署」。

@@ -138,7 +138,7 @@ services:
       AGENT_KB_BATCH_MAX_FILES: ${AGENT_KB_BATCH_MAX_FILES:-10}
       AGENT_KB_BATCH_MAX_BYTES: ${AGENT_KB_BATCH_MAX_BYTES:-20971520}
     volumes:
-      - agent-workspaces:/data/workspaces
+      - agent-runtime-workspaces:/data/workspaces
     depends_on:
       db:
         condition: service_healthy
@@ -214,4 +214,4 @@ services:
 
 volumes:
   db-data:
-  agent-workspaces:
+  agent-runtime-workspaces:

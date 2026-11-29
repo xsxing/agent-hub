@@ -2,7 +2,7 @@
 
 在项目根目录执行：
     python -m tool_bridge.call register alice       # 注册（第一个注册的用户是管理员）
-    python -m tool_bridge.call login alice          # 登录，令牌保存在 ~/.agent_hub_credentials.json
+    python -m tool_bridge.call login alice          # 登录，令牌保存在 ~/.agent_hub_tool_bridge_credentials.json
     python -m tool_bridge.call tools                # 列出 MCP 工具
     python -m tool_bridge.call call create_order amount=99.5
     python -m tool_bridge.call call query_order --json '{"order_id": 1}'
@@ -51,8 +51,17 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
 # ---------- 本地保存的登录状态 ----------
 
 def _credentials_path() -> Path:
-    return Path(os.environ.get("TOOL_BRIDGE_CREDENTIALS")
-                or Path.home() / ".agent_hub_credentials.json")
+    override = os.environ.get("TOOL_BRIDGE_CREDENTIALS")
+    if override:
+        return Path(override).expanduser()
+    current = Path.home() / ".agent_hub_tool_bridge_credentials.json"
+    legacy = Path.home() / ".agent_hub_credentials.json"
+    if not current.exists() and legacy.exists():
+        try:
+            legacy.replace(current)
+        except OSError:
+            return legacy
+    return current
 
 
 def _load_tokens() -> dict:
