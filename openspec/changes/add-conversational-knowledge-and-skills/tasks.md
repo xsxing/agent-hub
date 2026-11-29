@@ -43,7 +43,7 @@
 - [x] 7.1 后端回归：`uv run pytest -q tests/test_knowledge_api.py tests/test_knowledge_runtime.py tests/test_agent_framework_api.py tests/test_agent_chat.py tests/test_agent_resume.py` 通过。
 - [x] 7.2 前端构建：`cd web-console && npm run build` 通过，无新增警告。
 - [x] 7.3 `openspec validate add-conversational-knowledge-and-skills --strict` 通过；`git diff --check` 通过；旧服务名/旧库名扫描只剩允许清单。
-- [ ] 7.4 远端 `192.168.192.14`（Ollama bge-m3）真实验证：直接检索命中、chat 绑定 KB 后 `search_knowledge` 引用、resume 绑定 KB 后检索、chat/resume 绑定技能后 `load_skill`、`/` 触发可用。
+- [x] 7.4 远端 `192.168.192.14`（Ollama bge-m3）真实验证：直接检索命中、chat 绑定 KB 后 `search_knowledge` 引用、resume 绑定 KB 后检索、chat/resume 绑定技能后 `load_skill`、`/` 触发可用。
 - [x] 7.5 回归确认：`/agents` 的 general/planning 行为不变；未绑定任何资源的 chat/resume 仍是普通对话/简历助手。
 
 ## Workflow follow-up
