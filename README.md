@@ -757,7 +757,7 @@ docker compose logs -f --tail=50 kb-worker
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 
 知识库/RAG 使用独立的 BGE-M3 embedding 服务。它是**可选依赖**：平台启动不连接、
-不探测、不阻塞；没有 GPU 或服务不可达时，知识库接口在请求时返回 503，agent / 技能照常工作。
+不探测、不阻塞；没有 GPU 或服务不可达时，同步接口返回 503、异步入库任务置 failed，agent / 技能照常工作。
 
 前置条件：宿主机有 NVIDIA 驱动和 NVIDIA Container Toolkit，且：
 
@@ -775,6 +775,10 @@ docker compose exec ollama sh -c \
   'curl -s http://127.0.0.1:11434/v1/embeddings -H "Content-Type: application/json" \
    -d "{\"model\":\"bge-m3\",\"input\":\"测试\"}" | head -c 200'
 ```
+
+> 注意：`ollama` 只定义在 `docker-compose.embedding.yml`。如果只对主 compose 执行
+> `docker compose up -d --remove-orphans`，它会被当作孤儿容器删除；请始终带两个 `-f` 启动，
+> 或避免对主 compose 使用 `--remove-orphans`。
 
 - 默认 `OLLAMA_KEEP_ALIVE=-1`，模型常驻显存（BGE-M3 Q8 约 400MB）。
 - 官方 Ollama 源在某些网络下会把 Cloudflare R2 重定向解析成非公网地址；可改用 HF GGUF 导入：
