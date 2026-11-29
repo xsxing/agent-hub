@@ -1,6 +1,6 @@
 <script setup>
 // 聊天页：单列对话（max-width ~800px 居中），底部固定输入区。
-// - session_id 存 localStorage（key：agent_hub_chat_session），挂载时拉历史恢复；
+// - session_id 存 localStorage（key：agent_runtime_chat_session），挂载时拉历史恢复；
 // - Enter 发送 / Shift+Enter 换行；发送中禁用输入按钮；
 // - "新建会话"清 localStorage 与界面；
 // - 错误内联展示（不用 alert()）。
@@ -12,7 +12,7 @@ import { shouldSendOnEnter } from "../composables/enterToSend";
 import { sendChatMessage, getChatMessages } from "../api/agent";
 import { useAuthStore } from "../stores/auth";
 
-const STORAGE_KEY = "agent_hub_chat_session";
+const STORAGE_KEY = "agent_runtime_chat_session";
 
 const auth = useAuthStore();
 const draft = ref("");

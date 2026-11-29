@@ -4,7 +4,7 @@
 
 ### Requirement: 管理员管理用户
 
-项目一 MUST 提供管理员专属的用户管理 API（角色非 `admin` 的请求一律 403）：列出所有用户（id、用户名、角色、创建时间，不含密码哈希）；修改指定用户的角色（user/admin 二值）；删除指定用户（数据库级联删除其会话、简历等数据）。删除用户与其 refresh token 一并失效。
+Hub Server MUST 提供管理员专属的用户管理 API（角色非 `admin` 的请求一律 403）：列出所有用户（id、用户名、角色、创建时间，不含密码哈希）；修改指定用户的角色（user/admin 二值）；删除指定用户（数据库级联删除其会话、简历等数据）。删除用户与其 refresh token 一并失效。
 
 #### Scenario: 非管理员访问被拒
 - **WHEN** 角色为 user 的用户调用任何用户管理接口
@@ -28,7 +28,7 @@
 
 ### Requirement: 全局模型配置（单份）
 
-系统 MUST 支持一份全局模型配置，持久化在 PostgreSQL（项目一新增 `model_configs` 表，单一行）：`base_url`、`api_key`（加密存储）、`model`、`reasoning_effort`（low/high/max，或空表示模型默认）。API 响应 MUST 永不回传完整 api_key（仅脱敏摘要）。无任何配置时，agent MUST 回退到部署环境变量（`DEEPSEEK_API_KEY`）与默认模型 `deepseek-chat`，行为与现状一致。
+系统 MUST 支持一份全局模型配置，持久化在 PostgreSQL（Hub Server新增 `model_configs` 表，单一行）：`base_url`、`api_key`（加密存储）、`model`、`reasoning_effort`（low/high/max，或空表示模型默认）。API 响应 MUST 永不回传完整 api_key（仅脱敏摘要）。无任何配置时，agent MUST 回退到部署环境变量（`DEEPSEEK_API_KEY`）与默认模型 `deepseek-chat`，行为与现状一致。
 
 #### Scenario: 管理员保存配置
 - **WHEN** 管理员提交 base_url / api_key / model / reasoning_effort

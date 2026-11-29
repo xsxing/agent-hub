@@ -20,7 +20,7 @@ from .models import RefreshToken, User
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
-ISSUER = "agent-hub-hub-server"
+ISSUER = "hub-server"
 ACCESS_TTL = dt.timedelta(minutes=30)
 REFRESH_TTL = dt.timedelta(days=14)
 

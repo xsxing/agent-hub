@@ -84,7 +84,7 @@ POST /api/knowledge/bases/<id>/documents/jobs
 
 ### 4. Worker 进程与领取语义
 
-新增 `agent/agent/kb_worker.py`（模块入口 `python -m agent.kb_worker`）：
+新增 `agent-runtime/agent_runtime/kb_worker.py`（模块入口 `python -m agent_runtime.kb_worker`）：
 
 ```
 create_app()  # 复用 DB/Settings 配置；启动不连接 embedding
@@ -181,7 +181,7 @@ kb-worker:
 
 1. 新增 `kb_jobs` 模型与 Alembic 迁移（`down_revision=e5f6a7b8c9d0`）；更新 `alembic/env.py`。
 2. 重构 `ingestion.py` 为 `create_document` + `process_document`，同步路径保持行为。
-3. 增加 job service/API、`agent/kb_worker.py`、compose `kb-worker`、环境变量。
+3. 增加 job service/API、`agent-runtime/agent_runtime/kb_worker.py`、compose `kb-worker`、环境变量。
 4. 前端新增任务中心/路由/API，知识库上传改用异步多文件。
 5. 验证：迁移、单任务成功/失败/取消/重试、多 worker 不重复、任务分页/筛选/权限、前端构建、远程冒烟。
 6. 回滚：停 `kb-worker` 并回退镜像/前端；`kb_jobs` 表可保留，同步上传/检索不受影响；新任务不会被旧代码消费，需在回滚前处理队列或接受遗留。

@@ -6,10 +6,10 @@
 
 ## What Changes
 
-- `frontend/src/markdown.js`：DOMPurify.sanitize 增加 `FORBID_TAGS`（`form/input/button/select/textarea/iframe/object/embed/style/img`），聊天气泡与简历预览共用此入口，一处生效。
-- `agent/agent/resume_agent.py`：新增纯函数 `suggest_actions(content, executed_tools)`——按规则（关键词/正则 + 预置中文文案模板）从最终回复推导 0–3 个建议动作；覆盖场景：核心三件套（保存简历 / 换排版 / 生成求职信）、润色类（优化工作经历 / 补充量化成果 / 精简到一页）、保存后跟进（生成求职信 / 针对某公司定制 / 提示可复制 Markdown）。
+- `web-console/src/markdown.js`：DOMPurify.sanitize 增加 `FORBID_TAGS`（`form/input/button/select/textarea/iframe/object/embed/style/img`），聊天气泡与简历预览共用此入口，一处生效。
+- `agent-runtime/agent_runtime/resume_agent.py`：新增纯函数 `suggest_actions(content, executed_tools)`——按规则（关键词/正则 + 预置中文文案模板）从最终回复推导 0–3 个建议动作；覆盖场景：核心三件套（保存简历 / 换排版 / 生成求职信）、润色类（优化工作经历 / 补充量化成果 / 精简到一页）、保存后跟进（生成求职信 / 针对某公司定制 / 提示可复制 Markdown）。
 - `POST /api/resume/chat`（及 `POST /api/chat` 不改）响应从 `{session_id, reply}` 变为 `{session_id, reply, suggested_actions}`，末元素为 `[{action: str, label: str, message: str}]`，可能为空数组；**非破坏性**（新增可选字段）。
-- `frontend/`：ResumeView 在对话区底部（输入框上方）把 `suggested_actions` 渲染成按钮，点击即把 `message` 作为用户消息发送；新一轮发送后按钮消失。
+- `web-console/`：ResumeView 在对话区底部（输入框上方）把 `suggested_actions` 渲染成按钮，点击即把 `message` 作为用户消息发送；新一轮发送后按钮消失。
 - 测试：`suggest_actions` 的规则矩阵单测（agent 侧）；`/api/resume/chat` 响应新字段断言（更新现有用例）；前端 `suggest_actions` 渲染与点击发送的手工验收条目（README 手动验收清单追加）。
 
 ## Capabilities

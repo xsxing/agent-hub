@@ -2,13 +2,13 @@
 
 ## 1. 依赖与配置
 
-- [x] 1.1 在 `agent/pyproject.toml` 增加运行时依赖 `pypdf`、`python-docx`、`openpyxl`、`html2text`，在 dev 组增加 `reportlab`；运行 `uv lock` 与 `uv sync`，验证这些包可导入且 `agent/requirements.txt` 已重新生成（不含 dev 依赖）
+- [x] 1.1 在 `agent-runtime/pyproject.toml` 增加运行时依赖 `pypdf`、`python-docx`、`openpyxl`、`html2text`，在 dev 组增加 `reportlab`；运行 `uv lock` 与 `uv sync`，验证这些包可导入且 `agent-runtime/requirements.txt` 已重新生成（不含 dev 依赖）
 - [x] 1.2 在 `framework/config.py` 增加解析限制配置与 `AGENT_KB_*` 环境变量：单文档 20MB、切块 5000、PDF 500 页、每 sheet 2000 行 / 50 列 / 50 sheet、DOCX 20000 块；验证 `Settings.from_env()` 能读取覆盖值且非法值 fail fast
 - [x] 1.3 调整上传链路限制：Flask `MAX_CONTENT_LENGTH` 25MB、nginx `client_max_body_size 25m`、`proxy_read_timeout` / `proxy_send_timeout` 300s、gunicorn `--timeout 300`；验证 `docker compose config` 与 nginx/web 构建通过
 
 ## 2. 解析器层
 
-- [x] 2.1 新增 `agent/agent/knowledge/parsers/`：定义 `ExtractedDocument`、扩展名白名单、解析器注册表与 `extract_document()`；验证白名单格式被路由、未知扩展名返回 `unsupported_file_type`、`.doc`/`.xls` 返回 `legacy_format`
+- [x] 2.1 新增 `agent-runtime/agent_runtime/knowledge/parsers/`：定义 `ExtractedDocument`、扩展名白名单、解析器注册表与 `extract_document()`；验证白名单格式被路由、未知扩展名返回 `unsupported_file_type`、`.doc`/`.xls` 返回 `legacy_format`
 - [x] 2.2 实现 Markdown / 纯文本 / JSON / HTML 解析：UTF-8 与 NUL 检查、JSON 格式校验、HTML 预清洗移除 script/style/iframe/object；验证对应单元测试（非法 JSON、二进制文本、HTML 去脚本）
 - [x] 2.3 实现 PDF 解析：逐页抽取并生成 `## 第 N 页`、页数上限、加密/损坏与无文本错误；用 `reportlab` 生成夹具，验证正常页、空文本 PDF、超页数测试
 - [x] 2.4 实现 DOCX 解析：按正文顺序处理段落、标题样式、表格，保留标题层级；验证标题/表格、空文档、损坏文件测试

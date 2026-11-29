@@ -3,7 +3,7 @@
 // - 左栏：GET /api/resume/list；点击 → GET /api/resume/<id> → 新建会话并以
 //   "这是我的简历《title》，以下是内容，请基于它继续优化：\n\n<content>" 作为首条消息发送
 //   （走同一条发送代码路径）；每项带删除按钮（confirm → DELETE → 刷新列表）。
-// - 中栏：与 ChatView 相同的对话逻辑（session key：agent_hub_resume_session）。
+// - 中栏：与 ChatView 相同的对话逻辑（session key：agent_runtime_resume_session）。
 // - 右栏：ResumePreview；Markdown 从最新 assistant 消息提取（extractResumeMarkdown），
 //   注入的简历内容是 user 消息，所以在收到带简历的 assistant 消息之前，
 //   预览用已打开简历的 content 做种子。
@@ -23,7 +23,7 @@ import {
 } from "../api/agent";
 import { extractResumeMarkdown } from "../resume_markdown";
 
-const STORAGE_KEY = "agent_hub_resume_session";
+const STORAGE_KEY = "agent_runtime_resume_session";
 
 // —— 中栏对话 ——
 const draft = ref("");

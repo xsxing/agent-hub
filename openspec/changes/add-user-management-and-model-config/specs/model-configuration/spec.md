@@ -4,7 +4,7 @@
 
 ### Requirement: 全局模型配置（单份）
 
-系统 MUST 支持一份全局模型配置，持久化在 PostgreSQL（项目一新增 `model_configs` 表，单一行）：`base_url`、`api_key`（加密存储）、`model`、`reasoning_effort`（low/high/max，或空表示模型默认）。API 响应 MUST 永不回传完整 api_key（仅脱敏摘要）。无任何配置时，agent MUST 回退到部署环境变量（`DEEPSEEK_API_KEY`）与默认模型 `deepseek-chat`，行为与现状一致。
+系统 MUST 支持一份全局模型配置，持久化在 PostgreSQL（Hub Server新增 `model_configs` 表，单一行）：`base_url`、`api_key`（加密存储）、`model`、`reasoning_effort`（low/high/max，或空表示模型默认）。API 响应 MUST 永不回传完整 api_key（仅脱敏摘要）。无任何配置时，agent MUST 回退到部署环境变量（`DEEPSEEK_API_KEY`）与默认模型 `deepseek-chat`，行为与现状一致。
 
 #### Scenario: 管理员保存配置
 - **WHEN** 管理员提交 base_url / api_key / model / reasoning_effort

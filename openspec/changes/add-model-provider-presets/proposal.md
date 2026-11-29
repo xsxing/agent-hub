@@ -34,8 +34,8 @@
 
 ## Impact
 
-- **后端（项目一）**：`model_config.py`（预设常量与解析、provider 保存/读取、effort 兼容）、`model_config_admin.py`（预设元数据接口、测试连接兜底）、`models.py` + 新 Alembic 迁移（`model_configs.provider` 可空列）。
+- **后端（Hub Server）**：`model_config.py`（预设常量与解析、provider 保存/读取、effort 兼容）、`model_config_admin.py`（预设元数据接口、测试连接兜底）、`models.py` + 新 Alembic 迁移（`model_configs.provider` 可空列）。
 - **前端**：`SettingsView.vue`（供应商下拉、地址只读联动、兜底提示、effort 显隐）、`stores/model.js`、`api/model.js`。
 - **测试**：预设解析与历史兼容、provider 回显、`/models` 成功 / 401 / 404 / 空列表各分支、GLM effort 清理、会话覆盖回归。
-- **文档**：README、`frontend/README.md`。
-- **不涉及**：agent 与项目二的配置读取契约（仍读 `base_url/api_key/model/effort`）；会话覆盖表结构不变。
+- **文档**：README、`web-console/README.md`。
+- **不涉及**：agent 与Tool Bridge的配置读取契约（仍读 `base_url/api_key/model/effort`）；会话覆盖表结构不变。

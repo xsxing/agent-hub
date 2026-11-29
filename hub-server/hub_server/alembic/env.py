@@ -21,7 +21,7 @@ from hub_server import models  # noqa: F401
 target_metadata = db.metadata
 
 # 与 app.py 保持一致的开发默认值
-DEFAULT_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server"
+DEFAULT_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server"
 
 
 def _database_url() -> str:

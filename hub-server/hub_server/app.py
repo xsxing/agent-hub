@@ -15,7 +15,7 @@ from .extensions import db
 from .mcp_endpoint import mcp_bp
 
 # 与 alembic/env.py 保持一致的开发默认值（本地 compose 的 db 服务）
-DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_hub_server"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server"
 
 
 def create_app() -> Flask:

@@ -28,7 +28,7 @@ agent 侧由 `merge(backend, session_override)` 合并全局配置与会话覆�
 
 ### 1. 预设目录放后端常量 + 只读接口
 
-在 `mcp-server/mcp_server/model_config.py` 定义 `PROVIDER_PRESETS`，新增 `GET /api/model-config/providers`（登录可读，不含任何 Key），返回每项的 `id / name / base_url / supports_effort / fallback_models`。
+在 `hub-server/hub_server/model_config.py` 定义 `PROVIDER_PRESETS`，新增 `GET /api/model-config/providers`（登录可读，不含任何 Key），返回每项的 `id / name / base_url / supports_effort / fallback_models`。
 
 初始值：
 
@@ -85,7 +85,7 @@ agent 侧由 `merge(backend, session_override)` 合并全局配置与会话覆�
 ### 6. 迁移与部署顺序
 
 1. Alembic 加 `provider` 可空列（无回填）。
-2. 部署项目一（旧前端仍可用，字段只是多返回）。
+2. 部署Hub Server（旧 Web Console 仍可用，字段只是多返回）。
 3. 部署前端。
 4. 回滚：先回前端，再 `alembic downgrade` 删除列；旧代码不读该列。
 

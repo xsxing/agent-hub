@@ -32,7 +32,7 @@ delegate 工具 MUST 在同一会话、同一工作区内启动目标 agent 的�
 
 #### Scenario: 权限不升级
 - **WHEN** 子 agent 配置了父 agent 没有的破坏性工具
-- **THEN** 系统按子 agent 的 allow/deny 与其身份执行，用户隔离仍由项目一强制，不允许跨用户访问
+- **THEN** 系统按子 agent 的 allow/deny 与其身份执行，用户隔离仍由Hub Server强制，不允许跨用户访问
 
 ### Requirement: Handoff 转移控制权
 

@@ -2,9 +2,9 @@
 
 ## Context
 
-- 项目三（`agent/`）是 Flask 同步服务，gunicorn 2 worker x 4 thread，PostgreSQL 存 `sessions` / `messages`，每个请求经项目二读取全局模型配置，工具调用经项目二 REST 转发到项目一 MCP。
+- Agent Runtime（`agent-runtime/agent_runtime/`）是 Flask 同步服务，gunicorn 2 worker x 4 thread，PostgreSQL 存 `sessions` / `messages`，每个请求经Tool Bridge读取全局模型配置，工具调用经Tool Bridge REST 转发到Hub Server MCP。
 - 现有能力：`/api/chat` 无工具聊天、`/api/resume/chat` 带工具循环的简历助手，`suggested_actions` 由"最终文本 + 执行过的工具名"推导。
-- 现有约束：JWT 透传鉴权（agent 不签发令牌）、工具默认经项目二、旧接口与 219 个测试必须保持通过、`create_app(deepseek=...)` 是测试注入缝。
+- 现有约束：JWT 透传鉴权（agent 不签发令牌）、工具默认经Tool Bridge、旧接口与 219 个测试必须保持通过、`create_app(deepseek=...)` 是测试注入缝。
 - 动机与范围见 `proposal.md`；本设计只讨论实现方式。
 
 ## Goals / Non-Goals
@@ -16,7 +16,7 @@
 - 完整事件持久化、FileStore 抽象、会话恢复 / 回放 / 取消，跨 worker 安全。
 - 每会话 workspace 与 Terminal / FileEditor / Glob / Grep 内置工具，默认关闭、可审计。
 - 基于 litellm 的模型网关，保留现有供应商/模型/思考等级覆盖与错误映射。
-- fastmcp 作为可选 MCP 工具源；默认仍走项目二。
+- fastmcp 作为可选 MCP 工具源；默认仍走Tool Bridge。
 - Planner / Executor 编排与 delegate / handoff。
 - 前端新增通用 agent 入口，现有聊天、简历页面不动。
 
@@ -27,16 +27,16 @@
 - 不改变 JWT / 用户体系，不实现 MCP OAuth 授权服务器。
 - 不实现多租户计费、配额后台、组织级策略。
 - v1 不做完整的 OpenHands 式 skills/plugins 市场。
-- 不把项目一/项目二改造成 fastmcp 服务端；项目一的 JSON-RPC 实现保持现状。
+- 不把Hub Server / Tool Bridge改造成 fastmcp 服务端；Hub Server的 JSON-RPC 实现保持现状。
 
 ## Decisions
 
 ### D1. 框架目录与分层
 
-新增包 `agent/agent/framework/`，与 Flask/ORM 解耦：
+新增包 `agent-runtime/agent_runtime/framework/`，与 Flask/ORM 解耦：
 
 ```
-agent/agent/
+agent-runtime/agent_runtime/
 ├── framework/
 │   ├── models.py         # pydantic: Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
 │   ├── agent.py          # 通用循环 run()
@@ -100,7 +100,7 @@ class ToolSource(Protocol):
 - 工具源：
   - `StaticToolSource`：简历工具，schema 写死，现有测试无网络依赖。
   - `RestMcpProxySource`（默认）：`GET /api/tools` 发现 schema（按 origin 缓存 60s），`POST /api/tools/<name>/call` 执行；沿用 `ToolProxyError` / `ToolAuthError` 分类。
-  - `FastMcpSource`（可选）：`fastmcp.Client` 直连项目一 `/mcp`，Bearer 头；由 `AGENT_MCP_DIRECT=1` 开启，明确绕过项目二，仅在演示/排障使用。
+  - `FastMcpSource`（可选）：`fastmcp.Client` 直连Hub Server `/mcp`，Bearer 头；由 `AGENT_MCP_DIRECT=1` 开启，明确绕过Tool Bridge，仅在演示/排障使用。
   - `WorkspaceToolSource`：Terminal / FileEditor / Glob / Grep，见 D7。
   - `DelegationToolSource`：delegate / handoff，见 D8。
 - `ToolBinding`：`sources: list[ToolSource]` + `allow: set[str] | None` + `deny: set[str]`；解析后过滤、去重、按名称排序，保证 prompt 稳定。
@@ -181,16 +181,16 @@ class ToolSource(Protocol):
 
 ### D11. 依赖与构建
 
-- `agent/pyproject.toml` 新增 `pydantic>=2`、`litellm`、`fastmcp`；保持 `requires-python >=3.11`，若解析要求更高则只提升 agent 成员并同步调整 workspace（Docker 已是 3.14）。
+- `agent-runtime/pyproject.toml` 新增 `pydantic>=2`、`litellm`、`fastmcp`；保持 `requires-python >=3.11`，若解析要求更高则只提升 agent 成员并同步调整 workspace（Docker 已是 3.14）。
 - 用 `uv lock` 验证与 `openai==3.60.0`、`httpx2==2.16.2` 的兼容性；`scripts/requirements.sh` 重新导出三个 `requirements.txt`，Docker 必须 `--build`。
 - 镜像体积/启动时间增加：健康检查 `start_period` 与 gunicorn `--timeout` 复核；必要时把 litellm 延迟导入（首次请求）。
-- `fastmcp` 与项目二的官方 `mcp` SDK 可共存；agent 仅在 direct 模式使用。
+- `fastmcp` 与Tool Bridge的官方 `mcp` SDK 可共存；agent 仅在 direct 模式使用。
 
 ### D12. 测试与兼容缝
 
 - `create_app(llm_gateway=None, deepseek=None)`：`deepseek` 作为旧别名包装成 `FunctionGateway`，现有 fake 继续可用；新测试注入 `LLMGateway`。
 - `resume_agent.run()` 保留原签名，内部调用 framework，`tests/test_agent_resume.py` 不改或只改 import。
-- 新增测试：framework 单测（fake gateway/executor）、工具源、事件/运行存储、并发 409、取消、workspace 安全（`..`、绝对路径、符号链接、超时、输出上限、默认关闭）、编排深度、旧端点契约、端到端（项目一+项目二真跑）。
+- 新增测试：framework 单测（fake gateway/executor）、工具源、事件/运行存储、并发 409、取消、workspace 安全（`..`、绝对路径、符号链接、超时、输出上限、默认关闭）、编排深度、旧端点契约、端到端（Hub Server + Tool Bridge真跑）。
 - 每个用例独立 PostgreSQL 库（沿用 conftest），迁移到 head。
 
 ## Risks / Trade-offs

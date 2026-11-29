@@ -21,7 +21,7 @@ async function onLogout() {
   if (loggingOut.value) return;
   loggingOut.value = true;
   try {
-    await auth.logout(); // 已清除 agent_hub_auth + 两个会话 key
+    await auth.logout(); // 已清除 hub_server_auth + 两个会话 key
     clearConversationKeys(); // 双保险（幂等）：确保会话 key 不残留
     router.push("/login");
   } finally {

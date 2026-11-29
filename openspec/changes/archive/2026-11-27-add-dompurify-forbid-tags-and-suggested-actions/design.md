@@ -2,7 +2,7 @@
 
 ## Context
 
-消毒链路集中在 `frontend/src/markdown.js` 的 `renderMarkdown()`（marked → DOMPurify → v-html），聊天气泡与简历预览都走它，改一处即全站生效。简历 agent 的最终回复是纯文本（`resume_agent.run` 返回 str），循环内是否执行过工具的信息当前被丢弃；`POST /api/resume/chat` 的响应形状为 `{session_id, reply}`，前端 `useConversation` 只消费 `reply`。
+消毒链路集中在 `web-console/src/markdown.js` 的 `renderMarkdown()`（marked → DOMPurify → v-html），聊天气泡与简历预览都走它，改一处即全站生效。简历 agent 的最终回复是纯文本（`resume_agent.run` 返回 str），循环内是否执行过工具的信息当前被丢弃；`POST /api/resume/chat` 的响应形状为 `{session_id, reply}`，前端 `useConversation` 只消费 `reply`。
 
 ## Goals / Non-Goals
 
@@ -19,7 +19,7 @@
 ## Decisions
 
 - **FORBID_TAGS 清单**：`form, input, button, select, textarea, iframe, object, embed, style, img`。理由：前七类是 UI 伪造/嵌入面；`img` 移除是审查确认的行为变化（破图标记不再出现），简历正文里图片无实际用途且 LLM 造的 src 多半是死链；`style` 防内联样式覆盖页面外观。链接保留（`javascript:` 已被默认配置剔除），文字排版能力不受影响。
-- **建议动作的生成位置**：`agent/agent/resume_agent.py` 新增纯函数 `suggest_actions(content, executed_tools) -> list[dict]`，在端点层调用（端点已持有循环里执行过的工具名列表——需让 `run` 返回它或让端点从回复判断；选择**让 `run` 改为返回 `(content, executed_tools)`**，调用方仅端点一处，改动面最小）。规则：
+- **建议动作的生成位置**：`agent-runtime/agent_runtime/resume_agent.py` 新增纯函数 `suggest_actions(content, executed_tools) -> list[dict]`，在端点层调用（端点已持有循环里执行过的工具名列表——需让 `run` 返回它或让端点从回复判断；选择**让 `run` 改为返回 `(content, executed_tools)`**，调用方仅端点一处，改动面最小）。规则：
   - 有简历正文（```markdown 代码块或 `# ` 开头正文）且未执行工具 → `save_resume`（"保存这份简历"）、`change_layout`（"换一种排版风格"）+ 至多一个润色项（`polish_experience` / `add_metrics` / `one_page`，按正文特征择一：有"工作经历"→ polish_experience；无数字型量化词 → add_metrics；正文超 800 字 → one_page；都不满足则不加）。
   - 执行过 `save_resume` → `cover_letter`（"生成求职信"）、`tailor_company`（"针对某公司定制"）。
   - 其余 → `[]`。回复含"未能完成" → 强制 `[]`。

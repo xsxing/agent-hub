@@ -4,7 +4,7 @@
 #   /api/auth、/api/admin → $UPSTREAM_HUB_SERVER（Hub Server，hub-server，认证 + 管理）
 #   /api/model-config/options、/api/model-config/providers → $UPSTREAM_HUB_SERVER
 #     （模型选项 / 供应商预设，登录用户可读，不含 key）
-#   其余 /api → $UPSTREAM_AGENT_RUNTIME（Agent Runtime，agent，聊天/简历接口）
+#   其余 /api → $UPSTREAM_AGENT_RUNTIME（Agent Runtime / agent-runtime，聊天/简历接口）
 # 注意：/api/model-config/current 含明文 Key，仅供 agent 内部转发，不在此暴露。
 # 由 nginx 官方镜像的 /etc/nginx/templates 机制用 envsubst 渲染
 # （只替换 ${VAR}，nginx 自身的 $variable 不受影响），见 gateway/Dockerfile。

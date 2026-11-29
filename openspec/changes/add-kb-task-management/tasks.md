@@ -19,7 +19,7 @@
 
 ## 4. Worker
 
-- [x] 4.1 新增 `agent/kb_worker.py`：`create_app()` + 循环、`FOR UPDATE SKIP LOCKED` 领取、running/attempts、进度回调、取消检查、失败/取消落地、stale running 恢复；验证单 worker 处理、双 worker 不重复、取消、embedding 不可用、stale 恢复测试
+- [x] 4.1 新增 `agent-runtime/agent_runtime/kb_worker.py`：`create_app()` + 循环、`FOR UPDATE SKIP LOCKED` 领取、running/attempts、进度回调、取消检查、失败/取消落地、stale running 恢复；验证单 worker 处理、双 worker 不重复、取消、embedding 不可用、stale 恢复测试
 - [x] 4.2 compose 新增 `kb-worker` 服务（同 agent 镜像/build、无端口、依赖 db/migrate-agent、共享 env）；验证 `docker compose config`、`docker compose build kb-worker`、worker 启动日志与空闲行为，确认 agent/gateway 不依赖 worker
 
 ## 5. 前端任务中心

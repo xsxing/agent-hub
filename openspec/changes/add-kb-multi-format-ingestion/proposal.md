@@ -37,9 +37,9 @@
 
 ## Impact
 
-- 代码：`agent/agent/knowledge/` 新增解析器与格式检测；`ingestion.py` 改为“抽取文本后入库”；`framework/config.py` 新增格式 / 解析限制；`app.py` 的 `MAX_CONTENT_LENGTH` 调整。
-- 依赖：`agent/pyproject.toml`、`agent/requirements.txt`、`uv.lock` 新增解析库；agent 镜像体积增加（`python-docx` 依赖 `lxml`）。
-- 部署：`frontend/nginx/default.conf.template` 的请求体与超时；`agent/Dockerfile` 的 gunicorn `--timeout`；compose 的 `AGENT_KB_MAX_DOCUMENT_BYTES` / `AGENT_KB_MAX_CHUNKS` 默认值。
+- 代码：`agent-runtime/agent_runtime/knowledge/` 新增解析器与格式检测；`ingestion.py` 改为“抽取文本后入库”；`framework/config.py` 新增格式 / 解析限制；`app.py` 的 `MAX_CONTENT_LENGTH` 调整。
+- 依赖：`agent-runtime/pyproject.toml`、`agent-runtime/requirements.txt`、`uv.lock` 新增解析库；agent 镜像体积增加（`python-docx` 依赖 `lxml`）。
+- 部署：`gateway/nginx/default.conf.template` 的请求体与超时；`agent-runtime/Dockerfile` 的 gunicorn `--timeout`；compose 的 `AGENT_KB_MAX_DOCUMENT_BYTES` / `AGENT_KB_MAX_CHUNKS` 默认值。
 - API：`POST /api/knowledge/bases/<id>/documents` 接受新格式；新增错误码；成功响应结构不变。
 - 前端：`KnowledgeView.vue` 的 `accept` 列表、格式提示与错误展示。
 - 数据：无 schema 迁移；现有知识库 / 文档 / 切块数据保留。

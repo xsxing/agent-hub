@@ -2,9 +2,9 @@
 
 ## 1. 依赖与脚手架
 
-- [x] 1.1 在 `agent/pyproject.toml` 加入 `pydantic>=2`、`litellm`、`fastmcp`，运行 `uv lock` 与 `uv sync`，验证与现有 `openai==3.60.0`、`httpx2` 无解析冲突
+- [x] 1.1 在 `agent-runtime/pyproject.toml` 加入 `pydantic>=2`、`litellm`、`fastmcp`，运行 `uv lock` 与 `uv sync`，验证与现有 `openai==3.60.0`、`httpx2` 无解析冲突
 - [x] 1.2 运行 `scripts/requirements.sh` 重新导出三个 `requirements.txt`，验证 `uv run pytest` 仍能收集全部用例（不要求全绿，先确认环境可用）
-- [x] 1.3 创建 `agent/agent/framework/` 包骨架（`__init__.py`、`models.py`、`agent.py`、`tools.py`、`llm.py`、`persistence.py`、`workspace.py`、`orchestration.py`、`presets/`），验证 `uv run python -c "import agent.framework"` 成功
+- [x] 1.3 创建 `agent-runtime/agent_runtime/framework/` 包骨架（`__init__.py`、`models.py`、`agent.py`、`tools.py`、`llm.py`、`persistence.py`、`workspace.py`、`orchestration.py`、`presets/`），验证 `uv run python -c "import agent_runtime.framework"` 成功
 - [x] 1.4 新增集中配置模块（`AGENT_WORKSPACE_ROOT`、`AGENT_WORKSPACE_TOOLS_ENABLED`、`AGENT_MCP_DIRECT`、`AGENT_RETENTION_DAYS` 等），验证单元测试覆盖默认值与非法值
 - [x] 1.5 用新依赖构建 agent 镜像，复核健康检查 `start_period` 与 gunicorn `--timeout`，验证 `docker compose build agent` 成功
 
@@ -15,14 +15,14 @@
 - [x] 2.3 实现 `LitellmGateway` 的供应商映射（deepseek/glm/custom）、工具调用解析与错误归类，验证 mock litellm 的单测覆盖三种 provider 与非法参数
 - [x] 2.4 实现 `OpenAICompatibleGateway` 兜底实现，验证与 `LLMGateway` 协议一致、旧 `DeepseekClient` 行为回归通过
 - [x] 2.5 实现 `ToolContext`、`ToolBinding`（allow/deny、去重、稳定排序）与 `StaticToolSource`，验证过滤优先级与简历工具定义单测
-- [x] 2.6 实现 `RestMcpProxySource`：`GET /api/tools` 发现、60 秒缓存、`POST /api/tools/<name>/call` 执行与 401/502 分类，验证假项目二与真项目二测试
-- [x] 2.7 实现可选 `FastMcpSource`（`AGENT_MCP_DIRECT=1` 时直连项目一 `/mcp`），验证默认关闭时不产生直连、开启时能列出工具（无网络时跳过并记录）
+- [x] 2.6 实现 `RestMcpProxySource`：`GET /api/tools` 发现、60 秒缓存、`POST /api/tools/<name>/call` 执行与 401/502 分类，验证假Tool Bridge与真Tool Bridge测试
+- [x] 2.7 实现可选 `FastMcpSource`（`AGENT_MCP_DIRECT=1` 时直连Hub Server `/mcp`），验证默认关闭时不产生直连、开启时能列出工具（无网络时跳过并记录）
 - [x] 2.8 实现通用 `run()` 循环与事件发射：无工具、单轮/多轮工具、未知工具、非法参数、循环上限，验证对应单测全部通过
 - [x] 2.9 保留 `chat_agent.build_messages` / `resume_agent.run` 兼容层并把 `create_app(deepseek=...)` 适配成 fake 网关，验证现有 `tests/test_agent_chat.py`、`test_agent_resume.py` 不改断言即通过
 - [x] 2.10 定义 chat/resume/general 三个 preset 与 `AGENTS` 注册表，验证注册表单测、general 默认 deny `delete_resume`
 - [x] 2.11 实现 `GET /api/agents` 与 `/api/agents/<name>/chat`、消息历史、会话模型配置端点，旧端点内部转调，验证新端点测试与旧端点契约测试
 - [x] 2.12 用 `AgentResult.executed_tools` 驱动 `suggested_actions`，验证 `resume-suggested-actions` 现有场景全部通过
-- [x] 2.13 增加 P0 端到端测试（项目一+项目二真跑、假网关）：注册登录 → general agent 工具调用 → 旧 chat/resume 端点，验证通过并在 README 更新 agent 列表与端点说明
+- [x] 2.13 增加 P0 端到端测试（Hub Server + Tool Bridge真跑、假网关）：注册登录 → general agent 工具调用 → 旧 chat/resume 端点，验证通过并在 README 更新 agent 列表与端点说明
 
 ## 3. P1 持久化与事件
 
@@ -63,7 +63,7 @@
 
 ## 6. 前端
 
-- [x] 6.1 在 `frontend/src/api/agent.js` 增加 `GET /api/agents`、通用 chat/历史/模型配置/取消/事件/用量封装，验证 lint/build 通过
+- [x] 6.1 在 `web-console/src/api/agent.js` 增加 `GET /api/agents`、通用 chat/历史/模型配置/取消/事件/用量封装，验证 lint/build 通过
 - [x] 6.2 新增 `AgentView.vue` 与 `/agents/:name?` 路由、顶栏入口，复用 `useConversation`，验证 `npm run build` 通过
 - [x] 6.3 扩展 `SessionModelControls` 支持通用 agent 路径，验证旧 chat/resume 页面行为不变
 - [x] 6.4 实现 agent 下拉与按 agent 隔离的 localStorage 会话恢复，验证切换 agent 不串会话
@@ -72,7 +72,7 @@
 ## 7. 集成、回归与发布
 
 - [x] 7.1 在独立 PostgreSQL 上运行完整 `uv run pytest`，验证现有 219 个用例与新增用例全部通过
-- [x] 7.2 跑通三条真实链路：general agent 调用项目二工具、resume 的 `suggested_actions`、取消运行后事件与消息一致
+- [x] 7.2 跑通三条真实链路：general agent 调用Tool Bridge工具、resume 的 `suggested_actions`、取消运行后事件与消息一致
 - [x] 7.3 在 compose 多 worker 环境做冒烟：同会话并发返回 409、跨 worker 取消生效、事件可回放
 - [x] 7.4 重新导出 requirements、重建镜像、`docker compose up -d --build`，验证健康检查与 `/api/agents` 可用
 - [x] 7.5 更新根 README、`agent` 文档与架构图（agent 运行时、事件、工作区、编排、环境变量），验证文档命令可执行

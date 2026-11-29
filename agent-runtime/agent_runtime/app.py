@@ -58,7 +58,7 @@ from .suggest_actions import suggest_actions
 # 环境变量默认值（见全局约束）
 DEFAULT_TOOL_BRIDGE_URL = "http://127.0.0.1:8002"
 DEFAULT_HUB_SERVER_URL = "http://127.0.0.1:8001"
-DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime"
+DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
 
 
 class AuthError(Exception):

@@ -32,7 +32,7 @@ setAuthHooks({
     auth.refreshToken = "";
     auth.user = null;
     try {
-      window.localStorage.removeItem("agent_hub_auth");
+      window.localStorage.removeItem("hub_server_auth");
     } catch {
       // localStorage 不可用时忽略
     }

@@ -9,7 +9,7 @@
 - 新增异步入库任务：
   - 新表 `kb_jobs`（任务生命周期、进度、尝试次数、错误、取消标记）。
   - 上传异步端点 `POST /api/knowledge/bases/<id>/documents/jobs`：接收一个或多个文件，立即返回 202 + `job_ids`；文件先落库为 `queued` 文档，后台处理。
-  - 独立 `kb-worker` 服务（同一 agent 镜像，`python -m agent.kb_worker`）轮询任务；使用 `FOR UPDATE SKIP LOCKED` 原子领取，支持多 worker 扩展。
+  - 独立 `kb-worker` 服务（同一 agent 镜像，`python -m agent_runtime.kb_worker`）轮询任务；使用 `FOR UPDATE SKIP LOCKED` 原子领取，支持多 worker 扩展。
   - 任务状态：`queued` → `running` → `ready` / `failed` / `cancelled`；记录切块进度、尝试次数、错误、时间戳。
   - 失败/取消任务可手动重试；排队/运行任务可取消；运行中按 embedding 批次检查取消标记并清理部分切块。
 - 新增任务管理 API：
@@ -43,7 +43,7 @@
 ## Impact
 
 - 数据：新增 `kb_jobs` 表/Alembic 迁移；`kb_documents.status` 增加 `queued`/`cancelled` 取值；现有数据保留。
-- 代码：`agent/agent/knowledge/` 新增 job 模型/服务/worker；`ingestion.py` 拆出“建文档 + 处理文档”；`api.py` 增加 jobs 端点；`agent/kb_worker.py` 入口。
+- 代码：`agent-runtime/agent_runtime/knowledge/` 新增 job 模型/服务/worker；`ingestion.py` 拆出“建文档 + 处理文档”；`api.py` 增加 jobs 端点；`agent-runtime/agent_runtime/kb_worker.py` 入口。
 - 部署：`deploy/docker-compose.yml` 新增 `kb-worker` 服务（同 agent 镜像、无端口、依赖 db/migrate-agent），新增 `AGENT_KB_JOB_*` 配置；gateway 无需新增路由（jobs 走现有 `/api`）。
 - 前端：`KnowledgeView.vue` 增加任务入口/多文件上传；新增任务中心页面/组件与 API 封装。
 - 测试：新增 job 生命周期、worker 领取/取消/重试、API 分页/权限、前端构建与远程端到端测试；现有全量测试保持通过。

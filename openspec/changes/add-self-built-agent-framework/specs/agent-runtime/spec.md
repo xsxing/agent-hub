@@ -44,9 +44,9 @@
 
 ### Requirement: 工具绑定支持静态、REST 代理与 MCP 直连来源
 
-系统 SHALL 支持多种工具来源：静态定义、经项目二的 REST 代理（默认）、以及可选的 fastmcp 直连项目一；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
+系统 SHALL 支持多种工具来源：静态定义、经Tool Bridge的 REST 代理（默认）、以及可选的 fastmcp 直连Hub Server；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
 
-#### Scenario: 动态发现项目二工具
+#### Scenario: 动态发现Tool Bridge工具
 - **WHEN** agent 配置使用 REST 代理来源
 - **THEN** 运行时从 `GET /api/tools` 获取名称、描述与 inputSchema，并转换成 OpenAI function 定义；发现结果按 origin 缓存
 
@@ -59,7 +59,7 @@
 - **THEN** 该工具不会出现在工具定义中，模型无法调用它
 
 #### Scenario: 工具传输失败
-- **WHEN** 项目二不可达或返回非 401 的异常状态
+- **WHEN** Tool Bridge不可达或返回非 401 的异常状态
 - **THEN** 运行时抛出传输错误，由应用层映射为 502，不把故障伪装成业务失败
 
 ### Requirement: 运行过程产出结构化事件

@@ -1,4 +1,4 @@
-"""Alembic 迁移环境：Agent Runtime（agent）自己的库。
+"""Alembic 迁移环境：Agent Runtime（agent-runtime）自己的库。
 
 target_metadata 指向 extensions.db 的 metadata；必须导入所有定义模型的模块，
 autogenerate 才能看到完整的表结构。
@@ -30,7 +30,7 @@ if config.config_file_name is not None:
 target_metadata = db.metadata
 
 DEFAULT_DATABASE_URL = (
-    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent_runtime"
+    "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime"
 )
 
 

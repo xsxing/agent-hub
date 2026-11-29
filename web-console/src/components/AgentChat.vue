@@ -35,7 +35,7 @@ const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
 
 const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
-    storageKey: `agent_hub_agent_session_${props.agent}`,
+    storageKey: `agent_runtime_agent_session_${props.agent}`,
     send: (sid, message) =>
       sendAgentMessage(props.agent, sid, message, {
         skill_ids: selectedSkillIds.value,

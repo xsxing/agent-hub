@@ -40,7 +40,7 @@ def _dispatch(method: str, params: dict) -> dict:
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "agent-hub-hub-server", "version": "1.0.0"},
+            "serverInfo": {"name": "hub-server", "version": "1.0.0"},
         }
     if method == "ping":
         return {}

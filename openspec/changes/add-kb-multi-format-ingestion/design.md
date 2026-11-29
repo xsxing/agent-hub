@@ -159,7 +159,7 @@ chunk_text -> embedding -> 写 chunks -> ready
 
 ## Migration Plan
 
-1. 增加运行时依赖并重新生成 `agent/requirements.txt` / `uv.lock`；重建 agent 镜像。
+1. 增加运行时依赖并重新生成 `agent-runtime/requirements.txt` / `uv.lock`；重建 agent 镜像。
 2. 更新 `kb_max_document_bytes`、`kb_max_chunks` 与新增解析限制的默认值/环境变量。
 3. 调整 nginx 请求体 25m、代理超时 300s；调整 Flask `MAX_CONTENT_LENGTH` 25MB；调整 gunicorn `--timeout 300`。
 4. 无数据库迁移；现有 `kb_documents` / `kb_chunks` / 知识库数据保留。

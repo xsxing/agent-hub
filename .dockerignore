@@ -1,4 +1,4 @@
-# 仓库根作为构建上下文（gateway/agent/server/client）时排除无关文件
+# 仓库根作为构建上下文（gateway / hub-server / tool-bridge / agent-runtime）时排除无关文件
 .git
 .gitignore
 .venv
