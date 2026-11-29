@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import io
+from dataclasses import replace
 
 import pytest
+from agent_runtime.framework.config import Settings
 from agent_runtime.framework.models import Observation
 from agent_runtime.framework.tools import RestMcpProxySource
 from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
@@ -255,6 +257,7 @@ def test_search_tool_without_embedding(
     kb = create_kb(agent_client, token)
     upload(agent_client, token, kb["id"])
     agent_app.config["EMBEDDING_PROVIDER"] = None
+    agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
     agent_deepseek.script.append(
         (
             "",
