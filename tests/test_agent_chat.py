@@ -1,7 +1,7 @@
 """日常聊天 agent 端点测试：POST /api/chat、GET /api/chat/<session_id>/messages。
 
 fake deepseek 覆盖 conftest 的 agent_deepseek 注入；鉴权用 live_server
-（项目一真跑起来）注册+登录签发的真实令牌，数据库是每个用例独立的已迁移库。
+（Hub Server真跑起来）注册+登录签发的真实令牌，数据库是每个用例独立的已迁移库。
 """
 
 from datetime import datetime
@@ -175,7 +175,7 @@ def test_deepseek_failure_maps_to_502(monkeypatch, live_server, agent_database_u
     app = create_app(deepseek=failing)
     fail_client = app.test_client()
 
-    # 注册+登录走项目一（client fixture），聊天走 agent 服务（fail_client）
+    # 注册+登录走Hub Server（client fixture），聊天走 agent 服务（fail_client）
     register(client, "deepfail")
     token = login(client, "deepfail")["access_token"]
 

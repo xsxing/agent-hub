@@ -1,4 +1,4 @@
-"""agent 侧配置转发的轻量封装：带缓存的 GET（经项目二）。"""
+"""agent 侧配置转发的轻量封装：带缓存的 GET（经Tool Bridge）。"""
 
 import time
 
@@ -17,9 +17,9 @@ class ConfigFetchError(Exception):
 
 
 def fetch_backend_config(mcp_client_url: str, token: str, timeout: float = 5.0) -> dict:
-    """读取项目二转发的 /api/model-config/current（5 秒内存缓存）。
+    """读取Tool Bridge转发的 /api/model-config/current（5 秒内存缓存）。
 
-    mcp_client_url 形如 http://127.0.0.1:8002（项目二 origin）。
+    mcp_client_url 形如 http://127.0.0.1:8002（Tool Bridge origin）。
     401 → kind "auth"；不可达/其他状态 → kind "network"。
     """
     origin = mcp_client_url.rstrip("/")

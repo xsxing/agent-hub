@@ -47,7 +47,7 @@ def _text_reply(fake, text):
 
 
 def _patch_rest_source(monkeypatch, specs, observation=None):
-    """把 REST 工具源替换成内存实现，避免真实项目二网络依赖。"""
+    """把 REST 工具源替换成内存实现，避免真实Tool Bridge网络依赖。"""
     monkeypatch.setattr(RestMcpProxySource, "list_specs", lambda self, ctx: list(specs))
     monkeypatch.setattr(
         RestMcpProxySource,

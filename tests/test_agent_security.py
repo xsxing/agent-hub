@@ -1,4 +1,4 @@
-"""安全加固：agent 服务的 CORS 白名单 + 项目一简历工具的原样存取契约。
+"""安全加固：agent 服务的 CORS 白名单 + Hub Server简历工具的原样存取契约。
 
 - CORS：只放行前端开发服务器的两个来源（http://localhost:5173 与
   http://127.0.0.1:5173），其他来源不返回任何 CORS 头；部署时前后端同源
@@ -72,7 +72,7 @@ def test_resume_preview_xss_covered(client):
     headers = {**ACCEPT, **bearer(login(client, "alice"))}
 
     def rpc(name, arguments, msg_id):
-        """调项目一 /mcp 的 tools/call，返回工具结果。"""
+        """调Hub Server /mcp 的 tools/call，返回工具结果。"""
         body = {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
                 "params": {"name": name, "arguments": arguments}}
         response = client.post("/mcp", data=json.dumps(body),

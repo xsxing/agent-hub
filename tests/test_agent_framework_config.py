@@ -27,6 +27,10 @@ def _clear(monkeypatch):
         "AGENT_KB_SHEET_MAX_COLS",
         "AGENT_KB_MAX_SHEETS",
         "AGENT_KB_DOCX_MAX_BLOCKS",
+        "AGENT_KB_BATCH_MAX_FILES",
+        "AGENT_KB_BATCH_MAX_BYTES",
+        "AGENT_KB_WORKER_POLL_SECONDS",
+        "AGENT_KB_JOB_STALE_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -54,6 +58,10 @@ def test_defaults(monkeypatch):
     assert settings.kb_sheet_max_cols == 50
     assert settings.kb_max_sheets == 50
     assert settings.kb_docx_max_blocks == 20000
+    assert settings.kb_batch_max_files == 10
+    assert settings.kb_batch_max_bytes == 20 * 1024 * 1024
+    assert settings.kb_worker_poll_seconds == 2
+    assert settings.kb_job_stale_seconds == 1800
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -111,6 +119,10 @@ def test_kb_format_limits_from_env(monkeypatch):
     monkeypatch.setenv("AGENT_KB_SHEET_MAX_COLS", "13")
     monkeypatch.setenv("AGENT_KB_MAX_SHEETS", "15")
     monkeypatch.setenv("AGENT_KB_DOCX_MAX_BLOCKS", "17")
+    monkeypatch.setenv("AGENT_KB_BATCH_MAX_FILES", "2")
+    monkeypatch.setenv("AGENT_KB_BATCH_MAX_BYTES", "2048")
+    monkeypatch.setenv("AGENT_KB_WORKER_POLL_SECONDS", "7")
+    monkeypatch.setenv("AGENT_KB_JOB_STALE_SECONDS", "19")
     settings = Settings.from_env()
     assert settings.kb_max_document_bytes == 123456
     assert settings.kb_max_chunks == 7
@@ -119,6 +131,10 @@ def test_kb_format_limits_from_env(monkeypatch):
     assert settings.kb_sheet_max_cols == 13
     assert settings.kb_max_sheets == 15
     assert settings.kb_docx_max_blocks == 17
+    assert settings.kb_batch_max_files == 2
+    assert settings.kb_batch_max_bytes == 2048
+    assert settings.kb_worker_poll_seconds == 7
+    assert settings.kb_job_stale_seconds == 19
 
 
 def test_invalid_kb_format_limit(monkeypatch):

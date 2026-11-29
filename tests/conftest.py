@@ -62,7 +62,7 @@ def alembic_upgrade(url: str, ini_path: str, revision: str = "head") -> None:
 
 @pytest.fixture
 def database_url(monkeypatch):
-    """项目一用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
+    """Hub Server用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
     name = "test_" + secrets.token_hex(6)
     url = _create_database(name)
     alembic_upgrade(url, SERVER_INI)
@@ -75,7 +75,7 @@ def empty_database_url():
     """只建一个独立空库、用完删除，不执行任何迁移。
 
     供迁移类用例自己控制 Alembic 版本（如 test_resumes_table_added_by_migration
-    要分步升级项目一的迁移）；两套子项目的迁移版本号共用同一张 alembic_version
+    要分步升级Hub Server的迁移）；两套子项目的迁移版本号共用同一张 alembic_version
     表，混用会互相解析不到对方的版本。
     """
     name = "test_" + secrets.token_hex(6)
@@ -86,7 +86,7 @@ def empty_database_url():
 
 @pytest.fixture
 def agent_database_url(empty_database_url):
-    """项目三（agent）用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
+    """Agent Runtime（agent）用例库：建库 -> 迁移到 head -> 用例 -> 删除。"""
     url = empty_database_url
     alembic_upgrade(url, AGENT_INI)
     yield url
@@ -128,7 +128,7 @@ def bearer(tokens):
 
 @pytest.fixture
 def live_server(app):
-    """在随机端口上把项目一真正跑起来，供项目二通过网络调用。"""
+    """在随机端口上把Hub Server真正跑起来，供Tool Bridge通过网络调用。"""
     server = make_server("127.0.0.1", 0, app)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -158,7 +158,7 @@ def agent_deepseek():
 
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_deepseek):
-    """复用 conftest.live_server（项目一真跑起来）做鉴权后端；库用已迁移的用例库。"""
+    """复用 conftest.live_server（Hub Server真跑起来）做鉴权后端；库用已迁移的用例库。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")

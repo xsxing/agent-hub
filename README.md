@@ -1,16 +1,19 @@
-# Agent Hub（agent-hub）：MCP 服务端 + 调用方 + 自研多 agent 运行时 + 前端
+# Agent Hub（agent-hub）：Hub Server + Tool Bridge + Agent Runtime + Web Console
 
-单仓库内的三个后端子项目与一个 Vue 前端（项目四），项目二通过 MCP 协议调用项目一；数据统一存 PostgreSQL。
-项目三内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
+单仓库内的三个后端服务与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
+Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
 支持事件持久化、工作区工具与 planner/executor 编排。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
-| `mcp-server/` | 项目一：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
-| `mcp-client/` | 项目二：调用方，调用项目一的工具，对外提供 REST 接口和命令行 | 8002 |
-| `agent/` | 项目三：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
-| `frontend/` | 项目四：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
-| `gateway/` | nginx 网关：静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
+| `mcp-server/` | Hub Server：MCP 服务端 + 用户系统，在 `/mcp` 上提供订单与简历工具 | 8001 |
+| `mcp-client/` | Tool Bridge：调用方，调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
+| `agent/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
+| `frontend/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
+| `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 反向代理（整套应用唯一入口） | 8080 |
+
+> 展示名与目录/包名分离：Hub Server=`mcp-server/`，Tool Bridge=`mcp-client/`，Agent Runtime=`agent/`，
+> Web Console=`frontend/`，Gateway=`gateway/`。目录和 Python 包名保持不变，避免破坏 import、镜像与已有部署路径。
 
 ```
 浏览器
@@ -71,7 +74,7 @@ agent/agent/
 │   ├── models.py        pydantic：Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
 │   ├── agent.py         通用循环：LLM -> tool_calls -> observations -> finish
 │   ├── llm.py           LLMGateway：litellm / OpenAI 兼容 / Callable / Fake
-│   ├── tools.py         ToolSource：静态 / 项目二 REST / fastmcp 直连
+│   ├── tools.py         ToolSource：静态 / Tool Bridge REST / fastmcp 直连
 │   ├── persistence.py   RunStore / EventStore / FileStore / 过期清理
 │   ├── workspace.py     会话工作区 + Terminal / FileEditor / Glob / Grep
 │   ├── orchestration.py delegate / handoff / planner-executor
@@ -168,8 +171,8 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - **密码**：bcrypt 哈希后入库，不保存明文。
 - **access token**：JWT（HS256），30 分钟过期。服务端不存状态，直接验签并检查过期，然后回库确认用户还在。
 - **refresh token**：随机串，库里只存 SHA-256 哈希，14 天过期；每用一次就换新的，登出即撤销。
-- **身份传递**：请求方带上 `Authorization: Bearer <access_token>`，项目二原样转发给项目一，
-  项目一验签后识别出用户。订单工具按这个身份做数据隔离。
+- **身份传递**：请求方带上 `Authorization: Bearer <access_token>`，Tool Bridge原样转发给Hub Server，
+  Hub Server验签后识别出用户。订单工具按这个身份做数据隔离。
 
 没有实现的部分：完整的 OAuth 授权服务器（授权码 + PKCE 登录跳转、`.well-known` 元数据发现、动态客户端注册）。
 那是第三方 MCP 客户端让用户登录后接入时才需要的；到时接 Keycloak、Auth0、Authing 这类产品，
@@ -231,20 +234,20 @@ fi
 ```
 
 > **`JWT_SECRET` 必须固定**：模型配置里的 API Key 用它派生 Fernet 密钥加密；换掉后旧 Key 解不开，
-> 需要去 `/settings` 重填一次 Key。三个服务里只有**项目一**需要它；项目二/agent 不读。
+> 需要去 `/settings` 重填一次 Key。三个服务里只有**Hub Server**需要它；Tool Bridge / Agent Runtime 不读。
 > `if [ ! -f .env.local ]` 保证只在首次生成，不会覆盖已有值。
 > **如果已经保存过模型配置**，请把当前在用的 `JWT_SECRET` 写进 `.env.local`（不要重新生成）；
 > 若已经换了，去 `/settings` 重填一次 Key 即可。
 
-三个终端（项目一 / agent 先 source 同一份 `.env.local`；项目二不读它，直接起）：
+三个终端（Hub Server / agent 先 source 同一份 `.env.local`；Tool Bridge不读它，直接起）：
 
 ```bash
-# 终端 1：项目一（读 JWT_SECRET）
+# 终端 1：Hub Server（读 JWT_SECRET）
 set -a; source .env.local; set +a
 uv run gunicorn -w 4 -b 0.0.0.0:8001 \
   --access-logfile - --error-logfile - mcp_server.wsgi:app
 
-# 终端 2：项目二（默认 MCP_SERVER_URL 指向 127.0.0.1:8001/mcp）
+# 终端 2：Tool Bridge（默认 MCP_SERVER_URL 指向 127.0.0.1:8001/mcp）
 uv run gunicorn -w 4 -b 0.0.0.0:8002 \
   --access-logfile - --error-logfile - mcp_client.wsgi:app
 
@@ -272,7 +275,7 @@ uv run python -m flask --app mcp_client.wsgi run --port 8002
 uv run python -m flask --app agent.wsgi run --port 8003
 ```
 
-数据库连接串：项目一 `DATABASE_URL`（默认连本机 `agent_hub`），agent `AGENT_DATABASE_URL`
+数据库连接串：Hub Server `DATABASE_URL`（默认连本机 `agent_hub`），agent `AGENT_DATABASE_URL`
 （默认 `agent_hub_agent`）。
 
 ### 首次配置（两种方式相同）
@@ -285,27 +288,27 @@ uv run python -m flask --app agent.wsgi run --port 8003
 5. 打开 `/agents` 进入通用 agent 页：可切换 `chat` / `resume` / `general` / `planner` /
    `executor` / `planning`，每个 agent 的会话相互隔离；`/chat`、`/resume` 保留原有页面。
 
-### 项目三（agent）说明
+### Agent Runtime 说明
 
 - **鉴权是透传的**：agent 自己不签发令牌，每个请求带上 `Authorization: Bearer <access_token>`，
-  由 agent 去项目一 `GET /api/auth/me` 换取用户信息，因此浏览器端把项目一的令牌直接用于 8003 即可。
-- **工具调用经项目二**：简历的保存/列表/取详情/删除都经项目二 `POST /api/tools/<name>/call`
-  转发到项目一，agent 不直连项目一的 `/mcp`。
-- **模型配置**：优先用 `/settings` 保存的全局配置（存项目一的库，单份）；未配置时回退
+  由 agent 去Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把Hub Server 的令牌直接用于 8003 即可。
+- **工具调用经Tool Bridge**：简历的保存/列表/取详情/删除都经Tool Bridge `POST /api/tools/<name>/call`
+  转发到Hub Server，agent 不直连 Hub Server 的 `/mcp`。
+- **模型配置**：优先用 `/settings` 保存的全局配置（存Hub Server 的库，单份）；未配置时回退
   环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按"全局配置 + 会话覆盖"解析
-  （经项目二转发、5 秒内存缓存），保存后即时生效，无需重启。
+  （经Tool Bridge转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，
   提示去 `/settings` 配置（这是"运行期可配"后的语义变化）。
 
 ### 自研 agent 框架（多 agent / 事件 / 编排）
 
-项目三在 2026-11 起自研了一层轻量 agent 框架（不依赖 `openhands-sdk`），
+Agent Runtime在 2026-11 起自研了一层轻量 agent 框架（不依赖 `openhands-sdk`），
 agent 由"系统提示词 + 工具集 + 模型配置"声明：
 
 | preset | 说明 |
 |---|---|
 | `chat` / `resume` | 原有日常聊天与简历助手，行为保持不变 |
-| `general` | 动态发现项目二全部 MCP 工具，默认排除 `delete_resume` |
+| `general` | 动态发现Tool Bridge全部 MCP 工具，默认排除 `delete_resume` |
 | `planner` / `executor` / `planning` | 只读规划、执行、planner→executor 编排 |
 
 - 统一端点：`GET /api/agents`、`POST /api/agents/<name>/chat`、消息历史、
@@ -315,10 +318,11 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，会话里选择后，
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
   共享技能由管理员发布，普通用户可复制。详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
-- **知识库/RAG**：用户在 `/knowledge` 上传 PDF、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON
-  或纯文本，切块后用 BGE-M3 向量化并存入 pgvector；会话绑定后 `general` agent 通过
-  `search_knowledge` 检索并引用原文。embedding 服务是可选外部依赖，平台启动**不连接、不探测、
-  不阻塞**；未配置/不可达时知识库接口返回 503，agent 与技能照常工作。
+- **知识库/RAG**：用户在 `/knowledge` 多选上传 PDF、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON
+  或纯文本；上传创建异步入库任务，独立 `kb-worker` 解析、切块并用 BGE-M3 向量化后写入 pgvector。
+  会话绑定后 `general` agent 通过 `search_knowledge` 检索并引用原文；`/knowledge/tasks` 任务中心
+  可按状态/知识库/文件名筛选、分页、重试/取消和批量操作。embedding 服务是可选外部依赖，平台启动
+  **不连接、不探测、不阻塞**；未配置/不可达时任务失败并记录原因，agent 与技能照常工作。
 - 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
 - 详细设计、环境变量、数据表与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 
@@ -332,7 +336,9 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 | 错误码 | `unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、`payload_too_large` |
 
 - 扫描版 PDF 没有文本层时返回 `no_text`，需先 OCR 或转成文本。
-- v1 同步解析 + embedding；大文件会占用一个 gunicorn worker，后续再引入异步入库 worker。
+- 异步入库：`POST /api/knowledge/bases/<id>/documents/jobs` 创建 queued 任务，`kb-worker` 用
+    `FOR UPDATE SKIP LOCKED` 领取；单次最多 10 个文件、总 ≤20MB（`AGENT_KB_BATCH_*` 可调）。
+- 兼容保留同步端点 `POST /api/knowledge/bases/<id>/documents`（单文件，脚本/旧客户端）。
 
 ## 用户管理与模型配置（/users、/settings）
 
@@ -372,10 +378,10 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - 从未在页面保存过配置（或配置缺 Key）时，agent 回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。
 - **轮换 `JWT_SECRET` 后旧 Key 解不开**：配置按"未设置"处理并回退环境变量，需要在 `/settings`
   重新保存一次 API Key（服务日志会提示解密失败）。
-- `/api/model-config/current` 含明文 Key，只供 agent 经项目二内部读取。它要求有效用户令牌，
+- `/api/model-config/current` 含明文 Key，只供 agent 经Tool Bridge内部读取。它要求有效用户令牌，
   但**不是浏览器接口**：Vite dev proxy / gateway 只暴露 `/api/model-config/options`（不含 Key），
   compose 也不发布 server/client 端口。不要把 `/current` 暴露到任何入口。
-- 删除用户会级联删除项目一库内的简历/令牌/订单；agent 库里的聊天会话不会被物理删除，
+- 删除用户会级联删除Hub Server 库内的简历/令牌/订单；agent 库里的聊天会话不会被物理删除，
   但该用户令牌立即失效、会话不可访问（跨库清理需要服务间凭证，暂未实现）。
 
 ## 依赖与 requirements.txt
@@ -387,7 +393,7 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 
 ## 使用方式
 
-### 1. 注册并登录（项目一）
+### 1. 注册并登录（Hub Server）
 
 第一个注册的用户是管理员，之后都是普通用户。
 
@@ -399,7 +405,7 @@ curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
 # {"access_token": "eyJ...", "token_type": "Bearer", "expires_in": 1800, "refresh_token": "...", "user": {...}}
 ```
 
-### 2. 命令行（项目二）
+### 2. 命令行（Tool Bridge）
 
 `uv sync` 已把三个子项目以可编辑方式装进 `.venv`，命令行可直接执行：
 
@@ -413,9 +419,9 @@ uv run python -m mcp_client.call call list_orders --json '{"status": "paid"}'
 uv run python -m mcp_client.call logout
 ```
 
-access token 过期后会自动用 refresh token 续期。`--server` 指定项目一的 MCP 地址。
+access token 过期后会自动用 refresh token 续期。`--server` 指定Hub Server 的 MCP 地址。
 
-### 3. REST 接口（项目二）
+### 3. REST 接口（Tool Bridge）
 
 请求方必须带用户的 access token：
 
@@ -429,11 +435,11 @@ curl -X POST localhost:8002/api/tools/create_order/call -H "Authorization: Beare
 ### 4. 直接调 MCP（任何 MCP 客户端）
 
 MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求头带 `Authorization: Bearer <access_token>`。
-用代码调时可以直接复用项目二里的 `mcp_client.client.McpClient`。
+用代码调时可以直接复用Tool Bridge里的 `mcp_client.client.McpClient`。
 
 ## 接口清单
 
-项目一：
+Hub Server：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -451,7 +457,7 @@ MCP 地址是 `http://<主机>:8001/mcp`，传输层为 Streamable HTTP，请求
 | POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表；`/models` 不可用时按预设兜底 |
 | GET | `/api/model-config/providers` | 登录用户：供应商预设目录（DeepSeek/GLM/自定义，不含 Key） |
 | GET | `/api/model-config/options` | 登录用户：模型/思考等级选项 + provider/supports_effort（不含 Key） |
-| GET | `/api/model-config/current` | 内部：agent 经项目二读取生效配置（含明文 Key、provider/supports_effort，不从浏览器入口暴露） |
+| GET | `/api/model-config/current` | 内部：agent 经Tool Bridge读取生效配置（含明文 Key、provider/supports_effort，不从浏览器入口暴露） |
 | GET | `/health` | 健康检查 |
 
 MCP 工具：
@@ -467,7 +473,7 @@ MCP 工具：
 | `get_resume` | `resume_id` | 取简历全文，只能取自己的（管理员除外） |
 | `delete_resume` | `resume_id` | 删除简历，只能删自己的（管理员除外） |
 
-项目二：
+Tool Bridge：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -475,7 +481,7 @@ MCP 工具：
 | POST | `/api/tools/<工具名>/call` | 请求体是工具参数；返回 `{"tool", "success", "data" | "error"}` |
 | GET | `/health` | 健康检查 |
 
-项目三技能接口：
+Agent Runtime技能接口：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -486,21 +492,26 @@ MCP 工具：
 | POST | `/api/skills/<id>/fork` | 复制共享技能到当前用户私有库 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
 
-项目三知识库接口：
+Agent Runtime知识库接口：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
 | GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
-| POST | `/api/knowledge/bases/<id>/documents` | 上传 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本（multipart `file`），同步切块+embedding |
+| POST | `/api/knowledge/bases/<id>/documents/jobs` | 异步入库：multipart `files`（可多个），返回 202 `{jobs, skipped}`；批量数与总字节有上限 |
+| POST | `/api/knowledge/bases/<id>/documents` | 兼容同步上传：multipart `file`，立即切块+embedding |
 | DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
+| GET | `/api/knowledge/jobs` | 任务列表：`status` / `kb_id` / `q` / `limit` / `offset`，返回 `{items,total,limit,offset}` |
+| GET | `/api/knowledge/jobs/<job_id>` | 任务详情（进度、切块数、尝试次数、错误、取消标记） |
+| POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试；其他状态 409 |
+| POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 置取消标记，由 worker 清理切块；终态 409 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
 | GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
 
-出错时的约定：未带令牌或令牌失效返回 401；连不上项目一或项目一返回协议错误返回 502；
+出错时的约定：未带令牌或令牌失效返回 401；连不上Hub Server或Hub Server返回协议错误返回 502；
 工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
 
-项目三（agent，所有接口除 `/health` 外都要求 `Authorization: Bearer <access_token>`）：
+Agent Runtime（agent，所有接口除 `/health` 外都要求 `Authorization: Bearer <access_token>`）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -543,7 +554,7 @@ def remark_order(order_id: int, note: str) -> dict:
 - PostgreSQL 17 + pgvector，由 `deploy/docker-compose.yml` 的 `db` 服务提供
   （镜像 `pgvector/pgvector:pg17`，`127.0.0.1:5432`，数据放命名卷；与 `postgres:17`
   同主版本，换镜像不丢数据；知识库 RAG 需要 `vector` 扩展）。
-  项目一用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
+  Hub Server用 `agent_hub` 库；`deploy/postgres/init/01-create-agent-db.sql` 会在首次初始化时额外建出
   `agent_hub_agent` 库（给后续的 agent 子项目）。
 - 表结构由 Alembic 管理（`mcp-server/mcp_server/alembic.ini` + `alembic/`），应用启动不再建表，
   只检查 `alembic_version` 表存在，没有就报错退出，提示先执行迁移。
@@ -552,41 +563,45 @@ def remark_order(order_id: int, note: str) -> dict:
 
 ## 环境变量
 
-| 变量 | 项目 | 默认值 | 说明 |
+| 变量 | 服务 | 默认值 | 说明 |
 |---|---|---|---|
-| `JWT_SECRET` | 一 | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
-| `DATABASE_URL` | 一 | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub` | SQLAlchemy 连接串 |
-| `MCP_PATH` | 一 | `/mcp` | MCP 端点路径 |
-| `MCP_SERVER_URL` | 二 | `http://127.0.0.1:8001/mcp` | 项目一的 MCP 地址 |
-| `MCP_CLIENT_CREDENTIALS` | 二（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
+| `JWT_SECRET` | Hub Server | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
+| `DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub` | SQLAlchemy 连接串 |
+| `MCP_PATH` | Hub Server | `/mcp` | MCP 端点路径 |
+| `MCP_SERVER_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
+| `MCP_CLIENT_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
-| `AGENT_DATABASE_URL` | 三 | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent` | agent 库的 SQLAlchemy 连接串 |
-| `DEEPSEEK_API_KEY` | 三 | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
-| `PROVIDER_PRESET_BASE_URLS` | 一 | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
-| `MCP_CLIENT_URL` | 三 | `http://127.0.0.1:8002` | 项目二的 REST 地址（agent 的工具调用都发到这里） |
-| `AUTH_SERVER_URL` | 三 | `http://127.0.0.1:8001` | 项目一地址（agent 透传鉴权时调 `/api/auth/me`） |
-| `AGENT_WORKSPACE_ROOT` | 三 | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | 三 | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
-| `AGENT_MCP_DIRECT` | 三 | `false` | 是否启用 fastmcp 直连项目一 `/mcp`（演示/排障） |
-| `AGENT_RETENTION_DAYS` | 三 | `30` | 运行/事件/文件/工作区保留天数 |
-| `AGENT_MAX_TOTAL_LLM_CALLS` | 三 | `32` | 单次编排的总模型调用上限 |
-| `AGENT_MAX_HANDOFFS` | 三 | `3` | 单次编排 handoff 上限 |
-| `AGENT_MAX_SESSION_SKILLS` | 三 | `10` | 单会话最多绑定技能数 |
-| `AGENT_SKILL_INLINE_BYTES` | 三 | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
-| `AGENT_EMBEDDING_BASE_URL` | 三 | 空 | 可选 embedding 地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，不阻塞启动 |
-| `AGENT_EMBEDDING_MODEL` | 三 | `bge-m3` | embedding 模型名 |
-| `AGENT_EMBEDDING_DIM` | 三 | `1024` | BGE-M3 向量维度 |
-| `AGENT_MAX_SESSION_KBS` | 三 | `5` | 单会话最多绑定知识库数 |
-| `AGENT_KB_CHUNK_CHARS` | 三 | `800` | 切块字符数 |
-| `AGENT_KB_SEARCH_TOP_K` | 三 | `5` | 默认检索片段数 |
-| `AGENT_KB_SEARCH_MIN_SCORE` | 三 | `0.2` | 余弦相似度阈值 |
-| `AGENT_KB_MAX_DOCUMENT_BYTES` | 三 | `20971520` | 单文档上限（20MB） |
-| `AGENT_KB_MAX_CHUNKS` | 三 | `5000` | 单文档切块上限 |
-| `AGENT_KB_PDF_MAX_PAGES` | 三 | `500` | PDF 页数上限 |
-| `AGENT_KB_SHEET_MAX_ROWS` | 三 | `2000` | 每 sheet / 表格行数上限 |
-| `AGENT_KB_SHEET_MAX_COLS` | 三 | `50` | 每行/列上限 |
-| `AGENT_KB_MAX_SHEETS` | 三 | `50` | 单工作簿 sheet 数上限 |
-| `AGENT_KB_DOCX_MAX_BLOCKS` | 三 | `20000` | Word 段落/表格块上限 |
+| `AGENT_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent` | agent 库的 SQLAlchemy 连接串 |
+| `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
+| `PROVIDER_PRESET_BASE_URLS` | Hub Server | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
+| `MCP_CLIENT_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
+| `AUTH_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
+| `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | Agent Runtime | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep |
+| `AGENT_MCP_DIRECT` | Agent Runtime | `false` | 是否启用 fastmcp 直连 Hub Server `/mcp`（演示/排障） |
+| `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/工作区保留天数 |
+| `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
+| `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |
+| `AGENT_MAX_SESSION_SKILLS` | Agent Runtime | `10` | 单会话最多绑定技能数 |
+| `AGENT_SKILL_INLINE_BYTES` | Agent Runtime | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
+| `AGENT_EMBEDDING_BASE_URL` | Agent Runtime | 空 | 可选 embedding 地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，不阻塞启动 |
+| `AGENT_EMBEDDING_MODEL` | Agent Runtime | `bge-m3` | embedding 模型名 |
+| `AGENT_EMBEDDING_DIM` | Agent Runtime | `1024` | BGE-M3 向量维度 |
+| `AGENT_MAX_SESSION_KBS` | Agent Runtime | `5` | 单会话最多绑定知识库数 |
+| `AGENT_KB_CHUNK_CHARS` | Agent Runtime | `800` | 切块字符数 |
+| `AGENT_KB_SEARCH_TOP_K` | Agent Runtime | `5` | 默认检索片段数 |
+| `AGENT_KB_SEARCH_MIN_SCORE` | Agent Runtime | `0.2` | 余弦相似度阈值 |
+| `AGENT_KB_MAX_DOCUMENT_BYTES` | Agent Runtime | `20971520` | 单文档上限（20MB） |
+| `AGENT_KB_MAX_CHUNKS` | Agent Runtime | `5000` | 单文档切块上限 |
+| `AGENT_KB_PDF_MAX_PAGES` | Agent Runtime | `500` | PDF 页数上限 |
+| `AGENT_KB_SHEET_MAX_ROWS` | Agent Runtime | `2000` | 每 sheet / 表格行数上限 |
+| `AGENT_KB_SHEET_MAX_COLS` | Agent Runtime | `50` | 每行/列上限 |
+| `AGENT_KB_MAX_SHEETS` | Agent Runtime | `50` | 单工作簿 sheet 数上限 |
+| `AGENT_KB_DOCX_MAX_BLOCKS` | Agent Runtime | `20000` | Word 段落/表格块上限 |
+| `AGENT_KB_BATCH_MAX_FILES` | Agent Runtime | `10` | 单次异步入库最多文件数 |
+| `AGENT_KB_BATCH_MAX_BYTES` | Agent Runtime | `20971520` | 单次异步入库总字节上限（20MB） |
+| `AGENT_KB_WORKER_POLL_SECONDS` | Agent Runtime | `2` | worker 空队列轮询间隔 |
+| `AGENT_KB_JOB_STALE_SECONDS` | Agent Runtime | `1800` | running 任务超过该秒数视为超时并失败 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -598,13 +613,13 @@ def remark_order(order_id: int, note: str) -> dict:
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-382 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+464 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
 工具注册、MCP 端点的 JSON-RPC 行为、agent 服务（含数据库弹性回归、生产配置路径回归、
 MCP 客户端的代理环境隔离）、集成测试
-（把项目一真正跑起来，用项目二的客户端、REST 服务和命令行去调用），
+（把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
-项目一 + 项目二真跑在随机端口，agent 用 Flask test client，DeepSeek 用假实现，
+Hub Server + Tool Bridge 真跑在随机端口，agent 用 Flask test client，DeepSeek 用假实现，
 覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。
 `tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖"全局配置 → 会话覆盖 → LLM 调用"
 的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库
@@ -613,13 +628,13 @@ MCP 客户端的代理环境隔离）、集成测试
 新增的 agent 框架用例覆盖：pydantic 模型/事件、通用循环、litellm 与 OpenAI 兼容网关、
 REST/fastmcp 工具源、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与
 配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实
-项目二链路、过期数据清理。
+Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/去重/分页权限/失败重试/取消/stale/多 worker 领取（`tests/test_knowledge_jobs.py`）。
 
 ## 目录结构
 
 ```
 agent-hub/
-├── mcp-server/              项目一（uv workspace 成员）
+├── mcp-server/              Hub Server（uv workspace 成员）
 │   ├── pyproject.toml
 │   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
 │   └── mcp_server/
@@ -633,7 +648,7 @@ agent-hub/
 │       ├── mcp_endpoint.py  /mcp：Streamable HTTP 传输层（JSON-RPC）
 │       ├── tools.py         工具注册表
 │       └── orders.py        订单工具
-├── mcp-client/              项目二（uv workspace 成员）
+├── mcp-client/              Tool Bridge（uv workspace 成员）
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
 │   └── mcp_client/
@@ -641,7 +656,7 @@ agent-hub/
 │       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       └── call.py          命令行
-├── agent/                   项目三（uv workspace 成员）：聊天与简历 agent
+├── agent/                   Agent Runtime（uv workspace 成员）：聊天与简历 agent
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
@@ -650,20 +665,21 @@ agent-hub/
 │       ├── agents.py        agent 注册表（chat/resume/general/planning）
 │       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
 │       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
-│       ├── knowledge/       知识库/RAG：文档入库、pgvector 检索、search_knowledge
+│       ├── knowledge/       知识库/RAG：jobs 任务、文档入库、pgvector 检索、search_knowledge
+│       ├── kb_worker.py     异步入库 worker（python -m agent.kb_worker）
 │       ├── chat_agent.py    日常聊天兼容薄层
 │       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
-│       ├── mcp_tools.py     项目二 REST 工具代理（call_mcp_tool）
+│       ├── mcp_tools.py     Tool Bridge REST 工具代理（call_mcp_tool）
 │       ├── history.py       会话与消息存储（PostgreSQL）
 │       ├── models.py        agent 的 ORM 模型（会话/消息/运行/事件/文件）
-│       ├── alembic.ini      项目三自己的 Alembic 配置
-│       └── alembic/         项目三迁移环境与版本文件
+│       ├── alembic.ini      Agent Runtime自己的 Alembic 配置
+│       └── alembic/         Agent Runtime迁移环境与版本文件
 ├── gateway/                 nginx 网关：静态/SPA + /api 反向代理（唯一入口）
 │   ├── Dockerfile           多阶段：构建 frontend/ 静态产物 → nginx runtime
 │   └── nginx/               配置模板与启动检查脚本
 ├── frontend/                Vue 3 前端源码（Vite + Pinia + vue-router，详见 frontend/README.md）
-│   └── src/                 页面（登录/聊天/简历工作台）、Pinia store、API 封装
+│   └── src/                 页面（登录/聊天/简历工作台/知识库/入库任务）、Pinia store、API 封装
 ├── deploy/                  docker-compose.yml（全套服务）、docker-compose.embedding.yml（可选 GPU 向量化）、.env.example、postgres 初始化脚本
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
@@ -677,7 +693,7 @@ agent-hub/
 
 > 一键启动见「快速开始 · 方式 A」；本节是服务组成与运维细节。
 
-整套应用（PostgreSQL + 三个后端 + 前端）用 `deploy/` 下的一条命令起：
+整套应用（PostgreSQL + 三个后端 + gateway + 知识库 worker）用 `deploy/` 下的一条命令起：
 
 ```bash
 cd deploy
@@ -711,11 +727,12 @@ cd deploy && docker compose up -d --no-build gateway
 
 | 服务 | 说明 | 宿主机端口 |
 |---|---|---|
-| `db` | PostgreSQL 17，两个库：`agent_hub`（项目一）、`agent_hub_agent`（项目三） | 127.0.0.1:5432 |
+| `db` | PostgreSQL 17，两个库：`agent_hub`（Hub Server）、`agent_hub_agent`（Agent Runtime） | 127.0.0.1:5432 |
 | `migrate-server` / `migrate-agent` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
-| `server` | 项目一：MCP 服务端 + 用户系统 | 不开放 |
-| `client` | 项目二：调用 MCP 的一方 | 不开放 |
-| `agent` | 项目三：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
+| `client` | Tool Bridge：调用 MCP 的一方 | 不开放 |
+| `agent` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `kb-worker` | 知识库异步入库 worker（同 agent 镜像，`python -m agent.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
@@ -726,9 +743,16 @@ cd deploy && docker compose up -d --no-build gateway
 `agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
 
-知识库上传链路：单文件 ≤20MB，gateway nginx `client_max_body_size 25m`、`proxy_read_timeout` /
-`proxy_send_timeout` 300s，gunicorn `--timeout 300`。大文件同步解析/embedding 会占用一个
-worker；这是 v1 的已知取舍，后续再引入异步 worker。
+知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
+`proxy_read_timeout` / `proxy_send_timeout` 300s。异步入库由 `kb-worker` 执行，页面只创建任务；
+worker 启动失败或 embedding 未配置不会阻塞 `gateway`/`agent` 启动，任务会进入 failed 并记录原因。
+常用运维：
+
+```bash
+docker compose build agent kb-worker
+docker compose up -d kb-worker
+docker compose logs -f --tail=50 kb-worker
+```
 
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 
@@ -800,7 +824,7 @@ uv run python scripts/cleanup_agent_data.py
 
 - `/mcp` 是无状态、只提供 tools 的服务端：不支持服务端主动推送（SSE 长连接）、进度通知、resources、prompts。
   需要这些时改用官方 SDK 的服务端实现（`mcp.server.mcpserver.MCPServer`）。
-- 项目二每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
+- Tool Bridge每次调用都会新建一次 MCP 连接（握手两跳 + 调用一跳），高频调用时应改成连接复用。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 工作区工具（Terminal / FileEditor / Glob / Grep）默认关闭；开启后终端在进程内执行，
   只做 cwd 限定、环境变量白名单与资源限制，**不能阻止命令访问工作区外文件系统**，

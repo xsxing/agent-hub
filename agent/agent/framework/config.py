@@ -100,6 +100,12 @@ class Settings:
     kb_search_top_k: int = 5
     kb_search_min_score: float = 0.2
 
+    # 异步入库任务
+    kb_batch_max_files: int = 10
+    kb_batch_max_bytes: int = 20 * 1024 * 1024
+    kb_worker_poll_seconds: int = 2
+    kb_job_stale_seconds: int = 1800
+
     # 可选 embedding 服务；为空时知识库接口返回 503，平台启动不受影响
     embedding_base_url: str = ""
     embedding_api_key: str = ""
@@ -187,6 +193,18 @@ class Settings:
             ),
             kb_search_min_score=_env_float(
                 "AGENT_KB_SEARCH_MIN_SCORE", cls.kb_search_min_score
+            ),
+            kb_batch_max_files=_env_int(
+                "AGENT_KB_BATCH_MAX_FILES", cls.kb_batch_max_files
+            ),
+            kb_batch_max_bytes=_env_int(
+                "AGENT_KB_BATCH_MAX_BYTES", cls.kb_batch_max_bytes
+            ),
+            kb_worker_poll_seconds=_env_int(
+                "AGENT_KB_WORKER_POLL_SECONDS", cls.kb_worker_poll_seconds
+            ),
+            kb_job_stale_seconds=_env_int(
+                "AGENT_KB_JOB_STALE_SECONDS", cls.kb_job_stale_seconds
             ),
             embedding_base_url=_env_str(
                 "AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url

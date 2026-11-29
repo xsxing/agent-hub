@@ -7,6 +7,7 @@ import datetime as dt
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Identity,
@@ -126,6 +127,51 @@ class KbChunk(db.Model):
             postgresql_using="hnsw",
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
+    )
+
+
+class KbJob(db.Model):
+    """一次异步入库任务；一个文档对应一个任务，重试复用同一行。"""
+
+    __tablename__ = "kb_jobs"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    kb_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("kb_documents.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'queued'"))
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    progress_current: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    progress_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        Index("ix_kb_jobs_status_created", "status", "created_at"),
+        Index("ix_kb_jobs_kb_created", "kb_id", "created_at"),
+        UniqueConstraint("document_id", name="uq_kb_jobs_document"),
     )
 
 

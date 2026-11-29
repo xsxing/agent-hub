@@ -1,10 +1,10 @@
-"""agent 服务骨架测试：/health 免鉴权，其余请求透传 JWT 给项目一验证。
+"""agent 服务骨架测试：/health 免鉴权，其余请求透传 JWT 给Hub Server验证。
 
 agent_app / agent_client fixtures 已移入 tests/conftest.py（Task 5），
 供聊天/简历端点测试共用。
 
-鉴权状态码约定（端到端验收后修订）：项目一回 401 才是令牌无效（agent 回
-401）；项目一其他非 200 状态码、响应体异常或不可达一律 502 auth_unavailable，
+鉴权状态码约定（端到端验收后修订）：Hub Server回 401 才是令牌无效（agent 回
+401）；Hub Server其他非 200 状态码、响应体异常或不可达一律 502 auth_unavailable，
 不能把后端故障当成令牌问题踢用户下线。
 """
 
@@ -54,7 +54,7 @@ def test_auth_server_down_502(agent_app, monkeypatch):
 
 
 def _stub_auth_me(monkeypatch, status, payload=None, raw=None):
-    """把 requests.get 桩成项目一对 /api/auth/me 的固定应答。"""
+    """把 requests.get 桩成Hub Server对 /api/auth/me 的固定应答。"""
     response = requests.Response()
     response.status_code = status
     if raw is not None:
@@ -68,7 +68,7 @@ def _stub_auth_me(monkeypatch, status, payload=None, raw=None):
 
 
 def test_verify_upstream_5xx_is_not_unauthorized(agent_client, monkeypatch):
-    """项目一对 /api/auth/me 回 500（如重启后的连接池故障）：502 而非 401。
+    """Hub Server对 /api/auth/me 回 500（如重启后的连接池故障）：502 而非 401。
 
     401 会让前端清掉令牌踢用户回登录页；鉴权服务故障必须回 502
     auth_unavailable，让前端可重试。
@@ -84,13 +84,13 @@ def test_verify_upstream_5xx_via_errorhandler_message(agent_app):
     """app 级 errorhandler 兜底：AuthUnavailable 即使绕过 before_request 也是 502。"""
     with agent_app.test_request_context():
         response = agent_app.handle_user_exception(
-            AuthUnavailable("项目一响应异常（HTTP 500）"))
+            AuthUnavailable("Hub Server响应异常（HTTP 500）"))
     assert response.status_code == 502
     assert response.get_json()["error"] == "auth_unavailable"
 
 
 def test_verify_upstream_200_with_malformed_body_502(agent_client, monkeypatch):
-    """项目一回 200 但响应体不是含整数 id 的 JSON 对象：同样 502。"""
+    """Hub Server回 200 但响应体不是含整数 id 的 JSON 对象：同样 502。"""
     cases = [
         ["id", 1],          # JSON 数组
         {"username": "x"},  # 对象但没有 id

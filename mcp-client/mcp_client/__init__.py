@@ -1,1 +1,1 @@
-"""项目二：通过 MCP 协议调用项目一的 Flask 服务。"""
+"""Tool Bridge：通过 MCP 协议调用Hub Server的 Flask 服务。"""

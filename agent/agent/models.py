@@ -1,4 +1,4 @@
-"""项目三的 ORM 模型：会话（sessions）与消息（messages）。
+"""Agent Runtime的 ORM 模型：会话（sessions）与消息（messages）。
 
 表结构由 Alembic 管理（agent/agent/alembic/），本模块只声明模型；
 时间列都是 TIMESTAMPTZ，数据库端默认 now()（连接时区固定为 UTC）。

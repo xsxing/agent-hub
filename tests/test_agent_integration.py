@@ -1,16 +1,16 @@
 """跨三个后端的端到端集成测试（一条用例走完整条链）。
 
-全链路真跑：项目一（conftest.live_server，随机端口）+ 项目二（随机端口，
-指向项目一）+ agent 服务（Flask test client），只有 DeepSeek 用假实现
+全链路真跑：Hub Server（conftest.live_server，随机端口）+ Tool Bridge（随机端口，
+指向Hub Server）+ agent 服务（Flask test client），只有 DeepSeek 用假实现
 （纯内存 fake，记录每次收到的 messages，不发任何真实网络请求）。
 
-流程：注册登录（项目一）→ 透传鉴权 → 两轮聊天（上下文连贯）→ 简历 agent
-触发 save_resume（经项目二落到项目一）→ 简历列表/详情 → 删除 → 历史只存
+流程：注册登录（Hub Server）→ 透传鉴权 → 两轮聊天（上下文连贯）→ 简历 agent
+触发 save_resume（经Tool Bridge落到Hub Server）→ 简历列表/详情 → 删除 → 历史只存
 最终问答 → 用户隔离。
 
 说明：agent 服务没有 /api/auth/me 路由——它的透传鉴权是 before_request
-拿请求头令牌去项目一 GET /api/auth/me 换用户信息。带真实令牌的 agent 请求
-成功、无令牌 401，即为"经 agent 用真实项目一完成鉴权"的证明；用例同时直接
+拿请求头令牌去Hub Server GET /api/auth/me 换用户信息。带真实令牌的 agent 请求
+成功、无令牌 401，即为"经 agent 用真实Hub Server完成鉴权"的证明；用例同时直接
 调一次 agent 所配 AUTH_SERVER_URL 的 /api/auth/me，核对 agent 实际拿到的身份。
 """
 
@@ -64,7 +64,7 @@ def _serve(app):
 
 @pytest.fixture
 def second_server(live_server):
-    """项目二真跑起来，指向 live_server（项目一）。"""
+    """Tool Bridge真跑起来，指向 live_server（Hub Server）。"""
     yield from _serve(create_client_app(live_server + "/mcp"))
 
 
@@ -76,7 +76,7 @@ def agent_deepseek():
 
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server, agent_deepseek):
-    """agent 服务指向真跑起来的项目二（背后是项目一），DeepSeek 用脚本化 fake。"""
+    """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用脚本化 fake。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=agent_deepseek)
@@ -86,11 +86,11 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     """注册 → 聊天（上下文连贯）→ 简历 agent 存简历 → 查/删 → 用户隔离。"""
     agent_client = agent_app_with_p2.test_client()
 
-    # —— 1. 注册 + 登录走项目一；agent 透传鉴权 ——
+    # —— 1. 注册 + 登录走Hub Server；agent 透传鉴权 ——
     register(client, "alice")
     alice = login(client, "alice")["access_token"]
 
-    # agent 没有自己的 /api/auth/me 路由；它对每个请求都拿令牌去项目一
+    # agent 没有自己的 /api/auth/me 路由；它对每个请求都拿令牌去Hub Server
     # GET /api/auth/me。先直接核对该端点给出的身份（agent 拿到的就是它）：
     me = requests.get(
         f"{agent_app_with_p2.config['AUTH_SERVER_URL']}/api/auth/me", headers=auth(alice))
@@ -125,7 +125,7 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     assert {"role": "assistant", "content": first_reply} in second_call
     assert second_call[-1] == {"role": "user", "content": "我叫什么名字？"}
 
-    # —— 3. 简历 agent：save_resume 经项目二落进项目一 ——
+    # —— 3. 简历 agent：save_resume 经Tool Bridge落进Hub Server ——
     resume_content = "# 张三的简历\n\n- 姓名：张三\n- 期望职位：后端工程师"
     agent_deepseek.script.append(("好的，我来保存。", [{
         "name": "save_resume",
@@ -142,13 +142,13 @@ def test_full_flow_register_chat_save_resume(agent_app_with_p2, agent_deepseek, 
     assert saved_body["reply"] == "已保存，可在左侧列表查看。"
 
     # 简历端点用的是简历人设；最后一轮 LLM 调用看到了 save_resume 的工具结果
-    # （工具结果经 项目二 → 项目一 真实往返后回填进上下文）
+    # （工具结果经 Tool Bridge → Hub Server 真实往返后回填进上下文）
     assert agent_deepseek.seen[2][0] == {"role": "system", "content": RESUME_SYSTEM_PROMPT}
     tool_round = agent_deepseek.seen[3]
     assert tool_round[-1]["role"] == "tool"
     assert "张三的简历" in tool_round[-1]["content"]
 
-    # —— 4. 简历列表与详情（agent → 项目二 → 项目一）——
+    # —— 4. 简历列表与详情（agent → Tool Bridge → Hub Server）——
     listed = agent_client.get("/api/resume/list", headers=auth(alice))
     assert listed.status_code == 200
     listed_body = listed.get_json()

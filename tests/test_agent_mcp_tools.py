@@ -1,8 +1,8 @@
-"""项目二 REST 工具代理与简历转发端点测试。
+"""Tool Bridge REST 工具代理与简历转发端点测试。
 
-真实链路：agent test client → call_mcp_tool → 真实运行的项目二（随机端口）
-→ 真实运行的项目一（conftest.live_server）→ 原路返回，全程不发真实外网请求。
-401 映射这一支无法用真实链路构造（对项目一有效的令牌对项目二同样有效），
+真实链路：agent test client → call_mcp_tool → 真实运行的Tool Bridge（随机端口）
+→ 真实运行的Hub Server（conftest.live_server）→ 原路返回，全程不发真实外网请求。
+401 映射这一支无法用真实链路构造（对Hub Server有效的令牌对Tool Bridge同样有效），
 用 monkeypatch 让 call_mcp_tool 抛 ToolAuthError，单测 app 层的错误映射。
 """
 
@@ -18,8 +18,8 @@ from agent.mcp_tools import ToolAuthError, ToolProxyError, call_mcp_tool, resume
 from mcp_client.app import create_app as create_client_app
 from tests.conftest import login, register
 
-DEAD_P1 = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口（项目一不可达）
-DEAD_P2 = "http://127.0.0.1:1"  # 项目二不可达
+DEAD_P1 = "http://127.0.0.1:1/mcp"  # 没有服务在监听的端口（Hub Server不可达）
+DEAD_P2 = "http://127.0.0.1:1"  # Tool Bridge不可达
 
 
 def _serve(app):
@@ -34,13 +34,13 @@ def _serve(app):
 
 @pytest.fixture
 def second_server(live_server):
-    """项目二真跑起来，指向 live_server（项目一）。"""
+    """Tool Bridge真跑起来，指向 live_server（Hub Server）。"""
     yield from _serve(create_client_app(live_server + "/mcp"))
 
 
 @pytest.fixture
 def broken_second_server():
-    """项目二真跑起来，但它指向的项目一不可达（转发会拿到 502）。"""
+    """Tool Bridge真跑起来，但它指向的Hub Server不可达（转发会拿到 502）。"""
     yield from _serve(create_client_app(DEAD_P1))
 
 
@@ -56,7 +56,7 @@ def _fake_deepseek():
 
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server):
-    """agent 服务指向真跑起来的项目二（背后是项目一），DeepSeek 用假实现。"""
+    """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用假实现。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=_fake_deepseek())
@@ -64,13 +64,13 @@ def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_serve
 
 @pytest.fixture
 def agent_app_with_broken_p2(monkeypatch, live_server, agent_database_url, broken_second_server):
-    """agent 服务指向"背后的项目一不可达"的项目二。"""
+    """agent 服务指向"背后的Hub Server不可达"的Tool Bridge。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=broken_second_server, deepseek=_fake_deepseek())
 
 
-# —— call_mcp_tool：先用项目一现有的订单工具验证通用代理 ——
+# —— call_mcp_tool：先用Hub Server现有的订单工具验证通用代理 ——
 
 
 def test_call_mcp_tool_roundtrip(second_server, token):
@@ -88,36 +88,36 @@ def test_call_mcp_tool_roundtrip(second_server, token):
 
 
 def test_call_mcp_tool_business_failure(second_server, token):
-    """success:false 不抛异常，返回 (False, 项目一的错误文本)。"""
+    """success:false 不抛异常，返回 (False, Hub Server的错误文本)。"""
     ok, error = call_mcp_tool("query_order", {"order_id": 99999}, token, second_server)
     assert ok is False
     assert error == "订单不存在: 99999"
 
 
 def test_call_mcp_tool_project_two_down(second_server, token):
-    """项目二不可达：抛 ToolProxyError（app 层转 502）。"""
+    """Tool Bridge不可达：抛 ToolProxyError（app 层转 502）。"""
     with pytest.raises(ToolProxyError):
         call_mcp_tool("list_orders", {}, token, DEAD_P2)
 
 
 def test_call_mcp_tool_project_one_down(broken_second_server, token):
-    """项目二在跑但项目一不可达：项目二回 502，代理同样抛 ToolProxyError。"""
+    """Tool Bridge在跑但Hub Server不可达：Tool Bridge回 502，代理同样抛 ToolProxyError。"""
     with pytest.raises(ToolProxyError):
         call_mcp_tool("list_orders", {}, token, broken_second_server)
 
 
 def test_call_mcp_tool_bad_token(second_server):
-    """无效令牌被项目二拒绝（401）：抛 ToolAuthError 而非 ToolProxyError。"""
+    """无效令牌被Tool Bridge拒绝（401）：抛 ToolAuthError 而非 ToolProxyError。"""
     with pytest.raises(ToolAuthError):
         call_mcp_tool("list_orders", {}, "garbage", second_server)
 
 
-# —— 防御性解析：项目二回 2xx 但响应体不是可用的 JSON 对象 ——
+# —— 防御性解析：Tool Bridge回 2xx 但响应体不是可用的 JSON 对象 ——
 #
-# 真实项目二永远用 jsonify 回 JSON 对象，下面三类响应只能来自行为异常的
+# 真实Tool Bridge永远用 jsonify 回 JSON 对象，下面三类响应只能来自行为异常的
 # 中间层（如把请求重定向到 HTML 页的反向代理），真实链路构造不出来，
 # 所以这里 stub 掉 call_mcp_tool 依赖的 requests.post，单测防御分支。
-# 按全局约束，凡是不是可用的项目二响应都必须归一为 ToolProxyError
+# 按全局约束，凡是不是可用的Tool Bridge响应都必须归一为 ToolProxyError
 # （app 层转 502 mcp_unavailable），而不是裸的 JSONDecodeError /
 # AttributeError 漏成未文档化的 500。
 
@@ -170,7 +170,7 @@ def test_tool_definitions_shape():
     assert listing["parameters"]["required"] == []
 
 
-# —— 简历转发 REST 端点（依赖项目一的简历工具，Task 1 分支合并前为红）——
+# —— 简历转发 REST 端点（依赖Hub Server的简历工具，Task 1 分支合并前为红）——
 
 
 def test_resume_rest_endpoints(agent_app_with_p2, second_server, token):
@@ -222,7 +222,7 @@ def test_resume_list_invalid_limit_400(agent_app_with_p2, token, limit):
 
 
 def test_resume_list_p2_unreachable_502(agent_app_with_broken_p2, token):
-    """项目二在跑但它背后的项目一不可达：ToolProxyError → 502 mcp_unavailable。"""
+    """Tool Bridge在跑但它背后的Hub Server不可达：ToolProxyError → 502 mcp_unavailable。"""
     response = agent_app_with_broken_p2.test_client().get(
         "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 502
@@ -234,7 +234,7 @@ def test_resume_list_p2_unreachable_502(agent_app_with_broken_p2, token):
 def test_resume_endpoint_401_mapping(agent_app_with_p2, token, monkeypatch):
     """ToolAuthError → 401 {"error": "unauthorized", "message": ...}。"""
     def refuse(name, arguments, tok, mcp_url):
-        raise ToolAuthError("项目二拒绝了该令牌")
+        raise ToolAuthError("Tool Bridge拒绝了该令牌")
 
     monkeypatch.setattr(mcp_tools, "call_mcp_tool", refuse)
     response = agent_app_with_p2.test_client().get(
@@ -246,7 +246,7 @@ def test_resume_endpoint_401_mapping(agent_app_with_p2, token, monkeypatch):
 
 
 def test_resume_list_p2_garbage_body_502(agent_app_with_p2, token, fake_p2_post):
-    """项目二回 2xx 但响应体不是 JSON 对象：经 errorhandler 转 502 mcp_unavailable。"""
+    """Tool Bridge回 2xx 但响应体不是 JSON 对象：经 errorhandler 转 502 mcp_unavailable。"""
     fake_p2_post("<html>网关错误</html>", content_type="text/html")
     response = agent_app_with_p2.test_client().get(
         "/api/resume/list", headers={"Authorization": f"Bearer {token}"})
@@ -257,7 +257,7 @@ def test_resume_list_p2_garbage_body_502(agent_app_with_p2, token, fake_p2_post)
 
 
 def test_proxy_error_includes_upstream_message(monkeypatch):
-    """502 时要带出项目二的 message，页面/日志才能定位根因。"""
+    """502 时要带出Tool Bridge的 message，页面/日志才能定位根因。"""
 
     class FakeResponse:
         status_code = 502

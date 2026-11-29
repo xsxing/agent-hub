@@ -1,12 +1,12 @@
-"""框架远程工具源测试：项目二 REST 代理（默认）与 fastmcp 直连（可选）。
+"""框架远程工具源测试：Tool Bridge REST 代理（默认）与 fastmcp 直连（可选）。
 
 覆盖两类链路：
-- 假项目二：注入 fake session / monkeypatch call_mcp_tool，精确验证协议细节
+- 假Tool Bridge：注入 fake session / monkeypatch call_mcp_tool，精确验证协议细节
   （Bearer 头、60 秒缓存、401 与 502 分类、响应体校验、执行结果映射）；
-- 真项目二：用 conftest.live_server（项目一）+ 随机端口项目二，不发外网请求。
+- 真Tool Bridge：用 conftest.live_server（Hub Server）+ 随机端口Tool Bridge，不发外网请求。
 
 FastMcpSource 用 fake client 验证 schema 转换与结果拼接；另有一个真实
-fastmcp 直连项目一 /mcp 的用例，环境不可用时跳过并给出原因，不阻塞 CI。
+fastmcp 直连Hub Server /mcp 的用例，环境不可用时跳过并给出原因，不阻塞 CI。
 """
 
 import threading
@@ -48,13 +48,13 @@ def _serve(app):
 
 @pytest.fixture
 def second_server(live_server):
-    """真项目二，指向 live_server（真项目一）。"""
+    """真Tool Bridge，指向 live_server（真Hub Server）。"""
     yield from _serve(create_client_app(live_server + "/mcp"))
 
 
 @pytest.fixture
 def broken_second_server():
-    """真项目二，但它背后的项目一不可达。"""
+    """真Tool Bridge，但它背后的Hub Server不可达。"""
     yield from _serve(create_client_app(DEAD_P1))
 
 
@@ -129,7 +129,7 @@ TOOLS_PAYLOAD = [
 
 
 # ---------------------------------------------------------------------------
-# RestMcpProxySource：假项目二
+# RestMcpProxySource：假Tool Bridge
 # ---------------------------------------------------------------------------
 
 
@@ -265,7 +265,7 @@ def test_rest_source_execute_propagates_transport_errors(monkeypatch, error):
 
 
 # ---------------------------------------------------------------------------
-# RestMcpProxySource：真项目二（项目一 → 项目二 → agent 侧 source）
+# RestMcpProxySource：真Tool Bridge（Hub Server → Tool Bridge → agent 侧 source）
 # ---------------------------------------------------------------------------
 
 
@@ -309,7 +309,7 @@ def test_rest_source_real_project_one_down(broken_second_server, token):
 
 
 # ---------------------------------------------------------------------------
-# RestMcpProxySource：真实 agent 端到端（项目一 + 项目二真跑）
+# RestMcpProxySource：真实 agent 端到端（Hub Server + Tool Bridge真跑）
 # ---------------------------------------------------------------------------
 
 
@@ -524,12 +524,12 @@ def test_fastmcp_source_requires_url():
 
 
 # ---------------------------------------------------------------------------
-# FastMcpSource：真实 fastmcp 直连项目一 /mcp（无网络/不可用时跳过并记录）
+# FastMcpSource：真实 fastmcp 直连Hub Server /mcp（无网络/不可用时跳过并记录）
 # ---------------------------------------------------------------------------
 
 
 def test_fastmcp_source_real_direct_connection(monkeypatch, live_server, token):
-    """AGENT_MCP_DIRECT=1 时用真实 fastmcp 直连项目一 /mcp。
+    """AGENT_MCP_DIRECT=1 时用真实 fastmcp 直连Hub Server /mcp。
 
     fastmcp 版本或本地环境不支持直连时跳过，并打印原因（不算失败）。
     """

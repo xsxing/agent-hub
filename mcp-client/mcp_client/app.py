@@ -1,7 +1,7 @@
-"""项目二：调用方服务。
+"""Tool Bridge：调用方服务。
 
-自己不做用户体系：请求方带上用户的 access token，这里校验格式后原样转发给项目一，
-由项目一验签并识别用户身份。
+自己不做用户体系：请求方带上用户的 access token，这里校验格式后原样转发给Hub Server，
+由Hub Server验签并识别用户身份。
 """
 
 import os
@@ -31,7 +31,7 @@ def create_app(mcp_url: str | None = None) -> Flask:
 
     @app.get("/api/model-config/current")
     def forward_model_config():
-        """转发项目一的全局模型配置（5 秒内存缓存），agent 经此读取。"""
+        """转发Hub Server的全局模型配置（5 秒内存缓存），agent 经此读取。"""
         from .config_forward import ConfigForwardError, fetch_model_config
 
         token = request.headers["Authorization"][len("Bearer "):]

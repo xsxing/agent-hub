@@ -19,8 +19,8 @@ fi
 if [ -n "${MISSING}" ]; then
     echo "错误：缺少必需的环境变量：${MISSING}" >&2
     echo "nginx 需要它们来反向代理后端 API（nginx 是整套应用的唯一入口）：" >&2
-    echo "  UPSTREAM_SERVER — 项目一认证服务地址，例如 http://server:8000（/api/auth 转发到这里）" >&2
-    echo "  UPSTREAM_AGENT  — 项目三 agent 服务地址，例如 http://agent:8000（其余 /api 转发到这里）" >&2
+    echo "  UPSTREAM_SERVER — Hub Server 认证服务地址，例如 http://server:8000（/api/auth 转发到这里）" >&2
+    echo "  UPSTREAM_AGENT  — Agent Runtime 服务地址，例如 http://agent:8000（其余 /api 转发到这里）" >&2
     echo "请在 docker-compose.yml（deploy/）或 docker run -e 中设置后重试。" >&2
     exit 1
 fi

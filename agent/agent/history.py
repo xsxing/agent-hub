@@ -1,6 +1,6 @@
 """会话与消息存储：history 函数是聊天/简历 agent 读写历史的唯一入口。
 
-会话（sessions 表）与消息（messages 表）存项目三自己的 PostgreSQL 库
+会话（sessions 表）与消息（messages 表）存Agent Runtime自己的 PostgreSQL 库
 （连接串见环境变量 AGENT_DATABASE_URL，默认值见 agent.app.DEFAULT_DATABASE_URL）。
 
 写入规则（对所有函数一致）：history 函数自己 commit —— 数据落库即对其他

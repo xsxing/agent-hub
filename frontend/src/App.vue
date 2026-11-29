@@ -47,7 +47,7 @@ async function onLogout() {
         <router-link to="/skills" class="nav-link" :class="{ active: route.path === '/skills' }">
           技能
         </router-link>
-        <router-link to="/knowledge" class="nav-link" :class="{ active: route.path === '/knowledge' }">
+        <router-link to="/knowledge" class="nav-link" :class="{ active: route.path.startsWith('/knowledge') }">
           知识库
         </router-link>
         <router-link v-if="isAdmin" to="/settings" class="nav-link" :class="{ active: route.path === '/settings' }">

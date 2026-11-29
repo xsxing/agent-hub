@@ -1,4 +1,4 @@
-# 项目二（mcp-client）镜像：调用 MCP 的一方（Flask REST 服务）
+# Tool Bridge（mcp-client）镜像：调用 MCP 的一方（Flask REST 服务）
 # 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
 # uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
 #   以仓库根为上下文构建：docker build -t agent-hub-client:dev . -f mcp-client/Dockerfile

@@ -1,4 +1,4 @@
-# 自研 agent 框架（项目三）
+# 自研 agent 框架（Agent Runtime）
 
 这套框架参考 OpenHands 的 custom agent 模式，但不引入 `openhands-sdk`：
 agent 由**系统提示词 + 工具集 + 模型配置**声明，运行时负责工具循环、事件、
@@ -18,7 +18,8 @@ agent/agent/
 │   ├── orchestration.py  delegate / handoff / planner-executor
 │   └── presets/          chat / resume / general / planning
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
-├── knowledge/            知识库/RAG：入库 / pgvector 检索 / search_knowledge
+├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge
+├── kb_worker.py          异步入库 worker（python -m agent.kb_worker）
 ├── agents.py             AGENTS 注册表
 └── app.py                Flask 端点（薄封装）
 ```
@@ -29,9 +30,9 @@ agent/agent/
 |---|---|---|
 | `chat` | 无 | 日常聊天，多轮上下文 |
 | `resume` | `save_resume` / `list_resumes`（静态 schema） | 简历助手，返回 `suggested_actions` |
-| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
+| `general` | Tool Bridge动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
-| `executor` | 项目二工具，默认 deny `delete_resume` | 按计划执行 |
+| `executor` | Tool Bridge工具，默认 deny `delete_resume` | 按计划执行 |
 | `planning` | 只读工具 + `delegate` / `handoff` | 先规划再交给 executor |
 
 新增 agent 只需在 `framework/presets/` 写一个 `AgentSpec` 并加入 `agents.py`，
@@ -83,8 +84,8 @@ POST /api/agents/<name>/chat
 返回 {session_id, reply, ...}
 ```
 
-- 工具调用默认经项目二 `POST /api/tools/<name>/call`；`AGENT_MCP_DIRECT=1` 时
-  额外提供 `fastmcp` 直连项目一 `/mcp` 的工具源（演示/排障用）。
+- 工具调用默认经Tool Bridge `POST /api/tools/<name>/call`；`AGENT_MCP_DIRECT=1` 时
+  额外提供 `fastmcp` 直连Hub Server `/mcp` 的工具源（演示/排障用）。
 - 业务失败用 `Observation(ok=False)` 回填，不抛异常；传输/认证失败向上抛，
   应用层映射 502/401。
 - 取消：`POST /api/agents/<name>/chat/<sid>/cancel` 写
@@ -166,14 +167,19 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 ### 3.6 知识库与 RAG
 
-- 数据表：`knowledge_bases` / `kb_documents` / `kb_chunks`（`vector(1024)` + HNSW 余弦索引）/ `session_knowledge_bases`。
+- 数据表：`knowledge_bases` / `kb_documents` / `kb_chunks`（`vector(1024)` + HNSW 余弦索引）/
+  `session_knowledge_bases` / `kb_jobs`（异步入库任务，一个文档一个任务）。
 - 入库支持：PDF（文本层）、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON、`.txt`/`.log`
   与常见代码/配置文件；图片、扫描 PDF OCR、音视频、压缩包、邮件、旧版 `.doc`/`.xls`、
   ODT/ODS/ODP 不支持。
 - 解析：PDF 按页生成 `第 N 页`，DOCX 保留标题层级与表格，Excel 按 `Sheet: <名称>` / 行，
   HTML 预清洗 script/style/iframe 后转 Markdown，JSON 校验并格式化，纯文本只接受 UTF-8。
 - 入库：抽取文本 → 按标题 / 段落 / 句子切块（默认 800 字、120 重叠）→
-  BGE-M3 embedding（OpenAI 兼容 `/v1/embeddings`）→ 写 `kb_chunks`。v1 同步入库。
+  BGE-M3 embedding（OpenAI 兼容 `/v1/embeddings`）→ 写 `kb_chunks`。
+- 异步任务：上传 `POST /api/knowledge/bases/<id>/documents/jobs` 创建 `queued` 文档 + `kb_jobs`；
+  独立 `kb-worker` 用 `FOR UPDATE SKIP LOCKED` 领取，状态 `queued → running → ready/failed/cancelled`，
+  写进度、attempts、error；重试复用同一任务行，取消 running 任务置 `cancel_requested` 并在下一批前清理切块。
+  单次最多 10 个文件/总 20MB（可配）；同一知识库内 checksum 去重。同步单文件端点保留兼容。
 - 限制：单文档 20MB / 5000 切块；PDF 500 页；Excel 50 sheet、每 sheet 2000 行/50 列；
   DOCX 20000 块；nginx 请求体 25m、代理读写超时 300s、gunicorn `--timeout 300`。
 - 错误码：`unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、
@@ -182,8 +188,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
   用余弦距离取 top-k，返回 `[n] 《文件名》§标题（片段，相似度）`，并把结构化片段写入
   `ToolResultEvent.meta.chunks`。
 - 权限：私有库仅 owner 可读写；共享库由管理员创建/发布，所有登录用户可读、可绑定。
-- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时知识库接口返回 503，
-  agent 与技能主流程照常工作。
+- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时同步接口返回 503，
+  异步任务置 failed 并记录原因，agent 与技能主流程照常工作。
+- 任务中心：`/knowledge/tasks` 支持状态/知识库/文件名筛选、limit/offset 分页、进度/错误/尝试次数、
+  3s 轮询（页面隐藏暂停）、单条/批量重试/取消和跳转知识库。
 - 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。
 
 ## 4. 数据表（Alembic）
@@ -197,7 +205,8 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `skill_files` | 技能包附属资源（按技能隔离，二进制存储） |
 | `session_skills` | 会话-技能绑定与选择顺序（`position`） |
 | `knowledge_bases` | 私有/共享知识库与 embedding 模型信息 |
-| `kb_documents` | 原始文档、状态（ingesting/ready/failed）与切块数 |
+| `kb_documents` | 原始文档、状态（queued/ingesting/ready/failed/cancelled）与切块数 |
+| `kb_jobs` | 异步入库任务：status/attempts/progress/error/cancel_requested/时间戳，document_id 唯一 |
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
 
@@ -229,7 +238,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 |---|---|---|
 | `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录；compose 挂卷 |
 | `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关 |
-| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连项目一 |
+| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连Hub Server |
 | `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
 | `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
 | `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单会话总量上限 |
@@ -265,6 +274,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `AGENT_KB_SHEET_MAX_COLS` | `50` | 每行/列上限 |
 | `AGENT_KB_MAX_SHEETS` | `50` | 单工作簿 sheet 数上限 |
 | `AGENT_KB_DOCX_MAX_BLOCKS` | `20000` | Word 段落/表格块上限 |
+| `AGENT_KB_BATCH_MAX_FILES` | `10` | 单次异步入库最多文件数 |
+| `AGENT_KB_BATCH_MAX_BYTES` | `20971520` | 单次异步入库总字节上限（20MB） |
+| `AGENT_KB_WORKER_POLL_SECONDS` | `2` | worker 空队列轮询间隔 |
+| `AGENT_KB_JOB_STALE_SECONDS` | `1800` | running 任务超过该秒数视为超时并失败 |
 
 ## 8. API
 
@@ -285,14 +298,25 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | POST | `/api/skills/<id>/fork` | 把共享技能复制为私有 |
 | GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
 | GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
-| POST | `/api/knowledge/bases/<id>/documents` | 上传 `.md`/`.txt`，同步切块 + embedding |
+| POST | `/api/knowledge/bases/<id>/documents/jobs` | 异步多文件上传（multipart `files`），返回 202 `{jobs, skipped}` |
+| POST | `/api/knowledge/bases/<id>/documents` | 兼容同步单文件上传，立即切块 + embedding |
 | DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
+| GET | `/api/knowledge/jobs` | 任务列表，支持 status/kb_id/q/limit/offset，返回总数 |
+| GET | `/api/knowledge/jobs/<job_id>` | 任务详情（进度、切块数、attempts、error、cancel_requested） |
+| POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试，其他状态 409 |
+| POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 请求取消；终态 409 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
 | GET | `/api/knowledge/status` | embedding 是否配置（不发起网络请求） |
 
 旧 `/api/chat`、`/api/resume/chat` 及消息/模型配置端点保持兼容。
 
 ## 9. 运维与部署
+
+- `kb-worker` 是独立 compose 服务（同 agent 镜像，入口 `python -m agent.kb_worker`），不暴露端口；
+  平台启动不依赖它，worker 挂掉时任务停留在 queued，恢复后继续领取。
+- worker 启动时及每轮会回收超过 `AGENT_KB_JOB_STALE_SECONDS` 的 running 任务，标记失败并清理切块。
+- 运维命令：`docker compose build agent kb-worker && docker compose up -d kb-worker`，
+  日志看 `docker compose logs -f kb-worker`。
 
 ### 9.1 Docker Compose（推荐）
 
@@ -326,7 +350,7 @@ uv sync
 cd frontend && npm install && cd ..
 cd deploy && docker compose up -d db && cd ..
 
-# 迁移（项目一 + 项目三）
+# 迁移（Hub Server + Agent Runtime）
 uv run alembic -c mcp-server/mcp_server/alembic.ini upgrade head
 uv run alembic -c agent/agent/alembic.ini upgrade head
 
@@ -366,7 +390,7 @@ docker compose exec -T agent python -c \
 | agent 镜像大小 | ~923 MB | litellm / fastmcp / tokenizers 等依赖；比改造前的 Flask 镜像大很多 |
 | `import agent.app` | ~0.7 s | litellm 惰性导入，不在启动路径 |
 | 首次 `import litellm` | ~1.9 s | 第一次真实模型调用时发生 |
-| 工具发现缓存 | 60 s | `AGENT_TOOL_CACHE_TTL`；按项目二 origin 缓存 |
+| 工具发现缓存 | 60 s | `AGENT_TOOL_CACHE_TTL`；按Tool Bridge origin 缓存 |
 | gunicorn `--timeout` | 120 s | 与 nginx `proxy_read_timeout` 对齐；单次编排最多 32 次模型调用，长任务需关注 |
 
 结论：健康检查 `start_period: 10s` 仍足够；镜像体积主要来自模型/ MCP 依赖，

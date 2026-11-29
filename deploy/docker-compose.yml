@@ -35,7 +35,7 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 一次性服务：把项目一的库迁移到 head，成功结束后 server 才启动
+  # 一次性服务：把Hub Server的库迁移到 head，成功结束后 server 才启动
   migrate-server:
     image: agent-hub-server:local
     build:
@@ -51,7 +51,7 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # 一次性服务：把项目三的库迁移到 head，成功结束后 agent 才启动
+  # 一次性服务：把Agent Runtime的库迁移到 head，成功结束后 agent 才启动
   migrate-agent:
     image: agent-hub-agent:local
     build:
@@ -134,6 +134,8 @@ services:
       AGENT_KB_SHEET_MAX_COLS: ${AGENT_KB_SHEET_MAX_COLS:-50}
       AGENT_KB_MAX_SHEETS: ${AGENT_KB_MAX_SHEETS:-50}
       AGENT_KB_DOCX_MAX_BLOCKS: ${AGENT_KB_DOCX_MAX_BLOCKS:-20000}
+      AGENT_KB_BATCH_MAX_FILES: ${AGENT_KB_BATCH_MAX_FILES:-10}
+      AGENT_KB_BATCH_MAX_BYTES: ${AGENT_KB_BATCH_MAX_BYTES:-20971520}
     volumes:
       - agent-workspaces:/data/workspaces
     depends_on:
@@ -149,6 +151,41 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
+    restart: unless-stopped
+
+  # 异步入库 worker：与 agent 同镜像，无端口；平台不依赖它启动。
+  kb-worker:
+    image: agent-hub-agent:local
+    build:
+      context: ..
+      dockerfile: agent/Dockerfile
+    command: ["python", "-m", "agent.kb_worker"]
+    environment:
+      AGENT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_hub_agent
+      AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
+      AGENT_EMBEDDING_API_KEY: ${AGENT_EMBEDDING_API_KEY:-}
+      AGENT_EMBEDDING_MODEL: ${AGENT_EMBEDDING_MODEL:-bge-m3}
+      AGENT_EMBEDDING_DIM: ${AGENT_EMBEDDING_DIM:-1024}
+      AGENT_EMBEDDING_TIMEOUT: ${AGENT_EMBEDDING_TIMEOUT:-180}
+      AGENT_EMBEDDING_BATCH_SIZE: ${AGENT_EMBEDDING_BATCH_SIZE:-32}
+      AGENT_KB_MAX_DOCUMENT_BYTES: ${AGENT_KB_MAX_DOCUMENT_BYTES:-20971520}
+      AGENT_KB_MAX_CHUNKS: ${AGENT_KB_MAX_CHUNKS:-5000}
+      AGENT_KB_PDF_MAX_PAGES: ${AGENT_KB_PDF_MAX_PAGES:-500}
+      AGENT_KB_SHEET_MAX_ROWS: ${AGENT_KB_SHEET_MAX_ROWS:-2000}
+      AGENT_KB_SHEET_MAX_COLS: ${AGENT_KB_SHEET_MAX_COLS:-50}
+      AGENT_KB_MAX_SHEETS: ${AGENT_KB_MAX_SHEETS:-50}
+      AGENT_KB_DOCX_MAX_BLOCKS: ${AGENT_KB_DOCX_MAX_BLOCKS:-20000}
+      AGENT_KB_CHUNK_CHARS: ${AGENT_KB_CHUNK_CHARS:-800}
+      AGENT_KB_CHUNK_OVERLAP: ${AGENT_KB_CHUNK_OVERLAP:-120}
+      AGENT_KB_BATCH_MAX_FILES: ${AGENT_KB_BATCH_MAX_FILES:-10}
+      AGENT_KB_BATCH_MAX_BYTES: ${AGENT_KB_BATCH_MAX_BYTES:-20971520}
+      AGENT_KB_WORKER_POLL_SECONDS: ${AGENT_KB_WORKER_POLL_SECONDS:-2}
+      AGENT_KB_JOB_STALE_SECONDS: ${AGENT_KB_JOB_STALE_SECONDS:-1800}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate-agent:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   gateway:

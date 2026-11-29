@@ -1,4 +1,4 @@
-"""Alembic 迁移环境：项目三（agent）自己的库。
+"""Alembic 迁移环境：Agent Runtime（agent）自己的库。
 
 target_metadata 指向 extensions.db 的 metadata；必须导入所有定义模型的模块，
 autogenerate 才能看到完整的表结构。

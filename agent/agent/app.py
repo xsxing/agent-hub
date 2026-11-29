@@ -1,11 +1,11 @@
 """agent 服务：Flask 工厂 + JWT 透传鉴权。
 
 自己不签发令牌：请求头 Authorization: Bearer <access_token> 原样转发给
-项目一 /api/auth/me 验证并取用户信息。项目一明确回 401 才是令牌无效（应用回
-401 unauthorized）；项目一其他异常状态码、响应体异常或不可达都是鉴权服务
+Hub Server /api/auth/me 验证并取用户信息。Hub Server明确回 401 才是令牌无效（应用回
+401 unauthorized）；Hub Server其他异常状态码、响应体异常或不可达都是鉴权服务
 不可用（应用回 502 auth_unavailable），不把后端故障当成令牌问题踢用户下线。
 
-数据库：PostgreSQL（项目三自己的库），Flask-SQLAlchemy 接管连接与会话，
+数据库：PostgreSQL（Agent Runtime自己的库），Flask-SQLAlchemy 接管连接与会话，
 表结构由 Alembic 管理（agent/agent/alembic/）——启动时只检查
 alembic_version 表存在，不存在即 fail fast（提示先执行迁移）。
 """
@@ -62,11 +62,11 @@ DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5
 
 
 class AuthError(Exception):
-    """请求未通过认证（项目一明确拒绝了令牌）。"""
+    """请求未通过认证（Hub Server明确拒绝了令牌）。"""
 
 
 class AuthUnavailable(Exception):
-    """鉴权服务本身不可用：项目一异常、响应异常或网络失败（非令牌问题）。"""
+    """鉴权服务本身不可用：Hub Server异常、响应异常或网络失败（非令牌问题）。"""
 
 
 class _SessionGateway:
@@ -92,10 +92,10 @@ class _SessionGateway:
 
 
 def verify_user(token: str, auth_url: str) -> dict:
-    """拿 access token 向项目一换取用户信息。
+    """拿 access token 向Hub Server换取用户信息。
 
-    成功返回 {"id", "username", "role"}；令牌无效（项目一回 401）抛
-    AuthError；网络失败、项目一返回其他状态码，或响应体不是含整数 id 的
+    成功返回 {"id", "username", "role"}；令牌无效（Hub Server回 401）抛
+    AuthError；网络失败、Hub Server返回其他状态码，或响应体不是含整数 id 的
     JSON 对象一律抛 AuthUnavailable——鉴权失败与鉴权服务不可用是两回事，
     不能把后端故障当成令牌无效。
     """
@@ -106,19 +106,19 @@ def verify_user(token: str, auth_url: str) -> dict:
             timeout=10.0,
         )
     except requests.RequestException as e:
-        raise AuthUnavailable(f"项目一不可达: {e.__class__.__name__}") from None
+        raise AuthUnavailable(f"Hub Server不可达: {e.__class__.__name__}") from None
     if response.status_code == 401:
-        # 项目一明确拒绝令牌：这是唯一的"未认证"情形（异常消息不含令牌）
-        raise AuthError("项目一拒绝了该令牌")
+        # Hub Server明确拒绝令牌：这是唯一的"未认证"情形（异常消息不含令牌）
+        raise AuthError("Hub Server拒绝了该令牌")
     try:
         body = response.json()
     except requests.RequestException:
         # 非 JSON 响应体抛的 JSONDecodeError 在当前 requests 版本里
         # 是 RequestException 的子类，与连接失败同归 AuthUnavailable
-        raise AuthUnavailable("项目一响应不是 JSON") from None
+        raise AuthUnavailable("Hub Server响应不是 JSON") from None
     if response.status_code != 200 or not isinstance(body, dict) \
             or not isinstance(body.get("id"), int):
-        raise AuthUnavailable(f"项目一响应异常（HTTP {response.status_code}）")
+        raise AuthUnavailable(f"Hub Server响应异常（HTTP {response.status_code}）")
     return body
 
 
@@ -145,7 +145,7 @@ def create_app(
     # 知识库单文档上限 20MB，multipart 开销留余量到 25MB。
     app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
     # deepseek 参数是 duck-typed 的 chat(messages, tools, temperature) 函数。
-    # None 时用真 DeepSeek：配置按请求解析（全局 + 会话覆盖合并，经项目二转发），
+    # None 时用真 DeepSeek：配置按请求解析（全局 + 会话覆盖合并，经Tool Bridge转发），
     # 每次构造 openai 客户端（无网络调用，配置变更即时生效）。测试注入 fake 不变。
     if deepseek is not None:
         app.config["DEEPSEEK"] = deepseek
@@ -188,7 +188,7 @@ def create_app(
             return fn(messages, tools=tools, temperature=temperature, session_override=session_override)
         return fn(messages, tools=tools, temperature=temperature)
 
-    # 项目三自己的库；表结构由 Alembic 管理，这里只连接不建表
+    # Agent Runtime自己的库；表结构由 Alembic 管理，这里只连接不建表
     app.config["SQLALCHEMY_DATABASE_URI"] = (
         os.environ.get("AGENT_DATABASE_URL") or DEFAULT_DATABASE_URL
     )
@@ -242,18 +242,18 @@ def create_app(
 
     @app.errorhandler(ToolProxyError)
     def _proxy_failed(e: ToolProxyError):
-        """工具代理连不上项目二（或项目一不可达）统一转 502。"""
+        """工具代理连不上Tool Bridge（或Hub Server不可达）统一转 502。"""
         app.logger.warning("工具代理失败: %s", e)
         return jsonify({"error": "mcp_unavailable", "message": str(e)}), 502
 
     @app.errorhandler(ToolAuthError)
     def _proxy_auth_failed(e: ToolAuthError):
-        """项目二拒绝令牌（HTTP 401），与项目一的鉴权失败同形响应。"""
+        """Tool Bridge拒绝令牌（HTTP 401），与Hub Server的鉴权失败同形响应。"""
         return jsonify({"error": "unauthorized", "message": str(e)}), 401
 
     @app.errorhandler(AuthUnavailable)
     def _auth_unavailable(e: AuthUnavailable):
-        """项目一异常/不可达不是令牌问题：502，前端不应清掉用户令牌。"""
+        """Hub Server异常/不可达不是令牌问题：502，前端不应清掉用户令牌。"""
         return jsonify({"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}), 502
 
     @app.errorhandler(SkillError)
@@ -756,13 +756,13 @@ def create_app(
             return jsonify({"error": "not_found", "message": "会话不存在"}), 404
         return jsonify({"session_id": session_id, **RunStore(db.session).usage(session_id)})
 
-    # —— 简历转发端点：转发到项目二的简历工具，身份由请求头令牌经链路传递 ——
+    # —— 简历转发端点：转发到Tool Bridge的简历工具，身份由请求头令牌经链路传递 ——
 
     def _forward(tool_name: str, arguments: dict):
-        """调项目二的工具并包成 {"success", "data"|"error"}。
+        """调Tool Bridge的工具并包成 {"success", "data"|"error"}。
 
         业务失败（success:false）不抛异常，200 + {"success": false, "error": 文本}，
-        错误文本是项目一的原话（区分"不存在"与其他错误）；连接类失败由
+        错误文本是Hub Server的原话（区分"不存在"与其他错误）；连接类失败由
         call_mcp_tool 抛 ToolProxyError / ToolAuthError，经 app 级 errorhandler
         统一转 502 / 401。
         """

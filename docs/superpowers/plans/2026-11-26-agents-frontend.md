@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 为 agent-hub 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、项目一的简历 MCP 工具、以及 Vue 3 前端界面。
+**Goal:** 为 agent-hub 增加 DeepSeek 驱动的 agent 服务（日常聊天 + 简历生成）、Hub Server的简历 MCP 工具、以及 Vue 3 前端界面。
 
-**Architecture:** 单一仓库 `/mnt/d/work/agent-hub`，内含四个子项目：`mcp-server/`（项目一，MCP 服务端）、`mcp-client/`（项目二，REST 调用方）、`agent/`（项目三，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给项目一 `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过项目二 REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。项目一新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic），整套应用由 Docker Compose 部署（nginx 为唯一入口）。
+**Architecture:** 单一仓库 `/mnt/d/work/agent-hub`，内含四个子项目：`mcp-server/`（Hub Server，MCP 服务端）、`mcp-client/`（Tool Bridge，REST 调用方）、`agent/`（Agent Runtime，Flask，端口 8003）、`frontend/`（Vue 3 + Vite）。agent 服务透传 JWT 给Hub Server `/api/auth/me` 鉴权，直连 DeepSeek API（openai 兼容协议），通过Tool Bridge REST 间接调 MCP 工具；会话历史存自己的 PostgreSQL 库。Hub Server新增 `resumes.py` 四个简历工具；存储全部用 PostgreSQL（Flask-SQLAlchemy ORM + Alembic），整套应用由 Docker Compose 部署（nginx 为唯一入口）。
 
 **Tech Stack:** Flask、PostgreSQL（Flask-SQLAlchemy 3.1 / SQLAlchemy 2.1 + Alembic，驱动 psycopg 3）、uv（依赖管理）、Docker Compose + nginx、openai SDK（DeepSeek 兼容层）、requests；Vue 3 `<script setup>`、Vite、vue-router、Pinia、marked、DOMPurify。
 
@@ -14,18 +14,18 @@
 
 - Python 3.11+，风格与现有 mcp_server/mcp_client 一致（中文 docstring、create_app 工厂模式）。
 - DeepSeek：`base_url=https://api.deepseek.com`，模型 `deepseek-chat`，`DEEPSEEK_API_KEY` 环境变量，未配置时启动 fail fast。
-- 项目三调工具必须走项目二 REST `/api/tools/<name>/call`，不直连项目一 /mcp。
+- Agent Runtime调工具必须走Tool Bridge REST `/api/tools/<name>/call`，不直连Hub Server /mcp。
 - 环境变量：`MCP_CLIENT_URL`（默认 `http://127.0.0.1:8002`）、`AUTH_SERVER_URL`（默认 `http://127.0.0.1:8001`）。
-- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub` 给项目一，`agent_hub_agent` 给项目三。连接串用 SQLAlchemy 格式：项目一 `DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），项目三 `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`）。
-- （2026-11-27 修订）仓库布局：`/mnt/d/work/agent-hub` 是单一 git 仓库，内含四个子项目 `mcp-server/`（项目一，包 `mcp_server`）、`mcp-client/`（项目二，包 `mcp_client`）、`agent/`（项目三，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
+- （2026-11-27 修订）数据库全部用 PostgreSQL（镜像 `postgres:17`，由 compose 的 `db` 服务提供；驱动 psycopg 3）。两个库：`agent_hub` 给Hub Server，`agent_hub_agent` 给Agent Runtime。连接串用 SQLAlchemy 格式：Hub Server `DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），Agent Runtime `AGENT_DATABASE_URL`（默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub_agent`）。
+- （2026-11-27 修订）仓库布局：`/mnt/d/work/agent-hub` 是单一 git 仓库，内含四个子项目 `mcp-server/`（Hub Server，包 `mcp_server`）、`mcp-client/`（Tool Bridge，包 `mcp_client`）、`agent/`（Agent Runtime，包 `agent`）、`frontend/`（Vue 前端），以及 `deploy/`（`docker-compose.yml`、`.env.example`、postgres 初始化脚本）、`tests/`（全部测试，含跨服务集成测试）、`docs/`。每个后端子项目自带 `pyproject.toml`（uv workspace 成员）与 Dockerfile，可独立构建。下文路径均相对仓库根。
 - （2026-11-27 修订）部署：`deploy/docker-compose.yml` 统一管理 `db`、`migrate-server`、`migrate-agent`、`server`、`client`、`agent`、`web`；`web`（nginx，8080）是唯一入口，三个后端服务只在容器网络内可达、不向宿主机开放端口；前端镜像由 `gateway/Dockerfile` + `gateway/nginx/default.conf.template` 构建。密钥放 `deploy/.env`（不入库）。下文的 `docker compose …` 命令均在 `deploy/` 目录下执行。
 - agent 服务端口 8003；前端 dev 端口 5173。
-- 错误约定：无/失效令牌 401；项目一/项目二不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
+- 错误约定：无/失效令牌 401；Hub Server/Tool Bridge不可达 502；DeepSeek 失败 502 `{"error": "llm_unavailable"}`。
 - 会话归属用户，A 用户访问 B 用户的会话/简历返回 404（不泄漏存在性）。
-- 所有新代码的测试不发真实网络请求（DeepSeek 与项目一/项目二全部 mock 或用 test_client/live_server fixture）。
+- 所有新代码的测试不发真实网络请求（DeepSeek 与Hub Server/Tool Bridge全部 mock 或用 test_client/live_server fixture）。
 - （2026-11-27 修订）测试需要一个可达的 PostgreSQL（先 `cd deploy && docker compose up -d db`）：conftest 为每个用例新建独立数据库、用 Alembic 迁移到 head，结束时删除，不共用状态。
 - （2026-11-27 修订）前端请求一律用相对路径（同源），不写死主机和端口——dev 走 vite 代理，部署走 nginx 反向代理，两者规则相同。
-- 老项目接口不变：项目一的 HTTP / MCP 接口与行为不变。Task 0 只换存储实现（db.py / auth.py / orders.py 等）并引入 Alembic，Task 1 起只加 `mcp-server/mcp_server/resumes.py`、一条新增的 Alembic 迁移、app.py 一行 import。
+- 老项目接口不变：Hub Server的 HTTP / MCP 接口与行为不变。Task 0 只换存储实现（db.py / auth.py / orders.py 等）并引入 Alembic，Task 1 起只加 `mcp-server/mcp_server/resumes.py`、一条新增的 Alembic 迁移、app.py 一行 import。
 - （2026-11-27 修订）ORM 与迁移：应用代码一律用 Flask-SQLAlchemy（`db = SQLAlchemy()`，模型继承 `db.Model`，会话用 `db.session`，用 `db.init_app(app)` 初始化；底层 SQLAlchemy 2.1），不写原生 SQL（不出现 `text()` / `exec_driver_sql()` / 手写 SQL 字符串；唯一例外是测试基础设施里建库/删库，Core 没有对应 API）。表结构由 Alembic 管理：`mcp-server/mcp_server/alembic.ini` + `alembic/`、`agent/agent/alembic.ini` + `alembic/` 各管各的库，`env.py` 导入 `db` 与全部模型模块后 `target_metadata = db.metadata`，迁移用 `alembic revision --autogenerate` 生成后人工检查。应用启动时不再建表，只检查 `alembic_version` 表存在，否则报错退出。仓库里不得残留 SQLite（代码、测试、README）。
 - （2026-11-27 修订）依赖用 uv 管理（uv workspace）：仓库根 `pyproject.toml` 定义 workspace 成员与 `dev` 依赖组，`uv.lock` 锁定全部版本；每个子项目自己的 `pyproject.toml` 声明依赖，不再有 requirements*.txt。开发环境 `uv sync`；容器镜像用各子项目目录下由 `uv.lock` 导出的 `requirements.txt` 安装（`pip install --require-hashes -r requirements.txt`，镜像里不装 uv）——该文件由 `scripts/requirements.sh` 一键导出、带精确版本与哈希、不手改，依赖一变就重新导出并一起提交。已验证的版本组合（2026-11-27 实测，Python 3.14 + PostgreSQL 17）：
   Flask 3.1.3、Flask-SQLAlchemy 3.1.1、SQLAlchemy 2.1.9、alembic 1.20.1、psycopg 3.3.9。命令一律在 uv 环境里执行：`uv run pytest …`、`uv run alembic …`、`uv run python …`（下文的 `python` / `pytest` / `alembic` 均指它们）。
@@ -42,7 +42,7 @@
 
 ---
 
-### Task 0: 项目一数据层迁移到 PostgreSQL + Flask-SQLAlchemy + Alembic + db 容器
+### Task 0: Hub Server数据层迁移到 PostgreSQL + Flask-SQLAlchemy + Alembic + db 容器
 
 **Files:**
 - Create: `mcp-server/mcp_server/extensions.py`（`db = SQLAlchemy(...)` 实例）、`mcp-server/mcp_server/models.py`（`User` / `RefreshToken` / `Order` 三个模型）
@@ -63,7 +63,7 @@
   - 环境变量 `DATABASE_URL`（SQLAlchemy 连接串，默认 `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_hub`），存入 `app.config["SQLALCHEMY_DATABASE_URI"]`；会话时区固定为 UTC（`app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"options": "-c timezone=utc"}}`）。
   - 启动自检：`create_app` 里连一次数据库，用 `sqlalchemy.inspect(conn).has_table("alembic_version")` 确认已迁移，不存在则抛 `RuntimeError`，中文提示先执行 `alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
   - Alembic：`mcp-server/mcp_server/alembic.ini`（`script_location = %(here)s/alembic`，在仓库根目录或容器内执行均可）；`env.py` 里 `from mcp_server.extensions import db` 并导入全部定义模型的模块，`target_metadata = db.metadata`；连接串优先取命令行 `-x url=...`，其次环境变量 `DATABASE_URL`，最后用上面的默认值；迁移用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "…"` 生成后人工检查。升级命令（仓库根目录执行）：`alembic -c mcp-server/mcp_server/alembic.ini upgrade head`。
-  - conftest：fixture `database_url`（项目一用例库）和 `agent_database_url`（项目三用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
+  - conftest：fixture `database_url`（Hub Server用例库）和 `agent_database_url`（Agent Runtime用例库，后续任务用）——每个用例一个独立数据库 `test_<随机串>`，用例结束后删除；`database_url` 在建库后用 Alembic 迁移到 head。另提供 helper `alembic_upgrade(url, ini_path, revision="head")`（测试里把库停在某个历史版本再升级时用；怎样把 `url` 传给 env.py 由实现者定，只要与上面的优先级一致）。管理连接串取环境变量 `TEST_DATABASE_URL`（psycopg 连接串，默认 `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres`，连到始终存在的 `postgres` 维护库）。建库/删库直接用 `psycopg` 执行 `CREATE DATABASE` / `DROP DATABASE … WITH (FORCE)`——这是 Core 没有对应 API 的测试基础设施操作，是“不写原生 SQL”的唯一例外。现有 `app` fixture 改为把 `DATABASE_URL` 指向 `database_url`。
   - `scripts/requirements.sh`：对每个已存在的后端 workspace 成员执行 `uv export --frozen --no-dev --no-emit-workspace --format requirements.txt --package <包名> --output-file <子项目目录>/requirements.txt --quiet`（当前是 mcp-server、mcp-client；包名与目录的对应关系写在脚本里，agent 子项目出现后自动包含）。产物带精确版本与哈希；Docker 构建用 `pip install --require-hashes -r requirements.txt` 安装，镜像里不需要 uv。依赖一变就重新导出并一起提交。
   - compose 的 `db` 服务：`postgres:17`；`POSTGRES_USER=agent_hub`，`POSTGRES_PASSWORD` / `POSTGRES_DB` 取自 `deploy/.env`（`deploy/.env.example` 给开发默认值）；`deploy/postgres/init/01-create-agent-db.sql` 在数据卷首次初始化时额外建出 `agent_hub_agent` 库；端口 `127.0.0.1:5432:5432`；数据放命名卷；`pg_isready` 做 healthcheck。
 
@@ -98,12 +98,12 @@ Expected: 38 PASS，输出干净（无警告）
 
 ```bash
 git add mcp-server mcp-client/requirements.txt scripts uv.lock tests/conftest.py deploy .gitignore README.md
-git commit -m "refactor: 项目一数据层迁移到 PostgreSQL（Flask-SQLAlchemy + Alembic），新增 docker compose 的 db 服务"
+git commit -m "refactor: Hub Server数据层迁移到 PostgreSQL（Flask-SQLAlchemy + Alembic），新增 docker compose 的 db 服务"
 ```
 
 ---
 
-### Task 1: 项目一简历 MCP 工具
+### Task 1: Hub Server简历 MCP 工具
 
 **Files:**
 - Create: `mcp-server/mcp_server/resumes.py`
@@ -149,7 +149,7 @@ Expected: FAIL（`TOOLS` 中无 save_resume / ImportError）
 
 - [ ] **Step 3: Implement**
 
-在 `models.py` 加 `Resume` 模型（`class Resume(db.Model)`，表 `resumes`，列与约束如下；下面的 SQL 只是等价 DDL，便于对照），再用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "add resumes"` 生成迁移并检查（应只有一次建表加唯一约束，`down_revision` 指向项目一的初始迁移）：
+在 `models.py` 加 `Resume` 模型（`class Resume(db.Model)`，表 `resumes`，列与约束如下；下面的 SQL 只是等价 DDL，便于对照），再用 `alembic -c mcp-server/mcp_server/alembic.ini revision --autogenerate -m "add resumes"` 生成迁移并检查（应只有一次建表加唯一约束，`down_revision` 指向Hub Server的初始迁移）：
 
 ```sql
 CREATE TABLE IF NOT EXISTS resumes (
@@ -174,7 +174,7 @@ Expected: 全 PASS（test_tools 不回归）
 
 ```bash
 git add mcp-server/mcp_server/models.py mcp-server/mcp_server/alembic/versions mcp-server/mcp_server/resumes.py mcp-server/mcp_server/app.py tests/test_resumes.py
-git commit -m "feat: 项目一新增简历 MCP 工具 save/list/get/delete_resume"
+git commit -m "feat: Hub Server新增简历 MCP 工具 save/list/get/delete_resume"
 ```
 
 ---
@@ -217,7 +217,7 @@ def test_chat_parses_tool_calls(monkeypatch):
 ```python
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server):
-    # 复用 conftest.live_server（项目一真跑起来）做鉴权后端：
+    # 复用 conftest.live_server（Hub Server真跑起来）做鉴权后端：
     # monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     # monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)  # conftest 提供的按用例隔离的库
     # monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
@@ -230,7 +230,7 @@ def test_missing_token_401(agent_app):
     # GET /api/resume/list 无 Authorization → 401 {"error": "unauthorized"}
 
 def test_invalid_token_401(agent_app, agent_client):
-    # Authorization: Bearer garbage → 401（项目一 /me 返回 401 被转发）
+    # Authorization: Bearer garbage → 401（Hub Server /me 返回 401 被转发）
 
 def test_valid_token_passes(agent_app):
     # 注册+登录拿 token；调一个需要鉴权的端点（此任务还没有业务端点，
@@ -272,7 +272,7 @@ git commit -m "feat: agent 服务骨架：JWT 透传鉴权 + DeepSeek 客户端�
 - Test: `tests/test_agent_history.py`
 
 **Interfaces:**
-- Consumes: PostgreSQL（项目三自己的库，连接串 `AGENT_DATABASE_URL`）；Task 0 的 conftest helper `alembic_upgrade(url, ini_path, revision)`。
+- Consumes: PostgreSQL（Agent Runtime自己的库，连接串 `AGENT_DATABASE_URL`）；Task 0 的 conftest helper `alembic_upgrade(url, ini_path, revision)`。
 - Produces:
   - `extensions.py`：`db = SQLAlchemy(session_options={"expire_on_commit": False})`（写法与 `mcp_server/extensions.py` 一致，两个子项目各自一个实例）。
   - `models.py`：`class ChatSession(db.Model)`（表 `sessions`）、`class Message(db.Model)`（表 `messages`），列与约束：
@@ -326,7 +326,7 @@ git commit -m "feat: agent 会话与消息 PostgreSQL 存储（Flask-SQLAlchemy 
 
 ---
 
-### Task 4: 项目二 REST 工具代理（mcp_tools.py）+ 简历转发端点
+### Task 4: Tool Bridge REST 工具代理（mcp_tools.py）+ 简历转发端点
 
 **Files:**
 - Create: `agent/agent/mcp_tools.py`
@@ -334,15 +334,15 @@ git commit -m "feat: agent 会话与消息 PostgreSQL 存储（Flask-SQLAlchemy 
 - Test: `tests/test_agent_mcp_tools.py`
 
 **Interfaces:**
-- Consumes: 项目二 `POST /api/tools/<name>/call`（请求头 Bearer token，响应 `{"tool", "success", "data"|"error"}`）；conftest 的 `live_server`（项目一）。
+- Consumes: Tool Bridge `POST /api/tools/<name>/call`（请求头 Bearer token，响应 `{"tool", "success", "data"|"error"}`）；conftest 的 `live_server`（Hub Server）。
 - Produces:
   - `agent.mcp_tools.call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> str`：成功返回工具结果文本/JSON 字符串；失败（success:false）返回错误描述字符串；连接失败抛 `ToolProxyError`（app 层转 502）。
   - `agent.mcp_tools.resume_tool_definitions() -> list[dict]`：给 DeepSeek 的 tools 参数（OpenAI function calling 格式）：`save_resume(title, content)` 和 `list_resumes()`，description 中文。
-  - REST 端点（Task 2 的 app 上追加）：`GET /api/resume/list`、`GET /api/resume/<int:resume_id>`、`DELETE /api/resume/<int:resume_id>`，均转发到项目二对应工具，返回 `{"success": ..., "data"|"error"}`。
+  - REST 端点（Task 2 的 app 上追加）：`GET /api/resume/list`、`GET /api/resume/<int:resume_id>`、`DELETE /api/resume/<int:resume_id>`，均转发到Tool Bridge对应工具，返回 `{"success": ..., "data"|"error"}`。
 
 - [ ] **Step 1: Write the failing tests**
 
-fixture：`live_server`（项目一）+ 据此起一个项目二（照 `tests/test_integration.py` 里现成的项目二启动方式抄，若无则用 `mcp_client.app.create_app(mcp_url=live_server+"/mcp")` + make_server 起随机端口）：
+fixture：`live_server`（Hub Server）+ 据此起一个Tool Bridge（照 `tests/test_integration.py` 里现成的Tool Bridge启动方式抄，若无则用 `mcp_client.app.create_app(mcp_url=live_server+"/mcp")` + make_server 起随机端口）：
 
 ```python
 def test_call_mcp_tool_roundtrip(second_server, token):
@@ -378,7 +378,7 @@ Expected: PASS
 
 ```bash
 git add agent/agent/mcp_tools.py agent/agent/app.py tests/test_agent_mcp_tools.py
-git commit -m "feat: agent 经项目二 REST 代理 MCP 工具 + 简历转发端点"
+git commit -m "feat: agent 经Tool Bridge REST 代理 MCP 工具 + 简历转发端点"
 ```
 
 ---
@@ -492,7 +492,7 @@ Expected: 全 PASS
 
 ```bash
 git add agent/agent/resume_agent.py agent/agent/app.py tests/test_agent_resume.py
-git commit -m "feat: 简历生成 agent（DeepSeek 工具循环，经项目二保存简历）"
+git commit -m "feat: 简历生成 agent（DeepSeek 工具循环，经Tool Bridge保存简历）"
 ```
 
 ---
@@ -505,13 +505,13 @@ git commit -m "feat: 简历生成 agent（DeepSeek 工具循环，经项目二�
 
 **Interfaces:**
 - Consumes: 全部前序任务的成品。
-- Produces: 端到端验证（项目一真跑 + 项目二真跑 + agent app test_client + fake DeepSeek）；README 新增项目三/项目四章节、环境变量表补 `DEEPSEEK_API_KEY`/`MCP_CLIENT_URL`/`AUTH_SERVER_URL`/`AGENT_DATABASE_URL`、启动命令（含 `cd deploy && docker compose up -d db` 与两条 Alembic 升级命令）；依赖已由 uv workspace 管理（Task 2 已把 agent 加为成员）。
+- Produces: 端到端验证（Hub Server真跑 + Tool Bridge真跑 + agent app test_client + fake DeepSeek）；README 新增Agent Runtime/Web Console章节、环境变量表补 `DEEPSEEK_API_KEY`/`MCP_CLIENT_URL`/`AUTH_SERVER_URL`/`AGENT_DATABASE_URL`、启动命令（含 `cd deploy && docker compose up -d db` 与两条 Alembic 升级命令）；依赖已由 uv workspace 管理（Task 2 已把 agent 加为成员）。
 
 - [ ] **Step 1: Write the failing test**
 
 ```python
 def test_full_flow_register_chat_save_resume(live_server, tmp_path):
-    # 起项目二（照 test_integration.py），create_app(deepseek=fake, ...)
+    # 起Tool Bridge（照 test_integration.py），create_app(deepseek=fake, ...)
     # 注册→登录→POST /api/chat 两轮（上下文连贯）
     # → POST /api/resume/chat（fake 触发 save_resume）
     # → GET /api/resume/list 出现新简历 → GET /api/resume/<id> 全文一致
@@ -529,7 +529,7 @@ Expected: 全部 PASS（原 38 个用例 + 新增）。
 
 - [ ] **Step 4: Update README**
 
-README：架构图加项目三/项目四、快速开始加 8003 启动命令与 `DEEPSEEK_API_KEY` 说明、接口清单加项目三表格、环境变量表补 4 个新变量、目录结构改为单仓库布局（mcp-server / mcp-client / agent / frontend / deploy / tests），命令路径按新布局更新、已知限制注明"简历内容会发送到 DeepSeek 第三方 API"。
+README：架构图加Agent Runtime/Web Console、快速开始加 8003 启动命令与 `DEEPSEEK_API_KEY` 说明、接口清单加Agent Runtime表格、环境变量表补 4 个新变量、目录结构改为单仓库布局（mcp-server / mcp-client / agent / frontend / deploy / tests），命令路径按新布局更新、已知限制注明"简历内容会发送到 DeepSeek 第三方 API"。
 
 - [ ] **Step 5: Commit**
 
@@ -547,7 +547,7 @@ git commit -m "feat: agent 端到端集成测试与文档"
 - Modify: 无（后端子项目在本任务不动）
 
 **Interfaces:**
-- Consumes: 项目一 `/api/auth/register|login|refresh`；`AUTH_SERVER_URL`。
+- Consumes: Hub Server `/api/auth/register|login|refresh`；`AUTH_SERVER_URL`。
 - Produces:
   - `frontend/src/api.js`：`request(path, {method, body, auth}) -> Promise<any>`，自动带 Bearer、401 时尝试 refresh 一次后重放、再失败清 token 并 `router.push("/login")`。
   - `frontend/src/stores/auth.js`（Pinia）：`state: {accessToken, refreshToken, user}`，`actions: login(username, password), register(username, password), logout()`，持久化 localStorage（key：`agent_hub_auth`）。
@@ -592,7 +592,7 @@ git commit -m "feat: Vue 前端骨架：登录注册 + 路由守卫 + token 管�
 （全部在 `frontend/` 内；后端子项目不动。）
 
 **Interfaces:**
-- Consumes: Task 8 的 `request()`；项目三 `POST /api/chat`、`GET /api/chat/<sid>/messages`、`POST /api/resume/chat`、`GET /api/resume/chat/<sid>/messages`、`GET /api/resume/list`、`GET /api/resume/<id>`、`DELETE /api/resume/<id>`。
+- Consumes: Task 8 的 `request()`；Agent Runtime `POST /api/chat`、`GET /api/chat/<sid>/messages`、`POST /api/resume/chat`、`GET /api/resume/chat/<sid>/messages`、`GET /api/resume/list`、`GET /api/resume/<id>`、`DELETE /api/resume/<id>`。
 - Produces: 完整可用的两个页面。
 
 - [ ] **Step 1: ChatView**
@@ -691,8 +691,8 @@ Expected: 六个服务就绪——`db`、`server`、`client`、`agent`、`web` �
 
 ```bash
 for p in server client agent; do docker compose exec $p python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"; done
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/auth/me      # 401（经 nginx 到达项目一，反向代理通了）
-curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/resume/list    # 401（经 nginx 到达项目三）
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/auth/me      # 401（经 nginx 到达Hub Server，反向代理通了）
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/api/resume/list    # 401（经 nginx 到达Agent Runtime）
 curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/        # 200（前端页面）
 ```
 

@@ -1,4 +1,4 @@
-"""通用助手 preset：动态发现项目二工具，默认排除破坏性工具。"""
+"""通用助手 preset：动态发现Tool Bridge工具，默认排除破坏性工具。"""
 
 from __future__ import annotations
 

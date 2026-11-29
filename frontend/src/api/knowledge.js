@@ -54,3 +54,36 @@ export function deleteKbDocument(kbId, documentId) {
 export function getKnowledgeStatus() {
   return request("/api/knowledge/status");
 }
+
+/** POST /api/knowledge/bases/<id>/documents/jobs（多文件，返回 202 jobs/skipped） */
+export function uploadKbDocuments(kbId, files) {
+  const form = new FormData();
+  for (const file of files) form.append("files", file);
+  return requestForm(
+    `/api/knowledge/bases/${encodeURIComponent(kbId)}/documents/jobs`,
+    form
+  );
+}
+
+/** GET /api/knowledge/jobs?status=&kb_id=&q=&limit=&offset= */
+export function listKbJobs({ status, kbId, q, limit = 20, offset = 0 } = {}) {
+  const params = new URLSearchParams();
+  if (status) params.set("status", status);
+  if (kbId) params.set("kb_id", kbId);
+  if (q) params.set("q", q);
+  params.set("limit", String(limit));
+  params.set("offset", String(offset));
+  return request(`/api/knowledge/jobs?${params.toString()}`);
+}
+
+export function retryKbJob(id) {
+  return request(`/api/knowledge/jobs/${encodeURIComponent(id)}/retry`, {
+    method: "POST",
+  });
+}
+
+export function cancelKbJob(id) {
+  return request(`/api/knowledge/jobs/${encodeURIComponent(id)}/cancel`, {
+    method: "POST",
+  });
+}

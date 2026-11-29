@@ -91,7 +91,7 @@ class ResolvedTools:
 def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools:
     """按 source 顺序发现、去重、过滤并排序工具。
 
-    发现阶段的异常（如项目二不可达）不吞掉，交给应用层映射 502。
+    发现阶段的异常（如Tool Bridge不可达）不吞掉，交给应用层映射 502。
     """
     by_name: dict[str, tuple[ToolSource, ToolSpec]] = {}
     for source in binding.sources:
@@ -107,8 +107,8 @@ def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools:
 # ---------------------------------------------------------------------------
 # 远程工具源
 #
-# 默认来源是经项目二的 REST 代理（RestMcpProxySource）：项目三不直连项目一，
-# 工具调用统一由项目二校验令牌并转发。FastMcpSource 仅供演示/排障直连项目一
+# 默认来源是经Tool Bridge的 REST 代理（RestMcpProxySource）：Agent Runtime不直连Hub Server，
+# 工具调用统一由Tool Bridge校验令牌并转发。FastMcpSource 仅供演示/排障直连Hub Server
 # /mcp，由 preset 依据 AGENT_MCP_DIRECT 决定是否加入绑定，source 自身不读环境变量。
 # ---------------------------------------------------------------------------
 
@@ -129,7 +129,7 @@ _DEFAULT_PARAMETERS = {"type": "object", "properties": {}}
 
 
 def _rest_origin(mcp_client_url: str) -> str:
-    """把项目二地址归一成 origin：去掉末尾斜杠，并截掉可能附带的 /api 路径。"""
+    """把Tool Bridge地址归一成 origin：去掉末尾斜杠，并截掉可能附带的 /api 路径。"""
     origin = (mcp_client_url or "").rstrip("/")
     if "/api" in origin:
         origin = origin.split("/api")[0]
@@ -137,7 +137,7 @@ def _rest_origin(mcp_client_url: str) -> str:
 
 
 def _extract_error_detail(response: _Any) -> str:
-    """尽量从项目二的错误响应里取出可读原因，便于日志与排查。"""
+    """尽量从Tool Bridge的错误响应里取出可读原因，便于日志与排查。"""
     try:
         payload = response.json()
     except Exception:
@@ -163,7 +163,7 @@ def _tool_spec_from_fields(
 
 
 class RestMcpProxySource:
-    """经项目二 REST 代理发现并执行 MCP 工具（默认工具源）。
+    """经Tool Bridge REST 代理发现并执行 MCP 工具（默认工具源）。
 
     发现：``GET {origin}/api/tools``，带 ``Authorization: Bearer <token>``，
     结果按 origin 缓存 ``ttl`` 秒（只缓存工具列表，不缓存执行结果）。
@@ -188,7 +188,7 @@ class RestMcpProxySource:
     def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         origin = _rest_origin(ctx.mcp_client_url)
         if not origin:
-            raise mcp_tools.ToolProxyError("未配置项目二地址，无法发现工具")
+            raise mcp_tools.ToolProxyError("未配置Tool Bridge地址，无法发现工具")
         now = time.monotonic()
         hit = self._cache.get(origin)
         if hit is not None and now < hit[0]:
@@ -206,7 +206,7 @@ class RestMcpProxySource:
             ) from None
 
         if response.status_code == 401:
-            raise mcp_tools.ToolAuthError("项目二拒绝了该令牌，请重新登录")
+            raise mcp_tools.ToolAuthError("Tool Bridge拒绝了该令牌，请重新登录")
         if not 200 <= response.status_code < 300:
             detail = _extract_error_detail(response)
             suffix = f": {detail}" if detail else ""
@@ -255,7 +255,7 @@ class RestMcpProxySource:
 
 
 # ---------------------------------------------------------------------------
-# 可选：fastmcp 直连项目一 /mcp（默认关闭，仅演示/排障）
+# 可选：fastmcp 直连Hub Server /mcp（默认关闭，仅演示/排障）
 # ---------------------------------------------------------------------------
 
 
@@ -289,7 +289,7 @@ def _translate_fastmcp_error(exc: BaseException, url: str) -> Exception:
     if isinstance(exc, (mcp_tools.ToolAuthError, mcp_tools.ToolProxyError)):
         return exc
     if _exception_status_code(exc) in (401, 403):
-        return mcp_tools.ToolAuthError("项目一拒绝了该令牌，请重新登录")
+        return mcp_tools.ToolAuthError("Hub Server拒绝了该令牌，请重新登录")
     # MCP JSON-RPC 的未认证错误码（与 mcp-client 的约定一致）
     if getattr(exc, "code", None) == -32001:
         return mcp_tools.ToolAuthError("未通过 MCP 服务认证")
@@ -330,9 +330,9 @@ def _tool_input_schema(tool: _Any) -> dict[str, Any]:
 
 
 class FastMcpSource:
-    """用 fastmcp 客户端经 Streamable HTTP 直连项目一 ``/mcp``（可选）。
+    """用 fastmcp 客户端经 Streamable HTTP 直连Hub Server ``/mcp``（可选）。
 
-    该来源绕过项目二，只应在演示/排障时由 preset 依据
+    该来源绕过Tool Bridge，只应在演示/排障时由 preset 依据
     :func:`direct_mcp_enabled` 加入工具绑定；source 自身不判断环境变量。
     测试可注入 ``client_factory(url, headers)``，返回支持
     ``async with``、``list_tools()`` 与 ``call_tool()`` 的客户端。

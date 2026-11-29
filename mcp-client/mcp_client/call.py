@@ -1,4 +1,4 @@
-"""命令行：登录项目一，然后通过 MCP 调用它的工具。
+"""命令行：登录Hub Server，然后通过 MCP 调用它的工具。
 
 在项目根目录执行：
     python -m mcp_client.call register alice       # 注册（第一个注册的用户是管理员）
@@ -31,7 +31,7 @@ class CliError(Exception):
 
 
 def _request(path: str, payload: dict, auth_url: str) -> dict:
-    """调用项目一的认证接口，返回解析后的 JSON。"""
+    """调用Hub Server的认证接口，返回解析后的 JSON。"""
     req = urllib.request.Request(
         auth_url + path, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
@@ -45,7 +45,7 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
             message = e.reason
         raise CliError(f"{path} 返回 {e.code}: {message}") from None
     except urllib.error.URLError as e:
-        raise CliError(f"连不上 {auth_url}，请确认项目一已启动（{e.reason}）") from None
+        raise CliError(f"连不上 {auth_url}，请确认Hub Server已启动（{e.reason}）") from None
 
 
 # ---------- 本地保存的登录状态 ----------
@@ -73,7 +73,7 @@ def _save_tokens(tokens: dict | None):
 
 
 def _is_expired(token: str, leeway: int = 30) -> bool:
-    """只读令牌里的过期时间，不验签（验签由项目一负责）。"""
+    """只读令牌里的过期时间，不验签（验签由Hub Server负责）。"""
     try:
         segment = token.split(".")[1]
         payload = json.loads(urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
@@ -158,10 +158,10 @@ def cmd_call(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m mcp_client.call", description="通过 MCP 调用项目一的工具")
+    parser = argparse.ArgumentParser(prog="python -m mcp_client.call", description="通过 MCP 调用Hub Server的工具")
     default_server = os.environ.get("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
-    parser.add_argument("--server", default=default_server, help="项目一的 MCP 地址")
-    parser.add_argument("--auth-url", help="项目一的认证接口地址，默认与 MCP 地址同源")
+    parser.add_argument("--server", default=default_server, help="Hub Server的 MCP 地址")
+    parser.add_argument("--auth-url", help="Hub Server的认证接口地址，默认与 MCP 地址同源")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("register").add_argument("username")
     sub.add_parser("login").add_argument("username")

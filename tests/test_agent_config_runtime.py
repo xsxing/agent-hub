@@ -2,7 +2,7 @@
 
 缺陷背景：该路径曾引用未定义的 `resolve` / `DeepseekClient`——所有聊天用例都
 注入 fake deepseek 绕过了它，真实聊天直接 500。这里 monkeypatch 外部 I/O
-（项目二配置转发、OpenAI 客户端构造），只验证接线与合并逻辑。
+（Tool Bridge配置转发、OpenAI 客户端构造），只验证接线与合并逻辑。
 """
 
 import pytest
@@ -22,7 +22,7 @@ def token(client):
 
 @pytest.fixture
 def backend(monkeypatch):
-    """替换项目二转发，返回固定的全局配置。"""
+    """替换Tool Bridge转发，返回固定的全局配置。"""
     import agent.config_forward_proxy as config_forward_proxy
 
     calls = {"fetch": 0}

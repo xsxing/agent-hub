@@ -1,8 +1,9 @@
 # Agent Hub 前端
 
 `agent-hub` 仓库里的前端应用（Vue 3 + Vite + Pinia + vue-router），调用同仓库的三个后端服务：
-`mcp-server/`（项目一，MCP 服务端 + 用户认证）、`mcp-client/`（项目二，MCP 调用方）、
-`agent/`（项目三，聊天与简历 agent）。
+`mcp-server/`（Hub Server，MCP 服务端 + 用户认证）、`mcp-client/`（Tool Bridge，MCP 调用方）、
+`agent/`（Agent Runtime，聊天/简历/知识库 agent）。页面包括聊天、简历工作台、助手、技能、
+知识库、入库任务中心、设置与用户管理。
 
 ## 安装与启动
 
@@ -20,9 +21,9 @@ npm run build      # 产物输出到 dist/
 前端请求一律使用相对路径（同源），不写死主机和端口：
 
 - **开发时**：由 Vite dev server 代理（规则见 `vite.config.js`）——
-  - `/api/auth`、`/api/admin` → `http://127.0.0.1:8001`（项目一：认证 + 用户/模型配置管理）
+  - `/api/auth`、`/api/admin` → `http://127.0.0.1:8001`（Hub Server：认证 + 用户/模型配置管理）
   - `/api/model-config/options` → `http://127.0.0.1:8001`（登录用户可读的模型选项，不含 Key）
-  - 其余 `/api` → `http://127.0.0.1:8003`（项目三 agent 服务，`agent/`，聊天/简历接口）
+  - 其余 `/api` → `http://127.0.0.1:8003`（Agent Runtime 服务，`agent/`，聊天/简历/知识库接口）
 - **部署时**：由仓库根 `gateway/` 的 nginx 按相同规则反向代理（见
   `gateway/nginx/default.conf.template`，由 `gateway/Dockerfile` 构建）。frontend 不再自带
   Dockerfile/nginx；Vite dev proxy 只用于本地开发。含明文 Key 的
@@ -48,11 +49,21 @@ cd deploy && docker compose up -d --build gateway
 
 gateway 上游由 compose 注入：
 
-- `UPSTREAM_SERVER`：项目一认证服务地址，例如 `http://server:8000`；
-- `UPSTREAM_AGENT`：项目三 agent 服务地址，例如 `http://agent:8000`。
+- `UPSTREAM_SERVER`：Hub Server 认证服务地址，例如 `http://server:8000`；
+- `UPSTREAM_AGENT`：Agent Runtime 服务地址，例如 `http://agent:8000`。
 
 gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放端口，部署形态下前后端同源，
 不依赖 CORS。
+
+## 知识库与入库任务中心
+
+- `/knowledge`：知识库列表/创建；详情抽屉支持多选文件。上传走异步入库
+  `POST /api/knowledge/bases/<id>/documents/jobs`（multipart 字段 `files`），成功后提示任务数并
+  提供“查看任务”入口；文档列表显示 `queued/ingesting/ready/failed/cancelled`。
+- `/knowledge/tasks`：任务中心，支持状态/知识库/文件名筛选、分页、进度/错误/尝试次数、
+  3 秒轮询（页面隐藏暂停）、单条/批量重试与取消、跳回对应知识库。
+- 同步单文件端点仍保留，但页面不再等待解析/embedding；embedding 未配置时任务会失败并显示原因，
+  平台其他功能不受影响。
 
 ## 认证与令牌管理
 

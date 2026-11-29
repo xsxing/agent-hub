@@ -1,6 +1,7 @@
 <script setup>
-// 知识库页：创建私有/共享库，上传 md/txt 入库，查看切块状态。
+// 知识库页：创建私有/共享库，多文件异步入库，查看切块/任务状态。
 import { computed, onMounted, ref } from "vue";
+import { useRoute } from "vue-router";
 import { useAuthStore } from "../stores/auth";
 import {
   createKnowledgeBase,
@@ -10,9 +11,10 @@ import {
   getKnowledgeStatus,
   listKnowledgeBases,
   publishKnowledgeBase,
-  uploadKbDocument,
+  uploadKbDocuments,
 } from "../api/knowledge";
 
+const route = useRoute();
 const auth = useAuthStore();
 const isAdmin = computed(() => auth.user?.role === "admin");
 
@@ -30,6 +32,7 @@ const detail = ref(null);
 const detailLoading = ref(false);
 const uploading = ref(false);
 const fileInput = ref(null);
+const taskNotice = ref("");
 
 const mine = computed(() => kbs.value.filter((kb) => kb.owned));
 const sharedKbs = computed(() => kbs.value.filter((kb) => kb.shared));
@@ -102,17 +105,21 @@ function pickFile() {
 }
 
 async function onFile(event) {
-  const file = event.target.files && event.target.files[0];
+  const files = Array.from(event.target.files || []);
   event.target.value = "";
-  if (!file || !detail.value) return;
+  if (files.length === 0 || !detail.value) return;
   uploading.value = true;
   errorMessage.value = "";
+  taskNotice.value = "";
   try {
-    await uploadKbDocument(detail.value.id, file);
+    const result = await uploadKbDocuments(detail.value.id, files);
+    const created = result && Array.isArray(result.jobs) ? result.jobs.length : 0;
+    const skipped = result && Array.isArray(result.skipped) ? result.skipped.length : 0;
+    taskNotice.value = `已创建 ${created} 个任务${skipped ? `，跳过 ${skipped} 个已存在文件` : ""}。`;
     await refreshDetail();
     await load();
   } catch (error) {
-    errorMessage.value = error && error.message ? error.message : "文档入库失败";
+    errorMessage.value = error && error.message ? error.message : "创建入库任务失败";
   } finally {
     uploading.value = false;
   }
@@ -151,10 +158,23 @@ async function publish(kb) {
 }
 
 function docStatusLabel(status) {
-  return { ready: "已索引", ingesting: "入库中", failed: "失败" }[status] || status;
+  return {
+    queued: "排队中",
+    ingesting: "入库中",
+    ready: "已索引",
+    failed: "失败",
+    cancelled: "已取消",
+  }[status] || status;
 }
 
-onMounted(load);
+onMounted(async () => {
+  await load();
+  const kbId = route.query.kb;
+  if (typeof kbId === "string" && kbId) {
+    const found = kbs.value.find((item) => item.id === kbId);
+    if (found) await open(found);
+  }
+});
 </script>
 
 <template>
@@ -163,10 +183,11 @@ onMounted(load);
       <div>
         <h1>知识库</h1>
         <p class="sub">
-          上传 PDF、Word、Excel、CSV/TSV、HTML、JSON、Markdown 或纯文本，切块后用 BGE-M3
-          向量化；在助手会话里绑定后，agent 会通过 <code>search_knowledge</code> 检索并引用来源。
+          上传 PDF、Word、Excel、CSV/TSV、HTML、JSON、Markdown 或纯文本，后台任务完成切块与
+          BGE-M3 向量化；在助手会话里绑定后，agent 会通过 <code>search_knowledge</code> 检索并引用来源。
         </p>
       </div>
+      <router-link to="/knowledge/tasks" class="btn btn-secondary">任务管理</router-link>
     </header>
 
     <div v-if="!embedding.configured" class="warn-bar" role="alert">
@@ -292,16 +313,21 @@ onMounted(load);
               ref="fileInput"
               class="file-input"
               type="file"
+              multiple
               accept=".pdf,.docx,.md,.markdown,.xlsx,.csv,.tsv,.html,.htm,.json,.txt,.log,.yaml,.yml,.xml,.ini,.conf,.toml,.py,.js,.ts,.jsx,.tsx,.java,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.sql,.css,.scss,.vue"
               @change="onFile"
             />
             <button type="button" class="btn btn-primary" :disabled="uploading || detail.status !== 'active'" @click="pickFile">
-              {{ uploading ? "解析并入库中…" : "上传文档" }}
+              {{ uploading ? "创建任务中…" : "上传文档" }}
             </button>
             <span class="hint-inline">
               支持 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本，单文件 ≤20MB；
-              扫描 PDF 需先 OCR
+              可多选，后台任务入库；扫描 PDF 需先 OCR
             </span>
+          </div>
+          <div v-if="taskNotice" class="task-notice">
+            {{ taskNotice }}
+            <router-link to="/knowledge/tasks">查看任务</router-link>
           </div>
           <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
           <h3>文档 <span class="count">{{ detail.document_count }}</span></h3>
@@ -327,6 +353,13 @@ onMounted(load);
   max-width: 960px;
   margin: 0 auto;
   padding: 18px 16px 40px;
+}
+
+.kb-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
 }
 
 .kb-head h1 {
@@ -490,6 +523,22 @@ input {
   background: #fffbeb;
   color: #92400e;
   font-size: 13px;
+}
+
+.task-notice {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+  background: #f0fdf4;
+  color: #166534;
+  font-size: 13px;
+}
+
+.task-notice a {
+  margin-left: 8px;
+  color: #15803d;
+  text-decoration: underline;
 }
 
 .error-bar {

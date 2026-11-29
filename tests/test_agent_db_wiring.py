@@ -7,7 +7,7 @@ from agent.app import create_app
 
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server, agent_database_url):
-    """与 tests/test_agent_app.py 的同名 fixture 相同：真项目一 + 已迁移的用例库。"""
+    """与 tests/test_agent_app.py 的同名 fixture 相同：真Hub Server + 已迁移的用例库。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")

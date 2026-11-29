@@ -48,7 +48,7 @@ def _terminate_backends(database_url: str) -> None:
 
 
 def test_project_one_survives_database_restart(client, database_url):
-    """项目一：库重启后的读库请求自动重建连接（修复前 500 AdminShutdown）。"""
+    """Hub Server：库重启后的读库请求自动重建连接（修复前 500 AdminShutdown）。"""
     assert register(client, "alice").status_code == 201
     tokens = login(client, "alice")
 
@@ -78,7 +78,7 @@ def test_agent_survives_database_restart(
 ):
     """agent：库重启后聊天请求自动重建连接（修复前 500 或 401）。
 
-    项目一与 agent 两个库同时"重启"：鉴权透传（经 live_server 走项目一
+    Hub Server与 agent 两个库同时"重启"：鉴权透传（经 live_server 走Hub Server
     的连接池）与会话存储（agent 自己的连接池）两条路径都要能自愈。
     """
     register(client, "agentuser")

@@ -1,7 +1,7 @@
 // 模型配置 API
-// - 管理端点（保存/读取/测试连接）在项目一，路径前缀 /api/admin/model-config
-// - 只读选项 /api/model-config/options 在项目一（登录用户可用，不含 key）
-// - 会话覆盖在项目三 agent：/api/chat/<sid>/model-config 与 /api/resume/chat/<sid>/model-config
+// - 管理端点（保存/读取/测试连接）在Hub Server，路径前缀 /api/admin/model-config
+// - 只读选项 /api/model-config/options 在Hub Server（登录用户可用，不含 key）
+// - 会话覆盖在Agent Runtime agent：/api/chat/<sid>/model-config 与 /api/resume/chat/<sid>/model-config
 import { request } from "../api";
 
 /** GET /api/model-config/options → {models:[{id,name,effort_levels}], model, provider, supports_effort, reasoning_effort, configured} */

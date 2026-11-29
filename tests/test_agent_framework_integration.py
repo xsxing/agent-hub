@@ -1,4 +1,4 @@
-"""P0 集成：general agent 经项目二真实发现/执行项目一工具。"""
+"""P0 集成：general agent 经Tool Bridge真实发现/执行Hub Server工具。"""
 
 import threading
 
@@ -25,7 +25,7 @@ def _serve(app):
 
 @pytest.fixture
 def second_server(live_server):
-    """项目二真跑起来，指向 live_server（项目一）。"""
+    """Tool Bridge真跑起来，指向 live_server（Hub Server）。"""
     yield from _serve(create_client_app(live_server + "/mcp"))
 
 
@@ -79,7 +79,7 @@ def test_general_agent_discovers_and_calls_real_tool(
     assert body["reply"] == "已下单"
     sid = body["session_id"]
 
-    # 第一次模型调用时，工具定义来自项目二真实发现的 MCP 工具
+    # 第一次模型调用时，工具定义来自Tool Bridge真实发现的 MCP 工具
     tool_names = [item["function"]["name"] for item in agent_deepseek.seen[0]["tools"]]
     assert "create_order" in tool_names
     assert "delete_resume" not in tool_names

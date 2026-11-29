@@ -7,6 +7,13 @@ from flask import Blueprint, current_app, g, jsonify, request
 from ..extensions import db
 from .embeddings import EmbeddingUnavailable, get_provider
 from .ingestion import ingest_document
+from .jobs import (
+    cancel_job,
+    create_jobs,
+    get_job as get_job_payload,
+    list_jobs,
+    retry_job,
+)
 from .models import KbDocument
 from .service import (
     KnowledgeError,
@@ -138,6 +145,85 @@ def upload_document_endpoint(kb_id: str):
         kb, uploaded.filename or "document.md", data, settings, provider
     )
     return jsonify(document_payload(doc)), 201
+
+
+@bp.post("/bases/<kb_id>/documents/jobs")
+def upload_document_jobs_endpoint(kb_id: str):
+    kb = require_write(kb_id, g.user)
+    uploaded = request.files.getlist("files")
+    if not uploaded:
+        single = request.files.get("file")
+        if single is not None:
+            uploaded = [single]
+    if not uploaded:
+        raise KnowledgeError("请使用 multipart 上传 files")
+    settings = _settings()
+    if len(uploaded) > settings.kb_batch_max_files:
+        raise KnowledgeError(
+            f"一次最多上传 {settings.kb_batch_max_files} 个文件",
+            400,
+            "batch_too_many",
+        )
+    if request.content_length and request.content_length > (
+        settings.kb_batch_max_bytes + 1024 * 1024
+    ):
+        raise KnowledgeError("批量文件总大小超过上限", 413, "payload_too_large")
+
+    files: list[tuple[str, bytes]] = []
+    total = 0
+    for item in uploaded:
+        data = item.stream.read(settings.kb_max_document_bytes + 1)
+        if len(data) > settings.kb_max_document_bytes:
+            raise KnowledgeError(
+                f"文档超过大小上限（{settings.kb_max_document_bytes} 字节）",
+                413,
+                "payload_too_large",
+            )
+        total += len(data)
+        if total > settings.kb_batch_max_bytes:
+            raise KnowledgeError("批量文件总大小超过上限", 413, "payload_too_large")
+        files.append((item.filename or "document.md", data))
+
+    result = create_jobs(kb, g.user["id"], files, settings)
+    return jsonify(result), 202
+
+
+@bp.get("/jobs")
+def list_jobs_endpoint():
+    try:
+        limit = int(request.args.get("limit", 20))
+        offset = int(request.args.get("offset", 0))
+    except ValueError:
+        raise KnowledgeError("limit/offset 必须是整数") from None
+    items, total = list_jobs(
+        g.user,
+        status=request.args.get("status"),
+        kb_id=request.args.get("kb_id"),
+        q=request.args.get("q"),
+        limit=limit,
+        offset=offset,
+    )
+    return jsonify({
+        "items": items,
+        "total": total,
+        "limit": max(1, min(limit, 100)),
+        "offset": max(0, offset),
+    })
+
+
+@bp.get("/jobs/<job_id>")
+def get_job_endpoint(job_id: str):
+    return jsonify(get_job_payload(job_id, g.user))
+
+
+@bp.post("/jobs/<job_id>/retry")
+def retry_job_endpoint(job_id: str):
+    return jsonify(retry_job(job_id, g.user))
+
+
+@bp.post("/jobs/<job_id>/cancel")
+def cancel_job_endpoint(job_id: str):
+    return jsonify(cancel_job(job_id, g.user))
 
 
 @bp.delete("/bases/<kb_id>/documents/<document_id>")

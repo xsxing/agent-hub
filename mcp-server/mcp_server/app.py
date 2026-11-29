@@ -1,4 +1,4 @@
-"""项目一：MCP 服务端 + 用户系统。"""
+"""Hub Server：MCP 服务端 + 用户系统。"""
 
 import os
 import secrets

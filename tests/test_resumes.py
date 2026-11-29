@@ -94,7 +94,7 @@ def test_resumes_table_added_by_migration(empty_database_url):
     """旧库停在初始迁移时没有 resumes 表；升到 head 后建出。
 
     用未迁移的空库：agent_database_url 会先把库迁到 agent 的 head，其版本号
-    写进 alembic_version 后项目一的脚本目录解析不到。
+    写进 alembic_version 后Hub Server的脚本目录解析不到。
     """
     url = empty_database_url
     alembic_upgrade(url, SERVER_INI, "5e0e76d55169")

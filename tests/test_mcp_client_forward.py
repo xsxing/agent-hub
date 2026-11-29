@@ -1,4 +1,4 @@
-"""项目二转发端点 /api/model-config/current 的测试：鉴权与上游错误映射。
+"""Tool Bridge转发端点 /api/model-config/current 的测试：鉴权与上游错误映射。
 
 这条链路是 agent 取全局配置的唯一路径；缺 `requests` 依赖时它会 500，
 上游 401/5xx 的映射错误会让 agent 把所有聊天都当 502。

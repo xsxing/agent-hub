@@ -1,8 +1,8 @@
-"""生效模型配置的解析：全局配置（经项目二转发）+ 会话覆盖的合并。
+"""生效模型配置的解析：全局配置（经Tool Bridge转发）+ 会话覆盖的合并。
 
-- 无全局配置（或项目一未保存）时回退环境变量 DEEPSEEK_API_KEY + deepseek-chat，
+- 无全局配置（或Hub Server未保存）时回退环境变量 DEEPSEEK_API_KEY + deepseek-chat，
   与历史行为一致。
-- 每次请求解析一次（项目二侧有 5 秒缓存），配置变更即时生效，无需重启。
+- 每次请求解析一次（Tool Bridge侧有 5 秒缓存），配置变更即时生效，无需重启。
 - 会话覆盖只允许 model / reasoning_effort 两个字段。
 """
 
@@ -16,7 +16,7 @@ VALID_EFFORTS = ("low", "high", "max")
 
 
 class ModelConfigError(Exception):
-    """配置读取失败（项目二/项目一不可达、令牌失效等）。kind 语义同 DeepseekError。"""
+    """配置读取失败（Tool Bridge/Hub Server不可达、令牌失效等）。kind 语义同 DeepseekError。"""
 
     def __init__(self, kind: str, message: str):
         super().__init__(message)
@@ -41,10 +41,10 @@ def _clean_override(value, allowed: tuple = ()) -> str | None:
 
 
 def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
-    """全局配置（项目一 /api/model-config/current 的响应）+ 会话覆盖 → 生效配置。
+    """全局配置（Hub Server /api/model-config/current 的响应）+ 会话覆盖 → 生效配置。
 
     库配置没有 Key 时，回退 agent 自己的 DEEPSEEK_API_KEY（部署时该变量只注入
-    agent 进程，项目一读不到）；两者都没有才报未配置。
+    agent 进程，Hub Server读不到）；两者都没有才报未配置。
     """
     base = backend.get("api_key") or os.environ.get("DEEPSEEK_API_KEY")
     if not base:

@@ -1,8 +1,8 @@
 """简历 agent 端点测试：POST /api/resume/chat、GET /api/resume/chat/<session_id>/messages。
 
 DeepSeek 用脚本化 fake（覆盖 conftest 的 agent_deepseek）：按序弹出
-(content, tool_calls) 并记录每次收到的 messages。真实链路用例把项目二也
-真跑起来（随机端口），工具请求经项目二落到真项目一，全程不发真实外网请求。
+(content, tool_calls) 并记录每次收到的 messages。真实链路用例把Tool Bridge也
+真跑起来（随机端口），工具请求经Tool Bridge落到真Hub Server，全程不发真实外网请求。
 """
 
 import json
@@ -70,23 +70,23 @@ def _serve(app):
 
 @pytest.fixture
 def second_server(live_server):
-    """项目二真跑起来，指向 live_server（项目一）。"""
+    """Tool Bridge真跑起来，指向 live_server（Hub Server）。"""
     yield from _serve(create_client_app(live_server + "/mcp"))
 
 
 @pytest.fixture
 def agent_app_with_p2(monkeypatch, live_server, agent_database_url, second_server, agent_deepseek):
-    """agent 服务指向真跑起来的项目二（背后是项目一），DeepSeek 用脚本化 fake。"""
+    """agent 服务指向真跑起来的Tool Bridge（背后是Hub Server），DeepSeek 用脚本化 fake。"""
     monkeypatch.setenv("AUTH_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_DATABASE_URL", agent_database_url)
     return create_app(mcp_url=second_server, deepseek=agent_deepseek)
 
 
-# —— 真实链路：agent 循环 → 项目二 → 项目一 ——
+# —— 真实链路：agent 循环 → Tool Bridge → Hub Server ——
 
 
 def test_resume_agent_calls_save_tool(agent_app_with_p2, agent_deepseek, second_server, token):
-    """save_resume 经真实链路落进项目一；工具结果以 role=tool 回传给下一次 LLM 调用。"""
+    """save_resume 经真实链路落进Hub Server；工具结果以 role=tool 回传给下一次 LLM 调用。"""
     content = "# 张三\n\n- 邮箱：zhangsan@example.com"
     agent_deepseek.script.append(("好的，我来保存。", [{
         "name": "save_resume",
@@ -101,7 +101,7 @@ def test_resume_agent_calls_save_tool(agent_app_with_p2, agent_deepseek, second_
     assert response.status_code == 200
     assert response.get_json()["reply"] == "已保存"
 
-    # save_resume 被以正确参数调用过：简历真的存进了项目一，读得回来
+    # save_resume 被以正确参数调用过：简历真的存进了Hub Server，读得回来
     ok, listed = call_mcp_tool("list_resumes", {}, token, second_server)
     assert ok is True
     assert [r["title"] for r in listed] == ["张三的简历"]
@@ -177,7 +177,7 @@ def test_resume_tool_business_failure_fed_back(agent_client, agent_deepseek, tok
 
 
 def test_resume_tool_proxy_error_502(agent_client, agent_deepseek, token, monkeypatch):
-    """项目二不可达（ToolProxyError）→ 502 mcp_unavailable，且不再进行下一次 LLM 调用。"""
+    """Tool Bridge不可达（ToolProxyError）→ 502 mcp_unavailable，且不再进行下一次 LLM 调用。"""
     agent_deepseek.script.append(("", [{
         "name": "list_resumes", "arguments": {}, "id": "call-1",
     }]))
