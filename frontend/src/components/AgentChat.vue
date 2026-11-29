@@ -1,30 +1,73 @@
 <script setup>
 // 通用 agent 对话面板：按 agent 名称使用独立的 localStorage 会话 key。
 // 由 AgentView 以 :key="agent" 渲染，切换 agent 时整体重建，避免串会话。
-import { nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "./MessageBubble.vue";
 import SessionModelControls from "./SessionModelControls.vue";
 import { useConversation } from "../composables/useConversation";
 import { shouldSendOnEnter } from "../composables/enterToSend";
-import { sendAgentMessage, getAgentMessages } from "../api/agent";
+import {
+  sendAgentMessage,
+  getAgentMessages,
+  getAgentResources,
+} from "../api/agent";
+import { listSkills } from "../api/skills";
 
 const props = defineProps({
   agent: { type: String, required: true },
   title: { type: String, default: "" },
+  capabilities: { type: Object, default: () => ({}) },
 });
 
 const draft = ref("");
 const listEl = ref(null);
+const skills = ref([]);
+const selectedSkillIds = ref([]);
+const skillPanelOpen = ref(false);
+const skillError = ref("");
+const skillsEnabled = computed(() => Boolean(props.capabilities?.skills));
 
 const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
   useConversation({
     storageKey: `agent_hub_agent_session_${props.agent}`,
-    send: (sid, message) => sendAgentMessage(props.agent, sid, message),
+    send: (sid, message) =>
+      sendAgentMessage(props.agent, sid, message, {
+        skill_ids: selectedSkillIds.value,
+      }),
     fetchMessages: (sid) => getAgentMessages(props.agent, sid),
   });
 
+async function loadSkills() {
+  try {
+    const data = await listSkills();
+    skills.value = Array.isArray(data)
+      ? data.filter(
+          (skill) =>
+            skill &&
+            skill.status === "active" &&
+            (skill.owned || skill.shared)
+        )
+      : [];
+  } catch (error) {
+    skillError.value =
+      error && error.message ? error.message : "加载技能失败";
+  }
+}
+
 onMounted(() => {
   restore();
+  if (skillsEnabled.value) loadSkills();
+});
+
+// 恢复/切换会话后同步该会话已绑定的技能
+watch(sessionId, async (sid) => {
+  if (!sid || !skillsEnabled.value) return;
+  try {
+    const data = await getAgentResources(props.agent, sid);
+    selectedSkillIds.value = Array.isArray(data.skill_ids) ? data.skill_ids : [];
+  } catch {
+    // 技能资源读取失败不阻塞对话
+  }
 });
 
 watch(
@@ -61,6 +104,43 @@ function submit() {
           :session-id="sessionId"
           :disabled="sending"
         />
+        <div v-if="skillsEnabled" class="skill-control">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            :disabled="sending"
+            @click="skillPanelOpen = !skillPanelOpen"
+          >
+            技能{{ selectedSkillIds.length ? ` (${selectedSkillIds.length})` : "" }}
+          </button>
+          <div v-if="skillPanelOpen" class="skill-popover">
+            <div v-if="skillError" class="error-bar" role="alert">{{ skillError }}</div>
+            <div v-else-if="skills.length === 0" class="hint">
+              还没有技能，去“技能”页上传。
+            </div>
+            <label v-for="skill in skills" :key="skill.id" class="skill-row">
+              <input v-model="selectedSkillIds" type="checkbox" :value="skill.id" />
+              <span class="skill-name">{{ skill.title || skill.name }}</span>
+              <span class="skill-desc">{{ skill.description }}</span>
+            </label>
+            <div class="skill-actions">
+              <router-link
+                to="/skills"
+                class="btn btn-secondary"
+                @click="skillPanelOpen = false"
+              >
+                管理技能
+              </router-link>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                @click="skillPanelOpen = false"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
         <button
           type="button"
           class="btn btn-secondary btn-new"
@@ -195,4 +275,61 @@ function submit() {
 .btn-send {
   min-width: 76px;
 }
+.skill-control {
+  position: relative;
+}
+
+.skill-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: 320px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid #d0d3d9;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+.skill-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 8px;
+  padding: 7px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.skill-row:hover {
+  background: #f5f6f8;
+}
+
+.skill-row input {
+  grid-row: span 2;
+  margin-top: 3px;
+}
+
+.skill-name {
+  color: #374151;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.skill-desc {
+  color: #8a919f;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.skill-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #eef0f3;
+}
+
 </style>

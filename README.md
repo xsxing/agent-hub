@@ -311,6 +311,11 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
   会话模型覆盖、取消、事件回放与用量；旧 `/api/chat`、`/api/resume/chat` 兼容。
 - 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答。
 - 工作区与 Terminal/FileEditor 工具默认关闭，详见 `docs/agent-framework.md`。
+- **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，会话里选择后，
+  运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
+  共享技能由管理员发布，普通用户可复制。详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
+- **知识库/RAG（规划中）**：embedding 服务是可选外部依赖，平台启动**不连接、不探测、不阻塞**；
+  未配置或不可达时知识库接口返回 503，agent 与技能主流程照常工作。
 - 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
 - 详细设计、环境变量、数据表与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 
@@ -455,6 +460,17 @@ MCP 工具：
 | POST | `/api/tools/<工具名>/call` | 请求体是工具参数；返回 `{"tool", "success", "data" | "error"}` |
 | GET | `/health` | 健康检查 |
 
+项目三技能接口：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/api/skills` | 技能列表 / 上传（multipart `file` = `.md`/`.zip`，或 JSON `{filename, content}`） |
+| GET/PATCH/DELETE | `/api/skills/<id>` | 详情（含正文与文件清单）/ 元数据 / 删除 |
+| GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
+| POST | `/api/skills/<id>/publish` | 管理员：发布共享副本 |
+| POST | `/api/skills/<id>/fork` | 复制共享技能到当前用户私有库 |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级技能绑定 `{skill_ids}` |
+
 出错时的约定：未带令牌或令牌失效返回 401；连不上项目一或项目一返回协议错误返回 502；
 工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
 
@@ -527,6 +543,8 @@ def remark_order(order_id: int, note: str) -> dict:
 | `AGENT_RETENTION_DAYS` | 三 | `30` | 运行/事件/文件/工作区保留天数 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | 三 | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | 三 | `3` | 单次编排 handoff 上限 |
+| `AGENT_MAX_SESSION_SKILLS` | 三 | `10` | 单会话最多绑定技能数 |
+| `AGENT_SKILL_INLINE_BYTES` | 三 | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -589,6 +607,7 @@ agent-hub/
 │       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 agent 端点）
 │       ├── agents.py        agent 注册表（chat/resume/general/planning）
 │       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
+│       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
 │       ├── chat_agent.py    日常聊天兼容薄层
 │       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
@@ -705,6 +724,8 @@ uv run python scripts/cleanup_agent_data.py
   也不做网络隔离；生产环境应改用容器沙箱。
 - `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS`
   定期运行 `scripts/cleanup_agent_data.py`。
+- 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，
+  共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
 - LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型

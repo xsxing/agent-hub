@@ -50,12 +50,28 @@ export function listAgents() {
 }
 
 /** POST /api/agents/<name>/chat → {session_id, reply, suggested_actions?} */
-export function sendAgentMessage(agent, sessionId, message) {
+export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   const body = sessionId ? { session_id: sessionId, message } : { message };
+  if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   return request(`/api/agents/${encodeURIComponent(agent)}/chat`, {
     method: "POST",
     body,
   });
+}
+
+/** GET /api/agents/<name>/chat/<sid>/resources → {skill_ids, skills} */
+export function getAgentResources(agent, sessionId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`
+  );
+}
+
+/** PATCH /api/agents/<name>/chat/<sid>/resources（会话级技能绑定） */
+export function updateAgentResources(agent, sessionId, skillIds) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`,
+    { method: "PATCH", body: { skill_ids: skillIds } }
+  );
 }
 
 /** GET /api/agents/<name>/chat/<sid>/messages → [{role, content, created_at}] */

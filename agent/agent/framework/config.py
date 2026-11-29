@@ -64,6 +64,15 @@ class Settings:
     max_total_llm_calls: int = 32
     max_handoffs: int = 3
 
+    # 技能：会话最多绑定数、内联正文预算、单个技能与整包上限
+    max_session_skills: int = 10
+    skill_inline_bytes: int = 16384
+    skill_body_bytes: int = 65536
+    skill_max_package_bytes: int = 5 * 1024 * 1024
+    skill_max_file_bytes: int = 1024 * 1024
+    skill_max_files: int = 50
+    skill_max_uncompressed_bytes: int = 10 * 1024 * 1024
+
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
@@ -92,4 +101,26 @@ class Settings:
                 "AGENT_MAX_TOTAL_LLM_CALLS", cls.max_total_llm_calls
             ),
             max_handoffs=_env_int("AGENT_MAX_HANDOFFS", cls.max_handoffs),
+            max_session_skills=_env_int(
+                "AGENT_MAX_SESSION_SKILLS", cls.max_session_skills
+            ),
+            skill_inline_bytes=_env_int(
+                "AGENT_SKILL_INLINE_BYTES", cls.skill_inline_bytes, minimum=0
+            ),
+            skill_body_bytes=_env_int(
+                "AGENT_SKILL_BODY_BYTES", cls.skill_body_bytes
+            ),
+            skill_max_package_bytes=_env_int(
+                "AGENT_SKILL_MAX_PACKAGE_BYTES", cls.skill_max_package_bytes
+            ),
+            skill_max_file_bytes=_env_int(
+                "AGENT_SKILL_MAX_FILE_BYTES", cls.skill_max_file_bytes
+            ),
+            skill_max_files=_env_int(
+                "AGENT_SKILL_MAX_FILES", cls.skill_max_files
+            ),
+            skill_max_uncompressed_bytes=_env_int(
+                "AGENT_SKILL_MAX_UNCOMPRESSED_BYTES",
+                cls.skill_max_uncompressed_bytes,
+            ),
         )

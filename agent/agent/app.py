@@ -35,6 +35,15 @@ from .history import append_message, create_session, get_session_row, list_messa
 from .mcp_tools import ToolAuthError, ToolProxyError
 from .model_config import ModelConfigError, merge
 from .models import ChatSession
+from .skills.api import bp as skills_bp
+from .skills.runtime import apply_skills
+from .skills.service import (
+    SkillError,
+    get_bound_skills,
+    resolve_skill_ids,
+    set_session_skills,
+    skill_payload,
+)
 from .suggest_actions import suggest_actions
 
 # 环境变量默认值（见全局约束）
@@ -120,6 +129,8 @@ def create_app(
     app.config["AUTH_SERVER_URL"] = auth_url or os.environ.get(
         "AUTH_SERVER_URL", DEFAULT_AUTH_SERVER_URL
     )
+    # 技能包/文档上传经 nginx 到达 agent；限制请求体，避免大包拖垮进程
+    app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
     # deepseek 参数是 duck-typed 的 chat(messages, tools, temperature) 函数。
     # None 时用真 DeepSeek：配置按请求解析（全局 + 会话覆盖合并，经项目二转发），
     # 每次构造 openai 客户端（无网络调用，配置变更即时生效）。测试注入 fake 不变。
@@ -176,6 +187,7 @@ def create_app(
         "pool_pre_ping": True,
     }
     db.init_app(app)
+    app.register_blueprint(skills_bp)
 
     # CORS 只放行前端开发服务器（部署时 nginx 同源反代，无需 CORS）；
     # 非白名单来源不返回 CORS 头，不开凭据、不开通配
@@ -229,6 +241,18 @@ def create_app(
     def _auth_unavailable(e: AuthUnavailable):
         """项目一异常/不可达不是令牌问题：502，前端不应清掉用户令牌。"""
         return jsonify({"error": "auth_unavailable", "message": "登录服务暂时不可用，请稍后再试"}), 502
+
+    @app.errorhandler(SkillError)
+    def _skill_failed(e: SkillError):
+        """技能操作失败：保留可读中文原因与业务错误码。"""
+        return jsonify({"error": e.code, "message": str(e)}), e.status
+
+    @app.errorhandler(413)
+    def _payload_too_large(e):
+        return jsonify({
+            "error": "payload_too_large",
+            "message": "上传内容过大",
+        }), 413
 
     @app.get("/health")
     def health():
@@ -340,19 +364,48 @@ def create_app(
         if session_id is not None and not isinstance(session_id, str):
             return jsonify({"error": "invalid_request", "message": "session_id 必须是字符串"}), 400
 
+        settings = app.config["AGENT_SETTINGS"]
+        skill_ids = body.get("skill_ids")
+        requested_skills = None
+        if skill_ids is not None:
+            if not isinstance(skill_ids, list) or not all(
+                isinstance(item, str) for item in skill_ids
+            ):
+                return jsonify({
+                    "error": "invalid_request",
+                    "message": "skill_ids 必须是字符串数组",
+                }), 400
+            if skill_ids and not agent.skills_enabled:
+                return jsonify({
+                    "error": "skills_not_supported",
+                    "message": "该 agent 不支持技能",
+                }), 400
+            requested_skills = resolve_skill_ids(skill_ids, g.user, settings)
+
         session_row = None
         if session_id is None:
             session_id = create_session(g.user["id"], agent.name)
+            if requested_skills is not None:
+                set_session_skills(session_id, requested_skills)
         else:
             session_row = _owned_session(session_id, agent.name)
             if session_row is None:
                 return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+            if requested_skills is not None:
+                set_session_skills(session_id, requested_skills)
         override = {
             "model": session_row.get("model_override"),
             "reasoning_effort": session_row.get("effort_override"),
         } if session_row else None
 
         agent, workspace = _agent_with_workspace(agent, session_id)
+        bound_skills = (
+            requested_skills
+            if requested_skills is not None
+            else get_bound_skills(session_id, g.user, settings)
+        )
+        agent = apply_skills(agent, bound_skills, settings)
+        bound_skill_ids = [skill.id for skill in bound_skills]
 
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾，
         # 若先写入再取，同一条 user 消息会进上下文两次
@@ -412,6 +465,7 @@ def create_app(
                     session_id=session_id,
                     agent_name=agent.name,
                     workspace=workspace,
+                    extra={"skill_ids": bound_skill_ids},
                 )
                 if agent.name == "planning":
                     result = run_orchestrated(
@@ -449,6 +503,7 @@ def create_app(
                 "title": agent.title,
                 "description": agent.description,
                 "tools": _agent_tool_names(agent, token),
+                "capabilities": {"skills": agent.skills_enabled},
             }
             for agent in list_agents()
         ])
@@ -509,6 +564,59 @@ def create_app(
     @app.patch("/api/resume/chat/<session_id>/model-config")
     def resume_model_config_patch(session_id: str):
         return _session_model_config(session_id, "resume")
+
+    def _resources_payload(session_id: str) -> dict:
+        skills = get_bound_skills(
+            session_id, g.user, app.config["AGENT_SETTINGS"]
+        )
+        return {
+            "skill_ids": [skill.id for skill in skills],
+            "skills": [skill_payload(skill, g.user) for skill in skills],
+        }
+
+    @app.get("/api/agents/<agent_name>/chat/<session_id>/resources")
+    def agent_resources_get(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None:
+            return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
+        if not agent.skills_enabled:
+            return jsonify({
+                "error": "skills_not_supported",
+                "message": "该 agent 不支持技能",
+            }), 400
+        if _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        return jsonify(_resources_payload(session_id))
+
+    @app.patch("/api/agents/<agent_name>/chat/<session_id>/resources")
+    def agent_resources_patch(agent_name: str, session_id: str):
+        agent = get_agent(agent_name)
+        if agent is None:
+            return jsonify({"error": "not_found", "message": "agent 不存在"}), 404
+        if not agent.skills_enabled:
+            return jsonify({
+                "error": "skills_not_supported",
+                "message": "该 agent 不支持技能",
+            }), 400
+        if _owned_session(session_id, agent.name) is None:
+            return jsonify({"error": "not_found", "message": "会话不存在"}), 404
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({
+                "error": "invalid_request",
+                "message": "请求体必须是 JSON 对象",
+            }), 400
+        skill_ids = body.get("skill_ids")
+        if not isinstance(skill_ids, list):
+            return jsonify({
+                "error": "invalid_request",
+                "message": "skill_ids 必须是数组",
+            }), 400
+        rows = resolve_skill_ids(
+            skill_ids, g.user, app.config["AGENT_SETTINGS"]
+        )
+        set_session_skills(session_id, rows)
+        return jsonify(_resources_payload(session_id))
 
     @app.get("/api/agents/<agent_name>/chat/<session_id>/model-config")
     def agent_model_config_get(agent_name: str, session_id: str):

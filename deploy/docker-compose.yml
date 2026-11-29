@@ -35,6 +35,7 @@ services:
 
   # 一次性服务：把项目一的库迁移到 head，成功结束后 server 才启动
   migrate-server:
+    image: agent-hub-server:local
     build:
       context: ..
       dockerfile: mcp-server/Dockerfile
@@ -50,6 +51,7 @@ services:
 
   # 一次性服务：把项目三的库迁移到 head，成功结束后 agent 才启动
   migrate-agent:
+    image: agent-hub-agent:local
     build:
       context: ..
       dockerfile: agent/Dockerfile
@@ -62,6 +64,7 @@ services:
     restart: "no"
 
   server:
+    image: agent-hub-server:local
     build:
       context: ..
       dockerfile: mcp-server/Dockerfile
@@ -99,6 +102,7 @@ services:
     restart: unless-stopped
 
   agent:
+    image: agent-hub-agent:local
     build:
       context: ..
       dockerfile: agent/Dockerfile
@@ -111,6 +115,8 @@ services:
       AGENT_WORKSPACE_TOOLS_ENABLED: ${AGENT_WORKSPACE_TOOLS_ENABLED:-false}
       AGENT_MCP_DIRECT: ${AGENT_MCP_DIRECT:-false}
       AGENT_RETENTION_DAYS: ${AGENT_RETENTION_DAYS:-30}
+      AGENT_MAX_SESSION_SKILLS: ${AGENT_MAX_SESSION_SKILLS:-10}
+      AGENT_SKILL_INLINE_BYTES: ${AGENT_SKILL_INLINE_BYTES:-16384}
     volumes:
       - agent-workspaces:/data/workspaces
     depends_on:

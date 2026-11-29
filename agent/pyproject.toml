@@ -16,6 +16,7 @@ dependencies = [
     "psycopg[binary]==3.3.9",
     "alembic==1.20.1",
     "pydantic>=2",
+    "PyYAML>=6",
     "litellm>=1.108,<2",
     "fastmcp>=4.2,<5",
 ]

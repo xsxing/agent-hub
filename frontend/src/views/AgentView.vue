@@ -38,6 +38,11 @@ function currentTitle() {
   return found ? found.title : "";
 }
 
+function currentCapabilities() {
+  const found = agents.value.find((item) => item.name === selected.value);
+  return (found && found.capabilities) || {};
+}
+
 async function load() {
   try {
     const data = await listAgents();
@@ -83,7 +88,13 @@ onMounted(load);
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
     <div v-else-if="loading" class="hint">正在加载 agent 列表…</div>
     <div v-else-if="agents.length === 0" class="hint">暂无可用 agent。</div>
-    <AgentChat v-else-if="selected" :key="selected" :agent="selected" :title="currentTitle()" />
+    <AgentChat
+      v-else-if="selected"
+      :key="selected"
+      :agent="selected"
+      :title="currentTitle()"
+      :capabilities="currentCapabilities()"
+    />
   </main>
 </template>
 

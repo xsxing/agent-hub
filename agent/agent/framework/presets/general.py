@@ -34,6 +34,7 @@ def build_general_agent(direct: bool | None = None) -> AgentSpec:
         history_limit=40,
         temperature=0.3,
         workspace_tools=True,
+        skills_enabled=True,
     )
 
 

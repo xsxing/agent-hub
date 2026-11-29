@@ -10,11 +10,36 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "agent-hub",
     "mcp-agent",
     "mcp-client",
-    "agent-hub",
     "mcp-server",
 ]
+
+[[package]]
+name = "agent-hub"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "mcp-agent" },
+    { name = "mcp-client" },
+    { name = "mcp-server" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "mcp-agent", editable = "agent" },
+    { name = "mcp-client", editable = "mcp-client" },
+    { name = "mcp-server", editable = "mcp-server" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = "==9.2.0" }]
 
 [[package]]
 name = "aiofile"
@@ -1748,6 +1773,7 @@ dependencies = [
     { name = "openai" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
+    { name = "pyyaml" },
     { name = "requests" },
 ]
 
@@ -1764,6 +1790,7 @@ requires-dist = [
     { name = "openai", specifier = "==3.60.0" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.9" },
     { name = "pydantic", specifier = ">=2" },
+    { name = "pyyaml", specifier = ">=6" },
     { name = "requests", specifier = "==2.34.2" },
 ]
 
@@ -1785,31 +1812,6 @@ requires-dist = [
     { name = "mcp", specifier = "==2.3.0" },
     { name = "requests", specifier = "==2.34.2" },
 ]
-
-[[package]]
-name = "agent-hub"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "mcp-agent" },
-    { name = "mcp-client" },
-    { name = "mcp-server" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "mcp-agent", editable = "agent" },
-    { name = "mcp-client", editable = "mcp-client" },
-    { name = "mcp-server", editable = "mcp-server" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = "==9.2.0" }]
 
 [[package]]
 name = "mcp-server"

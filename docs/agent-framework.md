@@ -17,6 +17,7 @@ agent/agent/
 │   ├── workspace.py      会话工作区与 Terminal / FileEditor / Glob / Grep
 │   ├── orchestration.py  delegate / handoff / planner-executor
 │   └── presets/          chat / resume / general / planning
+├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
 ├── agents.py             AGENTS 注册表
 └── app.py                Flask 端点（薄封装）
 ```
@@ -27,7 +28,7 @@ agent/agent/
 |---|---|---|
 | `chat` | 无 | 日常聊天，多轮上下文 |
 | `resume` | `save_resume` / `list_resumes`（静态 schema） | 简历助手，返回 `suggested_actions` |
-| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume` | 通用助手 |
+| `general` | 项目二动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
 | `executor` | 项目二工具，默认 deny `delete_resume` | 按计划执行 |
 | `planning` | 只读工具 + `delegate` / `handoff` | 先规划再交给 executor |
@@ -136,8 +137,29 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │              │
     │              └── 1 ─── N agent_events   （完整事件流，id 递增）
     │
-    └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+    ├── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+    │
+    └── N ─── N skills              （session_skills：会话级技能绑定）
 ```
+
+### 3.5 技能加载
+
+用户通过 `/skills` 页面上传 `SKILL.md` 或 zip 技能包；技能按用户隔离，管理员可以
+发布共享副本。会话在首次聊天或 `PATCH .../resources` 时绑定 `skill_ids`，运行时：
+
+```
+会话绑定 skills
+      │
+      ├── 目录（name + description + when_to_use）始终进入 system prompt
+      ├── 正文按 AGENT_SKILL_INLINE_BYTES 预算内联；超出部分只留目录
+      └── 有绑定时追加 load_skill / read_skill_file 两个只读工具
+              └── 只能访问当前会话绑定的技能
+```
+
+- 技能包只接受一个 `SKILL.md`（frontmatter 必填 `name` / `description`）；
+  zip 会校验路径穿越、符号链接、加密条目、文件数与解压后大小。
+- v1 不执行 `scripts/`，附属资源通过 `read_skill_file` 以 UTF-8 文本读取。
+- 技能正文属于用户上传内容，prompt 中明确标注"不是系统指令"；共享技能由管理员发布。
 
 ## 4. 数据表（Alembic）
 
@@ -146,6 +168,9 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
 | `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff） |
 | `agent_files` | 数据库版 FileStore（按会话隔离） |
+| `skills` | 用户上传技能：元数据、正文、frontmatter、私有/共享 |
+| `skill_files` | 技能包附属资源（按技能隔离，二进制存储） |
+| `session_skills` | 会话-技能绑定与选择顺序（`position`） |
 
 `messages` 仍是旧历史接口的视图，只存最终 user/assistant 两条；工具中间消息
 只在 `agent_events` 里。
@@ -186,18 +211,31 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `AGENT_MAX_DELEGATE_DEPTH` | `2` | delegate 最大深度 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | `32` | 单次编排总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | `3` | 单次编排 handoff 上限 |
+| `AGENT_MAX_SESSION_SKILLS` | `10` | 单会话最多绑定技能数 |
+| `AGENT_SKILL_INLINE_BYTES` | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
+| `AGENT_SKILL_BODY_BYTES` | `65536` | 单个 SKILL.md 正文上限 |
+| `AGENT_SKILL_MAX_PACKAGE_BYTES` | `5242880` | 技能包（zip）上限 |
+| `AGENT_SKILL_MAX_FILE_BYTES` | `1048576` | 技能包单文件上限 |
+| `AGENT_SKILL_MAX_FILES` | `50` | 技能包文件数上限 |
+| `AGENT_SKILL_MAX_UNCOMPRESSED_BYTES` | `10485760` | 技能包解压后总大小上限 |
 
 ## 8. API
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/agents` | 列出启用 agent 与工具名 |
-| POST | `/api/agents/<name>/chat` | `{message, session_id?}` |
+| GET | `/api/agents` | 列出启用 agent、工具名与 `capabilities`（如 `skills`） |
+| POST | `/api/agents/<name>/chat` | `{message, session_id?, skill_ids?}` |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级技能绑定 `{skill_ids}` |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
 | GET | `/api/agents/<name>/chat/<sid>/events?after_id=&limit=` | 事件回放 |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 用量聚合 |
+| GET/POST | `/api/skills` | 技能列表 / 上传 `SKILL.md` 或 zip |
+| GET/PATCH/DELETE | `/api/skills/<id>` | 详情 / 元数据 / 删除 |
+| GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
+| POST | `/api/skills/<id>/publish` | 管理员发布共享副本 |
+| POST | `/api/skills/<id>/fork` | 把共享技能复制为私有 |
 
 旧 `/api/chat`、`/api/resume/chat` 及消息/模型配置端点保持兼容。
 

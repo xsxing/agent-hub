@@ -114,6 +114,7 @@ class AgentSpec(BaseModel):
     temperature: float = 0.3
     suggest_actions: bool = False
     workspace_tools: bool = False
+    skills_enabled: bool = False
     enabled: bool = True
 
     @field_validator("name")

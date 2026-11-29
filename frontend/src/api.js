@@ -187,6 +187,49 @@ export async function request(path, { method, body, auth = true } = {}) {
   return parseBody(replay);
 }
 
+/**
+ * 上传 FormData（技能包等）。与 request 相同：带 Bearer，401 刷新一次并重放。
+ * 不手动设置 Content-Type，交给浏览器生成 multipart boundary。
+ */
+export async function requestForm(path, formData, { method = "POST", auth = true } = {}) {
+  const send = () =>
+    fetch(path, { method, headers: buildHeaders(auth), body: formData });
+
+  let response;
+  try {
+    response = await send();
+  } catch {
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+  if (response.status !== 401 || !auth) {
+    if (!response.ok) throw await toApiError(response);
+    return parseBody(response);
+  }
+
+  try {
+    await refreshShared();
+  } catch (error) {
+    forceLogout();
+    throw error instanceof ApiError
+      ? error
+      : new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+  }
+
+  let replay;
+  try {
+    replay = await send();
+  } catch {
+    forceLogout();
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+  if (replay.status === 401) {
+    forceLogout();
+    throw new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+  }
+  if (!replay.ok) throw await toApiError(replay);
+  return parseBody(replay);
+}
+
 // —— 认证接口（auth store 静态 import 这些函数，无循环依赖） ——
 
 /** POST /api/auth/register → 201 {id, username, role} */
