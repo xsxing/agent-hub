@@ -40,7 +40,7 @@
 ## 7. 文档与远端验证
 
 - [x] 7.1 更新 README / `docs/agent-framework.md`：sandbox 架构、容器规格、配置项、网络/文件限制、Docker socket 风险、开启/关闭方式。验证：文档命令可执行，配置项与代码一致。
-- [ ] 7.2 远端 `192.168.192.14` 部署 sandbox 并冒烟：四工具正常、网络失败、跨会话不可见、容器清理、compose 全 healthy。验证：记录容器参数与测试结果。
+- [x] 7.2 远端 `192.168.192.14` 部署 sandbox 并冒烟：四工具正常、网络失败、跨会话不可见、容器清理、compose 全 healthy。验证：记录容器参数与测试结果。
 
 ## Workflow follow-up
 
