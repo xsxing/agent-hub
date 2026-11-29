@@ -731,15 +731,15 @@ cd deploy && docker compose up -d --no-build gateway
 |---|---|---|
 | `db` | PostgreSQL 17，两个库：`hub_server`（Hub Server）、`agent_runtime`（Agent Runtime） | 127.0.0.1:5432 |
 | `migrate-hub-server` / `migrate-agent-runtime` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
-| `server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
-| `client` | Tool Bridge：调用 MCP 的一方 | 不开放 |
-| `agent` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `hub-server` | Hub Server：MCP 服务端 + 用户系统 | 不开放 |
+| `tool-bridge` | Tool Bridge：调用 MCP 的一方 | 不开放 |
+| `agent-runtime` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面） | 8080 |
 
 后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*`
-与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `server`，
-其余 `/api` 转给 `agent`。
+与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，
+其余 `/api` 转给 `agent-runtime`。
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到容器
@@ -747,7 +747,7 @@ cd deploy && docker compose up -d --no-build gateway
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
 `proxy_read_timeout` / `proxy_send_timeout` 300s。异步入库由 `kb-worker` 执行，页面只创建任务；
-worker 启动失败或 embedding 未配置不会阻塞 `gateway`/`agent` 启动，任务会进入 failed 并记录原因。
+worker 启动失败或 embedding 未配置不会阻塞 `gateway`/`agent-runtime` 启动，任务会进入 failed 并记录原因。
 常用运维：
 
 ```bash
@@ -755,6 +755,38 @@ docker compose build agent-runtime kb-worker
 docker compose up -d kb-worker
 docker compose logs -f --tail=50 kb-worker
 ```
+
+### 从旧命名升级（已有数据卷）
+
+已有部署的数据卷里是旧库名 `agent_hub_hub_server` / `agent_hub_agent_runtime`。升级前先备份，
+再原地改名，避免丢数据：
+
+```bash
+cd deploy
+
+# 1) 逻辑备份（容器内已有 POSTGRES_USER / POSTGRES_PASSWORD）
+docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" pg_dumpall -U "$POSTGRES_USER"' > backup.sql
+
+# 2) 停应用，保留 db
+docker compose stop hub-server tool-bridge agent-runtime kb-worker gateway
+
+# 3) 原地重命名数据库（已经是新库名的跳过）
+docker compose exec -T db psql -U agent_hub -d postgres -c 'ALTER DATABASE agent_hub_hub_server RENAME TO hub_server;'
+docker compose exec -T db psql -U agent_hub -d postgres -c 'ALTER DATABASE agent_hub_agent_runtime RENAME TO agent_runtime;'
+
+# 4) 更新 .env 的 POSTGRES_DB
+sed -i 's/^POSTGRES_DB=.*/POSTGRES_DB=hub_server/' .env
+
+# 5) 重建并启动
+docker compose up -d --build
+```
+
+- 自定义过 `POSTGRES_USER` 的，把命令里的 `agent_hub` 换掉。
+- 使用 embedding overlay 的，把第 2、5 步的 `docker compose` 换成
+  `docker compose -f docker-compose.yml -f docker-compose.embedding.yml`。
+- JWT issuer 已改为 `hub-server`，旧令牌全部失效，用户需要重新登录。
+- localStorage 键已改为 `hub_server_auth` / `agent_runtime_*`；旧键不再读取，未结束的会话不会恢复。
+- 不需要保留数据时，也可以 `docker compose down -v` 后按全新环境启动。
 
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 
