@@ -167,8 +167,17 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 ### 3.6 知识库与 RAG
 
 - 数据表：`knowledge_bases` / `kb_documents` / `kb_chunks`（`vector(1024)` + HNSW 余弦索引）/ `session_knowledge_bases`。
-- 入库：上传 `.md` / `.txt` → UTF-8 校验 → 按标题 / 段落 / 句子切块（默认 800 字、120 重叠）→
+- 入库支持：PDF（文本层）、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON、`.txt`/`.log`
+  与常见代码/配置文件；图片、扫描 PDF OCR、音视频、压缩包、邮件、旧版 `.doc`/`.xls`、
+  ODT/ODS/ODP 不支持。
+- 解析：PDF 按页生成 `第 N 页`，DOCX 保留标题层级与表格，Excel 按 `Sheet: <名称>` / 行，
+  HTML 预清洗 script/style/iframe 后转 Markdown，JSON 校验并格式化，纯文本只接受 UTF-8。
+- 入库：抽取文本 → 按标题 / 段落 / 句子切块（默认 800 字、120 重叠）→
   BGE-M3 embedding（OpenAI 兼容 `/v1/embeddings`）→ 写 `kb_chunks`。v1 同步入库。
+- 限制：单文档 20MB / 5000 切块；PDF 500 页；Excel 50 sheet、每 sheet 2000 行/50 列；
+  DOCX 20000 块；nginx 请求体 25m、代理读写超时 300s、gunicorn `--timeout 300`。
+- 错误码：`unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、
+  `payload_too_large`；失败文档保留 `failed` 状态与可读原因，不留部分切块。
 - 检索：会话绑定 `kb_ids` → system prompt 增加知识库目录 → `search_knowledge(query, top_k?, kb_id?)`
   用余弦距离取 top-k，返回 `[n] 《文件名》§标题（片段，相似度）`，并把结构化片段写入
   `ToolResultEvent.meta.chunks`。
@@ -249,8 +258,13 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `AGENT_KB_CHUNK_OVERLAP` | `120` | 硬切重叠字符数 |
 | `AGENT_KB_SEARCH_TOP_K` | `5` | 默认检索片段数 |
 | `AGENT_KB_SEARCH_MIN_SCORE` | `0.2` | 余弦相似度阈值 |
-| `AGENT_KB_MAX_DOCUMENT_BYTES` | `2097152` | 单文档上限 |
-| `AGENT_KB_MAX_CHUNKS` | `2000` | 单文档切块上限 |
+| `AGENT_KB_MAX_DOCUMENT_BYTES` | `20971520` | 单文档上限（20MB） |
+| `AGENT_KB_MAX_CHUNKS` | `5000` | 单文档切块上限 |
+| `AGENT_KB_PDF_MAX_PAGES` | `500` | PDF 页数上限 |
+| `AGENT_KB_SHEET_MAX_ROWS` | `2000` | 每 sheet / 表格行数上限 |
+| `AGENT_KB_SHEET_MAX_COLS` | `50` | 每行/列上限 |
+| `AGENT_KB_MAX_SHEETS` | `50` | 单工作簿 sheet 数上限 |
+| `AGENT_KB_DOCX_MAX_BLOCKS` | `20000` | Word 段落/表格块上限 |
 
 ## 8. API
 

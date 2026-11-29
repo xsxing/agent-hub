@@ -10,6 +10,7 @@ from agent.framework.models import Observation
 from agent.framework.tools import RestMcpProxySource
 from agent.knowledge.embeddings import FakeEmbeddingProvider
 from tests.conftest import login, register
+from tests.test_knowledge_parsers import pdf_bytes, xlsx_bytes
 
 DOC = """# 退款政策
 
@@ -27,7 +28,7 @@ def auth(token: str) -> dict[str, str]:
 
 def _vector(text: str) -> list[float]:
     vector = [0.0] * 1024
-    vector[0 if "退款" in text else 1] = 1.0
+    vector[0 if ("退款" in text or "REFUND" in text) else 1] = 1.0
     return vector
 
 
@@ -95,10 +96,17 @@ def create_kb(agent_client, token: str, name: str = "退款政策"):
     return response.get_json()
 
 
-def upload(agent_client, token: str, kb_id: str, content: str = DOC):
+def upload(
+    agent_client,
+    token: str,
+    kb_id: str,
+    content: str | bytes = DOC,
+    filename: str = "refund.md",
+):
+    payload = content.encode() if isinstance(content, str) else content
     response = agent_client.post(
         f"/api/knowledge/bases/{kb_id}/documents",
-        data={"file": (io.BytesIO(content.encode()), "refund.md")},
+        data={"file": (io.BytesIO(payload), filename)},
         headers=auth(token),
         content_type="multipart/form-data",
     )
@@ -278,3 +286,78 @@ def test_search_tool_without_embedding(
         if message.get("role") == "tool"
     ]
     assert "未配置" in tool_messages[-1]["content"]
+
+
+def test_pdf_and_excel_citations(
+    agent_client, agent_deepseek, keyword_embedding, token
+):
+    pdf_kb = create_kb(agent_client, token, name="PDF 政策")
+    upload(
+        agent_client,
+        token,
+        pdf_kb["id"],
+        content=pdf_bytes("REFUND POLICY 15 DAYS", pages=1),
+        filename="policy.pdf",
+    )
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "REFUND"},
+                    "id": "call-pdf",
+                }
+            ],
+        )
+    )
+    agent_deepseek.script.append(("PDF 已检索", []))
+    response = agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "查 PDF", "kb_ids": [pdf_kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    tool_messages = [
+        message
+        for message in agent_deepseek.seen[-1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert "第 1 页" in tool_messages[-1]["content"]
+    assert "REFUND POLICY" in tool_messages[-1]["content"]
+
+    excel_kb = create_kb(agent_client, token, name="Excel 规则")
+    upload(
+        agent_client,
+        token,
+        excel_kb["id"],
+        content=xlsx_bytes(
+            {"退款规则": [["退款类型", "天数"], ["退款", "15"]]}
+        ),
+        filename="rules.xlsx",
+    )
+    agent_deepseek.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "退款"},
+                    "id": "call-xlsx",
+                }
+            ],
+        )
+    )
+    agent_deepseek.script.append(("Excel 已检索", []))
+    response = agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "查 Excel", "kb_ids": [excel_kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.data
+    tool_messages = [
+        message
+        for message in agent_deepseek.seen[-1]["messages"]
+        if message.get("role") == "tool"
+    ]
+    assert "Sheet: 退款规则" in tool_messages[-1]["content"]

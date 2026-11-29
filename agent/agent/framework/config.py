@@ -88,8 +88,13 @@ class Settings:
 
     # 知识库：会话绑定数、文档/切块上限、检索参数
     max_session_kbs: int = 5
-    kb_max_document_bytes: int = 2 * 1024 * 1024
-    kb_max_chunks: int = 2000
+    kb_max_document_bytes: int = 20 * 1024 * 1024
+    kb_max_chunks: int = 5000
+    kb_pdf_max_pages: int = 500
+    kb_sheet_max_rows: int = 2000
+    kb_sheet_max_cols: int = 50
+    kb_max_sheets: int = 50
+    kb_docx_max_blocks: int = 20000
     kb_chunk_chars: int = 800
     kb_chunk_overlap: int = 120
     kb_search_top_k: int = 5
@@ -160,6 +165,19 @@ class Settings:
                 "AGENT_KB_MAX_DOCUMENT_BYTES", cls.kb_max_document_bytes
             ),
             kb_max_chunks=_env_int("AGENT_KB_MAX_CHUNKS", cls.kb_max_chunks),
+            kb_pdf_max_pages=_env_int(
+                "AGENT_KB_PDF_MAX_PAGES", cls.kb_pdf_max_pages
+            ),
+            kb_sheet_max_rows=_env_int(
+                "AGENT_KB_SHEET_MAX_ROWS", cls.kb_sheet_max_rows
+            ),
+            kb_sheet_max_cols=_env_int(
+                "AGENT_KB_SHEET_MAX_COLS", cls.kb_sheet_max_cols
+            ),
+            kb_max_sheets=_env_int("AGENT_KB_MAX_SHEETS", cls.kb_max_sheets),
+            kb_docx_max_blocks=_env_int(
+                "AGENT_KB_DOCX_MAX_BLOCKS", cls.kb_docx_max_blocks
+            ),
             kb_chunk_chars=_env_int("AGENT_KB_CHUNK_CHARS", cls.kb_chunk_chars),
             kb_chunk_overlap=_env_int(
                 "AGENT_KB_CHUNK_OVERLAP", cls.kb_chunk_overlap, minimum=0

@@ -314,11 +314,24 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 - **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，会话里选择后，
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
   共享技能由管理员发布，普通用户可复制。详见 [`docs/agent-framework.md`](docs/agent-framework.md)。
-- **知识库/RAG**：用户在 `/knowledge` 上传 `.md`/`.txt`，切块后用 BGE-M3 向量化并存入 pgvector；
-  会话绑定后 `general` agent 通过 `search_knowledge` 检索并引用原文。embedding 服务是可选外部依赖，
-  平台启动**不连接、不探测、不阻塞**；未配置/不可达时知识库接口返回 503，agent 与技能照常工作。
+- **知识库/RAG**：用户在 `/knowledge` 上传 PDF、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON
+  或纯文本，切块后用 BGE-M3 向量化并存入 pgvector；会话绑定后 `general` agent 通过
+  `search_knowledge` 检索并引用原文。embedding 服务是可选外部依赖，平台启动**不连接、不探测、
+  不阻塞**；未配置/不可达时知识库接口返回 503，agent 与技能照常工作。
 - 架构图、模块设计、请求流程、工具/编排流程见上文「总体架构」。
 - 详细设计、环境变量、数据表与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
+
+#### 知识库文件格式与限制
+
+| 类别 | 说明 |
+|---|---|
+| 支持 | PDF（文本层）、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON、`.txt`/`.log` 及常见代码/配置文件 |
+| 不支持 | 图片、扫描件 OCR、音频/视频、压缩包、邮件、旧版 `.doc`/`.xls`、ODT/ODS/ODP |
+| 限制 | 单文件 ≤20MB、≤5000 切块；PDF ≤500 页；Excel ≤50 sheet、每 sheet ≤2000 行/50 列；DOCX ≤20000 块 |
+| 错误码 | `unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、`payload_too_large` |
+
+- 扫描版 PDF 没有文本层时返回 `no_text`，需先 OCR 或转成文本。
+- v1 同步解析 + embedding；大文件会占用一个 gunicorn worker，后续再引入异步入库 worker。
 
 ## 用户管理与模型配置（/users、/settings）
 
@@ -478,7 +491,7 @@ MCP 工具：
 |---|---|---|
 | GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
 | GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
-| POST | `/api/knowledge/bases/<id>/documents` | 上传 `.md`/`.txt`（multipart `file`），同步切块+embedding |
+| POST | `/api/knowledge/bases/<id>/documents` | 上传 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本（multipart `file`），同步切块+embedding |
 | DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
 | GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
@@ -566,7 +579,13 @@ def remark_order(order_id: int, note: str) -> dict:
 | `AGENT_KB_CHUNK_CHARS` | 三 | `800` | 切块字符数 |
 | `AGENT_KB_SEARCH_TOP_K` | 三 | `5` | 默认检索片段数 |
 | `AGENT_KB_SEARCH_MIN_SCORE` | 三 | `0.2` | 余弦相似度阈值 |
-| `AGENT_KB_MAX_DOCUMENT_BYTES` | 三 | `2097152` | 单文档上限 |
+| `AGENT_KB_MAX_DOCUMENT_BYTES` | 三 | `20971520` | 单文档上限（20MB） |
+| `AGENT_KB_MAX_CHUNKS` | 三 | `5000` | 单文档切块上限 |
+| `AGENT_KB_PDF_MAX_PAGES` | 三 | `500` | PDF 页数上限 |
+| `AGENT_KB_SHEET_MAX_ROWS` | 三 | `2000` | 每 sheet / 表格行数上限 |
+| `AGENT_KB_SHEET_MAX_COLS` | 三 | `50` | 每行/列上限 |
+| `AGENT_KB_MAX_SHEETS` | 三 | `50` | 单工作簿 sheet 数上限 |
+| `AGENT_KB_DOCX_MAX_BLOCKS` | 三 | `20000` | Word 段落/表格块上限 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的
 > `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。
@@ -705,6 +724,10 @@ cd ../deploy && docker compose up -d --no-build
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_hub_agent` 库；agent 工作区放在命名卷 `agent-workspaces`（挂到容器
 `/data/workspaces`，默认不启用工作区工具）。
+
+知识库上传链路：单文件 ≤20MB，nginx `client_max_body_size 25m`、`proxy_read_timeout` /
+`proxy_send_timeout` 300s，gunicorn `--timeout 300`。大文件同步解析/embedding 会占用一个
+worker；这是 v1 的已知取舍，后续再引入异步 worker。
 
 ### 可选：BGE-M3 embedding（NVIDIA GPU）
 

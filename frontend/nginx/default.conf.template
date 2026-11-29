@@ -17,12 +17,12 @@ server {
     index index.html;
 
     # 简历正文可能较长，放宽请求体上限
-    client_max_body_size 12m;
+    client_max_body_size 25m;
 
     # 代理超时要照顾慢响应：LLM 回复可能要几十秒
     proxy_connect_timeout 10s;
-    proxy_send_timeout 120s;
-    proxy_read_timeout 120s;
+    proxy_send_timeout 300s;
+    proxy_read_timeout 300s;
 
     # 上游通过变量传给 proxy_pass，主机名（server / agent）在请求时才用
     # Docker 内嵌 DNS 解析——这样 web 容器先于后端启动也不会启动失败

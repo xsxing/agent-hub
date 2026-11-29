@@ -141,8 +141,9 @@ def create_app(
     app.config["AUTH_SERVER_URL"] = auth_url or os.environ.get(
         "AUTH_SERVER_URL", DEFAULT_AUTH_SERVER_URL
     )
-    # 技能包/文档上传经 nginx 到达 agent；限制请求体，避免大包拖垮进程
-    app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024
+    # 技能包/文档上传经 nginx 到达 agent；限制请求体，避免大包拖垮进程。
+    # 知识库单文档上限 20MB，multipart 开销留余量到 25MB。
+    app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
     # deepseek 参数是 duck-typed 的 chat(messages, tools, temperature) 函数。
     # None 时用真 DeepSeek：配置按请求解析（全局 + 会话覆盖合并，经项目二转发），
     # 每次构造 openai 客户端（无网络调用，配置变更即时生效）。测试注入 fake 不变。

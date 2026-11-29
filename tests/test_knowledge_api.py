@@ -10,6 +10,7 @@ import pytest
 from agent.framework.config import Settings
 from agent.knowledge.embeddings import FakeEmbeddingProvider
 from tests.conftest import login, register
+from tests.test_knowledge_parsers import docx_bytes, pdf_bytes, xlsx_bytes
 
 DOC = """# 退款政策
 
@@ -58,10 +59,17 @@ def create_kb(agent_client, token: str, name: str = "退款政策", visibility: 
     )
 
 
-def upload(agent_client, token: str, kb_id: str, content: str = DOC, filename: str = "refund.md"):
+def upload(
+    agent_client,
+    token: str,
+    kb_id: str,
+    content: str | bytes = DOC,
+    filename: str = "refund.md",
+):
+    payload = content.encode() if isinstance(content, str) else content
     return agent_client.post(
         f"/api/knowledge/bases/{kb_id}/documents",
-        data={"file": (io.BytesIO(content.encode()), filename)},
+        data={"file": (io.BytesIO(payload), filename)},
         headers=auth(token),
         content_type="multipart/form-data",
     )
@@ -215,3 +223,87 @@ def test_status_endpoint(agent_client, agent_app, token, fake_embedding):
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
     status = agent_client.get("/api/knowledge/status", headers=auth(token)).get_json()
     assert status["configured"] is False
+
+
+def test_upload_supported_formats(agent_client, token, fake_embedding):
+    kb = create_kb(agent_client, token, name="格式测试").get_json()
+    cases = [
+        ("policy.pdf", pdf_bytes("REFUND 15 DAYS", pages=1)),
+        ("policy.docx", docx_bytes(headings=("退款政策",), paragraphs=("15 天内可退",))),
+        ("policy.xlsx", xlsx_bytes({"退款": [["条件", "天数"], ["商品完好", "15"]]})),
+        ("policy.csv", "条件,天数\n商品完好,15\n".encode()),
+        ("policy.tsv", "条件\t天数\n商品完好\t15\n".encode()),
+        ("policy.html", "<h1>退款政策</h1><p>15 天内可退</p>".encode()),
+        ("policy.json", '{"policy":"15 天内可退"}'.encode()),
+        ("policy.md", "# 退款政策\n\n15 天内可退".encode()),
+        ("policy.txt", "15 天内可退".encode()),
+    ]
+    for filename, content in cases:
+        response = upload(
+            agent_client, token, kb["id"], content=content, filename=filename
+        )
+        assert response.status_code == 201, (filename, response.data)
+        document = response.get_json()
+        assert document["status"] == "ready", filename
+        assert document["chunk_count"] > 0, filename
+
+
+def test_upload_rejects_and_marks_failed(agent_client, token, fake_embedding):
+    kb = create_kb(agent_client, token, name="错误格式").get_json()
+
+    image = upload(agent_client, token, kb["id"], content=b"fake", filename="a.png")
+    assert image.status_code == 400
+    assert image.get_json()["error"] == "unsupported_file_type"
+
+    legacy = upload(agent_client, token, kb["id"], content=b"fake", filename="a.doc")
+    assert legacy.status_code == 400
+    assert legacy.get_json()["error"] == "legacy_format"
+
+    detail = agent_client.get(
+        f"/api/knowledge/bases/{kb['id']}", headers=auth(token)
+    ).get_json()
+    assert detail["documents"] == []
+
+    bad_json = upload(
+        agent_client, token, kb["id"], content=b"{bad", filename="bad.json"
+    )
+    assert bad_json.status_code == 400
+    assert bad_json.get_json()["error"] == "parse_failed"
+
+    scanned = upload(
+        agent_client,
+        token,
+        kb["id"],
+        content=pdf_bytes("", pages=1),
+        filename="scan.pdf",
+    )
+    assert scanned.status_code == 400
+    assert scanned.get_json()["error"] == "no_text"
+
+    detail = agent_client.get(
+        f"/api/knowledge/bases/{kb['id']}", headers=auth(token)
+    ).get_json()
+    assert len(detail["documents"]) == 2
+    for document in detail["documents"]:
+        assert document["status"] == "failed"
+        assert document["chunk_count"] == 0
+        assert document["error"]
+
+
+def test_chunk_limit_marks_failed(agent_client, agent_app, token, fake_embedding):
+    agent_app.config["AGENT_SETTINGS"] = replace(
+        Settings(), kb_max_chunks=1, kb_chunk_chars=10, kb_chunk_overlap=0
+    )
+    kb = create_kb(agent_client, token, name="超长文档").get_json()
+    response = upload(
+        agent_client, token, kb["id"], content="甲" * 100, filename="long.md"
+    )
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "chunk_limit"
+
+    detail = agent_client.get(
+        f"/api/knowledge/bases/{kb['id']}", headers=auth(token)
+    ).get_json()
+    assert len(detail["documents"]) == 1
+    assert detail["documents"][0]["status"] == "failed"
+    assert detail["documents"][0]["chunk_count"] == 0

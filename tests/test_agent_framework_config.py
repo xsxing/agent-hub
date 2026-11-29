@@ -20,6 +20,13 @@ def _clear(monkeypatch):
         "AGENT_MAX_DELEGATE_DEPTH",
         "AGENT_MAX_TOTAL_LLM_CALLS",
         "AGENT_MAX_HANDOFFS",
+        "AGENT_KB_MAX_DOCUMENT_BYTES",
+        "AGENT_KB_MAX_CHUNKS",
+        "AGENT_KB_PDF_MAX_PAGES",
+        "AGENT_KB_SHEET_MAX_ROWS",
+        "AGENT_KB_SHEET_MAX_COLS",
+        "AGENT_KB_MAX_SHEETS",
+        "AGENT_KB_DOCX_MAX_BLOCKS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -40,6 +47,13 @@ def test_defaults(monkeypatch):
     assert settings.max_delegate_depth == 2
     assert settings.max_total_llm_calls == 32
     assert settings.max_handoffs == 3
+    assert settings.kb_max_document_bytes == 20 * 1024 * 1024
+    assert settings.kb_max_chunks == 5000
+    assert settings.kb_pdf_max_pages == 500
+    assert settings.kb_sheet_max_rows == 2000
+    assert settings.kb_sheet_max_cols == 50
+    assert settings.kb_max_sheets == 50
+    assert settings.kb_docx_max_blocks == 20000
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -86,6 +100,32 @@ def test_custom_values(monkeypatch):
     assert settings.mcp_direct is True
     assert settings.retention_days == 7
     assert settings.max_total_llm_calls == 64
+
+
+def test_kb_format_limits_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_KB_MAX_DOCUMENT_BYTES", "123456")
+    monkeypatch.setenv("AGENT_KB_MAX_CHUNKS", "7")
+    monkeypatch.setenv("AGENT_KB_PDF_MAX_PAGES", "9")
+    monkeypatch.setenv("AGENT_KB_SHEET_MAX_ROWS", "11")
+    monkeypatch.setenv("AGENT_KB_SHEET_MAX_COLS", "13")
+    monkeypatch.setenv("AGENT_KB_MAX_SHEETS", "15")
+    monkeypatch.setenv("AGENT_KB_DOCX_MAX_BLOCKS", "17")
+    settings = Settings.from_env()
+    assert settings.kb_max_document_bytes == 123456
+    assert settings.kb_max_chunks == 7
+    assert settings.kb_pdf_max_pages == 9
+    assert settings.kb_sheet_max_rows == 11
+    assert settings.kb_sheet_max_cols == 13
+    assert settings.kb_max_sheets == 15
+    assert settings.kb_docx_max_blocks == 17
+
+
+def test_invalid_kb_format_limit(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_KB_PDF_MAX_PAGES", "0")
+    with pytest.raises(ConfigError, match="AGENT_KB_PDF_MAX_PAGES"):
+        Settings.from_env()
 
 
 def test_blank_values_fall_back_to_defaults(monkeypatch):

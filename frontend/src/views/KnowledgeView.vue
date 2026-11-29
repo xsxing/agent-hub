@@ -163,8 +163,8 @@ onMounted(load);
       <div>
         <h1>知识库</h1>
         <p class="sub">
-          上传 Markdown / 文本，切块后用 BGE-M3 向量化；在助手会话里绑定后，agent 会通过
-          <code>search_knowledge</code> 检索并引用来源。
+          上传 PDF、Word、Excel、CSV/TSV、HTML、JSON、Markdown 或纯文本，切块后用 BGE-M3
+          向量化；在助手会话里绑定后，agent 会通过 <code>search_knowledge</code> 检索并引用来源。
         </p>
       </div>
     </header>
@@ -288,12 +288,22 @@ onMounted(load);
         <template v-else-if="detail">
           <p class="kb-desc">{{ detail.description || "无描述" }}</p>
           <div class="upload-row">
-            <input ref="fileInput" class="file-input" type="file" accept=".md,.markdown,.txt" @change="onFile" />
+            <input
+              ref="fileInput"
+              class="file-input"
+              type="file"
+              accept=".pdf,.docx,.md,.markdown,.xlsx,.csv,.tsv,.html,.htm,.json,.txt,.log,.yaml,.yml,.xml,.ini,.conf,.toml,.py,.js,.ts,.jsx,.tsx,.java,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.sql,.css,.scss,.vue"
+              @change="onFile"
+            />
             <button type="button" class="btn btn-primary" :disabled="uploading || detail.status !== 'active'" @click="pickFile">
-              {{ uploading ? "入库中…" : "上传文档" }}
+              {{ uploading ? "解析并入库中…" : "上传文档" }}
             </button>
-            <span class="hint-inline">支持 .md / .txt，v1 同步入库</span>
+            <span class="hint-inline">
+              支持 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本，单文件 ≤20MB；
+              扫描 PDF 需先 OCR
+            </span>
           </div>
+          <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
           <h3>文档 <span class="count">{{ detail.document_count }}</span></h3>
           <div v-if="!detail.documents || detail.documents.length === 0" class="hint">还没有文档。</div>
           <article v-for="doc in detail.documents" :key="doc.id" class="doc-card">
