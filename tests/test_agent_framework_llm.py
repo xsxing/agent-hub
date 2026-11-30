@@ -75,6 +75,25 @@ def _fake_httpx_response(status=401):
     return httpx2.Response(status, request=_fake_httpx_request())
 
 
+def _const(value):
+    """构造一个返回固定响应的 async completion 替身。"""
+
+    async def fake(**kwargs):
+        return value
+
+    return fake
+
+
+def _record(seen):
+    """构造一个记录入参并返回固定响应的 async completion 替身。"""
+
+    async def fake(**kwargs):
+        seen.update(kwargs)
+        return _response("ok")
+
+    return fake
+
+
 # ---------------------------------------------------------------------------
 # LitellmGateway：供应商映射
 # ---------------------------------------------------------------------------
@@ -88,21 +107,21 @@ def _fake_httpx_response(status=401):
         ("custom", "https://llm.example.com/v1", "my-model", "openai/my-model", True),
     ],
 )
-def test_litellm_provider_mapping(
+async def test_litellm_provider_mapping(
     monkeypatch, provider, base_url, model, expected_model, expect_api_base
 ):
     """三种 provider 的模型前缀与 api_base 映射符合约定。"""
     seen = {}
 
-    def fake_completion(**kwargs):
+    async def fake_completion(**kwargs):
         seen.update(kwargs)
         return _response("ok")
 
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    monkeypatch.setattr(litellm, "acompletion", fake_completion)
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.01)
 
     cfg = _config(provider, base_url=base_url, model=model)
-    result = LitellmGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
+    result = await LitellmGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
 
     assert result.content == "ok"
     assert seen["model"] == expected_model
@@ -114,18 +133,18 @@ def test_litellm_provider_mapping(
         assert "api_base" not in seen
 
 
-def test_litellm_model_already_prefixed_is_not_doubled(monkeypatch):
+async def test_litellm_model_already_prefixed_is_not_doubled(monkeypatch):
     """模型名已带相同前缀时不再重复拼接（防御性行为）。"""
     seen = {}
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: (seen.update(kwargs), _response("ok"))[1],
+        "acompletion",
+        _record(seen),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(provider="glm", base_url="https://glm.example/v4", model="openai/glm-4.6")
-    LitellmGateway().chat([], None, cfg)
+    await LitellmGateway().chat([], None, cfg)
     assert seen["model"] == "openai/glm-4.6"
 
 
@@ -134,17 +153,17 @@ def test_litellm_model_already_prefixed_is_not_doubled(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_litellm_sends_effort_when_supported(monkeypatch):
+async def test_litellm_sends_effort_when_supported(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: (seen.update(kwargs), _response("ok"))[1],
+        "acompletion",
+        _record(seen),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(reasoning_effort="high", supports_effort=True)
-    LitellmGateway().chat([], None, cfg)
+    await LitellmGateway().chat([], None, cfg)
     assert seen["reasoning_effort"] == "high"
 
 
@@ -156,45 +175,45 @@ def test_litellm_sends_effort_when_supported(monkeypatch):
         ("medium", True),  # 不在合法集合内
     ],
 )
-def test_litellm_omits_effort_when_not_applicable(monkeypatch, effort, supports_effort):
+async def test_litellm_omits_effort_when_not_applicable(monkeypatch, effort, supports_effort):
     seen = {}
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: (seen.update(kwargs), _response("ok"))[1],
+        "acompletion",
+        _record(seen),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(reasoning_effort=effort, supports_effort=supports_effort)
-    LitellmGateway().chat([], None, cfg)
+    await LitellmGateway().chat([], None, cfg)
     assert "reasoning_effort" not in seen
 
 
-def test_litellm_passes_tools_and_tool_choice(monkeypatch):
+async def test_litellm_passes_tools_and_tool_choice(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: (seen.update(kwargs), _response("ok"))[1],
+        "acompletion",
+        _record(seen),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     tools = [{"type": "function", "function": {"name": "add", "parameters": {}}}]
-    LitellmGateway().chat([], tools, _config())
+    await LitellmGateway().chat([], tools, _config())
     assert seen["tools"] == tools
     assert seen["tool_choice"] == "auto"
 
 
-def test_litellm_omits_tools_when_empty(monkeypatch):
+async def test_litellm_omits_tools_when_empty(monkeypatch):
     seen = {}
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: (seen.update(kwargs), _response("ok"))[1],
+        "acompletion",
+        _record(seen),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
-    LitellmGateway().chat([], [], _config())
+    await LitellmGateway().chat([], [], _config())
     assert "tools" not in seen
     assert "tool_choice" not in seen
 
@@ -204,46 +223,48 @@ def test_litellm_omits_tools_when_empty(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_litellm_parses_tool_calls(monkeypatch):
+async def test_litellm_parses_tool_calls(monkeypatch):
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: _response(
-            content="我先查一下",
-            tool_calls=[_tool_call("call_1", "create_resume", '{"title": "x"}')],
+        "acompletion",
+        _const(
+            _response(
+                content="我先查一下",
+                tool_calls=[_tool_call("call_1", "create_resume", '{"title": "x"}')],
+            )
         ),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
-    result = LitellmGateway().chat([], None, _config())
+    result = await LitellmGateway().chat([], None, _config())
     assert result.content == "我先查一下"
     assert result.tool_calls == [
         {"name": "create_resume", "arguments": {"title": "x"}, "id": "call_1"}
     ]
 
 
-def test_litellm_invalid_tool_arguments_raises_api_error(monkeypatch):
+async def test_litellm_invalid_tool_arguments_raises_api_error(monkeypatch):
     monkeypatch.setattr(
         litellm,
-        "completion",
-        lambda **kwargs: _response(tool_calls=[_tool_call("call_2", "add", "{not json}")]),
+        "acompletion",
+        _const(_response(tool_calls=[_tool_call("call_2", "add", "{not json}")])),
     )
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     with pytest.raises(LLMGatewayError) as info:
-        LitellmGateway().chat([], None, _config())
+        await LitellmGateway().chat([], None, _config())
     assert info.value.kind == "api"
     assert "tool_calls" in str(info.value)
 
 
-def test_litellm_empty_choices_raises_api_error(monkeypatch):
+async def test_litellm_empty_choices_raises_api_error(monkeypatch):
     response = _response("")
     response.choices = []
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: response)
+    monkeypatch.setattr(litellm, "acompletion", _const(response))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     with pytest.raises(LLMGatewayError) as info:
-        LitellmGateway().chat([], None, _config())
+        await LitellmGateway().chat([], None, _config())
     assert info.value.kind == "api"
 
 
@@ -252,11 +273,11 @@ def test_litellm_empty_choices_raises_api_error(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_litellm_reports_usage_cost_and_latency(monkeypatch):
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("ok", usage=_usage()))
+async def test_litellm_reports_usage_cost_and_latency(monkeypatch):
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0123)
 
-    result = LitellmGateway().chat([], None, _config())
+    result = await LitellmGateway().chat([], None, _config())
     assert result.usage == {
         "prompt_tokens": 10,
         "completion_tokens": 5,
@@ -266,24 +287,24 @@ def test_litellm_reports_usage_cost_and_latency(monkeypatch):
     assert result.latency_ms is not None and result.latency_ms >= 0
 
 
-def test_litellm_cost_failure_is_none_but_usage_kept(monkeypatch):
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("ok", usage=_usage()))
+async def test_litellm_cost_failure_is_none_but_usage_kept(monkeypatch):
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
 
     def boom(*args, **kwargs):
         raise ValueError("no pricing info")
 
     monkeypatch.setattr(litellm, "completion_cost", boom)
 
-    result = LitellmGateway().chat([], None, _config())
+    result = await LitellmGateway().chat([], None, _config())
     assert result.cost is None
     assert result.usage["total_tokens"] == 15
 
 
-def test_litellm_missing_usage_is_none(monkeypatch):
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("ok"))
+async def test_litellm_missing_usage_is_none(monkeypatch):
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok")))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
-    result = LitellmGateway().chat([], None, _config())
+    result = await LitellmGateway().chat([], None, _config())
     assert result.usage is None
 
 
@@ -308,27 +329,27 @@ def test_litellm_missing_usage_is_none(monkeypatch):
         (ValueError("unexpected"), "api"),
     ],
 )
-def test_litellm_error_classification(monkeypatch, exc, expected_kind):
-    def raise_error(**kwargs):
+async def test_litellm_error_classification(monkeypatch, exc, expected_kind):
+    async def raise_error(**kwargs):
         raise exc
 
-    monkeypatch.setattr(litellm, "completion", raise_error)
+    monkeypatch.setattr(litellm, "acompletion", raise_error)
 
     with pytest.raises(LLMGatewayError) as info:
-        LitellmGateway().chat([], None, _config())
+        await LitellmGateway().chat([], None, _config())
     assert info.value.kind == expected_kind
 
 
-def test_litellm_error_message_does_not_leak_api_key(monkeypatch):
+async def test_litellm_error_message_does_not_leak_api_key(monkeypatch):
     key = "sk-super-secret-value"
 
-    def raise_error(**kwargs):
+    async def raise_error(**kwargs):
         raise litellm.AuthenticationError(f"bad credential {key}", "deepseek", "deepseek-chat")
 
-    monkeypatch.setattr(litellm, "completion", raise_error)
+    monkeypatch.setattr(litellm, "acompletion", raise_error)
 
     with pytest.raises(LLMGatewayError) as info:
-        LitellmGateway().chat([], None, _config(api_key=key))
+        await LitellmGateway().chat([], None, _config(api_key=key))
     assert key not in str(info.value)
     assert "***" in str(info.value)
 
@@ -348,7 +369,7 @@ class _FakeClient:
         self.client_args = client_args if client_args is not None else {}
         self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
 
-    def _create(self, **kwargs):
+    async def _create(self, **kwargs):
         self.seen.update(kwargs)
         if self._error is not None:
             raise self._error
@@ -364,16 +385,16 @@ def _install_fake_openai(monkeypatch, *, response=None, error=None, seen=None, c
         holder["client"] = _FakeClient(response=response, error=error, seen=seen)
         return holder["client"]
 
-    monkeypatch.setattr(openai, "OpenAI", fake_openai)
+    monkeypatch.setattr(openai, "AsyncOpenAI", fake_openai)
     return captured, holder
 
 
-def test_openai_gateway_passes_model_and_client_args(monkeypatch):
+async def test_openai_gateway_passes_model_and_client_args(monkeypatch):
     seen = {}
     captured, _ = _install_fake_openai(monkeypatch, response=_response("ok"), seen=seen)
 
     cfg = _config(provider="glm", base_url="https://glm.example/v4", model="glm-4.6")
-    result = OpenAICompatibleGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
+    result = await OpenAICompatibleGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
 
     assert result.content == "ok"
     assert captured == {"api_key": cfg.api_key, "base_url": cfg.base_url}
@@ -381,22 +402,24 @@ def test_openai_gateway_passes_model_and_client_args(monkeypatch):
     assert seen["temperature"] == 0.3
 
 
-def test_openai_gateway_effort_respects_supports_effort(monkeypatch):
+async def test_openai_gateway_effort_respects_supports_effort(monkeypatch):
     seen = {}
     _install_fake_openai(monkeypatch, response=_response("ok"), seen=seen)
 
-    OpenAICompatibleGateway().chat([], None, _config(reasoning_effort="high", supports_effort=True))
+    await OpenAICompatibleGateway().chat(
+        [], None, _config(reasoning_effort="high", supports_effort=True)
+    )
     assert seen["reasoning_effort"] == "high"
 
     seen.clear()
     _install_fake_openai(monkeypatch, response=_response("ok"), seen=seen)
-    OpenAICompatibleGateway().chat(
+    await OpenAICompatibleGateway().chat(
         [], None, _config(reasoning_effort="high", supports_effort=False)
     )
     assert "reasoning_effort" not in seen
 
 
-def test_openai_gateway_passes_tools_and_parses_calls(monkeypatch):
+async def test_openai_gateway_passes_tools_and_parses_calls(monkeypatch):
     seen = {}
     _install_fake_openai(
         monkeypatch,
@@ -408,26 +431,26 @@ def test_openai_gateway_passes_tools_and_parses_calls(monkeypatch):
     )
     tools = [{"type": "function", "function": {"name": "get_resume"}}]
 
-    result = OpenAICompatibleGateway().chat([], tools, _config())
+    result = await OpenAICompatibleGateway().chat([], tools, _config())
     assert seen["tools"] == tools
     assert seen["tool_choice"] == "auto"
     assert result.tool_calls == [{"name": "get_resume", "arguments": {"id": "r1"}, "id": "call_9"}]
 
 
-def test_openai_gateway_invalid_arguments_raises_api_error(monkeypatch):
+async def test_openai_gateway_invalid_arguments_raises_api_error(monkeypatch):
     _install_fake_openai(
         monkeypatch,
         response=_response(tool_calls=[_tool_call("call_9", "add", "[bad")]),
     )
     with pytest.raises(LLMGatewayError) as info:
-        OpenAICompatibleGateway().chat([], None, _config())
+        await OpenAICompatibleGateway().chat([], None, _config())
     assert info.value.kind == "api"
 
 
-def test_openai_gateway_reports_usage_and_latency(monkeypatch):
+async def test_openai_gateway_reports_usage_and_latency(monkeypatch):
     _install_fake_openai(monkeypatch, response=_response("ok", usage=_usage()))
 
-    result = OpenAICompatibleGateway().chat([], None, _config())
+    result = await OpenAICompatibleGateway().chat([], None, _config())
     assert result.usage == {
         "prompt_tokens": 10,
         "completion_tokens": 5,
@@ -459,15 +482,15 @@ def test_openai_gateway_reports_usage_and_latency(monkeypatch):
         ),
     ],
 )
-def test_openai_gateway_error_classification(monkeypatch, exc, expected_kind):
+async def test_openai_gateway_error_classification(monkeypatch, exc, expected_kind):
     _install_fake_openai(monkeypatch, error=exc)
 
     with pytest.raises(LLMGatewayError) as info:
-        OpenAICompatibleGateway().chat([], None, _config())
+        await OpenAICompatibleGateway().chat([], None, _config())
     assert info.value.kind == expected_kind
 
 
-def test_openai_gateway_error_message_does_not_leak_api_key(monkeypatch):
+async def test_openai_gateway_error_message_does_not_leak_api_key(monkeypatch):
     key = "sk-another-secret"
     _install_fake_openai(
         monkeypatch,
@@ -477,19 +500,19 @@ def test_openai_gateway_error_message_does_not_leak_api_key(monkeypatch):
     )
 
     with pytest.raises(LLMGatewayError) as info:
-        OpenAICompatibleGateway().chat([], None, _config(api_key=key))
+        await OpenAICompatibleGateway().chat([], None, _config(api_key=key))
     assert key not in str(info.value)
     assert "***" in str(info.value)
 
 
-def test_both_gateways_share_response_shape(monkeypatch):
+async def test_both_gateways_share_response_shape(monkeypatch):
     """两个实现返回同一 LLMResponse 类型，便于运行时无感切换。"""
-    monkeypatch.setattr(litellm, "completion", lambda **kwargs: _response("a", usage=_usage()))
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("a", usage=_usage())))
     monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
     _install_fake_openai(monkeypatch, response=_response("b", usage=_usage()))
 
-    litellm_result = LitellmGateway().chat([], None, _config())
-    openai_result = OpenAICompatibleGateway().chat([], None, _config())
+    litellm_result = await LitellmGateway().chat([], None, _config())
+    openai_result = await OpenAICompatibleGateway().chat([], None, _config())
     assert isinstance(litellm_result, LLMResponse)
     assert isinstance(openai_result, LLMResponse)
     assert litellm_result.usage == openai_result.usage

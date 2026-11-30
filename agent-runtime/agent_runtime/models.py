@@ -23,10 +23,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .extensions import db
+from .extensions import Base
 
 
-class ChatSession(db.Model):
+class ChatSession(Base):
     """一次对话会话（聊天或简历），按 session_id（uuid4）标识。"""
 
     __tablename__ = "sessions"
@@ -53,7 +53,7 @@ class ChatSession(db.Model):
         }
 
 
-class Message(db.Model):
+class Message(Base):
     """会话内的一条消息，role 为 user / assistant / tool。"""
 
     __tablename__ = "messages"
@@ -86,7 +86,7 @@ class Message(db.Model):
 # ---------------------------------------------------------------------------
 
 
-class AgentRun(db.Model):
+class AgentRun(Base):
     """一次 agent 运行。
 
     ``status='running'`` 的行由部分唯一索引
@@ -124,7 +124,7 @@ class AgentRun(db.Model):
     )
 
 
-class AgentEvent(db.Model):
+class AgentEvent(Base):
     """一条持久化事件；``id`` 全局递增，即会话内的事件顺序。
 
     ``payload`` 保存 Event.model_dump(mode="json") 的完整结果；令牌、API Key
@@ -155,7 +155,7 @@ class AgentEvent(db.Model):
     )
 
 
-class AgentFile(db.Model):
+class AgentFile(Base):
     """数据库版 FileStore 的一个文件；(session_id, path) 唯一，按会话隔离。"""
 
     __tablename__ = "agent_files"

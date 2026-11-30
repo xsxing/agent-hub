@@ -1,39 +1,42 @@
-"""Hub Server：MCP 服务端 + 用户系统。"""
+"""Hub Server：FastAPI 应用工厂 + lifespan 启动自检 + MCP 原生挂载。"""
 
+from __future__ import annotations
+
+import logging
 import os
 import secrets
+from contextlib import asynccontextmanager
 
-from flask import Flask, jsonify
-from sqlalchemy import create_engine, inspect
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect
 
-from . import (
-    orders,  # noqa: F401  导入即注册工具
-    resumes,  # noqa: F401  导入即注册工具
-)
-from .admin import admin_bp
-from .auth import auth_bp
-from .extensions import db
-from .mcp_endpoint import mcp_bp
-from .model_config_admin import config_bp
+from . import orders, resumes  # noqa: F401  导入即注册工具
+from .admin import router as admin_router
+from .auth import router as auth_router
+from .extensions import DEFAULT_DATABASE_URL, build_engine
+from .mcp_app import MCPBearerAuth, create_mcp_bundle
+from .model_config_admin import router as model_config_router
+from .settings import configure_jwt_secret
 
-# 与 alembic/env.py 保持一致的开发默认值（本地 compose 的 db 服务）
-DEFAULT_DATABASE_URL = "postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server"
+logger = logging.getLogger(__name__)
 
 
-def create_app() -> Flask:
-    app = Flask(__name__)
-    app.config["MCP_PATH"] = os.environ.get("MCP_PATH", "/mcp")
-    app.config["SQLALCHEMY_DATABASE_URI"] = (
-        os.environ.get("HUB_SERVER_DATABASE_URL") or DEFAULT_DATABASE_URL
-    )
-    # 会话时区固定为 UTC，时间列统一按 UTC 存取
-    # pool_pre_ping：数据库容器可能在应用运行中被重启，取连接前先探活，
-    # 池里的死连接（如重启后的 AdminShutdown）自动重建，避免头几个请求 500
-    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-        "connect_args": {"options": "-c timezone=utc"},
-        "pool_pre_ping": True,
-    }
+async def _ensure_migrated(engine) -> None:
+    """启动自检：应用不再自己建表，库必须已经由 Alembic 迁移过。"""
+    async with engine.connect() as connection:
+        has_version = await connection.run_sync(
+            lambda sync_connection: inspect(sync_connection).has_table("alembic_version")
+        )
+    if not has_version:
+        raise RuntimeError(
+            "数据库还没有迁移（缺 alembic_version 表），请先执行 "
+            "alembic -c hub-server/hub_server/alembic.ini upgrade head"
+        )
 
+
+def _resolve_jwt_secret() -> str:
     jwt_secret = os.environ.get("JWT_SECRET")
     if jwt_secret and len(jwt_secret.encode("utf-8")) < 32:
         raise RuntimeError(
@@ -41,30 +44,59 @@ def create_app() -> Flask:
         )
     if not jwt_secret:
         # 多进程部署时各进程密钥不同，令牌会互不认可，所以生产环境必须显式配置
-        app.logger.warning("未设置 JWT_SECRET，本次进程使用随机密钥（重启或换进程后令牌失效）")
+        logger.warning("未设置 JWT_SECRET，本次进程使用随机密钥（重启或换进程后令牌失效）")
         jwt_secret = secrets.token_hex(32)
-    app.config["JWT_SECRET"] = jwt_secret
+    return jwt_secret
 
-    app.register_blueprint(auth_bp)
-    app.register_blueprint(admin_bp)
-    app.register_blueprint(config_bp)
-    app.register_blueprint(mcp_bp, url_prefix=app.config["MCP_PATH"])
 
-    db.init_app(app)
+def create_app() -> FastAPI:
+    """创建 FastAPI 应用；测试可注入环境变量后重复调用。"""
+    database_url = os.environ.get("HUB_SERVER_DATABASE_URL") or DEFAULT_DATABASE_URL
+    engine, sessionmaker = build_engine(database_url)
+    configure_jwt_secret(_resolve_jwt_secret())
 
-    @app.get("/health")
-    def health():
-        return jsonify({"status": "ok"})
+    mcp = create_mcp_bundle(sessionmaker)
 
-    # 启动自检：应用不再自己建表，库必须已经由 Alembic 迁移过
-    with app.app_context():
-        engine = create_engine(app.config["SQLALCHEMY_DATABASE_URI"])
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # 启动自检失败则拒绝启动（uvicorn 不会开始监听端口）
+        await _ensure_migrated(engine)
+        app.state.http_client = httpx.AsyncClient()
         try:
-            if not inspect(engine).has_table("alembic_version"):
-                raise RuntimeError(
-                    "数据库还没有迁移（缺 alembic_version 表），请先执行 "
-                    "alembic -c hub-server/hub_server/alembic.ini upgrade head"
-                )
+            async with mcp.lifespan():
+                yield
         finally:
-            engine.dispose()
+            await app.state.http_client.aclose()
+            await engine.dispose()
+
+    app = FastAPI(
+        title="Agent Hub - Hub Server",
+        version="1.0.0",
+        description="用户系统、MCP 工具服务端与全局模型配置",
+        lifespan=lifespan,
+    )
+    app.state.engine = engine
+    app.state.sessionmaker = sessionmaker
+    app.state.database_url = database_url
+
+    # 浏览器端经 gateway 访问；Bearer 鉴权不走 cookie，因此允许任意来源。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(MCPBearerAuth, session_factory=sessionmaker)
+
+    app.include_router(auth_router)
+    app.include_router(admin_router)
+    app.include_router(model_config_router)
+
+    # MCP 传输路由（/mcp、/sse、/messages/）直接追加到 FastAPI 路由表。
+    app.router.routes.extend(mcp.routes)
+
+    @app.get("/health", tags=["health"])
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     return app

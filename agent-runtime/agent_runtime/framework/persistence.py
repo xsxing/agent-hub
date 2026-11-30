@@ -1,7 +1,7 @@
 """持久化：运行记录、事件流、FileStore 与取消标记。
 
-本模块只依赖 SQLAlchemy Session 与 framework 的 pydantic 模型，不依赖 Flask；
-所有写操作自行 commit，读操作不改变数据。
+本模块只依赖 SQLAlchemy ``AsyncSession`` 与 framework 的 pydantic 模型；
+所有写操作自行 ``await commit()``，读操作不改变数据。
 
 - :class:`RunStore`：运行生命周期与单会话互斥（DB 部分唯一索引保证跨 worker）；
 - :class:`EventStore`：事件追加与按 ``after_id`` + ``limit`` 分页读取；
@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import builtins
 import datetime as dt
 import uuid
 from pathlib import Path
@@ -23,7 +25,7 @@ from pydantic import TypeAdapter
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, scoped_session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import AgentEvent, AgentFile, AgentRun
 from .models import Event, Usage
@@ -66,17 +68,17 @@ class RunStore:
     并发开始运行时数据库只允许一个成功，其余抛 :class:`SessionBusy`。
     """
 
-    def __init__(self, session: Session | scoped_session[Session]):
+    def __init__(self, session: AsyncSession):
         self._session = session
 
-    def start(self, session_id: str, agent: str) -> str:
+    async def start(self, session_id: str, agent: str) -> str:
         """创建一条 running 运行并返回 uuid4 run_id；冲突抛 SessionBusy。
 
         先回收超过 STALE_RUN_AFTER 的 running 记录（进程崩溃遗留），
         再插入新的 running；正常运行互斥仍由部分唯一索引保证。
         """
         now = _utc_now()
-        self._session.execute(
+        await self._session.execute(
             update(AgentRun)
             .where(
                 AgentRun.session_id == session_id,
@@ -85,7 +87,7 @@ class RunStore:
             )
             .values(status="error", finished_at=now)
         )
-        self._session.flush()
+        await self._session.flush()
 
         run_id = str(uuid.uuid4())
         self._session.add(
@@ -97,14 +99,14 @@ class RunStore:
             )
         )
         try:
-            self._session.commit()
+            await self._session.commit()
         except IntegrityError as exc:
             # 唯一索引冲突；回滚后调用方可继续处理其他请求
-            self._session.rollback()
+            await self._session.rollback()
             raise SessionBusy(f"会话 {session_id!r} 已有运行中的 agent") from exc
         return run_id
 
-    def finish(
+    async def finish(
         self,
         run_id: str,
         status: str,
@@ -119,15 +121,15 @@ class RunStore:
         }
         if metrics is not None:
             values["metrics"] = _metrics_json(metrics)
-        self._session.execute(update(AgentRun).where(AgentRun.id == run_id).values(**values))
-        self._session.commit()
+        await self._session.execute(update(AgentRun).where(AgentRun.id == run_id).values(**values))
+        await self._session.commit()
 
-    def request_cancel(self, session_id: str) -> bool:
+    async def request_cancel(self, session_id: str) -> bool:
         """把会话当前 running 运行标记为请求取消。
 
         返回是否确实更新了运行中的记录；对已结束/不存在返回 False（幂等）。
         """
-        result = self._session.execute(
+        result = await self._session.execute(
             update(AgentRun)
             .where(
                 AgentRun.session_id == session_id,
@@ -136,24 +138,28 @@ class RunStore:
             )
             .values(cancel_requested=True)
         )
-        self._session.commit()
+        await self._session.commit()
         return result.rowcount > 0  # type: ignore[attr-defined]
 
-    def is_cancelled(self, run_id: str) -> bool:
+    async def is_cancelled(self, run_id: str) -> bool:
         """读取取消标记；运行不存在时返回 False。"""
-        flag = self._session.scalar(select(AgentRun.cancel_requested).where(AgentRun.id == run_id))
+        flag = await self._session.scalar(
+            select(AgentRun.cancel_requested).where(AgentRun.id == run_id)
+        )
         return bool(flag)
 
-    def get(self, session_id: str) -> dict | None:
+    async def get(self, session_id: str) -> dict | None:
         """返回会话最近一条运行记录的 dict；没有运行返回 None。
 
         排序键为 started_at，id 只作为同一时刻的稳定兜底。
         """
-        row = self._session.scalars(
-            select(AgentRun)
-            .where(AgentRun.session_id == session_id)
-            .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
-            .limit(1)
+        row = (
+            await self._session.scalars(
+                select(AgentRun)
+                .where(AgentRun.session_id == session_id)
+                .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
+                .limit(1)
+            )
         ).first()
         if row is None:
             return None
@@ -168,10 +174,10 @@ class RunStore:
             "metrics": row.metrics,
         }
 
-    def usage(self, session_id: str) -> dict:
+    async def usage(self, session_id: str) -> dict:
         """聚合会话所有运行的 token/成本/耗时（缺失字段按 0 处理）。"""
-        rows = self._session.scalars(
-            select(AgentRun).where(AgentRun.session_id == session_id)
+        rows = (
+            await self._session.scalars(select(AgentRun).where(AgentRun.session_id == session_id))
         ).all()
         totals = {
             "prompt_tokens": 0,
@@ -195,30 +201,32 @@ class RunStore:
         return totals
 
 
-def purge_older_than(session: Session, cutoff: dt.datetime) -> dict[str, int]:
+async def purge_older_than(session: AsyncSession, cutoff: dt.datetime) -> dict[str, int]:
     """删除早于 cutoff 的运行、事件与文件，返回各类删除数量。
 
     cutoff 必须带时区；只删除 started_at/updated_at 早于它的记录，
     未过期会话不受影响。
     """
-    run_ids = list(session.scalars(select(AgentRun.id).where(AgentRun.started_at < cutoff)))
+    run_ids = list(await session.scalars(select(AgentRun.id).where(AgentRun.started_at < cutoff)))
     events = 0
     runs = 0
     if run_ids:
-        events = session.execute(delete(AgentEvent).where(AgentEvent.run_id.in_(run_ids))).rowcount  # type: ignore[attr-defined]
-        runs = session.execute(delete(AgentRun).where(AgentRun.id.in_(run_ids))).rowcount  # type: ignore[attr-defined]
-    files = session.execute(delete(AgentFile).where(AgentFile.updated_at < cutoff)).rowcount  # type: ignore[attr-defined]
-    session.commit()
+        events = (
+            await session.execute(delete(AgentEvent).where(AgentEvent.run_id.in_(run_ids)))
+        ).rowcount  # type: ignore[attr-defined]
+        runs = (await session.execute(delete(AgentRun).where(AgentRun.id.in_(run_ids)))).rowcount  # type: ignore[attr-defined]
+    files = (await session.execute(delete(AgentFile).where(AgentFile.updated_at < cutoff))).rowcount  # type: ignore[attr-defined]
+    await session.commit()
     return {"runs": runs, "events": events, "files": files}
 
 
 class EventStore:
     """事件流存储：追加事件、按会话分页读取并反序列化回 Event。"""
 
-    def __init__(self, session: Session | scoped_session[Session]):
+    def __init__(self, session: AsyncSession):
         self._session = session
 
-    def append(self, event: Event) -> int:
+    async def append(self, event: Event) -> int:
         """持久化一条事件并返回数据库生成的全局递增 id。
 
         payload 保存 ``event.model_dump(mode="json")``；事件内容不能含
@@ -235,12 +243,12 @@ class EventStore:
         )
         self._session.add(row)
         # flush 触发 Identity 生成，拿到 id 后再 commit
-        self._session.flush()
+        await self._session.flush()
         event_id = row.id
-        self._session.commit()
+        await self._session.commit()
         return event_id
 
-    def list(self, session_id: str, after_id: int = 0, limit: int = 100) -> list[Event]:
+    async def list(self, session_id: str, after_id: int = 0, limit: int = 100) -> list[Event]:
         """按 id 升序返回 ``id > after_id`` 的事件，最多 limit 条。
 
         分页语义：把上一页最后一条的 id 作为下一次的 ``after_id``，直到
@@ -248,14 +256,16 @@ class EventStore:
         """
         if limit <= 0:
             return []
-        rows = self._session.scalars(
-            select(AgentEvent)
-            .where(
-                AgentEvent.session_id == session_id,
-                AgentEvent.id > after_id,
+        rows = (
+            await self._session.scalars(
+                select(AgentEvent)
+                .where(
+                    AgentEvent.session_id == session_id,
+                    AgentEvent.id > after_id,
+                )
+                .order_by(AgentEvent.id.asc())
+                .limit(limit)
             )
-            .order_by(AgentEvent.id.asc())
-            .limit(limit)
         ).all()
         events: list[Event] = []
         for row in rows:
@@ -269,11 +279,11 @@ class EventStore:
 class FileStore(Protocol):
     """按会话隔离的文件存储协议（read/write/list/delete/exists）。"""
 
-    def read(self, session_id: str, path: str) -> bytes | None:
+    async def read(self, session_id: str, path: str) -> bytes | None:
         """读取文件；不存在返回 None。"""
         ...
 
-    def write(
+    async def write(
         self,
         session_id: str,
         path: str,
@@ -283,15 +293,15 @@ class FileStore(Protocol):
         """写入/覆盖文件。"""
         ...
 
-    def list(self, session_id: str, prefix: str = "") -> list[str]:
+    async def list(self, session_id: str, prefix: str = "") -> list[str]:
         """列出会话内以 prefix 开头的文件路径（POSIX 相对路径，升序）。"""
         ...
 
-    def delete(self, session_id: str, path: str) -> bool:
+    async def delete(self, session_id: str, path: str) -> bool:
         """删除文件；确实删除了返回 True，不存在返回 False。"""
         ...
 
-    def exists(self, session_id: str, path: str) -> bool:
+    async def exists(self, session_id: str, path: str) -> bool:
         """文件是否存在。"""
         ...
 
@@ -303,11 +313,11 @@ class DbFileStore:
     多个 worker 同时写同一路径时不会因唯一约束报错。
     """
 
-    def __init__(self, session: Session | scoped_session[Session]):
+    def __init__(self, session: AsyncSession):
         self._session = session
 
-    def read(self, session_id: str, path: str) -> bytes | None:
-        content = self._session.scalar(
+    async def read(self, session_id: str, path: str) -> bytes | None:
+        content = await self._session.scalar(
             select(AgentFile.content).where(
                 AgentFile.session_id == session_id,
                 AgentFile.path == path,
@@ -315,7 +325,7 @@ class DbFileStore:
         )
         return None if content is None else bytes(content)
 
-    def write(
+    async def write(
         self,
         session_id: str,
         path: str,
@@ -345,32 +355,34 @@ class DbFileStore:
                 },
             )
         )
-        self._session.execute(stmt)
-        self._session.commit()
+        await self._session.execute(stmt)
+        await self._session.commit()
 
-    def list(self, session_id: str, prefix: str = "") -> list[str]:
-        rows = self._session.scalars(
-            select(AgentFile.path)
-            .where(
-                AgentFile.session_id == session_id,
-                AgentFile.path.startswith(prefix, autoescape=True),
+    async def list(self, session_id: str, prefix: str = "") -> list[str]:
+        rows = (
+            await self._session.scalars(
+                select(AgentFile.path)
+                .where(
+                    AgentFile.session_id == session_id,
+                    AgentFile.path.startswith(prefix, autoescape=True),
+                )
+                .order_by(AgentFile.path.asc())
             )
-            .order_by(AgentFile.path.asc())
         ).all()
         return list(rows)
 
-    def delete(self, session_id: str, path: str) -> bool:
-        result = self._session.execute(
+    async def delete(self, session_id: str, path: str) -> bool:
+        result = await self._session.execute(
             delete(AgentFile).where(
                 AgentFile.session_id == session_id,
                 AgentFile.path == path,
             )
         )
-        self._session.commit()
+        await self._session.commit()
         return result.rowcount > 0  # type: ignore[attr-defined]
 
-    def exists(self, session_id: str, path: str) -> bool:
-        found = self._session.scalar(
+    async def exists(self, session_id: str, path: str) -> bool:
+        found = await self._session.scalar(
             select(AgentFile.id).where(
                 AgentFile.session_id == session_id,
                 AgentFile.path == path,
@@ -384,6 +396,7 @@ class LocalFileStore:
 
     仅用于开发/单机。所有路径先 ``resolve()`` 再校验必须位于会话根目录内，
     拒绝绝对路径、``..`` 与符号链接逃逸；缺失读取返回 None。
+    同步文件 IO 通过 ``asyncio.to_thread`` 执行，不阻塞事件循环。
     """
 
     def __init__(self, root: Path):
@@ -414,24 +427,33 @@ class LocalFileStore:
             raise ValueError(f"路径逃逸会话根目录: {path!r}")
         return target
 
-    def read(self, session_id: str, path: str) -> bytes | None:
+    async def read(self, session_id: str, path: str) -> bytes | None:
+        return await asyncio.to_thread(self._read_sync, session_id, path)
+
+    def _read_sync(self, session_id: str, path: str) -> bytes | None:
         target = self._resolve(session_id, path)
         if not target.is_file():
             return None
         return target.read_bytes()
 
-    def write(
+    async def write(
         self,
         session_id: str,
         path: str,
         content: bytes,
         content_type: str | None = None,  # 本地实现不保存 MIME，仅保持协议一致
     ) -> None:
+        await asyncio.to_thread(self._write_sync, session_id, path, content)
+
+    def _write_sync(self, session_id: str, path: str, content: bytes) -> None:
         target = self._resolve(session_id, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(bytes(content))
 
-    def list(self, session_id: str, prefix: str = "") -> list[str]:
+    async def list(self, session_id: str, prefix: str = "") -> builtins.list[str]:
+        return await asyncio.to_thread(self._list_sync, session_id, prefix)
+
+    def _list_sync(self, session_id: str, prefix: str) -> builtins.list[str]:
         root = self._session_root(session_id)
         if not root.is_dir():
             return []
@@ -445,12 +467,18 @@ class LocalFileStore:
                 paths.append(relative)
         return sorted(paths)
 
-    def delete(self, session_id: str, path: str) -> bool:
+    async def delete(self, session_id: str, path: str) -> bool:
+        return await asyncio.to_thread(self._delete_sync, session_id, path)
+
+    def _delete_sync(self, session_id: str, path: str) -> bool:
         target = self._resolve(session_id, path)
         if not target.is_file():
             return False
         target.unlink()
         return True
 
-    def exists(self, session_id: str, path: str) -> bool:
+    async def exists(self, session_id: str, path: str) -> bool:
+        return await asyncio.to_thread(self._exists_sync, session_id, path)
+
+    def _exists_sync(self, session_id: str, path: str) -> bool:
         return self._resolve(session_id, path).is_file()

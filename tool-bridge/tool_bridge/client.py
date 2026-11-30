@@ -1,14 +1,18 @@
-"""MCP 客户端封装：基于官方 SDK，把异步调用包成同步方法，并把异常归类。"""
+"""MCP 客户端封装：基于官方 SDK 的异步调用，并把异常归类。
+
+会话复用、按 token 隔离与空闲回收由 :mod:`tool_bridge.pool` 的原生异步会话池负责；
+这里只保留异常翻译与结果模型。
+"""
+
+from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import httpx2
 from mcp.client import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError as McpError
 
 from .pool import McpConnectionPool, Operation, get_pool
@@ -81,27 +85,13 @@ class McpClient:
     ):
         self.url = url
         self.timeout = timeout
-        # 默认使用进程内单例池；测试可注入独立池以隔离状态。
-        self._pool = pool if pool is not None else get_pool()
+        # 默认池按事件循环延迟获取；测试可注入独立池以隔离状态。
+        self._pool = pool
 
-    @asynccontextmanager
-    async def _session(self, token: str | None):
-        headers = {"Accept": "application/json, text/event-stream"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        try:
-            # trust_env=False：MCP 端点始终是内部服务，不能继承开发者 shell/系统里的
-            # HTTP(S)_PROXY / ALL_PROXY。否则 127.0.0.1 会被代理转发，代理连不到本机
-            # MCP 服务时返回 502，表现为"工具服务返回异常状态（HTTP 502）"。
-            async with httpx2.AsyncClient(
-                headers=headers, timeout=self.timeout, trust_env=False
-            ) as http:
-                async with streamable_http_client(self.url, http_client=http) as (read, write):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        yield session
-        except Exception as exc:
-            raise self._translate(_unwrap(exc)) from None
+    def _ensure_pool(self) -> McpConnectionPool:
+        if self._pool is None:
+            self._pool = get_pool()
+        return self._pool
 
     def _translate(self, exc: BaseException) -> Exception:
         if isinstance(exc, McpError):
@@ -117,40 +107,24 @@ class McpClient:
     # ---------- 异步接口 ----------
 
     async def alist_tools(self, token: str | None = None) -> list[ToolInfo]:
-        async with self._session(token) as session:
-            return await _list_tools_operation(session)
+        return await self._run(token, _list_tools_operation)
 
     async def acall_tool(
         self, name: str, arguments: dict | None = None, token: str | None = None
     ) -> ToolResult:
-        async with self._session(token) as session:
-            return await _call_tool_operation(name, arguments)(session)
+        return await self._run(token, _call_tool_operation(name, arguments))
 
-    # ---------- 同步接口（Flask 视图里直接用）----------
-
-    def list_tools(self, token: str | None = None) -> list[ToolInfo]:
-        return self._run_pool(token, _list_tools_operation)
-
-    def call_tool(
-        self, name: str, arguments: dict | None = None, token: str | None = None
-    ) -> ToolResult:
-        return self._run_pool(token, _call_tool_operation(name, arguments))
-
-    def _run_pool(self, token: str | None, operation: Operation) -> Any:
-        self._ensure_not_in_event_loop()
+    async def _run(self, token: str | None, operation: Operation) -> Any:
         try:
-            return self._pool.run(self.url, token, operation, self.timeout)
+            return await self._ensure_pool().run(self.url, token, operation, self.timeout)
+        except asyncio.CancelledError:
+            raise
         except TimeoutError as exc:
             raise McpCallError("network", f"调用 MCP 服务超时 {self.url}: {exc}") from None
         except Exception as exc:
             raise self._translate(_unwrap(exc)) from None
-        except BaseException as exc:
-            raise self._translate(_unwrap(exc)) from None
 
-    @staticmethod
-    def _ensure_not_in_event_loop() -> None:
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        raise RuntimeError("已经在事件循环里，请改用 alist_tools / acall_tool")
+    async def aclose(self) -> None:
+        """关闭该客户端使用的池（可重复调用）。"""
+        if self._pool is not None:
+            await self._pool.close_all()

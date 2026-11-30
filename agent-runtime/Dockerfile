@@ -1,4 +1,4 @@
-# Agent Runtime（agent-runtime）镜像：AI agent 服务（Flask + DeepSeek）
+# Agent Runtime（agent-runtime）镜像：AI agent 服务（FastAPI + uvicorn + DeepSeek）
 # 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
 # uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
 #   以仓库根为上下文构建：docker build -t agent-hub-agent-runtime:dev . -f agent-runtime/Dockerfile
@@ -31,7 +31,7 @@ USER demo
 
 EXPOSE 8000
 
-# DEEPSEEK_API_KEY 由应用自身在启动时校验（无 Key fail fast），这里直接透传即可
-# --timeout 300 与 nginx 的 proxy_read_timeout 300s 对齐：agent 主路径同步调
-# DeepSeek，一次回复（尤其工具调用循环）可能几十秒，默认 30s 会被 master 杀掉、客户端拿到 502
-CMD ["gunicorn", "--workers", "2", "--threads", "4", "--worker-tmp-dir", "/dev/shm", "--timeout", "300", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "agent_runtime.wsgi:app"]
+# 数据库迁移自检在应用 lifespan 中完成，失败即拒绝启动。
+# agent 主路径的一次回复（尤其工具调用循环）可能几十秒；uvicorn 默认不限制
+# 请求处理时长，nginx 的 proxy_read_timeout 300s 与之对齐即可。
+CMD ["uvicorn", "agent_runtime.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--access-log"]

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
-import io
 from dataclasses import replace
 
 import pytest
-from agent_runtime.extensions import db
 from agent_runtime.framework.config import Settings
 from agent_runtime.kb_worker import process_claimed_job
 from agent_runtime.knowledge.embeddings import EmbeddingUnavailable, FakeEmbeddingProvider
@@ -22,21 +20,21 @@ def auth(token: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def admin_token(client):
-    register(client, "jobadmin")
-    return login(client, "jobadmin")["access_token"]
+async def admin_token(client):
+    await register(client, "jobadmin")
+    return (await login(client, "jobadmin"))["access_token"]
 
 
 @pytest.fixture
-def token(client, admin_token):
-    register(client, "jobuser")
-    return login(client, "jobuser")["access_token"]
+async def token(client, admin_token):
+    await register(client, "jobuser")
+    return (await login(client, "jobuser"))["access_token"]
 
 
 @pytest.fixture
-def token_b(client, admin_token, token):
-    register(client, "jobother")
-    return login(client, "jobother")["access_token"]
+async def token_b(client, admin_token, token):
+    await register(client, "jobother")
+    return (await login(client, "jobother"))["access_token"]
 
 
 @pytest.fixture
@@ -53,42 +51,41 @@ class FailingProvider:
         raise EmbeddingUnavailable("embedding 服务不可用")
 
 
-def create_kb(agent_client, token: str, name: str = "任务测试", visibility: str = "private"):
-    response = agent_client.post(
+async def create_kb(agent_client, token: str, name: str = "任务测试", visibility: str = "private"):
+    response = await agent_client.post(
         "/api/knowledge/bases",
         json={"name": name, "description": "任务测试", "visibility": visibility},
         headers=auth(token),
     )
-    assert response.status_code == 201, response.data
-    return response.get_json()
+    assert response.status_code == 201, response.text
+    return response.json()
 
 
-def upload_jobs(agent_client, token: str, kb_id: str, files: list[tuple[str, bytes]]):
-    data = {"files": [(io.BytesIO(content), filename) for filename, content in files]}
-    return agent_client.post(
+async def upload_jobs(agent_client, token: str, kb_id: str, files: list[tuple[str, bytes]]):
+    payload = [("files", (filename, content)) for filename, content in files]
+    return await agent_client.post(
         f"/api/knowledge/bases/{kb_id}/documents/jobs",
-        data=data,
+        files=payload,
         headers=auth(token),
-        content_type="multipart/form-data",
     )
 
 
-def process_next(agent_app) -> None:
-    with agent_app.app_context():
-        job = claim_job()
+async def process_next(agent_app) -> None:
+    async with agent_app.state.sessionmaker() as session:
+        job = await claim_job(session)
         assert job is not None
-        process_claimed_job(agent_app, job, agent_app.config["AGENT_SETTINGS"])
+        await process_claimed_job(agent_app, session, job, agent_app.config["AGENT_SETTINGS"])
 
 
-def job_payload(agent_client, token: str, job_id: str) -> dict:
-    response = agent_client.get(f"/api/knowledge/jobs/{job_id}", headers=auth(token))
-    assert response.status_code == 200, response.data
-    return response.get_json()
+async def job_payload(agent_client, token: str, job_id: str) -> dict:
+    response = await agent_client.get(f"/api/knowledge/jobs/{job_id}", headers=auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
-def test_async_upload_and_worker_ready(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    response = upload_jobs(
+async def test_async_upload_and_worker_ready(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    response = await upload_jobs(
         agent_client,
         token,
         kb["id"],
@@ -97,69 +94,69 @@ def test_async_upload_and_worker_ready(agent_client, agent_app, token, fake_embe
             ("b.txt", "纯文本内容".encode()),
         ],
     )
-    assert response.status_code == 202, response.data
-    jobs = response.get_json()["jobs"]
+    assert response.status_code == 202, response.text
+    jobs = response.json()["jobs"]
     assert len(jobs) == 2
     assert all(job["status"] == "queued" for job in jobs)
 
-    process_next(agent_app)
-    ready = [job_payload(agent_client, token, job["id"]) for job in jobs]
+    await process_next(agent_app)
+    ready = [await job_payload(agent_client, token, job["id"]) for job in jobs]
     assert any(job["status"] == "ready" for job in ready)
 
-    with agent_app.app_context():
-        remaining = claim_job()
+    async with agent_app.state.sessionmaker() as session:
+        remaining = await claim_job(session)
         assert remaining is not None
-        process_claimed_job(agent_app, remaining, agent_app.config["AGENT_SETTINGS"])
-    ready = [job_payload(agent_client, token, job["id"]) for job in jobs]
+        await process_claimed_job(agent_app, session, remaining, agent_app.config["AGENT_SETTINGS"])
+    ready = [await job_payload(agent_client, token, job["id"]) for job in jobs]
     assert all(job["status"] == "ready" for job in ready)
     assert all(job["attempts"] == 1 for job in ready)
     assert all(job["chunk_count"] > 0 for job in ready)
 
 
-def test_batch_validation_all_or_nothing(agent_client, agent_app, token):
-    kb = create_kb(agent_client, token)
-    response = upload_jobs(
+async def test_batch_validation_all_or_nothing(agent_client, agent_app, token):
+    kb = await create_kb(agent_client, token)
+    response = await upload_jobs(
         agent_client,
         token,
         kb["id"],
         [("ok.md", b"# ok"), ("bad.png", b"fake")],
     )
     assert response.status_code == 400
-    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token)).get_json()
+    listing = (await agent_client.get("/api/knowledge/jobs", headers=auth(token))).json()
     assert listing["total"] == 0
 
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), kb_batch_max_files=1)
-    response = upload_jobs(
+    response = await upload_jobs(
         agent_client, token, kb["id"], [("a.md", b"# a\n\nbody"), ("b.md", b"# b\n\nbody")]
     )
     assert response.status_code == 400
-    assert response.get_json()["error"] == "batch_too_many"
+    assert response.json()["detail"]["code"] == "batch_too_many"
 
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), kb_batch_max_bytes=10)
-    response = upload_jobs(agent_client, token, kb["id"], [("a.md", b"x" * 20)])
+    response = await upload_jobs(agent_client, token, kb["id"], [("a.md", b"x" * 20)])
     assert response.status_code == 413
 
 
-def test_duplicate_checksum_is_skipped(agent_client, token, fake_embedding):
-    kb = create_kb(agent_client, token)
+async def test_duplicate_checksum_is_skipped(agent_client, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
     payload = b"# duplicate\n\nsame content"
-    first = upload_jobs(agent_client, token, kb["id"], [("a.md", payload)])
+    first = await upload_jobs(agent_client, token, kb["id"], [("a.md", payload)])
     assert first.status_code == 202
-    second = upload_jobs(agent_client, token, kb["id"], [("b.md", payload)])
+    second = await upload_jobs(agent_client, token, kb["id"], [("b.md", payload)])
     assert second.status_code == 202
-    body = second.get_json()
+    body = second.json()
     assert body["jobs"] == []
     assert body["skipped"][0]["reason"] == "exists"
-    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token)).get_json()
+    listing = (await agent_client.get("/api/knowledge/jobs", headers=auth(token))).json()
     assert listing["total"] == 1
 
 
-def test_list_pagination_filters_and_permissions(
+async def test_list_pagination_filters_and_permissions(
     agent_client, admin_token, token, token_b, fake_embedding
 ):
-    kb = create_kb(agent_client, token)
+    kb = await create_kb(agent_client, token)
     for index in range(3):
-        response = upload_jobs(
+        response = await upload_jobs(
             agent_client,
             token,
             kb["id"],
@@ -167,145 +164,150 @@ def test_list_pagination_filters_and_permissions(
         )
         assert response.status_code == 202
 
-    page = agent_client.get("/api/knowledge/jobs?limit=2&offset=0", headers=auth(token)).get_json()
+    page = (
+        await agent_client.get("/api/knowledge/jobs?limit=2&offset=0", headers=auth(token))
+    ).json()
     assert len(page["items"]) == 2
     assert page["total"] == 3
-    offset = agent_client.get(
-        "/api/knowledge/jobs?limit=2&offset=2", headers=auth(token)
-    ).get_json()
+    offset = (
+        await agent_client.get("/api/knowledge/jobs?limit=2&offset=2", headers=auth(token))
+    ).json()
     assert len(offset["items"]) == 1
 
-    filtered = agent_client.get(
-        "/api/knowledge/jobs?status=queued&q=policy-1", headers=auth(token)
-    ).get_json()
+    filtered = (
+        await agent_client.get("/api/knowledge/jobs?status=queued&q=policy-1", headers=auth(token))
+    ).json()
     assert filtered["total"] == 1
     assert filtered["items"][0]["filename"] == "policy-1.md"
 
-    assert agent_client.get("/api/knowledge/jobs", headers=auth(token_b)).get_json()["total"] == 0
-    assert (
-        agent_client.get("/api/knowledge/jobs", headers=auth(admin_token)).get_json()["total"] == 3
-    )
+    assert (await agent_client.get("/api/knowledge/jobs", headers=auth(token_b))).json()[
+        "total"
+    ] == 0
+    assert (await agent_client.get("/api/knowledge/jobs", headers=auth(admin_token))).json()[
+        "total"
+    ] == 3
 
 
-def test_retry_failed_job(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    job = upload_jobs(agent_client, token, kb["id"], [("a.md", b"# retry me\n\nbody")]).get_json()[
-        "jobs"
-    ][0]
+async def test_retry_failed_job(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    job = (
+        await upload_jobs(agent_client, token, kb["id"], [("a.md", b"# retry me\n\nbody")])
+    ).json()["jobs"][0]
 
     agent_app.config["EMBEDDING_PROVIDER"] = FailingProvider()
-    process_next(agent_app)
-    failed = job_payload(agent_client, token, job["id"])
+    await process_next(agent_app)
+    failed = await job_payload(agent_client, token, job["id"])
     assert failed["status"] == "failed"
     assert failed["error"]
 
-    retried = agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
+    retried = await agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
     assert retried.status_code == 200
-    assert retried.get_json()["status"] == "queued"
+    assert retried.json()["status"] == "queued"
 
     agent_app.config["EMBEDDING_PROVIDER"] = fake_embedding
-    process_next(agent_app)
-    ready = job_payload(agent_client, token, job["id"])
+    await process_next(agent_app)
+    ready = await job_payload(agent_client, token, job["id"])
     assert ready["status"] == "ready", ready
     assert ready["attempts"] == 2
     assert ready["chunk_count"] > 0
 
 
-def test_cancel_queued_and_running(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    queued = upload_jobs(
-        agent_client, token, kb["id"], [("queued.md", b"# queued\n\nbody")]
-    ).get_json()["jobs"][0]
-    response = agent_client.post(f"/api/knowledge/jobs/{queued['id']}/cancel", headers=auth(token))
+async def test_cancel_queued_and_running(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    queued = (
+        await upload_jobs(agent_client, token, kb["id"], [("queued.md", b"# queued\n\nbody")])
+    ).json()["jobs"][0]
+    response = await agent_client.post(
+        f"/api/knowledge/jobs/{queued['id']}/cancel", headers=auth(token)
+    )
     assert response.status_code == 200
-    assert response.get_json()["status"] == "cancelled"
+    assert response.json()["status"] == "cancelled"
 
-    running = upload_jobs(
-        agent_client, token, kb["id"], [("running.md", b"# running\n\nbody")]
-    ).get_json()["jobs"][0]
-    with agent_app.app_context():
-        job = claim_job()
+    running = (
+        await upload_jobs(agent_client, token, kb["id"], [("running.md", b"# running\n\nbody")])
+    ).json()["jobs"][0]
+    async with agent_app.state.sessionmaker() as session:
+        job = await claim_job(session)
         assert job is not None
         assert job.id == running["id"]
         running_id = job.id
-    response = agent_client.post(f"/api/knowledge/jobs/{running['id']}/cancel", headers=auth(token))
+    response = await agent_client.post(
+        f"/api/knowledge/jobs/{running['id']}/cancel", headers=auth(token)
+    )
     assert response.status_code == 200
-    assert response.get_json()["cancel_requested"] is True
-    with agent_app.app_context():
-        job = db.session.get(KbJob, running_id)
-        process_claimed_job(agent_app, job, agent_app.config["AGENT_SETTINGS"])
-    cancelled = job_payload(agent_client, token, running["id"])
+    assert response.json()["cancel_requested"] is True
+    async with agent_app.state.sessionmaker() as session:
+        job = await session.get(KbJob, running_id)
+        await process_claimed_job(agent_app, session, job, agent_app.config["AGENT_SETTINGS"])
+    cancelled = await job_payload(agent_client, token, running["id"])
     assert cancelled["status"] == "cancelled", cancelled
     assert cancelled["chunk_count"] == 0
 
 
-def test_stale_running_job_is_failed(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    job_data = upload_jobs(
-        agent_client, token, kb["id"], [("stale.md", b"# stale\n\nbody")]
-    ).get_json()["jobs"][0]
-    with agent_app.app_context():
-        job = claim_job()
+async def test_stale_running_job_is_failed(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    job_data = (
+        await upload_jobs(agent_client, token, kb["id"], [("stale.md", b"# stale\n\nbody")])
+    ).json()["jobs"][0]
+    async with agent_app.state.sessionmaker() as session:
+        job = await claim_job(session)
         assert job is not None
         job.started_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
-        db.session.commit()
-        recovered = recover_stale_jobs(replace(Settings(), kb_job_stale_seconds=1))
+        await session.commit()
+        recovered = await recover_stale_jobs(session, replace(Settings(), kb_job_stale_seconds=1))
         assert recovered == 1
-    stale = job_payload(agent_client, token, job_data["id"])
+    stale = await job_payload(agent_client, token, job_data["id"])
     assert stale["status"] == "failed"
     assert "超时" in stale["error"]
 
 
-def test_invalid_state_transitions(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    job = upload_jobs(agent_client, token, kb["id"], [("ready.md", b"# ready\n\nbody")]).get_json()[
-        "jobs"
-    ][0]
-    process_next(agent_app)
-    payload = job_payload(agent_client, token, job["id"])
+async def test_invalid_state_transitions(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    job = (
+        await upload_jobs(agent_client, token, kb["id"], [("ready.md", b"# ready\n\nbody")])
+    ).json()["jobs"][0]
+    await process_next(agent_app)
+    payload = await job_payload(agent_client, token, job["id"])
     assert payload["status"] == "ready", payload.get("error")
-    retry = agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
-    cancel = agent_client.post(f"/api/knowledge/jobs/{job['id']}/cancel", headers=auth(token))
+    retry = await agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token))
+    cancel = await agent_client.post(f"/api/knowledge/jobs/{job['id']}/cancel", headers=auth(token))
     assert retry.status_code == 409
     assert cancel.status_code == 409
 
 
-def test_shared_job_permissions(agent_client, admin_token, token_b, fake_embedding):
-    kb = create_kb(agent_client, admin_token, name="共享任务", visibility="shared")
-    job = upload_jobs(
-        agent_client, admin_token, kb["id"], [("shared.md", b"# shared\n\nbody")]
-    ).get_json()["jobs"][0]
-    listing = agent_client.get("/api/knowledge/jobs", headers=auth(token_b)).get_json()
+async def test_shared_job_permissions(agent_client, admin_token, token_b, fake_embedding):
+    kb = await create_kb(agent_client, admin_token, name="共享任务", visibility="shared")
+    job = (
+        await upload_jobs(agent_client, admin_token, kb["id"], [("shared.md", b"# shared\n\nbody")])
+    ).json()["jobs"][0]
+    listing = (await agent_client.get("/api/knowledge/jobs", headers=auth(token_b))).json()
     assert any(item["id"] == job["id"] for item in listing["items"])
     assert (
-        agent_client.post(
-            f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token_b)
-        ).status_code
-        == 403
-    )
+        await agent_client.post(f"/api/knowledge/jobs/{job['id']}/retry", headers=auth(token_b))
+    ).status_code == 403
 
 
-def test_worker_without_embedding(agent_client, agent_app, token):
-    kb = create_kb(agent_client, token)
-    job = upload_jobs(
-        agent_client, token, kb["id"], [("no-embed.md", b"# no embed\n\nbody")]
-    ).get_json()["jobs"][0]
+async def test_worker_without_embedding(agent_client, agent_app, token):
+    kb = await create_kb(agent_client, token)
+    job = (
+        await upload_jobs(agent_client, token, kb["id"], [("no-embed.md", b"# no embed\n\nbody")])
+    ).json()["jobs"][0]
     agent_app.config["EMBEDDING_PROVIDER"] = None
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
-    process_next(agent_app)
-    failed = job_payload(agent_client, token, job["id"])
+    await process_next(agent_app)
+    failed = await job_payload(agent_client, token, job["id"])
     assert failed["status"] == "failed"
     assert "未配置" in failed["error"]
 
 
-def test_claim_once_per_job(agent_client, agent_app, token, fake_embedding):
-    kb = create_kb(agent_client, token)
-    upload_jobs(agent_client, token, kb["id"], [("a.md", b"# a\n\nbody")])
-    upload_jobs(agent_client, token, kb["id"], [("b.md", b"# b\n\nbody")])
-    with agent_app.app_context():
-        first = claim_job()
-        second = claim_job()
-        third = claim_job()
+async def test_claim_once_per_job(agent_client, agent_app, token, fake_embedding):
+    kb = await create_kb(agent_client, token)
+    await upload_jobs(agent_client, token, kb["id"], [("a.md", b"# a\n\nbody")])
+    await upload_jobs(agent_client, token, kb["id"], [("b.md", b"# b\n\nbody")])
+    async with agent_app.state.sessionmaker() as session:
+        first = await claim_job(session)
+        second = await claim_job(session)
+        third = await claim_job(session)
         assert first is not None and second is not None
         assert first.id != second.id
         assert third is None

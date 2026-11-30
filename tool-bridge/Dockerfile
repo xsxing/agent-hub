@@ -1,4 +1,4 @@
-# Tool Bridge（tool-bridge）镜像：调用 MCP 的一方（Flask REST 服务）
+# Tool Bridge（tool-bridge）镜像：调用 MCP 的一方（FastAPI/ASGI 服务）
 # 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
 # uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
 #   以仓库根为上下文构建：docker build -t agent-hub-tool-bridge:dev . -f tool-bridge/Dockerfile
@@ -29,6 +29,5 @@ USER demo
 
 EXPOSE 8000
 
-# --timeout 120 与 nginx 的 proxy_read_timeout 120s 对齐：MCP 调用链路慢时
-# 默认 30s 就会被 master 杀掉、客户端拿到 502
-CMD ["gunicorn", "--workers", "2", "--timeout", "120", "--bind", "0.0.0.0:8000", "--access-logfile", "-", "tool_bridge.wsgi:app"]
+# uvicorn 直接加载模块级 ASGI app；worker 数按并发压测结果配置。
+CMD ["uvicorn", "tool_bridge.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]

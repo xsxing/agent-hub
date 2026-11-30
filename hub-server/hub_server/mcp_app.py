@@ -1,35 +1,26 @@
-"""标准 MCP 服务端（官方 SDK）：Streamable HTTP、SSE、tools/resources/prompts。
+"""标准 MCP 服务端（官方 SDK）原生挂在 FastAPI 上。
 
-进程模型：
-
-- Starlette 顶层路由按顺序匹配 ``/mcp``、``/sse``、``/messages/``，其余请求回落到
-  由 :class:`a2wsgi.WSGIMiddleware` 包装的现有 Flask 应用（``/api``、``/health``）。
+- ``/mcp``（Streamable HTTP）、``/sse`` + ``/messages/``（SSE）由 SDK 的 ASGI
+  应用处理；FastAPI 的 lifespan 显式组合各 session manager 的 lifespan。
 - 鉴权在 ASGI 层完成：MCP 路径必须携带 ``Authorization: Bearer <access_token>``，
-  在 Flask app context 中调用 :func:`hub_server.auth.user_from_access_token`，成功后把
-  用户信息写入 ASGI ``scope["state"]``；失败直接返回 401（JSON-RPC error + 协议头），
-  不进入 MCP 协议处理，日志只记录失败原因，不记录令牌。
-- MCP 的 ``ServerMiddleware`` 在每个请求内把当前用户放进 ContextVar，并给 handler 提供
-  Flask app context / ``g.user``。resources/prompts/tools 都通过
-  :func:`asyncio.to_thread` 调用现有同步业务代码，避免阻塞事件循环。
-
-保留 Flask 的旧 ``/mcp`` blueprint（``hub_server.mcp_endpoint``）用于兼容既有单元测试与
-非 ASGI 入口；生产由 ``hub_server.asgi:app`` 提供服务，本模块的 ``/mcp`` 路由先于 Flask
-fallback 匹配，因此实际请求永远不会落到旧实现。
+  用异步会话验签并回库确认用户，成功后把用户写入 ``scope["state"]``；失败直接
+  返回 401（JSON-RPC error + 协议头），不进入 MCP 协议处理，日志不记录令牌。
+- 用户身份与异步会话工厂通过 ContextVar 传给 tools/resources/prompts；
+  handler 全部是 async 函数，直接调用异步业务函数，不再有同步应用上下文
+  或 ``asyncio.to_thread`` 桥接。
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextvars
 import inspect
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
-from typing import Any, cast
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
 
-from a2wsgi import WSGIMiddleware
-from flask import Flask, g
+from fastapi import HTTPException
 from mcp.server.context import HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer, UserMessage
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError
@@ -37,36 +28,40 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, TextContent
 from mcp_types import Resource as MCPResource
 from sqlalchemy import select
-from starlette.applications import Starlette
-from starlette.routing import Mount, Route
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import orders as _orders  # noqa: F401  导入即注册工具
 from . import resumes as _resumes  # noqa: F401  导入即注册工具
-from .auth import AuthError, user_from_access_token
-from .extensions import db
-from .models import Order, Resume, User
+from .auth import (
+    CurrentUser,
+    peek_current_user,
+    reset_current_user,
+    set_current_user,
+    user_from_access_token,
+)
+from .extensions import reset_session_factory, set_session_factory
+from .models import Order, Resume
 from .tools import TOOLS, call_tool
 
 logger = logging.getLogger(__name__)
 
-# 与旧 Flask /mcp 实现保持一致的未认证错误码（JSON-RPC 服务端自定义区间）
+# 与旧 HTTP 实现保持一致的未认证错误码（JSON-RPC 服务端自定义区间）
 UNAUTHORIZED = -32001
 WWW_AUTHENTICATE = 'Bearer realm="agent-hub"'
 
-# 当前 MCP 请求的用户 id。由 MCP ServerMiddleware 在每条消息处理期间设置，
-# 供 tools/resources/prompts 以及静态 resource 读取（静态 resource 拿不到 Context）。
-_user_id_var: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "hub_server_mcp_user_id", default=None
-)
 
-
-def _mcp_path(path: str) -> bool:
-    return path == "/mcp" or path == "/sse" or path in ("/messages", "/messages/")
+MCP_PATH = "/mcp"
 
 
 def _is_mcp_path(path: str) -> bool:
-    return _mcp_path(path) or path.startswith("/messages/")
+    return (
+        path == MCP_PATH
+        or path == "/sse"
+        or path in ("/messages", "/messages/")
+        or path.startswith("/messages/")
+    )
 
 
 # ---------- ASGI Bearer 鉴权 ----------
@@ -91,12 +86,16 @@ def _jsonrpc_unauthorized(message: str) -> bytes:
 class MCPBearerAuth:
     """校验所有 MCP 传输的 Bearer 令牌，并把用户写入请求 state。
 
-    非 MCP 路径（``/api``、``/health`` 等）原样放行，由 Flask 自己处理鉴权。
+    非 MCP 路径（``/api``、``/health`` 等）原样放行，由 FastAPI 自己处理鉴权。
     """
 
-    def __init__(self, app: ASGIApp, flask_app: Flask):
+    def __init__(
+        self,
+        app: ASGIApp,
+        session_factory: async_sessionmaker[AsyncSession],
+    ):
         self.app = app
-        self.flask_app = flask_app
+        self.session_factory = session_factory
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not _is_mcp_path(scope.get("path", "")):
@@ -106,13 +105,22 @@ class MCPBearerAuth:
         header = _header(scope, b"authorization")
         try:
             if not header.startswith("Bearer "):
-                raise AuthError("缺少 Authorization: Bearer <access_token>")
+                raise HTTPException(
+                    status_code=401, detail={"code": "unauthorized", "message": "缺少令牌"}
+                )
             token = header[len("Bearer ") :].strip()
-            user = await asyncio.to_thread(self._user_from_token, token)
-        except AuthError as exc:
-            # 只记录原因（异常类型/说明），绝不记录令牌本身
-            logger.warning("MCP 认证失败: %s", exc)
-            body = _jsonrpc_unauthorized(str(exc))
+            async with self.session_factory() as session:
+                user = await user_from_access_token(token, session)
+                user_state = {
+                    "id": user.id,
+                    "username": user.username,
+                    "role": user.role,
+                }
+        except HTTPException as exc:
+            # 只记录原因（错误码/说明），绝不记录令牌本身
+            detail: dict[str, Any] = exc.detail if isinstance(exc.detail, dict) else {}
+            logger.warning("MCP 认证失败: %s", detail.get("message", "unauthorized"))
+            body = _jsonrpc_unauthorized(str(detail.get("message", "需要登录")))
             await send(
                 {
                     "type": "http.response.start",
@@ -127,22 +135,15 @@ class MCPBearerAuth:
             await send({"type": "http.response.body", "body": body})
             return
 
-        scope.setdefault("state", {})["user"] = user
+        scope.setdefault("state", {})["user"] = user_state
         await self.app(scope, receive, send)
-
-    def _user_from_token(self, token: str) -> dict[str, Any]:
-        with self.flask_app.app_context():
-            user = user_from_access_token(token)
-            return {"id": user.id, "username": user.username, "role": user.role}
 
 
 class _RequestUserMiddleware:
-    """MCP 请求级中间件：把 ASGI state 中的用户放到 ContextVar。
+    """MCP 请求级中间件：把 ASGI state 中的用户与会话工厂放到 ContextVar。"""
 
-    静态 resource 无法注入 ``Context``，但会在同一任务的 handler 内执行；在该中间件
-    的 ``call_next`` 作用域内设置 ContextVar 就能让它们读到当前用户，且每个请求独立，
-    不会把某个会话创建者的身份泄漏给后续请求。
-    """
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
+        self.session_factory = session_factory
 
     async def __call__(
         self,
@@ -154,18 +155,25 @@ class _RequestUserMiddleware:
         user = state.get("user")
         if not isinstance(user, Mapping) or "id" not in user:
             raise MCPError(code=UNAUTHORIZED, message="需要登录")
-        token = _user_id_var.set(int(user["id"]))
+        current = CurrentUser(
+            id=int(user["id"]),
+            username=str(user.get("username", "")),
+            role=str(user.get("role", "user")),
+        )
+        user_token = set_current_user(current)
+        factory_token = set_session_factory(self.session_factory)
         try:
             return await call_next(ctx)
         finally:
-            _user_id_var.reset(token)
+            reset_session_factory(factory_token)
+            reset_current_user(user_token)
 
 
-def _require_user_id() -> int:
-    user_id = _user_id_var.get()
-    if user_id is None:
+def _require_user() -> CurrentUser:
+    user = peek_current_user()
+    if user is None:
         raise MCPError(code=UNAUTHORIZED, message="需要登录")
-    return user_id
+    return user
 
 
 def _progress_token(ctx: Context[Any, Any]) -> str | int | None:
@@ -179,61 +187,19 @@ def _progress_token(ctx: Context[Any, Any]) -> str | int | None:
     return token if isinstance(token, int | str) else None
 
 
-# ---------- 在 Flask app context 中执行同步业务代码 ----------
-
-
-def _with_user(flask_app: Flask, user_id: int) -> Any:
-    """在调用线程中打开 Flask app context，并返回可直接执行的上下文管理器。"""
-    return _AppUserContext(flask_app, user_id)
-
-
-class _AppUserContext:
-    def __init__(self, flask_app: Flask, user_id: int):
-        self.flask_app = flask_app
-        self.user_id = user_id
-
-    def __enter__(self) -> User:
-        self._ctx = self.flask_app.app_context()
-        self._ctx.__enter__()
-        user = db.session.get(User, self.user_id)
-        if user is None:
-            self._ctx.__exit__(None, None, None)
-            raise AuthError("用户不存在")
-        g.user = user
-        return user
-
-    def __exit__(self, *exc: Any) -> None:
-        self._ctx.__exit__(*exc)
-
-
-def _call_tool_as_user(
-    flask_app: Flask, user_id: int, name: str, arguments: dict[str, Any]
-) -> tuple[str, bool]:
-    with _with_user(flask_app, user_id):
-        return call_tool(name, arguments)
-
-
-def _call_tool_text(flask_app: Flask, user_id: int, name: str, arguments: dict[str, Any]) -> str:
-    text, is_error = _call_tool_as_user(flask_app, user_id, name, arguments)
-    if is_error:
-        raise ResourceNotFoundError(text)
-    return text
-
-
-def _users_me_text(flask_app: Flask, user_id: int) -> str:
-    with _with_user(flask_app, user_id) as user:
-        return json.dumps(
-            {"id": user.id, "username": user.username, "role": user.role}, ensure_ascii=False
-        )
-
-
-def _user_resources(flask_app: Flask, user_id: int) -> list[MCPResource]:
-    with _with_user(flask_app, user_id) as user:
-        order_ids = db.session.scalars(
-            select(Order.id).where(Order.owner_id == user.id).order_by(Order.id)
+async def _user_resources(
+    session_factory: async_sessionmaker[AsyncSession], user: CurrentUser
+) -> list[MCPResource]:
+    async with session_factory() as session:
+        order_ids = (
+            await session.scalars(
+                select(Order.id).where(Order.owner_id == user.id).order_by(Order.id)
+            )
         ).all()
-        resume_ids = db.session.scalars(
-            select(Resume.id).where(Resume.user_id == user.id).order_by(Resume.id)
+        resume_ids = (
+            await session.scalars(
+                select(Resume.id).where(Resume.user_id == user.id).order_by(Resume.id)
+            )
         ).all()
     resources: list[MCPResource] = [
         MCPResource(
@@ -264,9 +230,9 @@ def _health_text() -> str:
 
 
 def _make_tool_wrapper(
-    flask_app: Flask, name: str, spec: Mapping[str, Any]
+    name: str, spec: Mapping[str, Any]
 ) -> Callable[..., Awaitable[CallToolResult]]:
-    """把同步 ``call_tool`` 包装成 SDK 工具函数，保留原参数签名与结果形状。"""
+    """把 async ``call_tool`` 包装成 SDK 工具函数，保留原参数签名与结果形状。"""
 
     def raw_arguments(ctx: Context[Any, Any], fallback: dict[str, Any]) -> dict[str, Any]:
         # SDK 会按 wrapper 的参数注解做一次 pydantic 校验（例如 int -> float）。
@@ -280,14 +246,12 @@ def _make_tool_wrapper(
         return fallback
 
     async def wrapper(ctx: Context[Any, Any], **arguments: Any) -> CallToolResult:
-        user_id = _require_user_id()
+        _require_user()
         report = _progress_token(ctx) is not None
         if report:
             await ctx.report_progress(0, total=1, message="开始执行")
         try:
-            text, is_error = await asyncio.to_thread(
-                _call_tool_as_user, flask_app, user_id, name, raw_arguments(ctx, arguments)
-            )
+            text, is_error = await call_tool(name, raw_arguments(ctx, arguments))
         finally:
             if report:
                 await ctx.report_progress(1, total=1, message="执行完成")
@@ -320,15 +284,7 @@ def _scope_with_accept(scope: Scope, accept: str) -> Scope:
 
 
 class _MCPTransportRouter:
-    """按 ``Accept`` 在 JSON 响应模式与 SSE 响应模式之间选择。
-
-    SDK 的默认 Streamable HTTP 响应是 SSE，并且要求客户端同时接受 JSON 与 SSE；
-    为了满足“只接受 application/json / 只接受 text/event-stream 也能用”的契约，
-    这里为 ``/mcp`` 准备两个独立的 session manager：
-
-    - 只接受 JSON → ``json_response=True`` 的 app，直接返回 JSON；
-    - 其余情况 → 默认 SSE app；若客户端没声明 JSON，则补上 ``application/json``。
-    """
+    """按 ``Accept`` 在 JSON 响应模式与 SSE 响应模式之间选择。"""
 
     def __init__(self, sse_app: ASGIApp, json_app: ASGIApp):
         self.sse_app = sse_app
@@ -351,21 +307,21 @@ class _MCPTransportRouter:
 class HubMCPServer(MCPServer[Any]):
     """在 SDK MCPServer 基础上让 ``resources/list`` 包含当前用户的实例资源。"""
 
-    def __init__(self, flask_app: Flask, **kwargs: Any):
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession], **kwargs: Any):
         super().__init__(**kwargs)
-        self.flask_app = flask_app
+        self.session_factory = session_factory
 
     async def list_resources(self) -> list[MCPResource]:
         resources = list(await super().list_resources())
-        user_id = _user_id_var.get()
-        if user_id is not None:
-            resources.extend(await asyncio.to_thread(_user_resources, self.flask_app, user_id))
+        user = peek_current_user()
+        if user is not None:
+            resources.extend(await _user_resources(self.session_factory, user))
         return resources
 
 
-def _register_tools(server: MCPServer[Any], flask_app: Flask) -> None:
+def _register_tools(server: MCPServer[Any]) -> None:
     for name, spec in TOOLS.items():
-        wrapper = _make_tool_wrapper(flask_app, name, spec)
+        wrapper = _make_tool_wrapper(name, spec)
         server.add_tool(
             wrapper,
             name=name,
@@ -377,7 +333,7 @@ def _register_tools(server: MCPServer[Any], flask_app: Flask) -> None:
             registered.parameters = dict(spec["inputSchema"])
 
 
-def _register_resources(server: MCPServer[Any], flask_app: Flask) -> None:
+def _register_resources(server: MCPServer[Any]) -> None:
     @server.resource(
         "agent-hub://health",
         name="health",
@@ -385,7 +341,7 @@ def _register_resources(server: MCPServer[Any], flask_app: Flask) -> None:
         mime_type="application/json",
     )
     async def health_resource() -> str:
-        return await asyncio.to_thread(_health_text)
+        return _health_text()
 
     @server.resource(
         "agent-hub://users/me",
@@ -394,8 +350,11 @@ def _register_resources(server: MCPServer[Any], flask_app: Flask) -> None:
         mime_type="application/json",
     )
     async def users_me_resource() -> str:
-        user_id = _require_user_id()
-        return await asyncio.to_thread(_users_me_text, flask_app, user_id)
+        user = _require_user()
+        return json.dumps(
+            {"id": user.id, "username": user.username, "role": user.role},
+            ensure_ascii=False,
+        )
 
     @server.resource(
         "agent-hub://orders/{id}",
@@ -404,14 +363,15 @@ def _register_resources(server: MCPServer[Any], flask_app: Flask) -> None:
         mime_type="application/json",
     )
     async def order_resource(id: str, ctx: Context[Any, Any]) -> str:
-        user_id = _require_user_id()
+        _require_user()
         try:
             order_id = int(id)
         except ValueError:
             raise ResourceNotFoundError(f"订单不存在: {id}") from None
-        return await asyncio.to_thread(
-            _call_tool_text, flask_app, user_id, "query_order", {"order_id": order_id}
-        )
+        text, is_error = await call_tool("query_order", {"order_id": order_id})
+        if is_error:
+            raise ResourceNotFoundError(text)
+        return text
 
     @server.resource(
         "agent-hub://resumes/{id}",
@@ -420,27 +380,26 @@ def _register_resources(server: MCPServer[Any], flask_app: Flask) -> None:
         mime_type="application/json",
     )
     async def resume_resource(id: str, ctx: Context[Any, Any]) -> str:
-        user_id = _require_user_id()
+        _require_user()
         try:
             resume_id = int(id)
         except ValueError:
             raise ResourceNotFoundError(f"简历不存在: {id}") from None
-        return await asyncio.to_thread(
-            _call_tool_text, flask_app, user_id, "get_resume", {"resume_id": resume_id}
-        )
+        text, is_error = await call_tool("get_resume", {"resume_id": resume_id})
+        if is_error:
+            raise ResourceNotFoundError(text)
+        return text
 
 
-def _register_prompts(server: MCPServer[Any], flask_app: Flask) -> None:
+def _register_prompts(server: MCPServer[Any]) -> None:
     @server.prompt(
         name="summarize-orders",
         description="总结当前用户的订单；可按 status 过滤（pending/paid/shipped）",
     )
     async def summarize_orders(status: str = "") -> list[UserMessage]:
-        user_id = _require_user_id()
+        _require_user()
         arguments = {"status": status} if status else {}
-        text, is_error = await asyncio.to_thread(
-            _call_tool_as_user, flask_app, user_id, "list_orders", arguments
-        )
+        text, is_error = await call_tool("list_orders", arguments)
         if is_error:
             raise ValueError(text)
         instruction = "请根据下面的订单数据，按状态总结订单情况并指出值得关注的事项。"
@@ -456,18 +415,12 @@ def _register_prompts(server: MCPServer[Any], flask_app: Flask) -> None:
         if not resume_id and not content:
             raise ValueError("resume_id 或 content 至少提供一个")
         if resume_id:
-            user_id = _require_user_id()
+            _require_user()
             try:
                 numeric_id = int(resume_id)
             except ValueError:
                 raise ValueError(f"resume_id 必须是整数: {resume_id}") from None
-            text, is_error = await asyncio.to_thread(
-                _call_tool_as_user,
-                flask_app,
-                user_id,
-                "get_resume",
-                {"resume_id": numeric_id},
-            )
+            text, is_error = await call_tool("get_resume", {"resume_id": numeric_id})
             if is_error:
                 raise ValueError(text)
             payload = json.loads(text)
@@ -483,38 +436,51 @@ def _register_prompts(server: MCPServer[Any], flask_app: Flask) -> None:
         ]
 
 
-def build_mcp_server(flask_app: Flask) -> MCPServer[Any]:
+def build_mcp_server(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> MCPServer[Any]:
     server: HubMCPServer = HubMCPServer(
-        flask_app,
+        session_factory,
         name="hub-server",
         version="1.0.0",
         instructions="Agent Hub 的 MCP 服务端：订单与简历工具、用户资源与提示模板。",
-        middleware=[_RequestUserMiddleware()],
+        middleware=[_RequestUserMiddleware(session_factory)],
     )
-    _register_tools(server, flask_app)
-    _register_resources(server, flask_app)
-    _register_prompts(server, flask_app)
+    _register_tools(server)
+    _register_resources(server)
+    _register_prompts(server)
     return server
 
 
-def create_asgi_app(flask_app: Flask) -> ASGIApp:
-    """构建顶层 ASGI 应用：MCP 路由优先，Flask 作为最后兜底。"""
-    server = build_mcp_server(flask_app)
+@dataclass
+class MCPBundle:
+    """FastAPI 需要追加的 MCP 路由与 lifespan。"""
+
+    routes: list[Any]
+    lifespan: Callable[[], AbstractAsyncContextManager[None]]
+
+
+def create_mcp_bundle(session_factory: async_sessionmaker[AsyncSession]) -> MCPBundle:
+    """构建 MCP 路由与组合 lifespan，供 FastAPI 原生挂载。"""
+    server = build_mcp_server(session_factory)
 
     # host="0.0.0.0" 关闭 SDK 针对 127.0.0.1 的 DNS rebinding 限制：
     # 生产环境经 gateway / Docker 服务名访问，Host 不是 localhost。
     sse_http_app = server.streamable_http_app(
-        streamable_http_path="/mcp", stateless_http=False, host="0.0.0.0"
+        streamable_http_path=MCP_PATH, stateless_http=False, host="0.0.0.0"
     )
     json_http_app = server.streamable_http_app(
-        streamable_http_path="/mcp", stateless_http=False, json_response=True, host="0.0.0.0"
+        streamable_http_path=MCP_PATH,
+        stateless_http=False,
+        json_response=True,
+        host="0.0.0.0",
     )
     sse_transport_app = server.sse_app(host="0.0.0.0")
 
     @asynccontextmanager
-    async def lifespan(_: Starlette) -> AsyncIterator[None]:
+    async def lifespan() -> AsyncIterator[None]:
         # 三个子 app 各自管理自己的 session manager / transport lifespan；
-        # Starlette 的 Mount 不会自动进入子 app 的 lifespan，这里显式组合。
+        # FastAPI 的 lifespan 显式组合它们（Mount 不会自动进入子 app lifespan）。
         async with sse_http_app.router.lifespan_context(sse_http_app):
             async with json_http_app.router.lifespan_context(json_http_app):
                 async with sse_transport_app.router.lifespan_context(sse_transport_app):
@@ -522,12 +488,10 @@ def create_asgi_app(flask_app: Flask) -> ASGIApp:
 
     routes: list[Any] = [
         Route(
-            "/mcp",
+            MCP_PATH,
             endpoint=_MCPTransportRouter(sse_http_app, json_http_app),
             methods=["GET", "POST", "DELETE"],
         ),
         *sse_transport_app.routes,
-        Mount("/", app=cast(ASGIApp, WSGIMiddleware(cast(Any, flask_app)))),
     ]
-    starlette_app = Starlette(routes=list(routes), lifespan=lifespan)
-    return MCPBearerAuth(starlette_app, flask_app)
+    return MCPBundle(routes=routes, lifespan=lifespan)

@@ -1,8 +1,10 @@
-"""agent 侧配置转发的轻量封装：带缓存的 GET（经Tool Bridge）。"""
+"""agent 侧配置转发的轻量封装：带缓存的异步 GET（经Tool Bridge）。"""
 
 import time
 
-import requests
+import httpx
+
+from .mcp_tools import http_client_scope
 
 _CACHE_TTL = 5.0
 _cache: dict[tuple[str, str], tuple[float, dict]] = {}
@@ -16,8 +18,14 @@ class ConfigFetchError(Exception):
         self.kind = kind
 
 
-def fetch_backend_config(tool_bridge_url: str, token: str, timeout: float = 5.0) -> dict:
-    """读取Tool Bridge转发的 /api/model-config/current（5 秒内存缓存）。
+async def fetch_backend_config(
+    tool_bridge_url: str,
+    token: str,
+    timeout: float = 5.0,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """异步读取Tool Bridge转发的 /api/model-config/current（5 秒内存缓存）。
 
     tool_bridge_url 形如 http://127.0.0.1:8002（Tool Bridge origin）。
     401 → kind "auth"；不可达/其他状态 → kind "network"。
@@ -31,10 +39,15 @@ def fetch_backend_config(tool_bridge_url: str, token: str, timeout: float = 5.0)
     hit = _cache.get(key)
     if hit and now - hit[0] < _CACHE_TTL:
         return hit[1]
-    try:
-        response = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=timeout)
-    except requests.RequestException as e:
-        raise ConfigFetchError("network", f"配置服务不可达: {type(e).__name__}") from None
+    async with http_client_scope(client, timeout=timeout) as http:
+        try:
+            response = await http.get(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout,
+            )
+        except httpx.HTTPError as e:
+            raise ConfigFetchError("network", f"配置服务不可达: {type(e).__name__}") from None
     if response.status_code == 401:
         raise ConfigFetchError("auth", "令牌无效，请重新登录")
     if response.status_code != 200:

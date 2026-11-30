@@ -1,1 +1,1 @@
-"""Agent Runtime：agent 服务（Flask），透传 JWT 鉴权 + 直连 DeepSeek + 经Tool Bridge调工具。"""
+"""Agent Runtime：FastAPI agent 服务，透传 JWT 鉴权 + 异步 LLM + 经 Tool Bridge 调工具。"""

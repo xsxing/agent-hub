@@ -38,8 +38,8 @@ def _to_specs() -> list[ToolSpec]:
     return specs
 
 
-def _execute(spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
-    ok, payload = call_mcp_tool(spec.name, arguments, ctx.token, ctx.tool_bridge_url)
+async def _execute(spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
+    ok, payload = await call_mcp_tool(spec.name, arguments, ctx.token, ctx.tool_bridge_url)
     if ok:
         return Observation(ok=True, text=tool_result_text(payload), data=payload)
     return Observation(ok=False, text=str(payload))
@@ -49,7 +49,7 @@ RESUME_SPECS = _to_specs()
 
 
 def make_agent(executor=None) -> AgentSpec:
-    """构造简历 agent；兼容层可传入自己的 executor 以保留测试 monkeypatch 缝。"""
+    """构造简历 agent；测试可传入自定义异步 executor。"""
     source = StaticToolSource("resume", RESUME_SPECS, executor or _execute)
     return AgentSpec(
         name="resume",

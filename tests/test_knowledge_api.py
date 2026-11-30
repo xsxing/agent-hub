@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from dataclasses import replace
 
 import pytest
@@ -29,21 +28,21 @@ def auth(token: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def admin_token(client):
-    register(client, "kbadmin")
-    return login(client, "kbadmin")["access_token"]
+async def admin_token(client):
+    await register(client, "kbadmin")
+    return (await login(client, "kbadmin"))["access_token"]
 
 
 @pytest.fixture
-def token(client, admin_token):
-    register(client, "kbuser")
-    return login(client, "kbuser")["access_token"]
+async def token(client, admin_token):
+    await register(client, "kbuser")
+    return (await login(client, "kbuser"))["access_token"]
 
 
 @pytest.fixture
-def token_b(client, admin_token, token):
-    register(client, "kbother")
-    return login(client, "kbother")["access_token"]
+async def token_b(client, admin_token, token):
+    await register(client, "kbother")
+    return (await login(client, "kbother"))["access_token"]
 
 
 @pytest.fixture
@@ -53,15 +52,15 @@ def fake_embedding(agent_app):
     return provider
 
 
-def create_kb(agent_client, token: str, name: str = "退款政策", visibility: str = "private"):
-    return agent_client.post(
+async def create_kb(agent_client, token: str, name: str = "退款政策", visibility: str = "private"):
+    return await agent_client.post(
         "/api/knowledge/bases",
         json={"name": name, "description": "测试知识库", "visibility": visibility},
         headers=auth(token),
     )
 
 
-def upload(
+async def upload(
     agent_client,
     token: str,
     kb_id: str,
@@ -69,11 +68,10 @@ def upload(
     filename: str = "refund.md",
 ):
     payload = content.encode() if isinstance(content, str) else content
-    return agent_client.post(
+    return await agent_client.post(
         f"/api/knowledge/bases/{kb_id}/documents",
-        data={"file": (io.BytesIO(payload), filename)},
+        files={"file": (filename, payload)},
         headers=auth(token),
-        content_type="multipart/form-data",
     )
 
 
@@ -84,150 +82,147 @@ def constant_embedding(agent_app):
     return provider
 
 
-def post_search(agent_client, token: str, body: dict):
-    return agent_client.post("/api/knowledge/search", json=body, headers=auth(token))
+async def post_search(agent_client, token: str, body: dict):
+    return await agent_client.post("/api/knowledge/search", json=body, headers=auth(token))
 
 
-def test_create_list_detail_delete(agent_client, token, fake_embedding):
-    created = create_kb(agent_client, token)
-    assert created.status_code == 201, created.data
-    kb = created.get_json()
+async def test_create_list_detail_delete(agent_client, token, fake_embedding):
+    created = await create_kb(agent_client, token)
+    assert created.status_code == 201, created.text
+    kb = created.json()
     assert kb["name"] == "退款政策"
     assert kb["owned"] is True
 
-    listing = agent_client.get("/api/knowledge/bases", headers=auth(token)).get_json()
+    listing = (await agent_client.get("/api/knowledge/bases", headers=auth(token))).json()
     assert [item["name"] for item in listing] == ["退款政策"]
 
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert detail["documents"] == []
 
-    deleted = agent_client.delete(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    deleted = await agent_client.delete(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
     assert deleted.status_code == 200
-    assert agent_client.get("/api/knowledge/bases", headers=auth(token)).get_json() == []
+    assert (await agent_client.get("/api/knowledge/bases", headers=auth(token))).json() == []
 
 
-def test_duplicate_and_non_admin_shared(agent_client, token):
-    assert create_kb(agent_client, token).status_code == 201
-    duplicate = create_kb(agent_client, token)
+async def test_duplicate_and_non_admin_shared(agent_client, token):
+    assert (await create_kb(agent_client, token)).status_code == 201
+    duplicate = await create_kb(agent_client, token)
     assert duplicate.status_code == 409
-    assert duplicate.get_json()["error"] == "knowledge_exists"
+    assert duplicate.json()["detail"]["code"] == "knowledge_exists"
 
-    forbidden = create_kb(agent_client, token, name="共享库", visibility="shared")
+    forbidden = await create_kb(agent_client, token, name="共享库", visibility="shared")
     assert forbidden.status_code == 403
 
 
-def test_private_kb_is_isolated(agent_client, token, token_b):
-    kb = create_kb(agent_client, token).get_json()
-    assert agent_client.get("/api/knowledge/bases", headers=auth(token_b)).get_json() == []
+async def test_private_kb_is_isolated(agent_client, token, token_b):
+    kb = (await create_kb(agent_client, token)).json()
+    assert (await agent_client.get("/api/knowledge/bases", headers=auth(token_b))).json() == []
     assert (
-        agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token_b)).status_code
-        == 404
-    )
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token_b))
+    ).status_code == 404
     assert (
-        agent_client.delete(f"/api/knowledge/bases/{kb['id']}", headers=auth(token_b)).status_code
-        == 404
-    )
+        await agent_client.delete(f"/api/knowledge/bases/{kb['id']}", headers=auth(token_b))
+    ).status_code == 404
 
 
-def test_admin_shared_and_publish(agent_client, admin_token, token_b):
-    shared = create_kb(agent_client, admin_token, name="共享政策", visibility="shared")
+async def test_admin_shared_and_publish(agent_client, admin_token, token_b):
+    shared = await create_kb(agent_client, admin_token, name="共享政策", visibility="shared")
     assert shared.status_code == 201
-    shared_kb = shared.get_json()
+    shared_kb = shared.json()
     assert shared_kb["shared"] is True
 
-    listing = agent_client.get("/api/knowledge/bases", headers=auth(token_b)).get_json()
+    listing = (await agent_client.get("/api/knowledge/bases", headers=auth(token_b))).json()
     assert any(item["id"] == shared_kb["id"] for item in listing)
     assert (
-        agent_client.get(
-            f"/api/knowledge/bases/{shared_kb['id']}", headers=auth(token_b)
-        ).status_code
-        == 200
-    )
+        await agent_client.get(f"/api/knowledge/bases/{shared_kb['id']}", headers=auth(token_b))
+    ).status_code == 200
     assert (
-        agent_client.delete(
-            f"/api/knowledge/bases/{shared_kb['id']}", headers=auth(token_b)
-        ).status_code
-        == 404
-    )
+        await agent_client.delete(f"/api/knowledge/bases/{shared_kb['id']}", headers=auth(token_b))
+    ).status_code == 404
 
-    private = create_kb(agent_client, admin_token, name="待发布").get_json()
-    published = agent_client.post(
+    private = (await create_kb(agent_client, admin_token, name="待发布")).json()
+    published = await agent_client.post(
         f"/api/knowledge/bases/{private['id']}/publish",
         headers=auth(admin_token),
     )
     assert published.status_code == 201
-    assert published.get_json()["shared"] is True
+    assert published.json()["shared"] is True
     assert any(
         item["id"] == private["id"]
-        for item in agent_client.get("/api/knowledge/bases", headers=auth(token_b)).get_json()
+        for item in (await agent_client.get("/api/knowledge/bases", headers=auth(token_b))).json()
     )
 
 
-def test_upload_document_and_dedupe(agent_client, token, fake_embedding):
-    kb = create_kb(agent_client, token).get_json()
-    first = upload(agent_client, token, kb["id"])
-    assert first.status_code == 201, first.data
-    doc = first.get_json()
+async def test_upload_document_and_dedupe(agent_client, token, fake_embedding):
+    kb = (await create_kb(agent_client, token)).json()
+    first = await upload(agent_client, token, kb["id"])
+    assert first.status_code == 201, first.text
+    doc = first.json()
     assert doc["status"] == "ready"
     assert doc["chunk_count"] > 0
 
-    duplicate = upload(agent_client, token, kb["id"])
+    duplicate = await upload(agent_client, token, kb["id"])
     assert duplicate.status_code == 201
-    assert duplicate.get_json()["id"] == doc["id"]
+    assert duplicate.json()["id"] == doc["id"]
 
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert len(detail["documents"]) == 1
     assert detail["documents"][0]["filename"] == "refund.md"
 
-    deleted = agent_client.delete(
+    deleted = await agent_client.delete(
         f"/api/knowledge/bases/{kb['id']}/documents/{doc['id']}",
         headers=auth(token),
     )
     assert deleted.status_code == 200
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert detail["documents"] == []
 
 
-def test_upload_without_embedding_provider(agent_client, agent_app, token):
+async def test_upload_without_embedding_provider(agent_client, agent_app, token):
     agent_app.config["EMBEDDING_PROVIDER"] = None
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
-    kb = create_kb(agent_client, token).get_json()
-    response = upload(agent_client, token, kb["id"])
+    kb = (await create_kb(agent_client, token)).json()
+    response = await upload(agent_client, token, kb["id"])
     assert response.status_code == 503
-    assert response.get_json()["error"] == "embedding_not_configured"
+    assert response.json()["detail"]["code"] == "embedding_not_configured"
 
 
-def test_upload_non_utf8(agent_client, token, fake_embedding):
-    kb = create_kb(agent_client, token).get_json()
-    response = agent_client.post(
+async def test_upload_non_utf8(agent_client, token, fake_embedding):
+    kb = (await create_kb(agent_client, token)).json()
+    response = await agent_client.post(
         f"/api/knowledge/bases/{kb['id']}/documents",
-        data={"file": (io.BytesIO(b"\xff\xfe\x00"), "bad.md")},
+        files={"file": ("bad.md", b"\xff\xfe\x00")},
         headers=auth(token),
-        content_type="multipart/form-data",
     )
     assert response.status_code == 400
 
 
-def test_upload_size_limit(agent_client, agent_app, token, fake_embedding):
+async def test_upload_size_limit(agent_client, agent_app, token, fake_embedding):
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), kb_max_document_bytes=10)
-    kb = create_kb(agent_client, token).get_json()
-    response = upload(agent_client, token, kb["id"], content="x" * 100)
+    kb = (await create_kb(agent_client, token)).json()
+    response = await upload(agent_client, token, kb["id"], content="x" * 100)
     assert response.status_code == 413
 
 
-def test_status_endpoint(agent_client, agent_app, token, fake_embedding):
-    status = agent_client.get("/api/knowledge/status", headers=auth(token)).get_json()
+async def test_status_endpoint(agent_client, agent_app, token, fake_embedding):
+    status = (await agent_client.get("/api/knowledge/status", headers=auth(token))).json()
     assert status["configured"] is True
     assert status["dim"] == 1024
 
     agent_app.config["EMBEDDING_PROVIDER"] = None
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
-    status = agent_client.get("/api/knowledge/status", headers=auth(token)).get_json()
+    status = (await agent_client.get("/api/knowledge/status", headers=auth(token))).json()
     assert status["configured"] is False
 
 
-def test_upload_supported_formats(agent_client, token, fake_embedding):
-    kb = create_kb(agent_client, token, name="格式测试").get_json()
+async def test_upload_supported_formats(agent_client, token, fake_embedding):
+    kb = (await create_kb(agent_client, token, name="格式测试")).json()
     cases = [
         ("policy.pdf", pdf_bytes("REFUND 15 DAYS", pages=1)),
         ("policy.docx", docx_bytes(headings=("退款政策",), paragraphs=("15 天内可退",))),
@@ -240,32 +235,34 @@ def test_upload_supported_formats(agent_client, token, fake_embedding):
         ("policy.txt", "15 天内可退".encode()),
     ]
     for filename, content in cases:
-        response = upload(agent_client, token, kb["id"], content=content, filename=filename)
-        assert response.status_code == 201, (filename, response.data)
-        document = response.get_json()
+        response = await upload(agent_client, token, kb["id"], content=content, filename=filename)
+        assert response.status_code == 201, (filename, response.text)
+        document = response.json()
         assert document["status"] == "ready", filename
         assert document["chunk_count"] > 0, filename
 
 
-def test_upload_rejects_and_marks_failed(agent_client, token, fake_embedding):
-    kb = create_kb(agent_client, token, name="错误格式").get_json()
+async def test_upload_rejects_and_marks_failed(agent_client, token, fake_embedding):
+    kb = (await create_kb(agent_client, token, name="错误格式")).json()
 
-    image = upload(agent_client, token, kb["id"], content=b"fake", filename="a.png")
+    image = await upload(agent_client, token, kb["id"], content=b"fake", filename="a.png")
     assert image.status_code == 400
-    assert image.get_json()["error"] == "unsupported_file_type"
+    assert image.json()["detail"]["code"] == "unsupported_file_type"
 
-    legacy = upload(agent_client, token, kb["id"], content=b"fake", filename="a.doc")
+    legacy = await upload(agent_client, token, kb["id"], content=b"fake", filename="a.doc")
     assert legacy.status_code == 400
-    assert legacy.get_json()["error"] == "legacy_format"
+    assert legacy.json()["detail"]["code"] == "legacy_format"
 
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert detail["documents"] == []
 
-    bad_json = upload(agent_client, token, kb["id"], content=b"{bad", filename="bad.json")
+    bad_json = await upload(agent_client, token, kb["id"], content=b"{bad", filename="bad.json")
     assert bad_json.status_code == 400
-    assert bad_json.get_json()["error"] == "parse_failed"
+    assert bad_json.json()["detail"]["code"] == "parse_failed"
 
-    scanned = upload(
+    scanned = await upload(
         agent_client,
         token,
         kb["id"],
@@ -273,9 +270,11 @@ def test_upload_rejects_and_marks_failed(agent_client, token, fake_embedding):
         filename="scan.pdf",
     )
     assert scanned.status_code == 400
-    assert scanned.get_json()["error"] == "no_text"
+    assert scanned.json()["detail"]["code"] == "no_text"
 
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert len(detail["documents"]) == 2
     for document in detail["documents"]:
         assert document["status"] == "failed"
@@ -283,16 +282,18 @@ def test_upload_rejects_and_marks_failed(agent_client, token, fake_embedding):
         assert document["error"]
 
 
-def test_chunk_limit_marks_failed(agent_client, agent_app, token, fake_embedding):
+async def test_chunk_limit_marks_failed(agent_client, agent_app, token, fake_embedding):
     agent_app.config["AGENT_SETTINGS"] = replace(
         Settings(), kb_max_chunks=1, kb_chunk_chars=10, kb_chunk_overlap=0
     )
-    kb = create_kb(agent_client, token, name="超长文档").get_json()
-    response = upload(agent_client, token, kb["id"], content="甲" * 100, filename="long.md")
+    kb = (await create_kb(agent_client, token, name="超长文档")).json()
+    response = await upload(agent_client, token, kb["id"], content="甲" * 100, filename="long.md")
     assert response.status_code == 400
-    assert response.get_json()["error"] == "chunk_limit"
+    assert response.json()["detail"]["code"] == "chunk_limit"
 
-    detail = agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token)).get_json()
+    detail = (
+        await agent_client.get(f"/api/knowledge/bases/{kb['id']}", headers=auth(token))
+    ).json()
     assert len(detail["documents"]) == 1
     assert detail["documents"][0]["status"] == "failed"
     assert detail["documents"][0]["chunk_count"] == 0
@@ -310,14 +311,14 @@ SEARCH_CHUNK_FIELDS = {
 }
 
 
-def test_search_owned_kb_returns_ranked_chunks(agent_client, agent_app, token):
+async def test_search_owned_kb_returns_ranked_chunks(agent_client, agent_app, token):
     constant_embedding(agent_app)
-    kb = create_kb(agent_client, token).get_json()
-    assert upload(agent_client, token, kb["id"]).status_code == 201
+    kb = (await create_kb(agent_client, token)).json()
+    assert (await upload(agent_client, token, kb["id"])).status_code == 201
 
-    response = post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款政策"})
-    assert response.status_code == 200, response.data
-    data = response.get_json()
+    response = await post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款政策"})
+    assert response.status_code == 200, response.text
+    data = response.json()
     assert data["query"] == "退款政策"
     chunks = data["chunks"]
     assert chunks
@@ -331,44 +332,44 @@ def test_search_owned_kb_returns_ranked_chunks(agent_client, agent_app, token):
     assert scores == sorted(scores, reverse=True)
 
 
-def test_search_shared_kb(agent_client, agent_app, admin_token, token_b):
+async def test_search_shared_kb(agent_client, agent_app, admin_token, token_b):
     constant_embedding(agent_app)
-    kb = create_kb(agent_client, admin_token, name="共享政策", visibility="shared").get_json()
-    assert upload(agent_client, admin_token, kb["id"]).status_code == 201
+    kb = (await create_kb(agent_client, admin_token, name="共享政策", visibility="shared")).json()
+    assert (await upload(agent_client, admin_token, kb["id"])).status_code == 201
 
-    response = post_search(agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"})
-    assert response.status_code == 200, response.data
-    chunks = response.get_json()["chunks"]
+    response = await post_search(agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"})
+    assert response.status_code == 200, response.text
+    chunks = response.json()["chunks"]
     assert chunks
     assert all(chunk["kb_id"] == kb["id"] for chunk in chunks)
 
 
-def test_search_cross_user_private_kb_rejected(agent_client, agent_app, token, token_b):
+async def test_search_cross_user_private_kb_rejected(agent_client, agent_app, token, token_b):
     constant_embedding(agent_app)
-    kb = create_kb(agent_client, token).get_json()
-    response = post_search(agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"})
+    kb = (await create_kb(agent_client, token)).json()
+    response = await post_search(agent_client, token_b, {"kb_ids": [kb["id"]], "query": "退款"})
     assert response.status_code == 400
-    payload = response.get_json()
-    assert payload["error"] == "knowledge_not_available"
+    payload = response.json()
+    assert payload["detail"]["code"] == "knowledge_not_available"
     assert "chunks" not in payload
 
 
-def test_search_admin_can_read_private_kb(agent_client, agent_app, admin_token, token):
+async def test_search_admin_can_read_private_kb(agent_client, agent_app, admin_token, token):
     constant_embedding(agent_app)
-    kb = create_kb(agent_client, token).get_json()
-    assert upload(agent_client, token, kb["id"]).status_code == 201
+    kb = (await create_kb(agent_client, token)).json()
+    assert (await upload(agent_client, token, kb["id"])).status_code == 201
 
-    response = post_search(agent_client, admin_token, {"kb_ids": [kb["id"]], "query": "退款"})
-    assert response.status_code == 200, response.data
-    assert response.get_json()["chunks"]
+    response = await post_search(agent_client, admin_token, {"kb_ids": [kb["id"]], "query": "退款"})
+    assert response.status_code == 200, response.text
+    assert response.json()["chunks"]
 
 
-def test_search_empty_result(agent_client, agent_app, token):
+async def test_search_empty_result(agent_client, agent_app, token):
     constant_embedding(agent_app)
-    kb = create_kb(agent_client, token).get_json()
-    response = post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"})
+    kb = (await create_kb(agent_client, token)).json()
+    response = await post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"})
     assert response.status_code == 200
-    data = response.get_json()
+    data = response.json()
     assert data["query"] == "退款"
     assert data["chunks"] == []
 
@@ -387,30 +388,37 @@ def test_search_empty_result(agent_client, agent_app, token):
         {"kb_ids": "kb", "query": "退款"},
     ],
 )
-def test_search_validation_errors(agent_client, agent_app, token, body):
+async def test_search_validation_errors(agent_client, agent_app, token, body):
     constant_embedding(agent_app)
-    response = post_search(agent_client, token, body)
-    assert response.status_code == 400, response.data
+    response = await post_search(agent_client, token, body)
+    if body.get("kb_ids") == []:
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"]["code"] == "invalid_knowledge"
+    else:
+        assert response.status_code == 422, response.text
+        assert isinstance(response.json()["detail"], list)
 
 
-def test_search_embedding_not_configured(agent_client, agent_app, token):
+async def test_search_embedding_not_configured(agent_client, agent_app, token):
     agent_app.config["EMBEDDING_PROVIDER"] = None
     agent_app.config["AGENT_SETTINGS"] = replace(Settings(), embedding_base_url="")
-    kb = create_kb(agent_client, token).get_json()
-    response = post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"})
+    kb = (await create_kb(agent_client, token)).json()
+    response = await post_search(agent_client, token, {"kb_ids": [kb["id"]], "query": "退款"})
     assert response.status_code == 503
-    assert response.get_json()["error"] == "embedding_not_configured"
+    assert response.json()["detail"]["code"] == "embedding_not_configured"
 
 
-def test_search_dedupes_and_preserves_order(agent_client, agent_app, client, token):
+async def test_search_dedupes_and_preserves_order(agent_client, agent_app, client, token):
     constant_embedding(agent_app)
-    first = create_kb(agent_client, token, name="第一库").get_json()
-    second = create_kb(agent_client, token, name="第二库").get_json()
-    user = client.get("/api/auth/me", headers=auth(token)).get_json()
+    first = (await create_kb(agent_client, token, name="第一库")).json()
+    second = (await create_kb(agent_client, token, name="第二库")).json()
+    user = (await client.get("/api/auth/me", headers=auth(token))).json()
 
-    with agent_app.app_context():
-        kbs = resolve_readable_kb_ids(
-            [first["id"], second["id"], first["id"], f"  {second['id']}  "], user
+    async with agent_app.state.sessionmaker() as session:
+        kbs = await resolve_readable_kb_ids(
+            session,
+            [first["id"], second["id"], first["id"], f"  {second['id']}  "],
+            user,
         )
         assert [kb.id for kb in kbs] == [first["id"], second["id"]]
-        assert resolve_readable_kb_ids([], user) == []
+        assert await resolve_readable_kb_ids(session, [], user) == []

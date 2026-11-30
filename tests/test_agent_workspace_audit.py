@@ -12,7 +12,7 @@ CONFIG = LLMConfig(
 )
 
 
-def test_terminal_call_and_result_are_audited(tmp_path):
+async def test_terminal_call_and_result_are_audited(tmp_path):
     settings = Settings(
         workspace_root=str(tmp_path),
         workspace_tools_enabled=True,
@@ -41,7 +41,7 @@ def test_terminal_call_and_result_are_audited(tmp_path):
         ]
     )
 
-    result = run(agent, [{"role": "user", "content": "执行"}], gateway, CONFIG, ctx)
+    result = await run(agent, [{"role": "user", "content": "执行"}], gateway, CONFIG, ctx)
 
     tool_calls = [event for event in result.events if event.kind == "tool_call"]
     assert tool_calls

@@ -1,6 +1,6 @@
-"""模型网关：LLMGateway 协议、配置/响应对象与兼容适配器。
+"""模型网关：LLMGateway 协议、配置/响应对象与测试用 FakeGateway。
 
-具体实现（litellm / OpenAI 兼容）由并行泳道补齐；本模块只定义契约：
+具体实现（litellm / OpenAI 兼容）在本模块内提供；契约：
 - 网关不解析全局配置，调用方传入已合并的 LLMConfig；
 - 工具调用统一返回 [{name, arguments: dict, id}]；
 - 失败抛 LLMGatewayError(kind=auth|network|api)，由应用层映射 HTTP。
@@ -8,10 +8,8 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -52,52 +50,14 @@ class LLMGatewayError(Exception):
 
 
 class LLMGateway(Protocol):
-    """同步模型网关协议。"""
+    """异步模型网关协议；所有 I/O 在事件循环内完成，不使用线程池包裹同步客户端。"""
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
     ) -> LLMResponse: ...
-
-
-class CallableGateway:
-    """把旧的 ``deepseek(messages, tools=..., temperature=...)`` callable 适配成网关。
-
-    兼容层与现有测试使用；生产路径应注入真正的 LLMGateway。
-    """
-
-    def __init__(
-        self,
-        fn: Callable[..., tuple[str, list[dict[str, Any]]]],
-        session_override: dict[str, Any] | None = None,
-    ):
-        self._fn = fn
-        self._session_override = session_override
-        try:
-            self._accepts_override = "session_override" in inspect.signature(fn).parameters
-        except (TypeError, ValueError):
-            self._accepts_override = False
-
-    def chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        config: LLMConfig,
-    ) -> LLMResponse:
-        kwargs: dict[str, Any] = {
-            "messages": messages,
-            "tools": tools,
-            "temperature": config.temperature,
-        }
-        if self._accepts_override:
-            override = dict(self._session_override or {})
-            override.setdefault("model", config.model)
-            override.setdefault("reasoning_effort", config.reasoning_effort)
-            kwargs["session_override"] = override
-        content, tool_calls = self._fn(**kwargs)
-        return LLMResponse(content=content or "", tool_calls=list(tool_calls or []))
 
 
 class FakeGateway:
@@ -119,7 +79,7 @@ class FakeGateway:
         self.script.append(LLMResponse(content=content, tool_calls=tool_calls or []))
         return self
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
@@ -130,7 +90,11 @@ class FakeGateway:
         )
         if not self.script:
             raise AssertionError("FakeGateway 脚本已耗尽")
-        return self.script.pop(0)
+        item = self.script.pop(0)
+        if isinstance(item, LLMResponse):
+            return item
+        content, tool_calls = item
+        return LLMResponse(content=content or "", tool_calls=list(tool_calls or []))
 
 
 # ---------------------------------------------------------------------------
@@ -279,13 +243,13 @@ class LitellmGateway:
     - 统一解析工具调用、用量、成本与耗时，并把异常归类为 auth/network/api。
     """
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
     ) -> LLMResponse:
-        """调用一次模型，返回统一格式的 LLMResponse。"""
+        """异步调用一次模型，返回统一格式的 LLMResponse。"""
         litellm = _import_litellm()
         provider = _normalize_provider(config.provider)
         model = _qualified_model(provider, config.model)
@@ -297,7 +261,7 @@ class LitellmGateway:
 
         started = time.monotonic()
         try:
-            response = litellm.completion(**params)
+            response = await litellm.acompletion(**params)
         except Exception as exc:  # litellm 的异常层次较杂，统一在此归类
             kind = _litellm_error_kind(litellm, exc)
             raise LLMGatewayError(
@@ -328,18 +292,18 @@ class OpenAICompatibleGateway:
     工具解析与错误分类语义与 LitellmGateway 保持一致。
     """
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
     ) -> LLMResponse:
-        """调用一次 OpenAI 兼容接口，返回统一格式的 LLMResponse。"""
+        """异步调用一次 OpenAI 兼容接口，返回统一格式的 LLMResponse。"""
         params = _request_params(messages, tools, config, config.model)
         started = time.monotonic()
         try:
-            client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url)
-            response = client.chat.completions.create(**params)
+            client = openai.AsyncOpenAI(api_key=config.api_key, base_url=config.base_url)
+            response = await client.chat.completions.create(**params)
         except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
             raise LLMGatewayError(
                 "auth", _safe_error_text("模型认证失败", exc, config.api_key)

@@ -1,29 +1,27 @@
-"""Tool Bridge 进程内的 MCP 会话池。
+"""Tool Bridge 进程内的原生异步 MCP 会话池。
 
-Tool Bridge 的视图是同步的，而 MCP SDK 是异步的。这里维护一个后台事件循环线程，
-同步调用通过 ``run_coroutine_threadsafe`` 提交；同一个 ``(MCP URL, token 哈希)``
-只建立并初始化一次 ``ClientSession``，后续调用复用它。
+MCP SDK 的 ``streamable_http_client`` / ``ClientSession`` 内部使用 anyio 任务组，
+进入和退出必须在同一个 asyncio Task 里。因此每个池条目有一个常驻 worker Task：
+由它进入/退出连接上下文，其他协程通过队列提交操作。所有会话与调用都发生在
+服务自身的事件循环内，池状态由 ``asyncio.Lock`` 保护。
 
 几个关键约束：
 
-* 池只在后台事件循环内读写，跨线程只做提交/等待，因此不需要跨线程锁。
-* MCP SDK 的 ``streamable_http_client`` 与 ``ClientSession`` 内部使用 anyio 任务组，
-  进入和退出必须在同一个 asyncio Task 里。每个条目因此有一个常驻 worker Task：
-  由它进入/退出连接上下文，其他协程只把请求排进队列。
+* 同一个 ``(MCP URL, token 哈希)`` 只建立并初始化一次 ``ClientSession``，后续调用复用它。
 * token 只以 sha256 哈希作为键；日志只记 URL 主机，不记 token 或哈希。
+* 空闲回收、按 token 分桶与最大会话数的语义保持不变。
 """
 
 from __future__ import annotations
 
 import asyncio
-import atexit
 import hashlib
 import logging
 import os
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -42,8 +40,6 @@ DEFAULT_MAX_PER_TOKEN = 1
 _ANONYMOUS = "anonymous"
 # 关闭条目时等待 worker 自然收尾的时长；超时后强制取消。
 _CLOSE_TIMEOUT = 2.0
-# 提交给事件循环的总等待时间 = MCP 调用超时 + 这个余量。
-_SUBMIT_GRACE = 5.0
 
 _CLOSE = object()
 
@@ -157,7 +153,7 @@ class _Request:
 
 
 class _Entry:
-    """一个已建立（或正在建立）的 MCP 会话。只在池的事件循环内访问。"""
+    """一个已建立（或正在建立）的 MCP 会话；只在所属事件循环内访问。"""
 
     def __init__(self, seq: int, url: str, token_digest: str, timeout: float, now: float):
         self.seq = seq
@@ -180,14 +176,16 @@ class _Entry:
         return (self.url, self.token_digest)
 
 
-_pools: weakref.WeakSet[McpConnectionPool] = weakref.WeakSet()
-_pools_lock = threading.Lock()
-_default_pool: McpConnectionPool | None = None
-_default_pool_lock = threading.Lock()
+# 默认池按事件循环隔离：uvicorn、测试的 live_server 与每个 pytest 用例可能各自
+# 使用不同的事件循环，池（以及其中的任务、锁与 future）不能跨循环复用。
+_default_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, McpConnectionPool] = (
+    weakref.WeakKeyDictionary()
+)
+_default_pools_lock = threading.Lock()
 
 
 class McpConnectionPool:
-    """进程内、按 worker 隔离的 MCP 会话池。"""
+    """进程内、按事件循环隔离的 MCP 会话池。"""
 
     def __init__(
         self,
@@ -199,11 +197,9 @@ class McpConnectionPool:
         self.config = config if config is not None else PoolConfig.from_env()
         self._clock = clock or time.monotonic
         self._connector = connector or streamable_http_connection
-        self._start_lock = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
 
-        # 以下状态只在后台事件循环线程内访问。
+        # 保护池状态；创建/关闭会话等 I/O 操作在锁外执行，用预留计数避免超额创建。
+        self._state_lock = asyncio.Lock()
         self._entries: dict[int, _Entry] = {}
         self._buckets: dict[tuple[str, str], list[_Entry]] = {}
         self._pending_by_key: dict[tuple[str, str], int] = {}
@@ -213,119 +209,20 @@ class McpConnectionPool:
         self._seq = 0
         self._stats = PoolStats()
 
-        with _pools_lock:
-            _pools.add(self)
+    # ---------- 对外异步接口 ----------
 
-    # ---------- 对外同步接口 ----------
-
-    def run(
+    async def run(
         self,
         url: str,
         token: str | None,
         operation: Operation,
         timeout: float = 10.0,
     ) -> Any:
-        """在池里执行一次操作；由 McpClient 的同步方法调用。"""
-        return self._submit(self._run_entry(url, token, operation, timeout), timeout)
-
-    def snapshot(self) -> dict[str, int]:
-        """返回池计数快照（只含数值，不含 token）。"""
-        return {
-            "entries": len(self._entries),
-            "max_sessions": self.config.max_sessions,
-            "created": self._stats.created,
-            "hits": self._stats.hits,
-            "misses": self._stats.misses,
-            "evictions": self._stats.evictions,
-            "errors": self._stats.errors,
-        }
-
-    def close_all(self, timeout: float = 5.0) -> None:
-        """关闭池内所有会话并停止后台事件循环。可重复调用。"""
-        with self._start_lock:
-            loop = self._loop
-            thread = self._thread
-            self._loop = None
-            self._thread = None
-        if loop is None:
-            return
-        if loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(self._close_all_async(), loop).result(timeout)
-            except Exception:  # pragma: no cover - 退出路径只记日志
-                logger.warning("mcp pool: close_all 未完成后台清理", exc_info=True)
-            loop.call_soon_threadsafe(loop.stop)
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout)
-
-    # ---------- 事件循环线程 ----------
-
-    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
-        with self._start_lock:
-            thread = self._thread
-            if thread is not None and thread.is_alive() and self._loop is not None:
-                return self._loop
-
-            loop = asyncio.new_event_loop()
-            ready = threading.Event()
-
-            def run_loop() -> None:
-                asyncio.set_event_loop(loop)
-                ready.set()
-                try:
-                    loop.run_forever()
-                finally:
-                    pending = asyncio.all_tasks(loop)
-                    for task in pending:
-                        task.cancel()
-                    if pending:  # pragma: no branch - 正常退出时通常为空
-                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                    loop.close()
-
-            # 新循环意味着旧循环上的状态全部失效。
-            self._entries.clear()
-            self._buckets.clear()
-            self._pending_by_key.clear()
-            self._creating = 0
-            self._workers.clear()
-            self._wakeup = None
-            self._loop = loop
-            thread = threading.Thread(target=run_loop, name="mcp-pool", daemon=True)
-            self._thread = thread
-            thread.start()
-            ready.wait()
-            return loop
-
-    def _submit(self, coro: Coroutine[Any, Any, Any], timeout: float) -> Any:
-        loop = self._ensure_loop()
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        try:
-            return future.result(timeout + _SUBMIT_GRACE)
-        except TimeoutError:
-            future.cancel()
-            raise
-
-    def _loop_state(self) -> asyncio.Event:
-        if self._wakeup is None:
-            self._wakeup = asyncio.Event()
-        return self._wakeup
-
-    # ---------- 池逻辑（全部在后台事件循环内） ----------
-
-    async def _run_entry(
-        self,
-        url: str,
-        token: str | None,
-        operation: Operation,
-        timeout: float,
-    ) -> Any:
-        wakeup = self._loop_state()
-        token_digest = token_hash(token)
-
+        """在池里执行一次操作；由 McpClient 的异步方法调用。"""
         if self.config.max_sessions == 0:
             return await self._run_direct(url, token, operation, timeout)
 
-        entry = await self._acquire(url, token, token_digest, timeout)
+        entry = await self._acquire(url, token, token_hash(token), timeout)
         try:
             return await self._execute(entry, operation)
         except asyncio.CancelledError:
@@ -339,10 +236,55 @@ class McpConnectionPool:
             await self._evict(entry, force=False)
             raise
         finally:
+            # 以下都是同步操作，中间没有 await，因此在单个事件循环内是原子的。
             entry.last_used = self._clock()
-            if entry.lock.locked():
-                entry.lock.release()
-            wakeup.set()
+            entry.lock.release()
+            self._wakeup_event().set()
+
+    def snapshot(self) -> dict[str, int]:
+        """返回池计数快照（只含数值，不含 token）。"""
+        return {
+            "entries": len(self._entries),
+            "max_sessions": self.config.max_sessions,
+            "created": self._stats.created,
+            "hits": self._stats.hits,
+            "misses": self._stats.misses,
+            "evictions": self._stats.evictions,
+            "errors": self._stats.errors,
+        }
+
+    async def close_all(self, timeout: float = 5.0) -> None:
+        """关闭池内所有会话；可重复调用，之后仍可重新创建会话。"""
+        entries: list[_Entry]
+        workers: list[asyncio.Task[None]]
+        async with self._state_lock:
+            entries = list(self._entries.values())
+            for entry in entries:
+                entry.dead = True
+                self._detach_entry_locked(entry)
+            self._buckets.clear()
+            self._pending_by_key.clear()
+            workers = list(self._workers)
+            self._wakeup_event().set()
+
+        for entry in entries:
+            await self._shutdown_worker(entry, force=False)
+
+        # 正在初始化、还没进入 _entries 的条目：直接取消。
+        current = asyncio.current_task()
+        leftovers = [worker for worker in workers if worker is not current]
+        for worker in leftovers:
+            worker.cancel()
+        if leftovers:
+            await asyncio.gather(*leftovers, return_exceptions=True)
+        self._workers.clear()
+
+    # ---------- 池逻辑（全部在事件循环内） ----------
+
+    def _wakeup_event(self) -> asyncio.Event:
+        if self._wakeup is None:
+            self._wakeup = asyncio.Event()
+        return self._wakeup
 
     async def _run_direct(
         self,
@@ -364,37 +306,83 @@ class McpConnectionPool:
         timeout: float,
     ) -> _Entry:
         key = (url, token_digest)
-        wakeup = self._loop_state()
+        wakeup = self._wakeup_event()
         while True:
-            wakeup.clear()
-            await self._sweep_expired()
+            expired: list[_Entry]
+            async with self._state_lock:
+                expired = self._collect_expired_locked()
+            if expired:
+                for entry in expired:
+                    await self._shutdown_worker(entry, force=False)
+                continue
 
-            for entry in list(self._buckets.get(key, ())):
-                if entry.dead or entry.lock.locked():
+            create = False
+            victim: _Entry | None = None
+            async with self._state_lock:
+                reused = await self._try_reuse_locked(key)
+                if reused is not None:
+                    return reused
+
+                if self._bucket_count(key) < self.config.max_per_token:
+                    if self._has_room():
+                        self._pending_by_key[key] = self._pending_by_key.get(key, 0) + 1
+                        self._creating += 1
+                        create = True
+                    else:
+                        victim = self._pick_lru_victim_locked()
+                        if victim is not None:
+                            self._detach_entry_locked(victim)
+                            self._stats.evictions += 1
+
+            if create:
+                try:
+                    entry = await self._create_entry(url, token, token_digest, timeout)
+                except BaseException:
+                    async with self._state_lock:
+                        self._release_reservation_locked(key)
+                    wakeup.set()
+                    raise
+
+                close_entry: _Entry | None = None
+                async with self._state_lock:
+                    self._release_reservation_locked(key)
+                    if entry.dead:
+                        close_entry = entry
+                    else:
+                        self._entries[entry.seq] = entry
+                        self._buckets.setdefault(key, []).append(entry)
+                        self._stats.created += 1
+                        self._stats.misses += 1
+                        await entry.lock.acquire()
+                        entry.last_used = self._clock()
+                    wakeup.set()
+
+                if close_entry is not None:
+                    await self._shutdown_worker(close_entry, force=True)
                     continue
-                await entry.lock.acquire()
-                if entry.dead:  # 条目在等待期间被回收
-                    entry.lock.release()
-                    continue
-                entry.last_used = self._clock()
-                self._stats.hits += 1
                 return entry
 
-            if self._bucket_count(key) < self.config.max_per_token:
-                if not self._has_room():
-                    victim = self._pick_lru_victim()
-                    if victim is not None:
-                        await self._evict(victim)
-                        continue
-                else:
-                    entry = await self._create_reserved_entry(url, token, token_digest, timeout)
-                    self._buckets.setdefault(key, []).append(entry)
-                    await entry.lock.acquire()
-                    entry.last_used = self._clock()
-                    self._stats.misses += 1
-                    return entry
+            if victim is not None:
+                await self._shutdown_worker(victim, force=False)
+                wakeup.set()
+                continue
 
+            wakeup.clear()
             await wakeup.wait()
+
+    async def _try_reuse_locked(self, key: tuple[str, str]) -> _Entry | None:
+        for entry in list(self._buckets.get(key, ())):
+            if entry.dead or entry.lock.locked():
+                continue
+            # 锁未占用时 acquire 不会让出事件循环，因此在池锁内是安全的。
+            await entry.lock.acquire()
+            if entry.dead:  # 条目在等待期间被回收
+                entry.lock.release()
+                continue
+            entry.last_used = self._clock()
+            self._stats.hits += 1
+            return entry
+        return None
 
     def _bucket_count(self, key: tuple[str, str]) -> int:
         return len(self._buckets.get(key, ())) + self._pending_by_key.get(key, 0)
@@ -402,7 +390,7 @@ class McpConnectionPool:
     def _has_room(self) -> bool:
         return len(self._entries) + self._creating < self.config.max_sessions
 
-    def _pick_lru_victim(self) -> _Entry | None:
+    def _pick_lru_victim_locked(self) -> _Entry | None:
         candidates = [
             entry for entry in self._entries.values() if not entry.dead and not entry.lock.locked()
         ]
@@ -410,28 +398,25 @@ class McpConnectionPool:
             return None
         return min(candidates, key=lambda entry: entry.last_used)
 
-    async def _create_reserved_entry(
-        self,
-        url: str,
-        token: str | None,
-        token_digest: str,
-        timeout: float,
-    ) -> _Entry:
-        key = (url, token_digest)
-        self._pending_by_key[key] = self._pending_by_key.get(key, 0) + 1
-        self._creating += 1
-        try:
-            return await self._create_entry(url, token, token_digest, timeout)
-        except BaseException:
-            self._loop_state().set()  # 让同 key 的等待者重试
-            raise
-        finally:
+    def _detach_entry_locked(self, entry: _Entry) -> None:
+        self._entries.pop(entry.seq, None)
+        bucket = self._buckets.get(entry.key)
+        if bucket is not None:
+            try:
+                bucket.remove(entry)
+            except ValueError:  # pragma: no cover - 防御性
+                pass
+            if not bucket:
+                del self._buckets[entry.key]
+
+    def _release_reservation_locked(self, key: tuple[str, str]) -> None:
+        if self._creating > 0:
             self._creating -= 1
-            remaining = self._pending_by_key.get(key, 0) - 1
-            if remaining <= 0:
-                self._pending_by_key.pop(key, None)
-            else:
-                self._pending_by_key[key] = remaining
+        remaining = self._pending_by_key.get(key, 0) - 1
+        if remaining <= 0:
+            self._pending_by_key.pop(key, None)
+        else:
+            self._pending_by_key[key] = remaining
 
     async def _create_entry(
         self,
@@ -440,13 +425,16 @@ class McpConnectionPool:
         token_digest: str,
         timeout: float,
     ) -> _Entry:
-        self._seq += 1
-        entry = _Entry(self._seq, url, token_digest, timeout, self._clock())
-        worker = asyncio.create_task(
-            self._entry_worker(entry, token), name=f"mcp-pool-session-{entry.seq}"
-        )
-        entry.worker = worker
-        self._workers.add(worker)
+        async with self._state_lock:
+            self._seq += 1
+            seq = self._seq
+            entry = _Entry(seq, url, token_digest, timeout, self._clock())
+            worker = asyncio.create_task(
+                self._entry_worker(entry, token), name=f"mcp-pool-session-{seq}"
+            )
+            entry.worker = worker
+            self._workers.add(worker)
+
         try:
             # shield：调用方被取消时不把 ready 一起取消，worker 的异常仍可读取。
             await asyncio.shield(entry.ready)
@@ -454,13 +442,6 @@ class McpConnectionPool:
             entry.dead = True
             await self._shutdown_worker(entry, force=True)
             raise
-        self._entries[entry.seq] = entry
-        self._stats.created += 1
-        logger.debug(
-            "mcp pool: 新建会话 host=%s 当前会话数=%s",
-            _url_label(url),
-            len(self._entries),
-        )
         return entry
 
     async def _entry_worker(self, entry: _Entry, token: str | None) -> None:
@@ -515,9 +496,9 @@ class McpConnectionPool:
         entry.queue.put_nowait(_Request(operation, future))
         return await future
 
-    async def _sweep_expired(self) -> None:
+    def _collect_expired_locked(self) -> list[_Entry]:
         if not self._entries:
-            return
+            return []
         now = self._clock()
         expired = [
             entry
@@ -527,24 +508,21 @@ class McpConnectionPool:
             and now - entry.last_used > self.config.idle_seconds
         ]
         for entry in expired:
-            await self._evict(entry)
+            entry.dead = True
+            self._detach_entry_locked(entry)
+            self._stats.evictions += 1
+        if expired:
+            self._wakeup_event().set()
+        return expired
 
     async def _evict(self, entry: _Entry, *, force: bool = False) -> None:
-        if entry.dead:
-            return
-        entry.dead = True
-        self._entries.pop(entry.seq, None)
-        bucket = self._buckets.get(entry.key)
-        if bucket is not None:
-            try:
-                bucket.remove(entry)
-            except ValueError:  # pragma: no cover - 防御性
-                pass
-            if not bucket:
-                del self._buckets[entry.key]
-        self._stats.evictions += 1
-        if self._wakeup is not None:
-            self._wakeup.set()
+        async with self._state_lock:
+            if entry.dead:
+                return
+            entry.dead = True
+            self._detach_entry_locked(entry)
+            self._stats.evictions += 1
+            self._wakeup_event().set()
         logger.debug(
             "mcp pool: 回收会话 host=%s 当前会话数=%s",
             _url_label(entry.url),
@@ -581,41 +559,16 @@ class McpConnectionPool:
         except BaseException:
             pass
 
-    async def _close_all_async(self) -> None:
-        wakeup = self._loop_state()
-        for entry in list(self._entries.values()):
-            entry.dead = True
-            self._entries.pop(entry.seq, None)
-            await self._shutdown_worker(entry, force=False)
-        self._buckets.clear()
-        self._pending_by_key.clear()
-        leftovers = list(self._workers)  # 正在初始化、还没进入 _entries 的条目
-        for worker in leftovers:
-            worker.cancel()
-        if leftovers:
-            await asyncio.gather(*leftovers, return_exceptions=True)
-        self._workers.clear()
-        wakeup.set()
-
 
 def get_pool() -> McpConnectionPool:
-    """返回进程内默认池（每个 worker 一个）。"""
-    global _default_pool
-    if _default_pool is None:
-        with _default_pool_lock:
-            if _default_pool is None:
-                _default_pool = McpConnectionPool()
-    return _default_pool
-
-
-def _close_registered_pools() -> None:
-    with _pools_lock:
-        pools = list(_pools)
-    for pool in pools:
-        try:
-            pool.close_all()
-        except Exception:  # pragma: no cover - 解释器退出路径
-            pass
-
-
-atexit.register(_close_registered_pools)
+    """返回当前事件循环的默认池。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        raise RuntimeError("get_pool() 需要在事件循环内调用") from None
+    with _default_pools_lock:
+        pool = _default_pools.get(loop)
+        if pool is None:
+            pool = McpConnectionPool()
+            _default_pools[loop] = pool
+    return pool

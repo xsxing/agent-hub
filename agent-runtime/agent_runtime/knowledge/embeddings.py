@@ -21,11 +21,11 @@ class EmbeddingUnavailable(Exception):
 class EmbeddingProvider(Protocol):
     dim: int
 
-    def embed(self, texts: list[str]) -> list[list[float]]: ...
+    async def embed(self, texts: list[str]) -> list[list[float]]: ...
 
 
 class OpenAIEmbeddingProvider:
-    """调用 ``{base_url}/embeddings`` 的 OpenAI 兼容客户端。"""
+    """调用 ``{base_url}/embeddings`` 的 OpenAI 兼容异步客户端。"""
 
     def __init__(
         self,
@@ -37,27 +37,27 @@ class OpenAIEmbeddingProvider:
         batch_size: int = 32,
         timeout: int = 180,
     ):
-        from openai import OpenAI
+        from openai import AsyncOpenAI
 
         self.dim = dim
         self.model = model
         self.batch_size = max(1, batch_size)
         # Ollama 不校验 key，但 SDK 要求非空
-        self._client = OpenAI(
+        self._client = AsyncOpenAI(
             base_url=base_url,
             api_key=api_key or "ollama",
             timeout=timeout,
             max_retries=0,
         )
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
             batch = texts[start : start + self.batch_size]
             try:
-                response = self._client.embeddings.create(model=self.model, input=batch)
+                response = await self._client.embeddings.create(model=self.model, input=batch)
             except Exception:
                 # 不把 URL / key / 原始异常带到客户端
                 raise EmbeddingUnavailable("embedding 服务不可用或超时，请稍后重试") from None
@@ -85,7 +85,7 @@ class FakeEmbeddingProvider:
         self.dim = dim
         self._fn = fn
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
         return [self._fn(text) if self._fn else _hash_vector(text, self.dim) for text in texts]
 
 

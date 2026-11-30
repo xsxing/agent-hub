@@ -21,7 +21,7 @@ agent-runtime/agent_runtime/
 ├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge
 ├── kb_worker.py          异步入库 worker（python -m agent_runtime.kb_worker）
 ├── agents.py             AGENTS 注册表
-└── app.py                Flask 端点（薄封装）
+└── app.py                FastAPI 端点（薄封装）
 ```
 
 ## 2. Agent 注册表与 preset
@@ -84,8 +84,7 @@ POST /api/agents/<name>/chat
 返回 {session_id, reply, ...}
 ```
 
-- 工具调用默认经Tool Bridge `POST /api/tools/<name>/call`；`AGENT_MCP_DIRECT=1` 时
-  额外提供 `fastmcp` 直连Hub Server `/mcp` 的工具源（演示/排障用）。
+- 工具调用统一经 Tool Bridge `POST /api/tools/<name>/call`。
 - 业务失败用 `Observation(ok=False)` 回填，不抛异常；传输/认证失败向上抛，
   应用层映射 502/401。
 - 取消：`POST /api/agents/<name>/chat/<sid>/cancel` 写
@@ -98,7 +97,6 @@ general agent（默认工具源）：
   RestMcpProxySource
     ├── GET  /api/tools               ──▶ client ──▶ server /mcp（发现 schema）
     └── POST /api/tools/<name>/call   ──▶ client ──▶ server /mcp（执行）
-  可选：AGENT_MCP_DIRECT=1 时增加 fastmcp 直连 server /mcp
 
 resume agent：
   StaticToolSource
@@ -117,12 +115,12 @@ Streamable HTTP（`/mcp`）与 SSE（`/sse` + `/messages/`），除 tools 外还
 （`agent-hub://health`、`agent-hub://users/me`、`agent-hub://orders/{id}`、
 `agent-hub://resumes/{id}`）、prompts（`summarize-orders`、`improve-resume`）与
 `progressToken` 进度通知。gateway 把 `/mcp`、`/sse`、`/messages/` 转给 Hub Server
-（关闭缓冲、长读超时）；`AGENT_MCP_DIRECT=1` 的 fastmcp 直连走 Streamable HTTP `/mcp`。
+（关闭缓冲、长读超时）。
 
-Tool Bridge 的 `McpClient` 同步方法（`list_tools` / `call_tool`）在进程内复用 MCP 会话：
+Tool Bridge 的 `McpClient` 异步方法（`list_tools` / `call_tool`）在进程内复用 MCP 会话：
 按 `(MCP URL, sha256(token))` 缓存已初始化的 `ClientSession`，每 token 默认一个、串行执行，
-空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。异步 `alist_tools` /
-`acall_tool` 不走池。每个 gunicorn worker 独立一个池，总连接数约为
+空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。会话池原生 async，
+不再需要后台事件循环线程。每个 uvicorn worker 独立一个池，总连接数约为
 `workers × MCP_POOL_MAX_SESSIONS`。
 
 | 变量 | 默认 | 说明 |
@@ -211,7 +209,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
   写进度、attempts、error；重试复用同一任务行，取消 running 任务置 `cancel_requested` 并在下一批前清理切块。
   单次最多 10 个文件/总 20MB（可配）；同一知识库内 checksum 去重。同步单文件端点保留兼容。
 - 限制：单文档 20MB / 5000 切块；PDF 500 页；Excel 50 sheet、每 sheet 2000 行/50 列；
-  DOCX 20000 块；nginx 请求体 25m、代理读写超时 300s、gunicorn `--timeout 300`。
+  DOCX 20000 块；nginx 请求体 25m、代理读写超时 300s。
 - 错误码：`unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、
   `payload_too_large`；失败文档保留 `failed` 状态与可读原因，不留部分切块。
 - 检索：会话绑定 `kb_ids` → system prompt 增加知识库目录 → `search_knowledge(query, top_k?, kb_id?)`
@@ -327,7 +325,6 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 | `AGENT_WORKSPACE_SANDBOX_URL` | 无（compose `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必填 |
 | `AGENT_WORKSPACE_SANDBOX_TOKEN` | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
 | `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | `30` | 调用 sandbox 的 HTTP 超时（秒） |
-| `AGENT_MCP_DIRECT` | `false` | 启用 fastmcp 直连 Hub Server Streamable HTTP `/mcp`（演示/排障） |
 | `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
 | `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
 | `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单会话总量上限 |
@@ -450,8 +447,7 @@ uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 
 # agent 服务
 set -a; source .env.local; set +a
-uv run gunicorn -w 2 -b 0.0.0.0:8003 \
-  --access-logfile - --error-logfile - agent_runtime.wsgi:app
+uv run uvicorn agent_runtime.app:app --host 0.0.0.0 --port 8003 --workers 2 --access-log
 ```
 
 ### 9.3 迁移、清理与排障
@@ -462,7 +458,7 @@ uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 uv run alembic -c agent-runtime/agent_runtime/alembic.ini heads
 
 # 按保留天数清理运行/事件/文件/工作区
-AGENT_RUNTIME_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
+AGENT_RUNTIME_DATABASE_URL='postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 
@@ -482,11 +478,11 @@ docker compose exec -T agent-runtime python -c \
 
 | 指标 | 实测值 | 说明 |
 |---|---|---|
-| agent 镜像大小 | ~923 MB | litellm / fastmcp / tokenizers 等依赖；比改造前的 Flask 镜像大很多 |
+| agent 镜像大小 | ~923 MB | litellm / fastmcp / tokenizers 等依赖 |
 | `import agent_runtime.app` | ~0.7 s | litellm 惰性导入，不在启动路径 |
 | 首次 `import litellm` | ~1.9 s | 第一次真实模型调用时发生 |
 | 工具发现缓存 | 60 s | `AGENT_TOOL_CACHE_TTL`；按Tool Bridge origin 缓存 |
-| gunicorn `--timeout` | 120 s | 与 nginx `proxy_read_timeout` 对齐；单次编排最多 32 次模型调用，长任务需关注 |
+| 长任务超时 | 300 s | 与 nginx `proxy_read_timeout` 对齐；单次编排最多 32 次模型调用，长任务需关注 |
 
 结论：健康检查 `start_period: 10s` 仍足够；镜像体积主要来自模型/ MCP 依赖，
 若需瘦身可改用 `fastmcp-slim[client]` 或把模型网关拆成独立服务（后续优化）。

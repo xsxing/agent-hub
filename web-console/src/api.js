@@ -28,16 +28,52 @@ export class ApiError extends Error {
   }
 }
 
-/** 提取服务端的 message（约定 {"error", "message"}，message 为可读中文） */
+/** 从 FastAPI 标准错误体提取可读 message 与业务 code。 */
+export function extractError(data) {
+  let message = "";
+  let code = "";
+  if (!data || typeof data !== "object") return { message, code };
+
+  const detail = data.detail;
+  if (typeof detail === "string" && detail) {
+    // HTTPException(detail="...")
+    message = detail;
+  } else if (Array.isArray(detail)) {
+    // FastAPI 请求校验失败：422 {"detail": [{loc, msg, type}]}
+    const parts = detail
+      .map((item) => {
+        if (!item || typeof item !== "object" || typeof item.msg !== "string") return "";
+        const loc = Array.isArray(item.loc)
+          ? item.loc.filter((seg) => seg !== "body" && seg !== "query" && seg !== "path").join(".")
+          : "";
+        return loc ? `${loc}: ${item.msg}` : item.msg;
+      })
+      .filter(Boolean);
+    if (parts.length) {
+      message = parts.join("；");
+      code = "validation_error";
+    }
+  } else if (detail && typeof detail === "object") {
+    // HTTPException(detail={"code": "...", "message": "..."})
+    if (typeof detail.message === "string" && detail.message) message = detail.message;
+    if (typeof detail.code === "string" && detail.code) code = detail.code;
+  }
+
+  // 兼容迁移期尚未切换的服务：旧 {"error", "message"} 信封
+  if (!message && typeof data.message === "string" && data.message) message = data.message;
+  if (!code && typeof data.error === "string" && data.error) code = data.error;
+  return { message, code };
+}
+
+/** 提取服务端的可读错误信息与业务码。 */
 async function toApiError(response) {
   let message = `请求失败（HTTP ${response.status}）`;
   let code = "";
   try {
     const data = await response.json();
-    if (data && typeof data === "object") {
-      if (typeof data.message === "string" && data.message) message = data.message;
-      if (typeof data.error === "string" && data.error) code = data.error;
-    }
+    const extracted = extractError(data);
+    if (extracted.message) message = extracted.message;
+    if (extracted.code) code = extracted.code;
   } catch {
     // 响应体不是 JSON：用默认消息
   }
@@ -131,7 +167,7 @@ function forceLogout() {
 
 /**
  * 发起请求。
- * @param {string} path 相对路径，如 "/api/chat"（同源，走 dev 代理或 nginx）
+ * @param {string} path 相对路径，如 "/api/agents/chat/chat"（同源，走 dev 代理或 nginx）
  * @param {{method?: string, body?: object, auth?: boolean}} options
  *   auth 默认 true：带 `Authorization: Bearer <accessToken>`；
  *   遇 401 时刷新一次令牌并重放一次，仍失败则清登录态跳 /login。

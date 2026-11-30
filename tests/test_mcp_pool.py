@@ -1,16 +1,17 @@
-"""Tool Bridge MCP 会话池测试。
+"""Tool Bridge 原生异步 MCP 会话池测试。
 
 用一个最小化的 Streamable HTTP 假服务统计 initialize / 连接 / 并发，
-覆盖复用、token 隔离、TTL/LRU、错误回收重建、串行化、关闭与凭据隐私。
+覆盖复用、token 隔离、TTL/LRU、错误回收重建、串行化、关闭、凭据隐私，
+并确认池不再启动后台事件循环线程。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx2
@@ -206,10 +207,12 @@ def _pool(**overrides) -> McpConnectionPool:
 
 
 @pytest.fixture
-def pool():
+async def pool():
     p = _pool()
-    yield p
-    p.close_all()
+    try:
+        yield p
+    finally:
+        await p.close_all()
 
 
 def _client(server: FakeMcpServer, pool: McpConnectionPool) -> McpClient:
@@ -267,11 +270,11 @@ def test_config_invalid_values_fall_back_with_warning(monkeypatch):
 # ---------- 复用与隔离 ----------
 
 
-def test_two_calls_reuse_one_initialized_session(server, pool):
+async def test_two_calls_reuse_one_initialized_session(server, pool):
     client = _client(server, pool)
 
-    first = client.call_tool("echo", {"text": "one"}, "token-a")
-    second = client.call_tool("echo", {"text": "two"}, "token-a")
+    first = await client.acall_tool("echo", {"text": "one"}, "token-a")
+    second = await client.acall_tool("echo", {"text": "two"}, "token-a")
 
     assert (first.text, second.text) == ("one", "two")
     assert server.initialize_count == 1
@@ -279,18 +282,18 @@ def test_two_calls_reuse_one_initialized_session(server, pool):
     assert pool.snapshot()["entries"] == 1
 
 
-def test_list_tools_reuses_session(server, pool):
+async def test_list_tools_reuses_session(server, pool):
     client = _client(server, pool)
-    assert [t.name for t in client.list_tools("token-a")] == ["echo"]
-    assert [t.name for t in client.list_tools("token-a")] == ["echo"]
+    assert [t.name for t in await client.alist_tools("token-a")] == ["echo"]
+    assert [t.name for t in await client.alist_tools("token-a")] == ["echo"]
     assert server.initialize_count == 1
 
 
-def test_different_tokens_get_separate_sessions(server, pool):
+async def test_different_tokens_get_separate_sessions(server, pool):
     client = _client(server, pool)
 
-    client.call_tool("echo", {"text": "a"}, "token-a")
-    client.call_tool("echo", {"text": "b"}, "token-b")
+    await client.acall_tool("echo", {"text": "a"}, "token-a")
+    await client.acall_tool("echo", {"text": "b"}, "token-b")
 
     assert server.initialize_count == 2
     assert "Bearer token-a" in server.auth_headers
@@ -298,76 +301,76 @@ def test_different_tokens_get_separate_sessions(server, pool):
     assert pool.snapshot()["entries"] == 2
 
 
-def test_max_sessions_zero_creates_new_session_each_call(server):
+async def test_max_sessions_zero_creates_new_session_each_call(server):
     p = _pool(max_sessions=0)
     try:
         client = _client(server, p)
-        client.call_tool("echo", {"text": "a"}, "token-a")
-        client.call_tool("echo", {"text": "b"}, "token-a")
+        await client.acall_tool("echo", {"text": "a"}, "token-a")
+        await client.acall_tool("echo", {"text": "b"}, "token-a")
         assert server.initialize_count == 2
         assert p.snapshot()["entries"] == 0
     finally:
-        p.close_all()
+        await p.close_all()
 
 
 # ---------- TTL / LRU ----------
 
 
-def test_idle_ttl_evicts_and_rebuilds(server):
+async def test_idle_ttl_evicts_and_rebuilds(server):
     clock = FakeClock()
     p = _pool(idle_seconds=10, clock=clock)
     try:
         client = _client(server, p)
-        client.call_tool("echo", {"text": "a"}, "token-a")
+        await client.acall_tool("echo", {"text": "a"}, "token-a")
         assert server.initialize_count == 1
 
         clock.advance(11)
-        client.call_tool("echo", {"text": "b"}, "token-a")
+        await client.acall_tool("echo", {"text": "b"}, "token-a")
 
         assert server.initialize_count == 2
         assert p.snapshot()["entries"] == 1
     finally:
-        p.close_all()
+        await p.close_all()
 
 
-def test_lru_evicts_oldest_when_capacity_reached(server):
+async def test_lru_evicts_oldest_when_capacity_reached(server):
     clock = FakeClock()
     p = _pool(max_sessions=2, clock=clock)
     try:
         client = _client(server, p)
 
-        client.call_tool("echo", {"text": "a"}, "token-a")  # t=1000
+        await client.acall_tool("echo", {"text": "a"}, "token-a")  # t=1000
         clock.advance(1)
-        client.call_tool("echo", {"text": "b"}, "token-b")  # t=1001
+        await client.acall_tool("echo", {"text": "b"}, "token-b")  # t=1001
         assert server.initialize_count == 2
         assert p.snapshot()["entries"] == 2
 
         clock.advance(1)
-        client.call_tool("echo", {"text": "c"}, "token-c")  # 回收最久未使用的 token-a
+        await client.acall_tool("echo", {"text": "c"}, "token-c")  # 回收最久未使用的 token-a
         assert server.initialize_count == 3
         assert p.snapshot()["entries"] == 2
 
         # token-b 仍在池里，复用不新建
-        client.call_tool("echo", {"text": "b2"}, "token-b")
+        await client.acall_tool("echo", {"text": "b2"}, "token-b")
         assert server.initialize_count == 3
 
         # token-a 已被回收，需要重建
-        client.call_tool("echo", {"text": "a2"}, "token-a")
+        await client.acall_tool("echo", {"text": "a2"}, "token-a")
         assert server.initialize_count == 4
     finally:
-        p.close_all()
+        await p.close_all()
 
 
 # ---------- 错误回收重建 ----------
 
 
-def test_auth_error_evicts_and_rebuilds_next_call(server, pool):
+async def test_auth_error_evicts_and_rebuilds_next_call(server, pool):
     server.fail_mode["bad-token"] = "auth"
     client = _client(server, pool)
 
     for _ in range(2):
         with pytest.raises(McpCallError) as info:
-            client.call_tool("echo", {"text": "x"}, "bad-token")
+            await client.acall_tool("echo", {"text": "x"}, "bad-token")
         assert info.value.kind == "auth"
         assert pool.snapshot()["entries"] == 0
 
@@ -375,146 +378,154 @@ def test_auth_error_evicts_and_rebuilds_next_call(server, pool):
     assert server.method_count("tools/call") == 2  # 不自动重试
 
 
-def test_protocol_error_evicts_and_rebuilds(server, pool):
+async def test_protocol_error_evicts_and_rebuilds(server, pool):
     server.fail_mode["proto-token"] = "protocol"
     client = _client(server, pool)
 
     with pytest.raises(McpCallError) as info:
-        client.call_tool("echo", {"text": "x"}, "proto-token")
+        await client.acall_tool("echo", {"text": "x"}, "proto-token")
     assert info.value.kind == "protocol"
     assert pool.snapshot()["entries"] == 0
 
     with pytest.raises(McpCallError):
-        client.call_tool("echo", {"text": "x"}, "proto-token")
+        await client.acall_tool("echo", {"text": "x"}, "proto-token")
     assert server.initialize_count == 2
     assert server.method_count("tools/call") == 2
 
 
-def test_network_error_evicts_and_rebuilds(server, pool):
+async def test_network_error_evicts_and_rebuilds(server, pool):
     server.fail_mode["net-token"] = "network"
     client = _client(server, pool)
 
     with pytest.raises(McpCallError) as info:
-        client.call_tool("echo", {"text": "x"}, "net-token")
+        await client.acall_tool("echo", {"text": "x"}, "net-token")
     # 连接被断开应归到 network（SDK 可能包一层 ExceptionGroup，客户端会解包）。
     assert info.value.kind == "network"
     assert pool.snapshot()["entries"] == 0
 
     with pytest.raises(McpCallError):
-        client.call_tool("echo", {"text": "x"}, "net-token")
+        await client.acall_tool("echo", {"text": "x"}, "net-token")
     assert server.initialize_count == 2
     assert server.method_count("tools/call") == 2
 
 
-def test_auth_error_on_reused_session_evicts_and_rebuilds(server, pool):
+async def test_auth_error_on_reused_session_evicts_and_rebuilds(server, pool):
     client = _client(server, pool)
 
-    client.call_tool("echo", {"text": "ok"}, "flip")
+    await client.acall_tool("echo", {"text": "ok"}, "flip")
     assert server.initialize_count == 1
 
     server.fail_mode["flip"] = "auth"
     with pytest.raises(McpCallError) as info:
-        client.call_tool("echo", {"text": "no"}, "flip")
+        await client.acall_tool("echo", {"text": "no"}, "flip")
     assert info.value.kind == "auth"
     # 第二次调用复用了已有会话（没有重新 initialize），随后该会话被回收。
     assert server.initialize_count == 1
     assert pool.snapshot()["entries"] == 0
 
     del server.fail_mode["flip"]
-    client.call_tool("echo", {"text": "again"}, "flip")
+    await client.acall_tool("echo", {"text": "again"}, "flip")
     assert server.initialize_count == 2
 
 
-def test_operation_error_evicts_only_that_token(server, pool):
+async def test_operation_error_evicts_only_that_token(server, pool):
     server.fail_mode["bad"] = "protocol"
     client = _client(server, pool)
 
-    client.call_tool("echo", {"text": "good"}, "good-token")
+    await client.acall_tool("echo", {"text": "good"}, "good-token")
     with pytest.raises(McpCallError):
-        client.call_tool("echo", {"text": "bad"}, "bad")
+        await client.acall_tool("echo", {"text": "bad"}, "bad")
     # 另一个 token 的会话不受影响
-    client.call_tool("echo", {"text": "good2"}, "good-token")
+    await client.acall_tool("echo", {"text": "good2"}, "good-token")
     assert server.initialize_count == 2
 
 
 # ---------- 并发 ----------
 
 
-def test_same_token_calls_are_serialized(server, pool):
+async def test_same_token_calls_are_serialized(server, pool):
     server.delay = 0.15
     client = _client(server, pool)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [
-            executor.submit(client.call_tool, "echo", {"text": f"v{i}"}, "same-token")
-            for i in range(2)
-        ]
-        results = [future.result(timeout=10) for future in futures]
+    results = await asyncio.gather(
+        client.acall_tool("echo", {"text": "v0"}, "same-token"),
+        client.acall_tool("echo", {"text": "v1"}, "same-token"),
+    )
 
     assert sorted(result.text for result in results) == ["v0", "v1"]
     assert server.max_active_by_token["same-token"] == 1
     assert server.initialize_count == 1
 
 
-def test_different_tokens_run_in_parallel(server, pool):
+async def test_different_tokens_run_in_parallel(server, pool):
     server.delay = 0.25
     client = _client(server, pool)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [
-            executor.submit(client.call_tool, "echo", {"text": f"v{i}"}, f"token-{i}")
-            for i in range(2)
-        ]
-        for future in futures:
-            future.result(timeout=10)
+    await asyncio.gather(
+        client.acall_tool("echo", {"text": "v0"}, "token-0"),
+        client.acall_tool("echo", {"text": "v1"}, "token-1"),
+    )
 
     # 两个请求同时在服务端处于活跃状态，而不是一前一后。
     assert server.max_active_total >= 2
     assert server.initialize_count == 2
 
 
-def test_per_token_limit_queues_extra_calls(server):
+async def test_per_token_limit_queues_extra_calls(server):
     server.delay = 0.2
     p = _pool(max_per_token=2)
     try:
         client = _client(server, p)
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            futures = [
-                executor.submit(client.call_tool, "echo", {"text": f"v{i}"}, "same")
-                for i in range(3)
-            ]
-            results = [future.result(timeout=15) for future in futures]
+        results = await asyncio.gather(
+            client.acall_tool("echo", {"text": "v0"}, "same"),
+            client.acall_tool("echo", {"text": "v1"}, "same"),
+            client.acall_tool("echo", {"text": "v2"}, "same"),
+        )
 
         assert sorted(result.text for result in results) == ["v0", "v1", "v2"]
         assert server.initialize_count == 2  # 上限 2，不会为第 3 个调用新建
         assert p.snapshot()["entries"] == 2
         assert server.max_active_by_token["same"] <= 2
     finally:
-        p.close_all()
+        await p.close_all()
 
 
 # ---------- 关闭与凭据 ----------
 
 
-def test_close_all_closes_sessions_and_allows_restart(server, pool):
+async def test_close_all_closes_sessions_and_allows_restart(server, pool):
     client = _client(server, pool)
-    client.call_tool("echo", {"text": "a"}, "token-a")
+    await client.acall_tool("echo", {"text": "a"}, "token-a")
     assert pool.snapshot()["entries"] == 1
 
-    pool.close_all()
+    await pool.close_all()
     assert pool.snapshot()["entries"] == 0
 
-    client.call_tool("echo", {"text": "b"}, "token-a")
+    await client.acall_tool("echo", {"text": "b"}, "token-a")
     assert server.initialize_count == 2
 
 
-def test_token_never_appears_in_logs(server, pool, caplog):
+async def test_token_never_appears_in_logs(server, pool, caplog):
     secret = "super-secret-token-value-123"
     client = _client(server, pool)
     with caplog.at_level(logging.DEBUG):
-        client.call_tool("echo", {"text": "a"}, secret)
+        await client.acall_tool("echo", {"text": "a"}, secret)
     assert secret not in caplog.text
     assert secret not in str(pool.snapshot())
+
+
+async def test_pool_does_not_create_background_loop_thread(server):
+    p = _pool()
+    try:
+        client = _client(server, p)
+        await client.acall_tool("echo", {"text": "x"}, "token-a")
+        # 旧实现持有 _thread/_loop 并在名为 mcp-pool 的后台线程里跑事件循环；
+        # 会话 worker 现在是普通 asyncio Task，不会新增线程。
+        assert not hasattr(p, "_thread")
+        assert not hasattr(p, "_loop")
+        assert not any(thread.name == "mcp-pool" for thread in threading.enumerate())
+    finally:
+        await p.close_all()
 
 
 # ---------- 池级错误分类（不依赖 HTTP 传输细节） ----------
@@ -536,19 +547,19 @@ class _BrokenConnector:
         return None
 
 
-def test_network_error_from_connector_is_classified_and_evicted():
+async def test_network_error_from_connector_is_classified_and_evicted():
     p = McpConnectionPool(PoolConfig(), connector=lambda *_: _BrokenConnector())
     try:
         client = McpClient("http://fake/mcp", timeout=5.0, pool=p)
         with pytest.raises(McpCallError) as info:
-            client.call_tool("echo", {}, "token")
+            await client.acall_tool("echo", {}, "token")
         assert info.value.kind == "network"
         assert p.snapshot()["entries"] == 0
     finally:
-        p.close_all()
+        await p.close_all()
 
 
-def test_mcp_error_is_still_mapped_to_auth():
+async def test_mcp_error_is_still_mapped_to_auth():
     class _AuthSession:
         async def initialize(self) -> None:
             return None
@@ -567,7 +578,7 @@ def test_mcp_error_is_still_mapped_to_auth():
     try:
         client = McpClient("http://fake/mcp", timeout=5.0, pool=p)
         with pytest.raises(McpCallError) as info:
-            client.call_tool("echo", {}, "token")
+            await client.acall_tool("echo", {}, "token")
         assert info.value.kind == "auth"
     finally:
-        p.close_all()
+        await p.close_all()

@@ -5,7 +5,6 @@ import json
 import pytest
 from agent_runtime.framework.agent import LOOP_CAP_TEXT, build_messages, run
 from agent_runtime.framework.llm import (
-    CallableGateway,
     FakeGateway,
     LLMConfig,
     LLMGatewayError,
@@ -39,13 +38,13 @@ class RecordingSource:
     def __init__(self):
         self.calls = []
 
-    def list_specs(self, ctx):
+    async def list_specs(self, ctx):
         return [
             ToolSpec(name="echo", description="回显", parameters={"type": "object"}),
             ToolSpec(name="fail", description="失败", parameters={"type": "object"}),
         ]
 
-    def execute(self, spec, arguments, ctx):
+    async def execute(self, spec, arguments, ctx):
         self.calls.append((spec.name, arguments))
         if spec.name == "fail":
             return Observation(ok=False, text="业务失败")
@@ -69,7 +68,7 @@ def messages():
     ]
 
 
-def test_build_messages_filters_and_limits():
+async def test_build_messages_filters_and_limits():
     history = [
         {"role": "user", "content": "u1"},
         {"role": "tool", "content": "t"},
@@ -85,54 +84,48 @@ def test_build_messages_filters_and_limits():
     ]
 
 
-def test_fake_gateway_pops_script_and_records():
+async def test_fake_gateway_pops_script_and_records():
     gateway = FakeGateway([("hi", [])])
-    response = gateway.chat([{"role": "user", "content": "x"}], None, CONFIG)
+    response = await gateway.chat([{"role": "user", "content": "x"}], None, CONFIG)
     assert response.content == "hi"
     assert gateway.seen[0]["messages"][0]["content"] == "x"
     with pytest.raises(AssertionError):
-        gateway.chat([], None, CONFIG)
+        await gateway.chat([], None, CONFIG)
 
 
-def test_callable_gateway_adapts_signatures():
-    def fake(messages, tools=None, temperature=0.3):
-        return "收到", []
-
-    response = CallableGateway(fake).chat([{"role": "user", "content": "x"}], None, CONFIG)
-    assert response.content == "收到"
-    assert response.tool_calls == []
-
-
-def test_resolve_tools_filters_dedupes_and_sorts():
+async def test_resolve_tools_filters_dedupes_and_sorts():
     source = RecordingSource()
     binding = ToolBinding(sources=(source,), allow=frozenset({"echo"}))
-    resolved = resolve_tools(binding, CTX)
+    resolved = await resolve_tools(binding, CTX)
     assert [spec.name for spec in resolved.specs] == ["echo"]
 
-    resolved.execute("echo", {"x": 1}, CTX)
+    await resolved.execute("echo", {"x": 1}, CTX)
     assert source.calls == [("echo", {"x": 1})]
 
-    unknown = resolved.execute("missing", {}, CTX)
+    unknown = await resolved.execute("missing", {}, CTX)
     assert unknown.ok is False
     assert "未知工具" in unknown.text
 
-    bad_args = resolved.execute("echo", "not-a-dict", CTX)
+    bad_args = await resolved.execute("echo", "not-a-dict", CTX)
     assert bad_args.ok is False
 
 
-def test_static_tool_source_delegates_executor():
+async def test_static_tool_source_delegates_executor():
+    async def execute(spec, args, ctx):
+        return Observation(ok=True, text="pong")
+
     source = StaticToolSource(
         "static",
         [ToolSpec(name="ping", description="ping")],
-        lambda spec, args, ctx: Observation(ok=True, text="pong"),
+        execute,
     )
-    resolved = resolve_tools(ToolBinding(sources=(source,)), CTX)
-    assert resolved.execute("ping", {}, CTX).text == "pong"
+    resolved = await resolve_tools(ToolBinding(sources=(source,)), CTX)
+    assert (await resolved.execute("ping", {}, CTX)).text == "pong"
 
 
-def test_runtime_no_tools_completes():
+async def test_runtime_no_tools_completes():
     gateway = FakeGateway([("你好", [])])
-    result = run(make_agent(), messages(), gateway, CONFIG, CTX)
+    result = await run(make_agent(), messages(), gateway, CONFIG, CTX)
     assert result.reply == "你好"
     assert result.stop_reason == "completed"
     assert result.executed_tools == []
@@ -144,7 +137,7 @@ def test_runtime_no_tools_completes():
     assert gateway.seen[0]["tools"] is None
 
 
-def test_runtime_single_tool_call():
+async def test_runtime_single_tool_call():
     source = RecordingSource()
     gateway = FakeGateway(
         [
@@ -152,7 +145,7 @@ def test_runtime_single_tool_call():
             ("完成", []),
         ]
     )
-    result = run(make_agent([source]), messages(), gateway, CONFIG, CTX)
+    result = await run(make_agent([source]), messages(), gateway, CONFIG, CTX)
     assert result.reply == "完成"
     assert result.executed_tools == ["echo"]
     assert source.calls == [("echo", {"x": 1})]
@@ -171,7 +164,7 @@ def test_runtime_single_tool_call():
     assert gateway.seen[0]["tools"][0]["function"]["name"] == "echo"
 
 
-def test_runtime_unknown_tool_is_observation_not_executed():
+async def test_runtime_unknown_tool_is_observation_not_executed():
     source = RecordingSource()
     gateway = FakeGateway(
         [
@@ -179,7 +172,7 @@ def test_runtime_unknown_tool_is_observation_not_executed():
             ("结束", []),
         ]
     )
-    result = run(make_agent([source]), messages(), gateway, CONFIG, CTX)
+    result = await run(make_agent([source]), messages(), gateway, CONFIG, CTX)
     assert result.executed_tools == []
     assert source.calls == []
     tool_result = [e for e in result.events if e.kind == "tool_result"][0]
@@ -187,7 +180,7 @@ def test_runtime_unknown_tool_is_observation_not_executed():
     assert "未知工具" in tool_result.text
 
 
-def test_runtime_loop_cap():
+async def test_runtime_loop_cap():
     source = RecordingSource()
     gateway = FakeGateway(
         [
@@ -195,16 +188,16 @@ def test_runtime_loop_cap():
             ("", [{"name": "echo", "arguments": {}, "id": "c2"}]),
         ]
     )
-    result = run(make_agent([source], max_loops=1), messages(), gateway, CONFIG, CTX)
+    result = await run(make_agent([source], max_loops=1), messages(), gateway, CONFIG, CTX)
     assert result.reply == LOOP_CAP_TEXT
     assert result.stop_reason == "loop_cap"
     assert result.executed_tools == ["echo"]
 
 
-def test_runtime_cancel_before_first_call():
+async def test_runtime_cancel_before_first_call():
     source = RecordingSource()
     gateway = FakeGateway([("不应调用", [])])
-    result = run(
+    result = await run(
         make_agent([source]),
         messages(),
         gateway,
@@ -217,20 +210,20 @@ def test_runtime_cancel_before_first_call():
     assert result.events[-1].kind == "finish"
 
 
-def test_runtime_error_emits_error_event_and_reraises():
+async def test_runtime_error_emits_error_event_and_reraises():
     class FailingGateway:
-        def chat(self, messages, tools, config):
+        async def chat(self, messages, tools, config):
             raise LLMGatewayError("network", "连不上")
 
     with pytest.raises(LLMGatewayError):
-        run(make_agent(), messages(), FailingGateway(), CONFIG, CTX)
+        await run(make_agent(), messages(), FailingGateway(), CONFIG, CTX)
     # 事件已经通过 sink 发出；这里单独验证异常携带 kind
     assert LLMGatewayError("network", "x").kind == "network"
 
 
-def test_runtime_aggregates_metrics():
+async def test_runtime_aggregates_metrics():
     class MetricsGateway:
-        def chat(self, messages, tools, config):
+        async def chat(self, messages, tools, config):
             return LLMResponse(
                 content="ok",
                 usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
@@ -238,7 +231,7 @@ def test_runtime_aggregates_metrics():
                 latency_ms=12.5,
             )
 
-    result = run(make_agent(), messages(), MetricsGateway(), CONFIG, CTX)
+    result = await run(make_agent(), messages(), MetricsGateway(), CONFIG, CTX)
     assert result.metrics.prompt_tokens == 10
     assert result.metrics.completion_tokens == 5
     assert result.metrics.total_tokens == 15

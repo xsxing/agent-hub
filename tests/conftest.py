@@ -3,21 +3,22 @@
 每个用例使用独立的 PostgreSQL 数据库：conftest 建库 -> 用 Alembic 迁移到 head ->
 用例运行 -> 用例结束后删除（DROP ... WITH (FORCE)），用例之间不共用任何状态。
 建库/删库是 Core 没有对应 API 的操作，用 psycopg 直接执行（"不写原生 SQL"的唯一例外）。
+
+服务应用在 fixture 内部延迟导入：迁移期间各服务的新入口可能尚未就绪，
+延迟导入让不相关服务的测试仍能正常收集。
 """
 
 import secrets
-import threading
 
 import bcrypt
 import psycopg
 import pytest
-from agent_runtime.app import create_app as _agent_create_app
 from alembic import command
 from alembic.config import Config
-from hub_server.app import create_app
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from werkzeug.serving import make_server
+from asgi_lifespan import LifespanManager
+
+from tests.asgi_utils import async_client
+from tests.asgi_utils import live_server as _live_server
 
 PASSWORD = "password123"
 
@@ -35,14 +36,14 @@ def _admin_url() -> str:
 
 
 def _create_database(name: str) -> str:
-    """新建一个空库，返回它的 SQLAlchemy 连接串（psycopg 驱动格式）。"""
+    """新建一个空库，返回它的 SQLAlchemy 异步连接串（asyncpg 驱动）。"""
     admin = _admin_url()
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
     # 测试库与管理库同主机同账号，只替换库名
-    return admin.replace("/postgres", f"/{name}").replace(
-        "postgresql://", "postgresql+psycopg://", 1
-    )
+    base = admin.replace("/postgres", f"/{name}")
+    _, _, tail = base.partition("://")
+    return f"postgresql+asyncpg://{tail}"
 
 
 def _drop_database(name: str) -> None:
@@ -54,7 +55,7 @@ def alembic_upgrade(url: str, ini_path: str, revision: str = "head") -> None:
     """把 url 指向的库迁移到 revision（默认 head）。
 
     连接串通过 config.attributes["url"] 传给 env.py（而非命令行 -x），
-    env.py 的取值优先级：config.attributes["url"] > -x url= > HUB_SERVER_DATABASE_URL > 默认值。
+    env.py 的取值优先级：config.attributes["url"] > -x url= > 环境变量 > 默认值。
     """
     cfg = Config(ini_path)
     cfg.attributes["url"] = url
@@ -104,23 +105,31 @@ def fast_bcrypt(monkeypatch):
 def app(database_url, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret-" * 4)
     monkeypatch.setenv("HUB_SERVER_DATABASE_URL", database_url)
-    monkeypatch.delenv("MCP_PATH", raising=False)
+    from hub_server.app import create_app
+
     return create_app()
 
 
 @pytest.fixture
-def client(app):
-    return app.test_client()
+async def client(app):
+    # 运行 lifespan：启动自检 + MCP session manager 需要在请求前就绪
+    async with LifespanManager(app):
+        async with async_client(app) as client:
+            yield client
 
 
-def register(client, username, password=PASSWORD):
-    return client.post("/api/auth/register", json={"username": username, "password": password})
+async def register(client, username, password=PASSWORD):
+    return await client.post(
+        "/api/auth/register", json={"username": username, "password": password}
+    )
 
 
-def login(client, username, password=PASSWORD):
-    response = client.post("/api/auth/login", json={"username": username, "password": password})
-    assert response.status_code == 200, response.data
-    return response.get_json()
+async def login(client, username, password=PASSWORD):
+    response = await client.post(
+        "/api/auth/login", json={"username": username, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def bearer(tokens):
@@ -129,43 +138,54 @@ def bearer(tokens):
 
 @pytest.fixture
 def live_server(app):
-    """在随机端口上把Hub Server真正跑起来，供Tool Bridge通过网络调用。"""
-    server = make_server("127.0.0.1", 0, app)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.port}"
-    server.shutdown()
-    thread.join()
+    """在随机端口上把Hub Server真正跑起来，供Tool Bridge通过网络调用。
+
+    为 uvicorn 线程单独创建一个应用实例（同一个用例库），避免与进程内
+    ``client`` 夹具共享 AsyncEngine——异步连接池不能跨事件循环复用。
+    """
+    from hub_server.app import create_app as _hub_create_app
+
+    with _live_server(_hub_create_app()) as base_url:
+        yield base_url
 
 
 @pytest.fixture
-def agent_db(agent_database_url):
-    """绑定到用例库（独立引擎）的 SQLAlchemy Session，供 history 单元测试使用。"""
-    engine = create_engine(agent_database_url)
-    session = Session(bind=engine)
-    yield session
-    session.close()
-    engine.dispose()
+async def agent_db(agent_database_url):
+    """绑定到用例库（独立异步引擎）的 AsyncSession，供 agent 单元测试使用。
+
+    异步引擎的连接池绑定当前事件循环：用例结束先关闭会话再释放引擎。
+    """
+    from agent_runtime.extensions import build_engine
+
+    engine, factory = build_engine(agent_database_url)
+    async with factory() as session:
+        yield session
+    await engine.dispose()
 
 
 @pytest.fixture
-def agent_deepseek():
-    """注入 create_app 的 deepseek callable，默认 None（真 DeepSeek）。
+def agent_gateway():
+    """注入 create_app 的异步 LLMGateway，默认 None（走生产 litellm 路径）。
 
-    需要假 LLM 的测试文件定义同名 fixture 覆盖即可（如 tests/test_agent_chat.py）。
+    需要脚本化假 LLM 的测试文件定义同名 fixture 覆盖即可。
     """
     return None
 
 
 @pytest.fixture
-def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_deepseek):
-    """复用 conftest.live_server（Hub Server真跑起来）做鉴权后端；库用已迁移的用例库。"""
+def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_gateway):
+    """复用 conftest.live_server（Hub Server 真跑起来）做鉴权后端；库用已迁移的用例库。"""
     monkeypatch.setenv("HUB_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
-    return _agent_create_app(deepseek=agent_deepseek)
+    from agent_runtime.app import create_app as _agent_create_app
+
+    return _agent_create_app(llm_gateway=agent_gateway)
 
 
 @pytest.fixture
-def agent_client(agent_app):
-    return agent_app.test_client()
+async def agent_client(agent_app):
+    # 运行 lifespan：启动自检 + 共享 HTTP 客户端 + 引擎生命周期
+    async with LifespanManager(agent_app):
+        async with async_client(agent_app) as client:
+            yield client

@@ -1,14 +1,15 @@
 """通用 agent 循环：LLM -> 工具调用 -> 观察结果 -> 继续，直到结束或达到上限。
 
-与旧 resume_agent 的语义保持一致：工具中间消息只在当前请求的内存里，
-调用方负责把最终的 user/assistant 消息写入 messages 表。
+工具中间消息只在当前请求的内存里；调用方负责把最终的 user/assistant
+消息写入 messages 表。
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from .llm import LLMConfig, LLMGateway
@@ -81,22 +82,23 @@ def _accumulate(metrics: Usage, response) -> None:
     metrics.llm_calls += 1
 
 
-def run(
+async def run(
     agent: AgentSpec,
     messages: list[dict[str, Any]],
     gateway: LLMGateway,
     config: LLMConfig,
     ctx: ToolContext,
     *,
-    event_sink: Callable[[Event], None] | None = None,
-    cancel_check: Callable[[], bool] | None = None,
+    event_sink: Callable[[Event], Awaitable[None] | None] | None = None,
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None = None,
     run_id: str | None = None,
     parent_run_id: str | None = None,
 ) -> AgentResult:
-    """执行一次 agent 运行。
+    """异步执行一次 agent 运行。
 
     messages 首条应是 system，末条是本次用户消息。任何未捕获异常都会先
     写入 error 事件再向上抛，便于持久化排障；应用层负责映射 HTTP 状态。
+    event_sink 可以是同步或 async callable（持久化层是 async）。
     """
     run_id = run_id or str(uuid.uuid4())
     events: list[Event] = []
@@ -104,14 +106,21 @@ def run(
     metrics = Usage()
     last_text = ""
 
-    def emit(event: Event) -> None:
+    async def emit(event: Event) -> None:
         events.append(event)
         if event_sink is not None:
-            event_sink(event)
+            result = event_sink(event)
+            if inspect.isawaitable(result):
+                await result
 
-    def cancelled() -> bool:
+    async def cancelled() -> bool:
         check = cancel_check or ctx.cancel_check
-        return bool(check and check())
+        if check is None:
+            return False
+        result = check()
+        if inspect.isawaitable(result):
+            result = await result
+        return bool(result)
 
     def result(reply: str, stop_reason: str) -> AgentResult:
         return AgentResult(
@@ -122,8 +131,8 @@ def run(
             metrics=metrics,
         )
 
-    def finish(reply: str, stop_reason: str) -> AgentResult:
-        emit(
+    async def finish(reply: str, stop_reason: str) -> AgentResult:
+        await emit(
             FinishEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,
@@ -138,7 +147,7 @@ def run(
     resolved: ResolvedTools | None = None
     try:
         if messages and messages[-1].get("role") == "user":
-            emit(
+            await emit(
                 UserMessageEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
@@ -148,20 +157,20 @@ def run(
                 )
             )
 
-        if cancelled():
-            return finish(last_text, "cancelled")
+        if await cancelled():
+            return await finish(last_text, "cancelled")
 
-        resolved = resolve_tools(agent.tools, ctx)
+        resolved = await resolve_tools(agent.tools, ctx)
         tool_schema = resolved.openai_definitions()
 
         for _ in range(agent.max_loops):
-            if cancelled():
-                return finish(last_text, "cancelled")
-            response = gateway.chat(messages, tool_schema or None, config)
+            if await cancelled():
+                return await finish(last_text, "cancelled")
+            response = await gateway.chat(messages, tool_schema or None, config)
             _accumulate(metrics, response)
             if response.content:
                 last_text = response.content
-            emit(
+            await emit(
                 AssistantMessageEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
@@ -171,7 +180,7 @@ def run(
                 )
             )
             if not response.tool_calls:
-                return finish(response.content or "", "completed")
+                return await finish(response.content or "", "completed")
 
             messages.append(
                 _assistant_tool_call_message(response.content or "", response.tool_calls)
@@ -180,7 +189,7 @@ def run(
                 name = str(call.get("name", ""))
                 arguments = call.get("arguments")
                 call_id = str(call.get("id", ""))
-                emit(
+                await emit(
                     ToolCallEvent(
                         session_id=ctx.session_id,
                         run_id=run_id,
@@ -193,12 +202,11 @@ def run(
                 )
                 if resolved.has(name) and isinstance(arguments, dict):
                     executed.append(name)
-                    observation = resolved.execute(name, arguments, ctx)
+                    observation = await resolved.execute(name, arguments, ctx)
                 else:
-                    # 与旧 resume_agent 行为保持一致：未知工具与非法参数都回
-                    # “未知工具”，让模型自纠且不破坏既有接口测试。
+                    # 未知工具与非法参数都回“未知工具”，让模型自纠。
                     observation = Observation(ok=False, text=f"未知工具: {name}")
-                emit(
+                await emit(
                     ToolResultEvent(
                         session_id=ctx.session_id,
                         run_id=run_id,
@@ -220,13 +228,13 @@ def run(
                 )
 
         # 最后一搏：不再执行工具，模型给纯文本就用它，否则告知已达上限
-        if cancelled():
-            return finish(last_text, "cancelled")
-        response = gateway.chat(messages, tool_schema or None, config)
+        if await cancelled():
+            return await finish(last_text, "cancelled")
+        response = await gateway.chat(messages, tool_schema or None, config)
         _accumulate(metrics, response)
         if response.content:
             last_text = response.content
-        emit(
+        await emit(
             AssistantMessageEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,
@@ -236,10 +244,10 @@ def run(
             )
         )
         if response.tool_calls:
-            return finish(LOOP_CAP_TEXT, "loop_cap")
-        return finish(response.content or "", "completed")
+            return await finish(LOOP_CAP_TEXT, "loop_cap")
+        return await finish(response.content or "", "completed")
     except Exception as exc:
-        emit(
+        await emit(
             ErrorEvent(
                 session_id=ctx.session_id,
                 run_id=run_id,

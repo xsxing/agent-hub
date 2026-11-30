@@ -4,13 +4,13 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from .auth import current_user
-from .extensions import db
+from .extensions import get_session_factory
 from .models import Resume
 from .tools import ToolError, tool
 
 
 @tool(description="保存简历：同标题的已有简历会被整体更新（按用户隔离），返回保存后的完整简历")
-def save_resume(title: str, content: str) -> dict:
+async def save_resume(title: str, content: str) -> dict:
     user = current_user()
     statement = (
         insert(Resume)
@@ -25,13 +25,14 @@ def save_resume(title: str, content: str) -> dict:
         )
         .returning(Resume)
     )
-    resume = db.session.scalars(statement.execution_options(populate_existing=True)).one()
-    db.session.commit()
-    return resume.as_dict()
+    async with get_session_factory()() as session:
+        resume = (await session.scalars(statement.execution_options(populate_existing=True))).one()
+        await session.commit()
+        return resume.as_dict()
 
 
 @tool(description="当前登录用户的简历列表（最新更新的在前，不含全文），limit 为返回条数上限")
-def list_resumes(limit: int = 20) -> list:
+async def list_resumes(limit: int = 20) -> list:
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         raise ToolError("limit 必须是正整数")
     user = current_user()
@@ -41,28 +42,32 @@ def list_resumes(limit: int = 20) -> list:
         .order_by(Resume.updated_at.desc(), Resume.id.desc())
         .limit(limit)
     )
-    return [
-        {key: value for key, value in resume.as_dict().items() if key != "content"}
-        for resume in db.session.scalars(query)
-    ]
+    async with get_session_factory()() as session:
+        resumes = (await session.scalars(query)).all()
+        return [
+            {key: value for key, value in resume.as_dict().items() if key != "content"}
+            for resume in resumes
+        ]
 
 
 @tool(description="按编号取一份简历全文。只能取自己的简历（管理员除外），取不到时返回错误")
-def get_resume(resume_id: int) -> dict:
+async def get_resume(resume_id: int) -> dict:
     user = current_user()
-    resume = db.session.get(Resume, resume_id)
-    if resume is None or (resume.user_id != user.id and user.role != "admin"):
-        raise ToolError(f"简历不存在: {resume_id}")
-    return resume.as_dict()
+    async with get_session_factory()() as session:
+        resume = await session.get(Resume, resume_id)
+        if resume is None or (resume.user_id != user.id and user.role != "admin"):
+            raise ToolError(f"简历不存在: {resume_id}")
+        return resume.as_dict()
 
 
 @tool(description="按编号删除一份简历。只能删自己的简历（管理员除外），返回被删的简历")
-def delete_resume(resume_id: int) -> dict:
+async def delete_resume(resume_id: int) -> dict:
     user = current_user()
-    resume = db.session.get(Resume, resume_id)
-    if resume is None or (resume.user_id != user.id and user.role != "admin"):
-        raise ToolError(f"简历不存在: {resume_id}")
-    deleted = resume.as_dict()
-    db.session.delete(resume)
-    db.session.commit()
-    return deleted
+    async with get_session_factory()() as session:
+        resume = await session.get(Resume, resume_id)
+        if resume is None or (resume.user_id != user.id and user.role != "admin"):
+            raise ToolError(f"简历不存在: {resume_id}")
+        deleted = resume.as_dict()
+        await session.delete(resume)
+        await session.commit()
+        return deleted

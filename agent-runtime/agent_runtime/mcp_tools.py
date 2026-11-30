@@ -8,12 +8,56 @@ ToolAuthError，由 app 层统一映射成 HTTP 响应。
 """
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 
-import requests
+import httpx
 
 # 单次工具调用的超时秒数（Tool Bridge内部还要等Hub Server，留给链路整体）
 REQUEST_TIMEOUT = 30.0
+
+# 应用 lifespan 中登记的共享异步客户端；非请求上下文可显式注入或用临时客户端。
+_http_client_var: ContextVar[httpx.AsyncClient | None] = ContextVar(
+    "agent_runtime_http_client", default=None
+)
+
+
+def set_http_client(client: httpx.AsyncClient) -> Any:
+    """登记当前上下文的共享 HTTP 客户端（lifespan / worker 启动时调用）。"""
+    return _http_client_var.set(client)
+
+
+def reset_http_client(token: Any) -> None:
+    _http_client_var.reset(token)
+
+
+def get_http_client() -> httpx.AsyncClient | None:
+    """返回当前上下文登记的共享客户端；未登记返回 None。"""
+    return _http_client_var.get()
+
+
+@asynccontextmanager
+async def http_client_scope(
+    client: httpx.AsyncClient | None = None,
+    *,
+    timeout: float | None = None,
+    trust_env: bool = True,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """取得一个 AsyncClient：显式注入 > 上下文共享 > 临时客户端。
+
+    临时客户端在退出作用域时关闭；共享/注入客户端由调用方管理生命周期。
+    """
+    if client is not None:
+        yield client
+        return
+    shared = get_http_client()
+    if shared is not None:
+        yield shared
+        return
+    async with httpx.AsyncClient(timeout=timeout, trust_env=trust_env) as temporary:
+        yield temporary
 
 
 class ToolProxyError(Exception):
@@ -24,8 +68,15 @@ class ToolAuthError(Exception):
     """Tool Bridge拒绝了令牌（HTTP 401），调用方应转 401。"""
 
 
-def call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> tuple[bool, Any]:
-    """经Tool Bridge REST 接口调用一个 MCP 工具。
+async def call_mcp_tool(
+    name: str,
+    arguments: dict,
+    token: str,
+    mcp_url: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, Any]:
+    """经Tool Bridge REST 接口异步调用一个 MCP 工具。
 
     返回 (True, data)：工具成功，data 是Tool Bridge响应里的 data 字段
     （list / dict / str / None，Tool Bridge已把文本结果解析成 JSON）；
@@ -37,33 +88,40 @@ def call_mcp_tool(name: str, arguments: dict, token: str, mcp_url: str) -> tuple
 
     需要给 LLM 喂文本时用 json.dumps(data, ensure_ascii=False) 序列化。
     """
-    try:
-        response = requests.post(
-            f"{mcp_url}/api/tools/{name}/call",
-            json=arguments,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=REQUEST_TIMEOUT,
-        )
-        if response.status_code == 401:
-            raise ToolAuthError("Tool Bridge拒绝了该令牌，请重新登录")
-        if not response.ok:
-            # 尽量带出Tool Bridge响应体里的真实原因（如"连不上 MCP 服务 …"），
-            # 否则页面/日志只能看到 HTTP 502，无法定位。
+    async with http_client_scope(client, timeout=REQUEST_TIMEOUT) as http:
+        try:
+            response = await http.post(
+                f"{mcp_url}/api/tools/{name}/call",
+                json=arguments,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=REQUEST_TIMEOUT,
+            )
+        except httpx.HTTPError as e:
+            raise ToolProxyError(f"工具服务不可达: {e.__class__.__name__}") from None
+
+    if response.status_code == 401:
+        raise ToolAuthError("Tool Bridge拒绝了该令牌，请重新登录")
+    if not 200 <= response.status_code < 300:
+        # 尽量带出Tool Bridge响应体里的真实原因（如"连不上 MCP 服务 …"），
+        # 否则页面/日志只能看到 HTTP 502，无法定位。
+        detail = ""
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                detail = payload.get("message") or payload.get("error") or ""
+                if not detail:
+                    inner = payload.get("detail")
+                    if isinstance(inner, dict):
+                        detail = inner.get("message") or inner.get("code") or ""
+        except ValueError:
             detail = ""
-            try:
-                payload = response.json()
-                if isinstance(payload, dict):
-                    detail = payload.get("message") or payload.get("error") or ""
-            except ValueError:
-                detail = ""
-            suffix = f": {detail}" if detail else ""
-            raise ToolProxyError(f"工具服务返回异常状态（HTTP {response.status_code}）{suffix}")
-        # 解析也放进 try：2xx 但响应体不是 JSON（如中间层重定向到 HTML 页）
-        # 会抛 JSONDecodeError，它在当前 requests 版本里是 RequestException
-        # 的子类，与连接失败同归 ToolProxyError，避免漏成未文档化的 500
+        suffix = f": {detail}" if detail else ""
+        raise ToolProxyError(f"工具服务返回异常状态（HTTP {response.status_code}）{suffix}")
+    # 2xx 但响应体不是 JSON（如中间层重定向到 HTML 页）同样视为不可用响应
+    try:
         body = response.json()
-    except requests.RequestException as e:
-        raise ToolProxyError(f"工具服务不可达: {e.__class__.__name__}") from None
+    except ValueError:
+        raise ToolProxyError("工具服务响应格式异常") from None
 
     # Tool Bridge正常情况下回 JSON 对象；数组/字符串等其它 JSON 一律视为不可用响应
     if not isinstance(body, dict):

@@ -9,9 +9,12 @@
     python -m tool_bridge.call logout
 
 access token 过期后会自动用 refresh token 续期。
+
+MCP 调用本身是异步的；CLI 在子命令入口用 ``asyncio.run`` 驱动异步实现。
 """
 
 import argparse
+import asyncio
 import getpass
 import json
 import os
@@ -58,14 +61,7 @@ def _credentials_path() -> Path:
     override = os.environ.get("TOOL_BRIDGE_CREDENTIALS")
     if override:
         return Path(override).expanduser()
-    current = Path.home() / ".agent_hub_tool_bridge_credentials.json"
-    legacy = Path.home() / ".agent_hub_credentials.json"
-    if not current.exists() and legacy.exists():
-        try:
-            legacy.replace(current)
-        except OSError:
-            return legacy
-    return current
+    return Path.home() / ".agent_hub_tool_bridge_credentials.json"
 
 
 def _load_tokens() -> dict:
@@ -146,17 +142,22 @@ def cmd_logout(args):
     print("已退出登录")
 
 
-def cmd_tools(args):
-    for t in McpClient(args.server).list_tools(_access_token(args.auth_url)):
-        required = t.input_schema.get("required", [])
-        params = ", ".join(
-            f"{name}{'' if name in required else '?'}"
-            for name in t.input_schema.get("properties", {})
-        )
-        print(f"{t.name}({params})  {t.description}")
+async def cmd_tools(args) -> int:
+    client = McpClient(args.server)
+    try:
+        for t in await client.alist_tools(_access_token(args.auth_url)):
+            required = t.input_schema.get("required", [])
+            params = ", ".join(
+                f"{name}{'' if name in required else '?'}"
+                for name in t.input_schema.get("properties", {})
+            )
+            print(f"{t.name}({params})  {t.description}")
+    finally:
+        await client.aclose()
+    return 0
 
 
-def cmd_call(args) -> int:
+async def cmd_call(args) -> int:
     if args.json:
         try:
             arguments = json.loads(args.json)
@@ -172,7 +173,11 @@ def cmd_call(args) -> int:
                 arguments[key] = json.loads(raw)  # 数字、布尔等按 JSON 解析，其余当字符串
             except ValueError:
                 arguments[key] = raw
-    result = McpClient(args.server).call_tool(args.name, arguments, _access_token(args.auth_url))
+    client = McpClient(args.server)
+    try:
+        result = await client.acall_tool(args.name, arguments, _access_token(args.auth_url))
+    finally:
+        await client.aclose()
     if result.is_error:
         print(f"工具执行失败: {result.text}")
         return 1
@@ -208,6 +213,8 @@ def main(argv=None) -> int:
         "call": cmd_call,
     }
     try:
+        if args.command in ("tools", "call"):
+            return asyncio.run(handlers[args.command](args)) or 0
         return handlers[args.command](args) or 0
     except (CliError, McpCallError) as e:
         print(f"错误: {e}", file=sys.stderr)

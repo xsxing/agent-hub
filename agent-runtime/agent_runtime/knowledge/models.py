@@ -22,12 +22,12 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from ..extensions import db
+from ..extensions import Base
 
 KB_VECTOR_DIM = 1024
 
 
-class KnowledgeBase(db.Model):
+class KnowledgeBase(Base):
     """一个知识库；owner_user_id 为 NULL 表示管理员共享库。"""
 
     __tablename__ = "knowledge_bases"
@@ -65,7 +65,7 @@ class KnowledgeBase(db.Model):
     )
 
 
-class KbDocument(db.Model):
+class KbDocument(Base):
     """知识库中的原始文档；status: ingesting / ready / failed。"""
 
     __tablename__ = "kb_documents"
@@ -95,7 +95,7 @@ class KbDocument(db.Model):
     )
 
 
-class KbChunk(db.Model):
+class KbChunk(Base):
     """文档切块；embedding 固定 1024 维（BGE-M3 dense 向量）。"""
 
     __tablename__ = "kb_chunks"
@@ -128,7 +128,7 @@ class KbChunk(db.Model):
     )
 
 
-class KbJob(db.Model):
+class KbJob(Base):
     """一次异步入库任务；一个文档对应一个任务，重试复用同一行。"""
 
     __tablename__ = "kb_jobs"
@@ -165,7 +165,7 @@ class KbJob(db.Model):
     )
 
 
-class SessionKnowledgeBase(db.Model):
+class SessionKnowledgeBase(Base):
     """会话与知识库的绑定；position 保留选择顺序。"""
 
     __tablename__ = "session_knowledge_bases"

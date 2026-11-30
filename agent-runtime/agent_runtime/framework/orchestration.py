@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from .agent import run as run_agent
@@ -63,16 +64,18 @@ class DelegationSource:
 
     def __init__(
         self,
-        delegate: Callable[[str, str, ToolContext], Observation],
-        handoff: Callable[[str, str, ToolContext], Observation],
+        delegate: Callable[[str, str, ToolContext], Awaitable[Observation]],
+        handoff: Callable[[str, str, ToolContext], Awaitable[Observation]],
     ):
         self._delegate = delegate
         self._handoff = handoff
 
-    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+    async def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         return [DELEGATE_TOOL, HANDOFF_TOOL]
 
-    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
+    async def execute(
+        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
+    ) -> Observation:
         agent = arguments.get("agent")
         if not isinstance(agent, str) or not agent.strip():
             return Observation(ok=False, text=f"{spec.name} 需要非空 agent 参数")
@@ -80,10 +83,12 @@ class DelegationSource:
             task = arguments.get("task")
             if not isinstance(task, str) or not task.strip():
                 return Observation(ok=False, text="delegate 需要非空 task 参数")
-            return self._delegate(agent.strip(), task, ctx)
+            return await self._delegate(agent.strip(), task, ctx)
         if spec.name == "handoff":
             reason = arguments.get("reason")
-            return self._handoff(agent.strip(), reason if isinstance(reason, str) else "", ctx)
+            return await self._handoff(
+                agent.strip(), reason if isinstance(reason, str) else "", ctx
+            )
         return Observation(ok=False, text=f"未知编排工具: {spec.name}")
 
 
@@ -103,7 +108,7 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
     )
 
 
-def run_orchestrated(
+async def run_orchestrated(
     agent: AgentSpec,
     messages: list[dict[str, Any]],
     gateway: LLMGateway,
@@ -111,13 +116,13 @@ def run_orchestrated(
     ctx: ToolContext,
     registry: Mapping[str, AgentSpec],
     *,
-    event_sink: Callable[[Any], None] | None = None,
+    event_sink: Callable[[Any], Awaitable[None] | None] | None = None,
     run_id: str | None = None,
     max_depth: int = 2,
     max_total_calls: int = 32,
     max_handoffs: int = 3,
 ) -> AgentResult:
-    """运行一个带 delegate/handoff 能力的 agent。"""
+    """异步运行一个带 delegate/handoff 能力的 agent。"""
     run_id = run_id or str(uuid.uuid4())
     budget = {"depth": 0, "llm_calls": 0, "handoffs": 0}
     ctx.extra = dict(ctx.extra or {})
@@ -135,10 +140,13 @@ def run_orchestrated(
             hub_server_url=ctx.hub_server_url,
             workspace=ctx.workspace,
             cancel_check=ctx.cancel_check,
+            db_session=ctx.db_session,
+            settings=ctx.settings,
+            app_config=ctx.app_config,
             extra={"orchestration": budget, "depth": depth},
         )
 
-    def delegate(target_name: str, task: str, parent_ctx: ToolContext) -> Observation:
+    async def delegate(target_name: str, task: str, parent_ctx: ToolContext) -> Observation:
         target = registry.get(target_name)
         if target is None or not target.enabled:
             return Observation(ok=False, text=f"未知 agent: {target_name}")
@@ -175,7 +183,7 @@ def run_orchestrated(
         )
         child_agent = target.model_copy(update={"tools": child_binding})
         try:
-            result = run_agent(
+            result = await run_agent(
                 child_agent,
                 child_messages,
                 gateway,
@@ -199,7 +207,7 @@ def run_orchestrated(
             data={"agent": target.name, "stop_reason": result.stop_reason},
         )
 
-    def handoff(target_name: str, reason: str, parent_ctx: ToolContext) -> Observation:
+    async def handoff(target_name: str, reason: str, parent_ctx: ToolContext) -> Observation:
         target = registry.get(target_name)
         if target is None or not target.enabled:
             return Observation(ok=False, text=f"未知 agent: {target_name}")
@@ -220,7 +228,7 @@ def run_orchestrated(
     )
     augmented = agent.model_copy(update={"tools": binding})
 
-    parent = run_agent(
+    parent = await run_agent(
         augmented,
         messages,
         gateway,
@@ -264,13 +272,15 @@ def run_orchestrated(
         to_agent=target.name,
     )
     if event_sink is not None:
-        event_sink(handoff_event)
+        sink_result = event_sink(handoff_event)
+        if inspect.isawaitable(sink_result):
+            await sink_result
 
     child_messages = list(messages)
     if parent.reply:
         child_messages.append({"role": "assistant", "content": parent.reply})
     try:
-        child = run_agent(
+        child = await run_agent(
             target,
             child_messages,
             gateway,

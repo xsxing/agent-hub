@@ -1,4 +1,4 @@
-"""异步入库任务的创建、查询、状态机与 worker 领取。"""
+"""异步入库任务的创建、查询、状态机与 worker 领取（全异步）。"""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ import datetime as dt
 import uuid
 
 from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
-from ..extensions import db
 from ..framework.config import Settings
 from .ingestion import build_document, validate_upload
 from .models import KbChunk, KbDocument, KbJob, KnowledgeBase
@@ -86,7 +87,8 @@ def _row_payload(row) -> dict:
     return job_payload(job, kb, doc)
 
 
-def create_jobs(
+async def create_jobs(
+    session: AsyncSession,
     kb: KnowledgeBase,
     user_id: int,
     files: list[tuple[str, bytes]],
@@ -111,7 +113,9 @@ def create_jobs(
 
     validated: list[tuple[str, str, str, bytes]] = []
     for filename, data in files:
-        name, checksum, content_type = validate_upload(filename, data, settings)
+        name, checksum, content_type = await run_in_threadpool(
+            validate_upload, filename, data, settings
+        )
         validated.append((name, checksum, content_type, data))
 
     created: list[KbJob] = []
@@ -129,12 +133,16 @@ def create_jobs(
                 )
                 continue
             seen.add(checksum)
-            existing = db.session.scalars(
-                select(KbDocument).where(KbDocument.kb_id == kb.id, KbDocument.checksum == checksum)
+            existing = (
+                await session.scalars(
+                    select(KbDocument).where(
+                        KbDocument.kb_id == kb.id, KbDocument.checksum == checksum
+                    )
+                )
             ).first()
             if existing is not None:
-                job = db.session.scalars(
-                    select(KbJob).where(KbJob.document_id == existing.id)
+                job = (
+                    await session.scalars(select(KbJob).where(KbJob.document_id == existing.id))
                 ).first()
                 skipped.append(
                     {
@@ -161,13 +169,13 @@ def create_jobs(
                 created_by=user_id,
                 created_at=_now(),
             )
-            db.session.add(doc)
-            db.session.add(job)
+            session.add(doc)
+            session.add(job)
             created_docs.append(doc)
             created.append(job)
-        db.session.commit()
+        await session.commit()
     except Exception:
-        db.session.rollback()
+        await session.rollback()
         raise KnowledgeError("创建入库任务失败", 502, "job_create_failed") from None
 
     return {
@@ -176,7 +184,8 @@ def create_jobs(
     }
 
 
-def list_jobs(
+async def list_jobs(
+    session: AsyncSession,
     user: dict,
     *,
     status: str | None = None,
@@ -196,28 +205,32 @@ def list_jobs(
     )
     if conditions:
         count_stmt = count_stmt.where(*conditions)
-    total = int(db.session.scalar(count_stmt) or 0)
+    total = int(await session.scalar(count_stmt) or 0)
 
     stmt = _select_rows(KbJob, KnowledgeBase, KbDocument)
     if conditions:
         stmt = stmt.where(*conditions)
     stmt = stmt.order_by(KbJob.created_at.desc()).limit(limit).offset(offset)
-    rows = db.session.execute(stmt).all()
+    rows = (await session.execute(stmt)).all()
     return [_row_payload(row) for row in rows], total
 
 
-def get_job(job_id: str, user: dict) -> dict:
-    row = db.session.execute(
-        _select_rows(KbJob, KnowledgeBase, KbDocument).where(KbJob.id == job_id)
+async def get_job(session: AsyncSession, job_id: str, user: dict) -> dict:
+    row = (
+        await session.execute(
+            _select_rows(KbJob, KnowledgeBase, KbDocument).where(KbJob.id == job_id)
+        )
     ).first()
     if row is None or not can_read(row[1], user):
         raise KnowledgeError("任务不存在", 404, "not_found")
     return job_payload(row[0], row[1], row[2])
 
 
-def _require_write(job_id: str, user: dict):
-    row = db.session.execute(
-        _select_rows(KbJob, KnowledgeBase, KbDocument).where(KbJob.id == job_id)
+async def _require_write(session: AsyncSession, job_id: str, user: dict):
+    row = (
+        await session.execute(
+            _select_rows(KbJob, KnowledgeBase, KbDocument).where(KbJob.id == job_id)
+        )
     ).first()
     if row is None or not can_read(row[1], user):
         raise KnowledgeError("任务不存在", 404, "not_found")
@@ -226,8 +239,8 @@ def _require_write(job_id: str, user: dict):
     return row
 
 
-def retry_job(job_id: str, user: dict) -> dict:
-    job, kb, doc = _require_write(job_id, user)
+async def retry_job(session: AsyncSession, job_id: str, user: dict) -> dict:
+    job, kb, doc = await _require_write(session, job_id, user)
     if job.status not in ("failed", "cancelled"):
         raise KnowledgeError("只有失败或已取消的任务可以重试", 409, "invalid_job_state")
     now = _now()
@@ -242,12 +255,12 @@ def retry_job(job_id: str, user: dict) -> dict:
     doc.error = None
     doc.chunk_count = 0
     doc.updated_at = now
-    db.session.commit()
+    await session.commit()
     return job_payload(job, kb, doc)
 
 
-def cancel_job(job_id: str, user: dict) -> dict:
-    job, kb, doc = _require_write(job_id, user)
+async def cancel_job(session: AsyncSession, job_id: str, user: dict) -> dict:
+    job, kb, doc = await _require_write(session, job_id, user)
     if job.status == "queued":
         now = _now()
         job.status = "cancelled"
@@ -256,16 +269,16 @@ def cancel_job(job_id: str, user: dict) -> dict:
         doc.chunk_count = 0
         doc.error = None
         doc.updated_at = now
-        db.session.commit()
+        await session.commit()
         return job_payload(job, kb, doc)
     if job.status == "running":
         job.cancel_requested = True
-        db.session.commit()
+        await session.commit()
         return job_payload(job, kb, doc)
     raise KnowledgeError("该任务已结束，无法取消", 409, "invalid_job_state")
 
 
-def claim_job() -> KbJob | None:
+async def claim_job(session: AsyncSession) -> KbJob | None:
     stmt = (
         select(KbJob)
         .where(KbJob.status == "queued")
@@ -273,22 +286,24 @@ def claim_job() -> KbJob | None:
         .with_for_update(skip_locked=True)
         .limit(1)
     )
-    job = db.session.scalars(stmt).first()
+    job = (await session.scalars(stmt)).first()
     if job is None:
         return None
     job.status = "running"
     job.attempts += 1
     job.started_at = _now()
     job.finished_at = None
-    db.session.commit()
+    await session.commit()
     return job
 
 
-def recover_stale_jobs(settings: Settings) -> int:
+async def recover_stale_jobs(session: AsyncSession, settings: Settings) -> int:
     cutoff = _now() - dt.timedelta(seconds=settings.kb_job_stale_seconds)
     jobs = list(
-        db.session.scalars(
-            select(KbJob).where(KbJob.status == "running", KbJob.started_at < cutoff)
+        (
+            await session.scalars(
+                select(KbJob).where(KbJob.status == "running", KbJob.started_at < cutoff)
+            )
         ).all()
     )
     if not jobs:
@@ -298,12 +313,12 @@ def recover_stale_jobs(settings: Settings) -> int:
         job.status = "failed"
         job.error = "worker 处理超时"
         job.finished_at = now
-        doc = db.session.get(KbDocument, job.document_id)
+        doc = await session.get(KbDocument, job.document_id)
         if doc is not None:
-            db.session.execute(delete(KbChunk).where(KbChunk.document_id == doc.id))
+            await session.execute(delete(KbChunk).where(KbChunk.document_id == doc.id))
             doc.status = "failed"
             doc.chunk_count = 0
             doc.error = "worker 处理超时"
             doc.updated_at = now
-    db.session.commit()
+    await session.commit()
     return len(jobs)

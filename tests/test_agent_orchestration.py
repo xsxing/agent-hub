@@ -26,7 +26,7 @@ def agent(name, prompt="p"):
     return AgentSpec(name=name, title=name, system_prompt=prompt)
 
 
-def test_delegate_runs_child_and_attributes_events():
+async def test_delegate_runs_child_and_attributes_events():
     planner = agent("planner")
     executor = agent("executor")
     registry = {"planner": planner, "executor": executor}
@@ -48,7 +48,7 @@ def test_delegate_runs_child_and_attributes_events():
         ]
     )
 
-    result = run_orchestrated(
+    result = await run_orchestrated(
         planner,
         messages(),
         gateway,
@@ -67,7 +67,7 @@ def test_delegate_runs_child_and_attributes_events():
     assert events  # sink 收到父子事件
 
 
-def test_handoff_switches_to_target_and_emits_event():
+async def test_handoff_switches_to_target_and_emits_event():
     planning = agent("planning")
     executor = agent("executor")
     registry = {"planning": planning, "executor": executor}
@@ -88,7 +88,9 @@ def test_handoff_switches_to_target_and_emits_event():
         ]
     )
 
-    result = run_orchestrated(planning, messages(), gateway, CONFIG, CTX, registry, run_id="run-2")
+    result = await run_orchestrated(
+        planning, messages(), gateway, CONFIG, CTX, registry, run_id="run-2"
+    )
 
     assert result.reply == "执行完成"
     assert result.handoff_to == "executor"
@@ -96,7 +98,7 @@ def test_handoff_switches_to_target_and_emits_event():
     assert any(event.kind == "finish" and event.agent == "executor" for event in result.events)
 
 
-def test_delegate_depth_limit():
+async def test_delegate_depth_limit():
     planner = agent("planner")
     executor = agent("executor")
     registry = {"planner": planner, "executor": executor}
@@ -131,7 +133,7 @@ def test_delegate_depth_limit():
         ]
     )
 
-    result = run_orchestrated(
+    result = await run_orchestrated(
         planner,
         messages(),
         gateway,
@@ -147,7 +149,7 @@ def test_delegate_depth_limit():
     assert any("深度超过上限" in event.text for event in tool_results)
 
 
-def test_handoff_limit():
+async def test_handoff_limit():
     planning = agent("planning")
     executor = agent("executor")
     registry = {"planning": planning, "executor": executor}
@@ -159,7 +161,7 @@ def test_handoff_limit():
         ]
     )
 
-    result = run_orchestrated(
+    result = await run_orchestrated(
         planning,
         messages(),
         gateway,

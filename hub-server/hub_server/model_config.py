@@ -11,11 +11,12 @@ import logging
 import os
 
 from cryptography.fernet import Fernet, InvalidToken
-from flask import current_app
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from .extensions import db
+from .errors import invalid_request
 from .models import ModelConfig
+from .settings import get_jwt_secret
 
 logger = logging.getLogger(__name__)
 
@@ -120,12 +121,8 @@ def preset_models(provider_id: str) -> list[dict]:
     ]
 
 
-class ConfigError(Exception):
-    """模型配置的业务错误（400 + 中文原因）。"""
-
-
 def _fernet() -> Fernet:
-    secret = current_app.config["JWT_SECRET"]
+    secret = get_jwt_secret()
     key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
     return Fernet(key)
 
@@ -149,9 +146,9 @@ def decrypt_api_key(cipher_text: str | None) -> str:
         return ""
 
 
-def get_config() -> ModelConfig | None:
+async def get_config(session: AsyncSession) -> ModelConfig | None:
     """单行配置；不存在返回 None（agent 走环境变量回退）。"""
-    return db.session.scalar(select(ModelConfig).order_by(ModelConfig.id).limit(1))
+    return await session.scalar(select(ModelConfig).order_by(ModelConfig.id).limit(1))
 
 
 def normalize_provider(provider: str | None, base_url: str | None) -> tuple[str, str]:
@@ -160,21 +157,22 @@ def normalize_provider(provider: str | None, base_url: str | None) -> tuple[str,
     - provider 为空：按 base_url 推导；
     - 预设（deepseek/glm）：base_url 强制为预设地址（忽略传入值）；
     - custom：必须提供 base_url；
-    - 非法 provider：抛 ConfigError（400）。
+    - 非法 provider：抛 400 invalid_request。
     """
     if provider in (None, ""):
         provider = derive_provider(base_url)
     if provider not in PROVIDER_PRESETS:
-        raise ConfigError("provider 只能是 deepseek/glm/custom")
+        raise invalid_request("provider 只能是 deepseek/glm/custom")
     if provider == "custom":
         url = (base_url or "").strip()
         if not url:
-            raise ConfigError("自定义供应商必须填写 base_url")
+            raise invalid_request("自定义供应商必须填写 base_url")
         return "custom", url
     return provider, PROVIDER_PRESETS[provider]["base_url"]
 
 
-def save_config(
+async def save_config(
+    session: AsyncSession,
     base_url: str,
     api_key: str | None,
     model: str,
@@ -189,10 +187,10 @@ def save_config(
     """
     provider_id, resolved_base_url = normalize_provider(provider, base_url)
     preset = get_preset(provider_id)
-    row = get_config() or ModelConfig()
+    row = await get_config(session) or ModelConfig()
     old_provider = (row.provider or derive_provider(row.base_url)) if row.base_url else None
     if row.api_key_cipher and old_provider and old_provider != provider_id and not api_key:
-        raise ConfigError("更换供应商后请重新填写 API Key")
+        raise invalid_request("更换供应商后请重新填写 API Key")
     if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
         row.model_options = None  # type: ignore[assignment]
@@ -202,24 +200,24 @@ def save_config(
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
     row.model = model
     row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
-    db.session.add(row)
-    db.session.commit()
+    session.add(row)
+    await session.commit()
     return row
 
 
-def save_model_options(models: list[dict]) -> None:
+async def save_model_options(session: AsyncSession, models: list[dict]) -> None:
     """持久化供应商返回的模型列表（测试连接成功后调用）。"""
-    row = get_config()
+    row = await get_config(session)
     if row is None:
         row = ModelConfig(base_url="", model="")
     row.model_options = json.dumps(models, ensure_ascii=False)
-    db.session.add(row)
-    db.session.commit()
+    session.add(row)
+    await session.commit()
 
 
-def stored_model_options() -> list[dict]:
+async def stored_model_options(session: AsyncSession) -> list[dict]:
     """读取持久化的模型列表；无/损坏/形状不符时返回空列表。"""
-    row = get_config()
+    row = await get_config(session)
     if row is None or not row.model_options:
         return []
     try:
@@ -231,14 +229,14 @@ def stored_model_options() -> list[dict]:
     return [m for m in data if isinstance(m, dict) and m.get("id")]
 
 
-def resolve_effective() -> dict:
+async def resolve_effective(session: AsyncSession) -> dict:
     """合并后的生效配置（供 agent 与 /api/model-config/current）。
 
     无库配置或缺 api_key 时回退环境变量 DEEPSEEK_API_KEY + deepseek-chat。
     返回 dict：base_url / api_key（明文，仅供 agent 进程内使用）/ model /
     reasoning_effort（可为 None）/ source（"db" | "env"）。
     """
-    row = get_config()
+    row = await get_config(session)
     if row and row.api_key_cipher:
         key = decrypt_api_key(row.api_key_cipher)
         if key:
@@ -266,9 +264,9 @@ def resolve_effective() -> dict:
     }
 
 
-def public_view() -> dict:
+async def public_view(session: AsyncSession) -> dict:
     """管理页用的脱敏视图（不含明文 key）。"""
-    row = get_config()
+    row = await get_config(session)
     if row is None:
         return {
             "base_url": "",

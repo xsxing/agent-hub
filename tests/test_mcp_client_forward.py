@@ -1,12 +1,19 @@
 """Tool Bridge转发端点 /api/model-config/current 的测试：鉴权与上游错误映射。
 
-这条链路是 agent 取全局配置的唯一路径；缺 `requests` 依赖时它会 500，
-上游 401/5xx 的映射错误会让 agent 把所有聊天都当 502。
+这条链路是 agent 取全局配置的唯一路径；上游 401/5xx 的映射错误会让 agent 把所有
+聊天都当 502。错误体遵循 FastAPI 标准：``{"detail": {"code", "message"}}``。
 """
 
+from __future__ import annotations
+
+import httpx
 import pytest
 import tool_bridge.config_forward as config_forward
 from tool_bridge.app import create_app
+from tool_bridge.client import McpClient
+from tool_bridge.pool import McpConnectionPool, PoolConfig
+
+from tests.asgi_utils import async_client
 
 
 @pytest.fixture(autouse=True)
@@ -16,81 +23,97 @@ def clear_forward_cache():
     config_forward._cache.clear()
 
 
-@pytest.fixture
-def client():
-    app = create_app(mcp_url="http://127.0.0.1:8001/mcp")
-    return app.test_client()
+class FakeResponse:
+    def __init__(self, status_code: int, payload: dict | None = None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class FakeConfigClient:
+    """替代 httpx.AsyncClient：记录请求并按用例返回响应或抛错。"""
+
+    def __init__(self, response: FakeResponse | None = None, error: Exception | None = None):
+        self.response = response
+        self.error = error
+        self.calls: list[dict] = []
+
+    async def get(self, url, headers=None, timeout=None):
+        self.calls.append({"url": url, "headers": headers, "timeout": timeout})
+        if self.error is not None:
+            raise self.error
+        assert self.response is not None
+        return self.response
 
 
 def _auth():
     return {"Authorization": "Bearer any-token"}
 
 
-def test_requires_token(client):
-    assert client.get("/api/model-config/current").status_code == 401
+async def test_requires_token():
+    app = create_app(mcp_url="http://127.0.0.1:8001/mcp")
+    async with async_client(app) as client:
+        response = await client.get("/api/model-config/current")
+    assert response.status_code == 401
+    assert response.json()["detail"]["code"] == "unauthorized"
+    assert response.headers["www-authenticate"] == "Bearer"
 
 
-def test_forwards_success(client, monkeypatch):
-    class FakeResponse:
-        status_code = 200
-
-        def json(self):
-            return {
+async def test_forwards_success():
+    fake = FakeConfigClient(
+        FakeResponse(
+            200,
+            {
                 "base_url": "https://mock",
                 "api_key": "k",
                 "model": "mock-pro",
                 "reasoning_effort": "high",
                 "source": "db",
-            }
-
-    calls = {}
-
-    def fake_get(url, headers=None, timeout=None):
-        calls["url"] = url
-        calls["auth"] = headers.get("Authorization")
-        return FakeResponse()
-
-    monkeypatch.setattr(config_forward.requests, "get", fake_get)
-
-    response = client.get("/api/model-config/current", headers=_auth())
+            },
+        )
+    )
+    app = create_app(mcp_url="http://127.0.0.1:8001/mcp", config_client=fake)
+    async with async_client(app) as client:
+        response = await client.get("/api/model-config/current", headers=_auth())
 
     assert response.status_code == 200
-    assert response.get_json()["api_key"] == "k"
-    assert calls["url"] == "http://127.0.0.1:8001/api/model-config/current"
-    assert calls["auth"] == "Bearer any-token"
+    assert response.json()["api_key"] == "k"
+    assert fake.calls[0]["url"] == "http://127.0.0.1:8001/api/model-config/current"
+    assert fake.calls[0]["headers"]["Authorization"] == "Bearer any-token"
 
 
-def test_upstream_401_maps_to_401(client, monkeypatch):
-    class FakeResponse:
-        status_code = 401
+async def test_upstream_401_maps_to_401():
+    fake = FakeConfigClient(FakeResponse(401, {"detail": {"code": "unauthorized"}}))
+    app = create_app(mcp_url="http://127.0.0.1:8001/mcp", config_client=fake)
+    async with async_client(app) as client:
+        response = await client.get("/api/model-config/current", headers=_auth())
+    assert response.status_code == 401
+    assert response.json()["detail"]["code"] == "unauthorized"
 
-    monkeypatch.setattr(config_forward.requests, "get", lambda *a, **k: FakeResponse())
-    assert client.get("/api/model-config/current", headers=_auth()).status_code == 401
 
-
-def test_upstream_5xx_maps_to_502(client, monkeypatch):
-    class FakeResponse:
-        status_code = 500
-
-    monkeypatch.setattr(config_forward.requests, "get", lambda *a, **k: FakeResponse())
-    response = client.get("/api/model-config/current", headers=_auth())
+async def test_upstream_5xx_maps_to_502():
+    fake = FakeConfigClient(FakeResponse(500, {}))
+    app = create_app(mcp_url="http://127.0.0.1:8001/mcp", config_client=fake)
+    async with async_client(app) as client:
+        response = await client.get("/api/model-config/current", headers=_auth())
     assert response.status_code == 502
-    assert response.get_json()["error"] == "mcp_unavailable"
+    assert response.json()["detail"]["code"] == "mcp_unavailable"
 
 
-def test_network_error_maps_to_502(client, monkeypatch):
-    import requests
+async def test_network_error_maps_to_502():
+    fake = FakeConfigClient(error=httpx.ConnectError("down"))
+    app = create_app(mcp_url="http://127.0.0.1:8001/mcp", config_client=fake)
+    async with async_client(app) as client:
+        response = await client.get("/api/model-config/current", headers=_auth())
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "mcp_unavailable"
 
-    def boom(*a, **k):
-        raise requests.ConnectionError("down")
 
-    monkeypatch.setattr(config_forward.requests, "get", boom)
-    assert client.get("/api/model-config/current", headers=_auth()).status_code == 502
-
-
-def test_tool_bridge_ignores_env_proxies(monkeypatch):
+async def test_tool_bridge_ignores_env_proxies(monkeypatch):
     """MCP 客户端不能继承代理环境变量，否则 127.0.0.1 会被代理转成 502。"""
-    import tool_bridge.client as client_module
+    import tool_bridge.pool as pool_module
 
     captured = {}
 
@@ -99,9 +122,13 @@ def test_tool_bridge_ignores_env_proxies(monkeypatch):
             captured.update(kwargs)
             raise RuntimeError("stop before network")
 
-    monkeypatch.setattr(client_module.httpx2, "AsyncClient", FakeAsyncClient)
-    client = client_module.McpClient("http://127.0.0.1:8001/mcp")
-    with pytest.raises(RuntimeError, match="stop before network"):
-        client.list_tools("token")
+    monkeypatch.setattr(pool_module.httpx2, "AsyncClient", FakeAsyncClient)
+    pool = McpConnectionPool(PoolConfig())
+    try:
+        client = McpClient("http://127.0.0.1:8001/mcp", pool=pool)
+        with pytest.raises(RuntimeError, match="stop before network"):
+            await client.alist_tools("token")
+    finally:
+        await pool.close_all()
 
     assert captured.get("trust_env") is False

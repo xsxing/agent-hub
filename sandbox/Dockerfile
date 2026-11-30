@@ -1,4 +1,4 @@
-# Sandbox 镜像：既是 sandbox 编排服务（python -m sandbox.service），也是
+# Sandbox 镜像：既是 sandbox 编排服务（uvicorn sandbox.service:app），也是
 # 每个会话的 execution 容器（compose 服务的 image，会话容器复用同一镜像 + sleep）。
 #
 # 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
@@ -27,7 +27,7 @@ COPY sandbox/requirements.txt /tmp/requirements.txt
 RUN pip install --require-hashes -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt
 
-# 编排服务代码（python -m sandbox.service 从 /app 解析 sandbox 包）
+# 编排服务代码（uvicorn 从 /app 解析 sandbox 包）
 COPY sandbox/__init__.py sandbox/service.py sandbox/docker_sandbox.py /app/sandbox/
 COPY sandbox/runtime/ /app/sandbox/runtime/
 # execution 容器内 helper 固定路径（只能由沙箱服务通过 docker exec 调用）
@@ -37,4 +37,4 @@ RUN chmod 0755 /opt/sandbox/workspace_ops.py \
 
 EXPOSE 8000
 
-CMD ["python", "-m", "sandbox.service"]
+CMD ["uvicorn", "sandbox.service:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -87,7 +87,7 @@ gateway/nginx :8080
 
 ```
 agent-runtime/agent_runtime/
-├── app.py               Flask 端点：鉴权、参数校验、会话归属、事件落库
+├── app.py               FastAPI 端点：鉴权、参数校验、会话归属、事件落库
 ├── agents.py            Agent 注册表：name -> AgentSpec
 ├── framework/
 │   ├── models.py        pydantic：Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
@@ -154,7 +154,6 @@ general agent（默认工具源）：
   RestMcpProxySource
     ├── GET  /api/tools               ──▶ tool-bridge ──▶ hub-server /mcp（发现 schema）
     └── POST /api/tools/<name>/call   ──▶ tool-bridge ──▶ hub-server /mcp（执行）
-  可选：AGENT_MCP_DIRECT=1 时增加 fastmcp 直连 hub-server /mcp
 
 workspace 工具（默认关闭）：
   WorkspaceToolSource（sandbox facade）
@@ -187,6 +186,8 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 ```
 
 更细的设计取舍、环境变量与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
+四个服务的 FastAPI/ASGI 实现约定（错误体、异步会话、线程池边界与测试写法）见
+[`docs/async-service-migration.md`](docs/async-service-migration.md)。
 
 ## 认证方案
 
@@ -251,7 +252,7 @@ uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 if [ ! -f .env.local ]; then
   cat > .env.local <<EOF
 JWT_SECRET=$(uv run python -c 'import secrets; print(secrets.token_hex(32))')
-AGENT_RUNTIME_DATABASE_URL=postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime
+AGENT_RUNTIME_DATABASE_URL=postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime
 # DEEPSEEK_API_KEY=sk-...   # 可选：不在 /settings 配置时的回退 Key
 EOF
   chmod 600 .env.local
@@ -273,13 +274,11 @@ set -a; source .env.local; set +a
 uv run uvicorn hub_server.asgi:app --host 0.0.0.0 --port 8001 --access-log
 
 # 终端 2：Tool Bridge（默认 HUB_SERVER_MCP_URL 指向 127.0.0.1:8001/mcp）
-uv run gunicorn -w 4 -b 0.0.0.0:8002 \
-  --access-logfile - --error-logfile - tool_bridge.wsgi:app
+uv run uvicorn tool_bridge.app:app --host 0.0.0.0 --port 8002 --workers 4 --access-log
 
 # 终端 3：agent（读 AGENT_RUNTIME_DATABASE_URL；Key 可在 /settings 配）
 set -a; source .env.local; set +a
-uv run gunicorn -w 4 -b 0.0.0.0:8003 \
-  --access-logfile - --error-logfile - agent_runtime.wsgi:app
+uv run uvicorn agent_runtime.app:app --host 0.0.0.0 --port 8003 --workers 4 --access-log
 ```
 
 前端（另开终端）：
@@ -291,15 +290,15 @@ npm run dev        # http://localhost:5173
 # npm run dev -- --host 0.0.0.0 --port 5173
 ```
 
-没有 gunicorn（Windows）时，Tool Bridge / Agent Runtime 可用 Flask 自带服务器；
-Hub Server 必须用上面的 `uvicorn hub_server.asgi:app`（Flask 自带服务器只提供 `/api` 与旧 `/mcp`，
-不含标准 MCP 传输）：
+浏览器 MCP / 自动化验收使用 3000 端口，给 gateway 增加一个端口映射即可：
 
 ```bash
-set -a; source .env.local; set +a
-uv run python -m flask --app tool_bridge.wsgi run --port 8002
-uv run python -m flask --app agent_runtime.wsgi run --port 8003
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml up -d gateway
+# 浏览器访问 http://127.0.0.1:3000（8080 仍可用）
 ```
+
+三个服务都用 uvicorn 启动；Windows 上同样可用上面的命令（uvicorn 原生支持）。
+需要单进程调试时把 `--workers 4` 去掉即可。
 
 数据库连接串：Hub Server `HUB_SERVER_DATABASE_URL`（默认连本机 `hub_server`），agent `AGENT_RUNTIME_DATABASE_URL`
 （默认 `agent_runtime`）。
@@ -486,7 +485,7 @@ Tool Bridge 的 `McpClient` 在进程内复用 MCP 会话：同步 `list_tools` 
 | `MCP_POOL_IDLE_SECONDS` | `300` | 空闲会话回收秒数 |
 | `MCP_POOL_MAX_PER_TOKEN` | `1` | 每个 `(URL, token)` 的最大会话数；默认串行复用 |
 
-每个 gunicorn worker 有独立的池，总连接数约为 `workers × MCP_POOL_MAX_SESSIONS`；池不跨
+每个 uvicorn worker 有独立的池，总连接数约为 `workers × MCP_POOL_MAX_SESSIONS`；池不跨
 worker/进程共享。token 只以 SHA-256 哈希作为池键，不写入日志。
 
 ### 4. 直接调 MCP（任何 MCP 客户端）
@@ -662,15 +661,14 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | 变量 | 服务 | 默认值 | 说明 |
 |---|---|---|---|
 | `JWT_SECRET` | Hub Server | 无（未设置则每个进程随机） | 签名密钥，至少 32 字节。本地放 `.env.local`、Compose 放 `deploy/.env`；**必须固定**，否则各 worker/重启后互不认可令牌。模型 Key 的 Fernet 密钥由它派生，**更换后需在 `/settings` 重存 Key** |
-| `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server` | SQLAlchemy 连接串 |
-| `MCP_PATH` | Hub Server | `/mcp` | MCP 端点路径 |
+| `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server` | SQLAlchemy 异步连接串 |
 | `HUB_SERVER_MCP_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
 | `MCP_POOL_MAX_SESSIONS` | Tool Bridge | `100` | 单 worker 进程内 MCP 会话池上限；`0` = 关闭复用（每次新建，回滚/排障开关） |
 | `MCP_POOL_IDLE_SECONDS` | Tool Bridge | `300` | 池内空闲会话回收秒数；超过后关闭、下次调用重建 |
 | `MCP_POOL_MAX_PER_TOKEN` | Tool Bridge | `1` | 每个 `(MCP URL, token)` 的最大会话数；默认同一 token 串行复用 |
 | `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_tool_bridge_credentials.json` | 命令行保存令牌的文件 |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
-| `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime` | agent 库的 SQLAlchemy 连接串 |
+| `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
 | `PROVIDER_PRESET_BASE_URLS` | Hub Server | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `TOOL_BRIDGE_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
@@ -690,7 +688,6 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个会话容器进程数上限 |
 | `SANDBOX_EXEC_TIMEOUT` | Sandbox | `30` | 单次命令/工具执行超时（秒） |
 | `SANDBOX_OUTPUT_LIMIT` | Sandbox | `65536` | 命令输出截断字节数 |
-| `AGENT_MCP_DIRECT` | Agent Runtime | `false` | 是否启用 fastmcp 直连 Hub Server `/mcp`（演示/排障） |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/工作区保留天数 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |
@@ -739,7 +736,7 @@ uv run pre-commit run --all-files
 - `mypy` 通过 `uv run mypy` 使用项目环境，需先 `uv sync` 且 `uv` 在 PATH 中。
 - CI 不需要 install，直接 `uv run pre-commit run --all-files`。
 - 单独运行：`uv run ruff check .`、`uv run mypy`。
-- 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子，Flask-SQLAlchemy 的 ORM 模型模块按约定放行 mypy。
+- 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子。
 - 紧急情况可 `git commit --no-verify` 跳过，但不建议。
 
 ## 测试
@@ -755,7 +752,7 @@ agent 服务（含数据库弹性回归、生产配置路径回归、MCP 客户�
 （把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），
 以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，
 外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：
-Hub Server + Tool Bridge 真跑在随机端口，agent 用 Flask test client，DeepSeek 用假实现，
+Hub Server + Tool Bridge 真跑在随机端口，agent 用 FastAPI ASGI 测试客户端，DeepSeek 用假实现，
 覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。
 `tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖"全局配置 → 会话覆盖 → LLM 调用"
 的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库
@@ -777,16 +774,14 @@ agent-hub/
 │   ├── pyproject.toml
 │   ├── requirements.txt     由 scripts/requirements.sh 从 uv.lock 导出，只给 Docker 用
 │   └── hub_server/
-│       ├── app.py           应用入口：配置、注册蓝图、连接数据库并自检
-│       ├── asgi.py          uvicorn 入口：同一进程提供 MCP + Flask /api、/health
-│       ├── wsgi.py          gunicorn/Flask 旧入口（仅 /api 与旧 /mcp）
+│       ├── app.py           应用入口：FastAPI 工厂、配置、路由注册与启动自检
+│       ├── asgi.py          uvicorn 入口：同一进程提供 MCP + FastAPI /api、/health
 │       ├── auth.py          用户系统、JWT 签发与校验、/api/auth/*
-│       ├── extensions.py    Flask-SQLAlchemy 实例（db）
+│       ├── extensions.py    异步引擎、Session 工厂与 DeclarativeBase
 │       ├── models.py        ORM 模型（users / refresh_tokens / orders）
 │       ├── alembic.ini      Alembic 配置（script_location 用 %(here)s 定位）
 │       ├── alembic/         迁移环境与版本文件
 │       ├── mcp_app.py       标准 MCP：Streamable HTTP/SSE、tools/resources/prompts、Bearer 鉴权
-│       ├── mcp_endpoint.py  旧 Flask /mcp（仅 tools；仅为旧单测/WSGI 入口保留）
 │       ├── tools.py         工具注册表
 │       └── orders.py        订单工具
 ├── tool-bridge/              Tool Bridge（uv workspace 成员）
@@ -794,7 +789,6 @@ agent-hub/
 │   ├── requirements.txt     同上，导出产物
 │   └── tool_bridge/
 │       ├── app.py           REST 服务：校验令牌格式后转发
-│       ├── wsgi.py          gunicorn 入口
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       ├── pool.py          MCP 会话池（按 URL+token 哈希复用，TTL/LRU）
 │       └── call.py          命令行
@@ -888,7 +882,7 @@ cd deploy && docker compose up -d --no-build gateway
 `/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
 
 Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 8000 端口提供 MCP
-（`/mcp`、`/sse`、`/messages/`）与 Flask `/api`、`/health`。gateway/nginx 对 MCP 路径关闭
+（`/mcp`、`/sse`、`/messages/`）与 FastAPI `/api`、`/health`。gateway/nginx 对 MCP 路径关闭
 `proxy_buffering`/缓存并把读写超时放大到 3600s（SSE 长连接）；MCP 客户端可经 gateway
 `http://<主机>:8080/mcp` 访问，或本地直连 Hub Server `:8001/mcp`。
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
@@ -956,7 +950,7 @@ docker compose exec ollama sh -c \
 
 ```bash
 docker compose up -d db                        # 只起数据库（本地开发/跑测试用）
-docker compose logs -f hub-server tool-bridge agent-runtime gateway # 看日志（Hub Server 为 uvicorn；其余 gunicorn 默认不带 access log）
+docker compose logs -f hub-server tool-bridge agent-runtime gateway # 看日志（后端均为 uvicorn）
 docker compose down                            # 停止并删除容器（数据卷保留）
 docker compose down -v                         # 连数据卷一起删（清空全部数据）
 
@@ -973,7 +967,7 @@ docker compose exec -T agent-runtime python -c \
 
 ```bash
 # 在仓库根执行
-AGENT_RUNTIME_DATABASE_URL='postgresql+psycopg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
+AGENT_RUNTIME_DATABASE_URL='postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 ```
@@ -984,7 +978,7 @@ uv run python scripts/cleanup_agent_data.py
 
 ## 已知限制
 
-- Tool Bridge 的 MCP 会话池按 gunicorn worker 隔离：`-w N` 时总连接数约为
+- Tool Bridge 的 MCP 会话池按 uvicorn worker 隔离：`--workers N` 时总连接数约为
   `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。
   `MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。

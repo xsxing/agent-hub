@@ -1,7 +1,7 @@
 // 模型配置 API
 // - 管理端点（保存/读取/测试连接）在Hub Server，路径前缀 /api/admin/model-config
 // - 只读选项 /api/model-config/options 在Hub Server（登录用户可用，不含 key）
-// - 会话覆盖在Agent Runtime agent：/api/chat/<sid>/model-config 与 /api/resume/chat/<sid>/model-config
+// - 会话覆盖统一走 Agent Runtime：/api/agents/<name>/chat/<sid>/model-config
 import { request } from "../api";
 
 /** GET /api/model-config/options → {models:[{id,name,effort_levels}], model, provider, supports_effort, reasoning_effort, configured} */
@@ -34,11 +34,8 @@ export function testModelConnection({ baseUrl, apiKey, provider }) {
 
 function sessionConfigPath(kind, sessionId, agent = "") {
   const id = encodeURIComponent(sessionId);
-  if (agent) {
-    return `/api/agents/${encodeURIComponent(agent)}/chat/${id}/model-config`;
-  }
-  const prefix = kind === "resume" ? `/api/resume/chat/${id}` : `/api/chat/${id}`;
-  return `${prefix}/model-config`;
+  const agentName = agent || (kind === "resume" ? "resume" : "chat");
+  return `/api/agents/${encodeURIComponent(agentName)}/chat/${id}/model-config`;
 }
 
 /** GET 会话覆盖 → {session_id, model_override, reasoning_effort_override}（null 表示用全局） */

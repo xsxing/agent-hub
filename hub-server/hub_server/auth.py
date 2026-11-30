@@ -1,40 +1,80 @@
-"""用户系统与 JWT 认证。
+"""用户系统与 JWT 认证（FastAPI APIRouter + 异步会话）。
 
-- 密码用 bcrypt 哈希后入库，不保存明文
-- access token：JWT（HS256），短效，服务端不存状态、直接验签
-- refresh token：随机串，库里只存 SHA-256 哈希；每次使用都会轮换，可撤销
+- 密码用 bcrypt 哈希后入库，不保存明文；bcrypt 是同步库，走线程池执行。
+- access token：JWT（HS256），短效，服务端不存状态、直接验签。
+- refresh token：随机串，库里只存 SHA-256 哈希；每次使用都会轮换，可撤销。
+- 当前用户对 REST 走 :func:`get_current_user` 依赖，对 MCP 走 ContextVar
+  （由 ASGI 鉴权中间件写入），工具函数统一通过 :func:`current_user` 读取。
+- 业务错误统一 ``HTTPException(status, detail={"code", "message"})``。
 """
+
+from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import secrets
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 
 import bcrypt
 import jwt
-from flask import Blueprint, Response, current_app, g, jsonify, request
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
-from .extensions import db
+from .errors import forbidden, invalid_request, unauthorized
+from .extensions import get_session
 from .models import RefreshToken, User
+from .settings import get_jwt_secret
 
-auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 ISSUER = "hub-server"
 ACCESS_TTL = dt.timedelta(minutes=30)
 REFRESH_TTL = dt.timedelta(days=14)
 
-
-class AuthError(Exception):
-    """请求未通过认证。"""
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
-class ValidationError(ValueError):
-    """请求参数不合法。"""
+@dataclass(frozen=True, slots=True)
+class CurrentUser:
+    """当前登录用户的轻量快照，供 MCP 工具与资源使用。"""
 
-    def __init__(self, message: str, status: int = 400):
-        super().__init__(message)
-        self.status = status
+    id: int
+    username: str
+    role: str
+
+    @classmethod
+    def from_user(cls, user: User) -> CurrentUser:
+        return cls(id=user.id, username=user.username, role=user.role)
+
+
+_current_user_var: ContextVar[CurrentUser | None] = ContextVar(
+    "hub_server_current_user", default=None
+)
+
+
+def set_current_user(user: CurrentUser) -> Token[CurrentUser | None]:
+    return _current_user_var.set(user)
+
+
+def reset_current_user(token: Token[CurrentUser | None]) -> None:
+    _current_user_var.reset(token)
+
+
+def peek_current_user() -> CurrentUser | None:
+    return _current_user_var.get()
+
+
+def current_user() -> CurrentUser:
+    """当前已登录用户；未登录时抛 401。"""
+    user = _current_user_var.get()
+    if user is None:
+        raise unauthorized("需要登录")
+    return user
 
 
 def _now() -> dt.datetime:
@@ -43,56 +83,66 @@ def _now() -> dt.datetime:
 
 # ---------- 密码 ----------
 
-_DUMMY_HASH = None
+
+_DUMMY_HASH: str | None = None
 
 
-def hash_password(password: str) -> str:
+def _hash_password_sync(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
 
 
-def verify_password(password: str, password_hash: str) -> bool:
+def _verify_password_sync(password: str, password_hash: str) -> bool:
     try:
         return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("ascii"))
     except ValueError:  # 口令超过 72 字节或哈希格式异常
         return False
 
 
-def validate_credentials(username: str, password: str):
+async def hash_password(password: str) -> str:
+    return await run_in_threadpool(_hash_password_sync, password)
+
+
+async def verify_password(password: str, password_hash: str) -> bool:
+    return await run_in_threadpool(_verify_password_sync, password, password_hash)
+
+
+def validate_credentials(username: str, password: str) -> None:
     allowed = set("._-")
     if not (3 <= len(username) <= 32) or not all(c.isalnum() or c in allowed for c in username):
-        raise ValidationError("用户名需为 3-32 位字母、数字或 . _ -")
+        raise invalid_request("用户名需为 3-32 位字母、数字或 . _ -")
     size = len(password.encode("utf-8"))
     if size < 8:
-        raise ValidationError("密码至少 8 个字节")
+        raise invalid_request("密码至少 8 个字节")
     if size > 72:
-        raise ValidationError("密码不能超过 72 个字节")
+        raise invalid_request("密码不能超过 72 个字节")
 
 
 # ---------- 用户 ----------
 
 
-def create_user(username: str, password: str) -> User:
+async def create_user(session: AsyncSession, username: str, password: str) -> User:
     # 第一个注册的用户是管理员，其余都是普通用户
-    role = "user" if db.session.scalar(select(User).limit(1)) else "admin"
+    role = "user" if await session.scalar(select(User).limit(1)) else "admin"
     try:
-        user = User(username=username, password_hash=hash_password(password), role=role)
-        db.session.add(user)
-        db.session.commit()
+        user = User(username=username, password_hash=await hash_password(password), role=role)
+        session.add(user)
+        await session.commit()
     except IntegrityError:
-        db.session.rollback()
-        raise ValidationError("用户名已被占用", status=409) from None
+        await session.rollback()
+        raise invalid_request("用户名已被占用", status_code=409) from None
     return user
 
 
-def authenticate(username: str, password: str) -> User | None:
+async def authenticate(session: AsyncSession, username: str, password: str) -> User | None:
     global _DUMMY_HASH
-    user = db.session.scalar(select(User).where(User.username == username))
+    user = await session.scalar(select(User).where(User.username == username))
     if user is None:
         # 用户不存在时也算一次哈希，避免通过响应时间探测用户名是否存在
-        _DUMMY_HASH = _DUMMY_HASH or hash_password("not-a-real-password")
-        verify_password(password, _DUMMY_HASH)
+        if _DUMMY_HASH is None:
+            _DUMMY_HASH = await hash_password("not-a-real-password")
+        await verify_password(password, _DUMMY_HASH)
         return None
-    return user if verify_password(password, user.password_hash) else None
+    return user if await verify_password(password, user.password_hash) else None
 
 
 # ---------- access token ----------
@@ -108,42 +158,45 @@ def issue_access_token(user: User) -> str:
         "exp": now + ACCESS_TTL,
         "jti": secrets.token_hex(8),  # 令牌唯一编号，同一秒内签发的令牌也不相同
     }
-    return jwt.encode(
-        payload, current_app.config["JWT_SECRET"], algorithm="HS256", headers={"typ": "at+jwt"}
-    )
+    return jwt.encode(payload, get_jwt_secret(), algorithm="HS256", headers={"typ": "at+jwt"})
 
 
-def user_from_access_token(token: str) -> User:
+async def user_from_access_token(token: str, session: AsyncSession) -> User:
     """验签并检查过期，再回库确认用户仍然存在。"""
     try:
         payload = jwt.decode(
             token,
-            current_app.config["JWT_SECRET"],
+            get_jwt_secret(),
             algorithms=["HS256"],
             issuer=ISSUER,
             options={"require": ["exp", "iat", "sub"]},
         )
         user_id = int(payload["sub"])
     except (jwt.PyJWTError, ValueError, TypeError, KeyError) as e:
-        raise AuthError(f"access token 无效: {type(e).__name__}") from None
-    user = db.session.get(User, user_id)
+        raise unauthorized(f"access token 无效: {type(e).__name__}") from None
+    user = await session.get(User, user_id)
     if user is None:
-        raise AuthError("用户不存在")
+        raise unauthorized("用户不存在")
     return user
 
 
-def _bearer_token() -> str:
-    header = request.headers.get("Authorization", "")
-    if not header.startswith("Bearer "):
-        raise AuthError("缺少 Authorization: Bearer <access_token>")
-    return header[len("Bearer ") :].strip()
+async def get_current_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    session: AsyncSession = Depends(get_session),
+) -> User:
+    """FastAPI 鉴权依赖：解析 Bearer 令牌、加载用户并注入上下文。"""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise unauthorized("缺少 Authorization: Bearer <access_token>")
+    user = await user_from_access_token(credentials.credentials, session)
+    request.state.user = user
+    set_current_user(CurrentUser.from_user(user))
+    return user
 
 
-def current_user() -> User:
-    """当前已登录用户（由 /mcp 入口验签后写入 g）。"""
-    user = g.get("user")
-    if user is None:
-        raise AuthError("需要登录")
+async def require_admin(user: User = Depends(get_current_user)) -> User:
+    if user.role != "admin":
+        raise forbidden("需要管理员权限")
     return user
 
 
@@ -154,108 +207,98 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def issue_refresh_token(user_id: int) -> str:
+async def issue_refresh_token(session: AsyncSession, user_id: int) -> str:
     raw = secrets.token_urlsafe(48)
     # 顺手清理该用户已过期的 refresh token
-    db.session.execute(
+    await session.execute(
         delete(RefreshToken).where(
             RefreshToken.user_id == user_id, RefreshToken.expires_at < _now()
         )
     )
-    db.session.add(
+    session.add(
         RefreshToken(token_hash=_hash(raw), user_id=user_id, expires_at=_now() + REFRESH_TTL)
     )
-    db.session.commit()
+    await session.commit()
     return raw
 
 
-def _token_response(user: User) -> dict:
+async def _token_response(session: AsyncSession, user: User) -> dict:
     return {
         "access_token": issue_access_token(user),
         "token_type": "Bearer",
         "expires_in": int(ACCESS_TTL.total_seconds()),
-        "refresh_token": issue_refresh_token(user.id),
+        "refresh_token": await issue_refresh_token(session, user.id),
         "user": {"id": user.id, "username": user.username, "role": user.role},
     }
 
 
-def _json_body() -> dict:
-    data = request.get_json(silent=True)
+async def _json_body(request: Request) -> dict:
+    try:
+        data = await request.json()
+    except ValueError:
+        raise invalid_request("请求体必须是 JSON 对象") from None
     if not isinstance(data, dict):
-        raise ValidationError("请求体必须是 JSON 对象")
+        raise invalid_request("请求体必须是 JSON 对象")
     return data
 
 
 # ---------- 路由 ----------
 
 
-@auth_bp.post("/register")
-def register():
-    data = _json_body()
+@router.post("/register", status_code=201)
+async def register(request: Request, session: AsyncSession = Depends(get_session)) -> dict:
+    data = await _json_body(request)
     username, password = data.get("username"), data.get("password")
     if not isinstance(username, str) or not isinstance(password, str):
-        raise ValidationError("需要字符串类型的 username 和 password")
+        raise invalid_request("需要字符串类型的 username 和 password")
     validate_credentials(username, password)
-    user = create_user(username, password)
-    return jsonify({"id": user.id, "username": user.username, "role": user.role}), 201
+    user = await create_user(session, username, password)
+    return {"id": user.id, "username": user.username, "role": user.role}
 
 
-@auth_bp.post("/login")
-def login():
-    data = _json_body()
+@router.post("/login")
+async def login(request: Request, session: AsyncSession = Depends(get_session)) -> dict:
+    data = await _json_body(request)
     username = data.get("username")
     password = data.get("password")
     user = (
-        authenticate(username, password)
+        await authenticate(session, username, password)
         if isinstance(username, str) and isinstance(password, str)
         else None
     )
     if user is None:
-        raise AuthError("用户名或密码错误")
-    return jsonify(_token_response(user))
+        raise unauthorized("用户名或密码错误")
+    return await _token_response(session, user)
 
 
-@auth_bp.post("/refresh")
-def refresh():
-    raw = _json_body().get("refresh_token")
+@router.post("/refresh")
+async def refresh(request: Request, session: AsyncSession = Depends(get_session)) -> dict:
+    raw = (await _json_body(request)).get("refresh_token")
     if not isinstance(raw, str):
-        raise ValidationError("需要字符串类型的 refresh_token")
+        raise invalid_request("需要字符串类型的 refresh_token")
     token_hash = _hash(raw)
-    row = db.session.get(RefreshToken, token_hash)
+    row = await session.get(RefreshToken, token_hash)
     if row is not None:
-        db.session.delete(row)  # 用一次就换新的
-        db.session.commit()
+        await session.delete(row)  # 用一次就换新的
+        await session.commit()
     if row is None or row.expires_at <= _now():
-        raise AuthError("refresh token 无效或已过期")
-    user = db.session.get(User, row.user_id)
+        raise unauthorized("refresh token 无效或已过期")
+    user = await session.get(User, row.user_id)
     if user is None:
-        raise AuthError("用户不存在")
-    return jsonify(_token_response(user))
+        raise unauthorized("用户不存在")
+    return await _token_response(session, user)
 
 
-@auth_bp.post("/logout")
-def logout():
-    raw = _json_body().get("refresh_token")
+@router.post("/logout", status_code=204)
+async def logout(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    data = await _json_body(request)
+    raw = data.get("refresh_token")
     if isinstance(raw, str):
-        db.session.execute(delete(RefreshToken).where(RefreshToken.token_hash == _hash(raw)))
-        db.session.commit()
-    return Response(status=204)
+        await session.execute(delete(RefreshToken).where(RefreshToken.token_hash == _hash(raw)))
+        await session.commit()
+    return Response(status_code=204)
 
 
-@auth_bp.get("/me")
-def me():
-    user = user_from_access_token(_bearer_token())
-    return jsonify({"id": user.id, "username": user.username, "role": user.role})
-
-
-@auth_bp.errorhandler(ValidationError)
-def _invalid(_e):
-    return jsonify({"error": "invalid_request", "message": str(_e)}), _e.status
-
-
-@auth_bp.errorhandler(AuthError)
-def _unauthorized(e):
-    response = jsonify({"error": "unauthorized", "message": str(e)})
-    response.status_code = 401
-    response.headers["WWW-Authenticate"] = 'Bearer realm="agent-hub"'
-    return response
+@router.get("/me")
+async def me(user: User = Depends(get_current_user)) -> dict:
+    return {"id": user.id, "username": user.username, "role": user.role}

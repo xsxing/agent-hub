@@ -14,30 +14,30 @@ function buildChatBody(sessionId, message, extra = {}) {
   return body;
 }
 
-/** POST /api/chat → {session_id, reply} */
+/** POST /api/agents/chat/chat → {session_id, reply} */
 export function sendChatMessage(sessionId, message, extra = {}) {
-  return request("/api/chat", {
+  return request("/api/agents/chat/chat", {
     method: "POST",
     body: buildChatBody(sessionId, message, extra),
   });
 }
 
-/** GET /api/chat/<sid>/messages → [{role, content, created_at}] */
+/** GET /api/agents/chat/chat/<sid>/messages → [{role, content, created_at}] */
 export function getChatMessages(sessionId) {
-  return request(`/api/chat/${encodeURIComponent(sessionId)}/messages`);
+  return request(`/api/agents/chat/chat/${encodeURIComponent(sessionId)}/messages`);
 }
 
-/** POST /api/resume/chat → {session_id, reply} */
+/** POST /api/agents/resume/chat → {session_id, reply} */
 export function sendResumeChatMessage(sessionId, message, extra = {}) {
-  return request("/api/resume/chat", {
+  return request("/api/agents/resume/chat", {
     method: "POST",
     body: buildChatBody(sessionId, message, extra),
   });
 }
 
-/** GET /api/resume/chat/<sid>/messages → [{role, content, created_at}] */
+/** GET /api/agents/resume/chat/<sid>/messages → [{role, content, created_at}] */
 export function getResumeChatMessages(sessionId) {
-  return request(`/api/resume/chat/${encodeURIComponent(sessionId)}/messages`);
+  return request(`/api/agents/resume/chat/${encodeURIComponent(sessionId)}/messages`);
 }
 
 /** GET /api/resume/list → {success, data: [{id, title, created_at, updated_at}]} */

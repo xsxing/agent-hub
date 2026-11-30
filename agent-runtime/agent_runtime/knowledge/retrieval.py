@@ -5,15 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..extensions import db
 from ..framework.config import Settings
 from .embeddings import EmbeddingProvider, EmbeddingUnavailable
 from .models import KbChunk, KbDocument
 from .service import KnowledgeError
 
 
-def search(
+async def search(
+    session: AsyncSession,
     query: str,
     kb_ids: list[str],
     settings: Settings,
@@ -31,7 +32,7 @@ def search(
         raise KnowledgeError("该知识库未绑定到当前会话", 400, "kb_not_available")
 
     try:
-        vector = provider.embed([query])[0]
+        vector = (await provider.embed([query]))[0]
     except EmbeddingUnavailable as exc:
         raise KnowledgeError(str(exc), 503, "embedding_unavailable") from None
 
@@ -50,7 +51,7 @@ def search(
     if settings.kb_search_min_score > 0:
         stmt = stmt.where(score >= settings.kb_search_min_score)
 
-    rows = db.session.execute(stmt).all()
+    rows = (await session.execute(stmt)).all()
     return [
         {
             "chunk_id": chunk.id,

@@ -1,13 +1,16 @@
 """sandbox 服务单测：假 Docker 客户端覆盖容器规格、工具执行、路径安全与生命周期。
 
-不依赖真实 Docker daemon；真实容器集成验证由部署冒烟完成。
+不依赖真实 Docker daemon；真实容器集成验证由部署冒烟完成。HTTP 层通过
+``tests.asgi_utils.async_client`` 以异步 ASGI 方式调用 FastAPI 应用。
 """
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import struct
+import threading
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,7 @@ from sandbox import docker_sandbox as ds
 from sandbox.docker_sandbox import DockerSandboxManager, SandboxConfig
 from sandbox.runtime import workspace_ops
 from sandbox.service import create_app
+from tests.asgi_utils import async_client
 
 TOKEN = "test-token"
 TOKEN_HEADER = "X-Sandbox-Token"
@@ -218,14 +222,15 @@ def manager(config, fake_client) -> DockerSandboxManager:
 
 
 @pytest.fixture
-def client(config, manager):
-    app = create_app(config, manager=manager)
-    return app.test_client()
+async def client(config, manager):
+    application = create_app(config, manager=manager)
+    async with async_client(application) as async_http_client:
+        yield async_http_client
 
 
-def _post(flask_client, tool: str, *, token: str | None = TOKEN, **payload):
+async def _post(client, tool: str, *, token: str | None = TOKEN, **payload):
     headers = {TOKEN_HEADER: token} if token is not None else {}
-    return flask_client.post(f"/v1/tools/{tool}", json=payload, headers=headers)
+    return await client.post(f"/v1/tools/{tool}", json=payload, headers=headers)
 
 
 def _payload(user_id=7, session_id="session-a", arguments=None):
@@ -245,17 +250,26 @@ def _json_result(text: str, ok: bool = True, data=None) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def test_health_ok_without_token(client):
-    response = client.get("/health")
+async def test_health_ok_without_token(client):
+    response = await client.get("/health")
     assert response.status_code == 200
-    assert response.get_json() == {"status": "ok"}
+    assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+async def test_internal_docs_are_disabled(client, path):
+    response = await client.get(path)
+    assert response.status_code == 404
 
 
 @pytest.mark.parametrize("token", [None, "", "wrong-token"])
-def test_missing_or_bad_token_returns_401(client, fake_client, token):
-    response = _post(client, "terminal", token=token, **_payload())
+async def test_missing_or_bad_token_returns_401(client, fake_client, token):
+    response = await _post(client, "terminal", token=token, **_payload())
     assert response.status_code == 401
-    assert response.get_json()["ok"] is False
+    body = response.json()
+    assert set(body) == {"detail"}
+    assert body["detail"]["code"] == "unauthorized"
+    assert "令牌" in body["detail"]["message"]
     assert fake_client.created == []
 
 
@@ -266,42 +280,63 @@ def test_missing_or_bad_token_returns_401(client, fake_client, token):
         {"user_id": 7},
         {"user_id": "7", "session_id": "s", "arguments": {}},
         {"user_id": True, "session_id": "s", "arguments": {}},
-        {"user_id": -1, "session_id": "s", "arguments": {}},
-        {"user_id": 7, "session_id": "..", "arguments": {}},
-        {"user_id": 7, "session_id": "a/b", "arguments": {}},
         {"user_id": 7, "session_id": "s", "arguments": []},
     ],
 )
-def test_invalid_payload_returns_400(client, fake_client, body):
-    response = client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
-    assert response.status_code == 400
+async def test_invalid_payload_returns_default_422(client, fake_client, body):
+    response = await client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, list) and detail
     assert fake_client.created == []
 
 
-def test_invalid_json_body_returns_400(client):
-    response = client.post(
-        "/v1/tools/terminal",
-        data="not-json",
-        content_type="text/plain",
-        headers={TOKEN_HEADER: TOKEN},
-    )
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"user_id": -1, "session_id": "s", "arguments": {}},
+        {"user_id": 7, "session_id": "..", "arguments": {}},
+        {"user_id": 7, "session_id": "a/b", "arguments": {}},
+    ],
+)
+async def test_semantic_payload_errors_use_detail_envelope(client, fake_client, body):
+    response = await client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 400
+    payload = response.json()
+    assert set(payload) == {"detail"}
+    assert payload["detail"]["code"] == "invalid_request"
+    assert payload["detail"]["message"]
+    assert fake_client.created == []
 
 
-def test_unknown_tool_returns_400(client, fake_client):
-    response = _post(
+async def test_invalid_json_body_returns_default_422(client):
+    response = await client.post(
+        "/v1/tools/terminal",
+        content="not-json",
+        headers={TOKEN_HEADER: TOKEN, "Content-Type": "text/plain"},
+    )
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, list) and detail
+
+
+async def test_unknown_tool_returns_400(client, fake_client):
+    response = await _post(
         client,
         "shell",
         **_payload(arguments={"command": "echo hi"}),
     )
     assert response.status_code == 400
+    payload = response.json()
+    assert set(payload) == {"detail"}
+    assert payload["detail"]["code"] == "unknown_tool"
     assert fake_client.created == []
 
 
-def test_terminal_missing_command_is_tool_failure_without_container(client, fake_client):
-    response = _post(client, "terminal", **_payload(arguments={"command": "  "}))
+async def test_terminal_missing_command_is_tool_failure_without_container(client, fake_client):
+    response = await _post(client, "terminal", **_payload(arguments={"command": "  "}))
     assert response.status_code == 200
-    payload = response.get_json()
+    payload = response.json()
     assert payload["ok"] is False
     assert "command" in payload["text"]
     assert fake_client.created == []
@@ -312,13 +347,13 @@ def test_terminal_missing_command_is_tool_failure_without_container(client, fake
 # ---------------------------------------------------------------------------
 
 
-def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_path):
+async def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_path):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"ok\n", b""))
-    response = _post(
+    response = await _post(
         client, "terminal", **_payload(user_id=7, session_id="sess-a", arguments={"command": "x"})
     )
     assert response.status_code == 200
-    assert response.get_json()["ok"] is True
+    assert response.json()["ok"] is True
 
     containers = fake_client.main_containers()
     assert len(containers) == 1
@@ -364,14 +399,14 @@ def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_path):
     assert fake_client.inspect_volume_calls == ["agent-hub_agent-runtime-workspaces"]
 
     # 会话目录只按需创建一次，后续复用容器不再跑 helper
-    _post(
+    await _post(
         client, "terminal", **_payload(user_id=7, session_id="sess-a", arguments={"command": "y"})
     )
     assert len(fake_client.main_containers()) == 1
     assert len(fake_client.helper_containers()) == 1
 
 
-def test_terminal_exec_uses_bash_and_container_limits(client, fake_client):
+async def test_terminal_exec_uses_bash_and_container_limits(client, fake_client):
     records: list[dict] = []
 
     def handler(cmd, kwargs):
@@ -379,7 +414,7 @@ def test_terminal_exec_uses_bash_and_container_limits(client, fake_client):
         return (0, (b"done\n", b""))
 
     fake_client.exec_handler = handler
-    _post(client, "terminal", **_payload(arguments={"command": "printf done"}))
+    await _post(client, "terminal", **_payload(arguments={"command": "printf done"}))
     assert len(records) == 1
     cmd = records[0]["cmd"]
     assert cmd[0] == ds.TERMINAL_TIMEOUT_BINARY
@@ -397,38 +432,43 @@ def test_terminal_exec_uses_bash_and_container_limits(client, fake_client):
 # ---------------------------------------------------------------------------
 
 
-def test_terminal_success_nonzero_and_stderr(client, fake_client):
+async def test_terminal_success_nonzero_and_stderr(client, fake_client):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"hello\n", b""))
-    payload = _post(client, "terminal", **_payload(arguments={"command": "echo hello"})).get_json()
+    payload = (
+        await _post(client, "terminal", **_payload(arguments={"command": "echo hello"}))
+    ).json()
     assert payload["ok"] is True
     assert payload["text"].startswith("exit code: 0")
     assert "hello" in payload["text"]
     assert payload["data"]["exit_code"] == 0
 
     fake_client.exec_handler = lambda cmd, kwargs: (2, (b"out", b"boom\n"))
-    payload = _post(client, "terminal", **_payload(arguments={"command": "false"})).get_json()
+    payload = (await _post(client, "terminal", **_payload(arguments={"command": "false"}))).json()
     assert payload["ok"] is False
     assert "exit code: 2" in payload["text"]
     assert "[stderr]" in payload["text"] and "boom" in payload["text"]
 
 
-def test_terminal_timeout_and_output_truncation(config, fake_client):
+async def test_terminal_timeout_and_output_truncation(config, fake_client):
     small = dataclasses.replace(config, output_limit=16)
     manager = DockerSandboxManager(small, client=fake_client)
-    flask_client = create_app(small, manager=manager).test_client()
+    application = create_app(small, manager=manager)
 
-    fake_client.exec_handler = lambda cmd, kwargs: (0, (b"x" * 200, b""))
-    payload = _post(flask_client, "terminal", **_payload(arguments={"command": "big"})).get_json()
-    assert payload["data"]["truncated"] is True
-    assert "[truncated]" in payload["text"]
+    async with async_client(application) as local_client:
+        fake_client.exec_handler = lambda cmd, kwargs: (0, (b"x" * 200, b""))
+        payload = (
+            await _post(local_client, "terminal", **_payload(arguments={"command": "big"}))
+        ).json()
+        assert payload["data"]["truncated"] is True
+        assert "[truncated]" in payload["text"]
 
-    fake_client.exec_handler = lambda cmd, kwargs: (124, (b"partial", b""))
-    payload = _post(
-        flask_client, "terminal", **_payload(arguments={"command": "sleep 999"})
-    ).get_json()
-    assert payload["ok"] is False
-    assert payload["data"]["timed_out"] is True
-    assert "[timeout]" in payload["text"]
+        fake_client.exec_handler = lambda cmd, kwargs: (124, (b"partial", b""))
+        payload = (
+            await _post(local_client, "terminal", **_payload(arguments={"command": "sleep 999"}))
+        ).json()
+        assert payload["ok"] is False
+        assert payload["data"]["timed_out"] is True
+        assert "[timeout]" in payload["text"]
 
 
 @pytest.mark.parametrize(
@@ -439,19 +479,19 @@ def test_terminal_timeout_and_output_truncation(config, fake_client):
         ("grep", {"pattern": "needle", "path": ".", "include": "*.py"}),
     ],
 )
-def test_helper_tools_use_stdin_json(client, fake_client, tool, arguments):
+async def test_helper_tools_use_stdin_json(client, fake_client, tool, arguments):
     fake_client.api.exec_result = {
         "stdout": _json_result("tool result", data={"ok": 1}),
         "stderr": b"",
         "exit_code": 0,
     }
-    response = _post(
+    response = await _post(
         client,
         tool,
         **_payload(arguments=arguments),
     )
     assert response.status_code == 200
-    assert response.get_json() == {"ok": True, "text": "tool result", "data": {"ok": 1}}
+    assert response.json() == {"ok": True, "text": "tool result", "data": {"ok": 1}}
 
     call = fake_client.api.exec_calls[-1]
     assert call["cmd"] == ["python3", "/opt/sandbox/workspace_ops.py", tool]
@@ -464,30 +504,32 @@ def test_helper_tools_use_stdin_json(client, fake_client, tool, arguments):
     assert env["SANDBOX_EXEC_TIMEOUT"] == "30"
 
 
-def test_helper_tool_failure_returns_ok_false(client, fake_client):
+async def test_helper_tool_failure_returns_ok_false(client, fake_client):
     fake_client.api.exec_result = {
         "stdout": _json_result("路径不安全，已拒绝: ..", ok=False),
         "stderr": b"",
         "exit_code": 0,
     }
-    payload = _post(
-        client, "file_editor", **_payload(arguments={"command": "view", "path": "../x"})
-    ).get_json()
+    payload = (
+        await _post(
+            client, "file_editor", **_payload(arguments={"command": "view", "path": "../x"})
+        )
+    ).json()
     assert payload["ok"] is False
     assert "路径不安全" in payload["text"]
 
     fake_client.api.exec_result = {"stdout": b"not-json", "stderr": b"", "exit_code": 0}
-    payload = _post(client, "glob", **_payload(arguments={"pattern": "*.py"})).get_json()
+    payload = (await _post(client, "glob", **_payload(arguments={"pattern": "*.py"}))).json()
     assert payload["ok"] is False
     assert "JSON" in payload["text"]
 
     fake_client.api.exec_result = {"stdout": b"", "stderr": b"", "exit_code": 3}
-    payload = _post(client, "grep", **_payload(arguments={"pattern": "x"})).get_json()
+    payload = (await _post(client, "grep", **_payload(arguments={"pattern": "x"}))).json()
     assert payload["ok"] is False
     assert "退出码 3" in payload["text"]
 
 
-def test_helper_socket_timeout_returns_readable_error(client, fake_client):
+async def test_helper_socket_timeout_returns_readable_error(client, fake_client):
     fake_client.api.exec_result = {"stdout": b"", "stderr": b"", "exit_code": 0}
 
     class SlowSocket(FakeSocket):
@@ -498,23 +540,65 @@ def test_helper_socket_timeout_returns_readable_error(client, fake_client):
         return SlowSocket(b"")
 
     fake_client.api.exec_start = slow_exec_start
-    payload = _post(client, "glob", **_payload(arguments={"pattern": "*"})).get_json()
+    payload = (await _post(client, "glob", **_payload(arguments={"pattern": "*"}))).json()
     assert payload["ok"] is False
     assert "[timeout]" in payload["text"]
 
 
-def test_docker_error_is_readable_and_does_not_leak_paths(client, fake_client):
+async def test_docker_error_is_readable_and_does_not_leak_paths(client, fake_client):
     fake_client.create_error = ImageNotFound("missing image")
-    payload = _post(client, "terminal", **_payload()).get_json()
+    payload = (await _post(client, "terminal", **_payload())).json()
     assert payload["ok"] is False
     assert "镜像" in payload["text"]
     assert "/var/lib/docker" not in payload["text"]
 
     fake_client.create_error = None
     fake_client.exec_handler = lambda cmd, kwargs: (_ for _ in ()).throw(RuntimeError("secret"))
-    payload = _post(client, "terminal", **_payload()).get_json()
+    payload = (await _post(client, "terminal", **_payload())).json()
     assert payload["ok"] is False
     assert payload["text"] == "sandbox 工具执行失败"
+
+
+# ---------------------------------------------------------------------------
+# 异步并发边界
+# ---------------------------------------------------------------------------
+
+
+async def test_health_stays_responsive_while_slow_tool_runs(config):
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowManager:
+        def execute(self, user_id, session_id, tool, arguments):  # noqa: ARG002
+            started.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("slow tool did not finish")
+            return {"ok": True, "text": "done", "data": None}
+
+    application = create_app(config, manager=SlowManager())
+    async with async_client(application) as probe_client:
+        tool_request = asyncio.create_task(
+            probe_client.post(
+                "/v1/tools/terminal",
+                json=_payload(arguments={"command": "sleep 999"}),
+                headers={TOKEN_HEADER: TOKEN},
+            )
+        )
+        # 等待工具进入执行（execute 在线程池中运行，事件循环仍然可用）
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set(), "慢工具未开始执行"
+
+        health_response = await asyncio.wait_for(probe_client.get("/health"), timeout=1.0)
+        assert health_response.status_code == 200
+        assert health_response.json() == {"status": "ok"}
+
+        release.set()
+        tool_response = await asyncio.wait_for(tool_request, timeout=5.0)
+    assert tool_response.status_code == 200
+    assert tool_response.json() == {"ok": True, "text": "done", "data": None}
 
 
 # ---------------------------------------------------------------------------
@@ -522,14 +606,14 @@ def test_docker_error_is_readable_and_does_not_leak_paths(client, fake_client):
 # ---------------------------------------------------------------------------
 
 
-def test_container_reuse_per_session_and_isolation_between_sessions(client, fake_client):
+async def test_container_reuse_per_session_and_isolation_between_sessions(client, fake_client):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    _post(client, "terminal", **_payload(user_id=1, session_id="a"))
-    _post(client, "terminal", **_payload(user_id=1, session_id="a"))
+    await _post(client, "terminal", **_payload(user_id=1, session_id="a"))
+    await _post(client, "terminal", **_payload(user_id=1, session_id="a"))
     assert len(fake_client.main_containers()) == 1
 
-    _post(client, "terminal", **_payload(user_id=1, session_id="b"))
-    _post(client, "terminal", **_payload(user_id=2, session_id="a"))
+    await _post(client, "terminal", **_payload(user_id=1, session_id="b"))
+    await _post(client, "terminal", **_payload(user_id=2, session_id="a"))
     containers = fake_client.main_containers()
     assert len(containers) == 3
     sources = [next(iter(c.create_kwargs["volumes"])) for c in containers]
@@ -539,36 +623,38 @@ def test_container_reuse_per_session_and_isolation_between_sessions(client, fake
     )
 
 
-def test_idle_reap_removes_container_and_recreates(config, fake_client):
+async def test_idle_reap_removes_container_and_recreates(config, fake_client):
     now = [0.0]
     manager = DockerSandboxManager(config, client=fake_client, clock=lambda: now[0])
-    flask_client = create_app(config, manager=manager).test_client()
+    application = create_app(config, manager=manager)
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
 
-    _post(flask_client, "terminal", **_payload(session_id="s1"))
-    assert len(fake_client.main_containers()) == 1
-    now[0] = config.idle_seconds + 1
-    assert manager.reap_idle() == 1
-    assert fake_client.main_containers() == []
+    async with async_client(application) as local_client:
+        await _post(local_client, "terminal", **_payload(session_id="s1"))
+        assert len(fake_client.main_containers()) == 1
+        now[0] = config.idle_seconds + 1
+        assert manager.reap_idle() == 1
+        assert fake_client.main_containers() == []
 
-    _post(flask_client, "terminal", **_payload(session_id="s1"))
-    assert len(fake_client.main_containers()) == 1
-    assert len(fake_client.helper_containers()) == 2
+        await _post(local_client, "terminal", **_payload(session_id="s1"))
+        assert len(fake_client.main_containers()) == 1
+        assert len(fake_client.helper_containers()) == 2
 
 
-def test_max_containers_lru_eviction(config, fake_client):
+async def test_max_containers_lru_eviction(config, fake_client):
     now = [0.0]
     config = dataclasses.replace(config, max_containers=2)
     manager = DockerSandboxManager(config, client=fake_client, clock=lambda: now[0])
-    flask_client = create_app(config, manager=manager).test_client()
+    application = create_app(config, manager=manager)
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
 
-    now[0] = 1
-    _post(flask_client, "terminal", **_payload(session_id="s1"))
-    now[0] = 2
-    _post(flask_client, "terminal", **_payload(session_id="s2"))
-    now[0] = 3
-    _post(flask_client, "terminal", **_payload(session_id="s3"))
+    async with async_client(application) as local_client:
+        now[0] = 1
+        await _post(local_client, "terminal", **_payload(session_id="s1"))
+        now[0] = 2
+        await _post(local_client, "terminal", **_payload(session_id="s2"))
+        now[0] = 3
+        await _post(local_client, "terminal", **_payload(session_id="s3"))
 
     remaining = {c.labels["session_id"] for c in fake_client.main_containers()}
     assert remaining == {"s2", "s3"}
@@ -587,13 +673,12 @@ def test_capacity_error_when_all_containers_active(config, fake_client):
         manager._active.clear()
 
 
-def test_label_based_cleanup_only_removes_matching_session(client, fake_client):
+async def test_label_based_cleanup_only_removes_matching_session(client, fake_client, manager):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    _post(client, "terminal", **_payload(user_id=1, session_id="s1"))
-    _post(client, "terminal", **_payload(user_id=1, session_id="s2"))
+    await _post(client, "terminal", **_payload(user_id=1, session_id="s1"))
+    await _post(client, "terminal", **_payload(user_id=1, session_id="s2"))
     assert len(fake_client.main_containers()) == 2
 
-    manager = client.application.extensions["sandbox_manager"]
     removed = manager.remove_session(1, "s1")
     assert removed >= 1
     remaining = {c.labels["session_id"] for c in fake_client.main_containers()}
@@ -601,11 +686,10 @@ def test_label_based_cleanup_only_removes_matching_session(client, fake_client):
     assert len(fake_client.helper_containers()) == 2  # helper 不受影响（已自行删除）
 
 
-def test_remove_all_cleans_labeled_containers(client, fake_client):
+async def test_remove_all_cleans_labeled_containers(client, fake_client, manager):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    _post(client, "terminal", **_payload(session_id="s1"))
-    _post(client, "terminal", **_payload(session_id="s2"))
-    manager = client.application.extensions["sandbox_manager"]
+    await _post(client, "terminal", **_payload(session_id="s1"))
+    await _post(client, "terminal", **_payload(session_id="s2"))
     assert manager.remove_all() >= 2
     assert fake_client.main_containers() == []
 
@@ -654,7 +738,7 @@ def test_config_defaults_and_required_token():
     assert custom.output_limit == 1024
 
 
-def test_request_cannot_override_container_parameters(client, fake_client):
+async def test_request_cannot_override_container_parameters(client, fake_client):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
     payload = {
         "user_id": 7,
@@ -668,7 +752,7 @@ def test_request_cannot_override_container_parameters(client, fake_client):
         "privileged": True,
         "user": "0:0",
     }
-    response = client.post("/v1/tools/terminal", json=payload, headers={TOKEN_HEADER: TOKEN})
+    response = await client.post("/v1/tools/terminal", json=payload, headers={TOKEN_HEADER: TOKEN})
     assert response.status_code == 200
     container = fake_client.main_containers()[0]
     kwargs = container.create_kwargs

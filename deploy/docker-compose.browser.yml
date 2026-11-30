@@ -1,0 +1,8 @@
+# 浏览器 MCP / 自动化验收专用覆盖：把 gateway 额外发布到 3000。
+# 用法：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml up -d gateway
+# 之后浏览器访问 http://127.0.0.1:3000（8080 仍然可用）。
+services:
+  gateway:
+    ports:
+      - "3000:80"

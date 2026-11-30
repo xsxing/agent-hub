@@ -65,18 +65,19 @@ def make_ctx(
     )
 
 
-def get_spec(source: WorkspaceToolSource, name: str):
-    return next(spec for spec in source.list_specs(make_ctx(None)) if spec.name == name)
+async def get_spec(source: WorkspaceToolSource, name: str):
+    specs = await source.list_specs(make_ctx(None))
+    return next(spec for spec in specs if spec.name == name)
 
 
-def run_tool(
+async def run_tool(
     source: WorkspaceToolSource,
     workspace: Workspace,
     name: str,
     **arguments,
 ):
     ctx = make_ctx(workspace)
-    return source.execute(get_spec(source, name), arguments, ctx)
+    return await source.execute(await get_spec(source, name), arguments, ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +85,7 @@ def run_tool(
 # ---------------------------------------------------------------------------
 
 
-def test_workspace_layout_and_permissions(tmp_path):
+async def test_workspace_layout_and_permissions(tmp_path):
     workspace = Workspace(tmp_path / "wsroot", 7, "session-a", make_settings())
     expected = tmp_path / "wsroot" / "7" / "session-a"
     assert workspace.path == expected
@@ -101,7 +102,7 @@ def test_workspace_layout_and_permissions(tmp_path):
     assert workspace.ensure() == expected
 
 
-def test_workspace_session_isolation(tmp_path):
+async def test_workspace_session_isolation(tmp_path):
     ws1 = make_workspace(tmp_path, session_id="s1", user_id=1)
     ws2 = make_workspace(tmp_path, session_id="s2", user_id=1)
     ws_other_user = make_workspace(tmp_path, session_id="s1", user_id=2)
@@ -122,7 +123,7 @@ def test_workspace_session_isolation(tmp_path):
     assert ws2.read_text("a.txt") == "two"
 
 
-def test_workspace_rejects_unsafe_session_id(tmp_path):
+async def test_workspace_rejects_unsafe_session_id(tmp_path):
     for bad in ("", ".", "..", "a/b", "a\\b", "/abs"):
         with pytest.raises(ValueError):
             Workspace(tmp_path / "root", 1, bad, make_settings())
@@ -144,7 +145,7 @@ def test_workspace_rejects_unsafe_session_id(tmp_path):
         str(Path("/tmp") / "abs.txt"),
     ],
 )
-def test_rejects_traversal_and_absolute_paths(tmp_path, bad):
+async def test_rejects_traversal_and_absolute_paths(tmp_path, bad):
     workspace = make_workspace(tmp_path)
     with pytest.raises(WorkspacePathError):
         workspace.resolve(bad)
@@ -152,7 +153,7 @@ def test_rejects_traversal_and_absolute_paths(tmp_path, bad):
         workspace.read_text(bad)
 
 
-def test_rejects_symlink_escape(tmp_path):
+async def test_rejects_symlink_escape(tmp_path):
     workspace = make_workspace(tmp_path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -172,13 +173,13 @@ def test_rejects_symlink_escape(tmp_path):
 
     # Glob/Grep 不能通过符号链接读到根外内容
     source = make_source()
-    glob_obs = run_tool(source, workspace, "glob", pattern="**/*.txt")
+    glob_obs = await run_tool(source, workspace, "glob", pattern="**/*.txt")
     assert "secret.txt" not in glob_obs.text
-    grep_obs = run_tool(source, workspace, "grep", pattern="top-secret")
+    grep_obs = await run_tool(source, workspace, "grep", pattern="top-secret")
     assert "top-secret" not in grep_obs.text
 
 
-def test_symlink_inside_workspace_is_allowed(tmp_path):
+async def test_symlink_inside_workspace_is_allowed(tmp_path):
     workspace = make_workspace(tmp_path)
     workspace.write_text("real.txt", "real-content")
     alias = workspace.path / "alias.txt"
@@ -191,13 +192,13 @@ def test_symlink_inside_workspace_is_allowed(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_single_file_quota_keeps_original(tmp_path):
+async def test_single_file_quota_keeps_original(tmp_path):
     settings = make_settings(max_file_bytes=20)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
     workspace.write_text("a.txt", "original")
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -214,13 +215,13 @@ def test_single_file_quota_keeps_original(tmp_path):
     assert not (workspace.path / "new.txt").exists()
 
 
-def test_workspace_total_bytes_quota(tmp_path):
+async def test_workspace_total_bytes_quota(tmp_path):
     settings = make_settings(max_file_bytes=100, max_workspace_bytes=20)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
     workspace.write_text("a.txt", "a" * 12)
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -234,14 +235,14 @@ def test_workspace_total_bytes_quota(tmp_path):
     assert not (workspace.path / "b.txt").exists()
 
 
-def test_workspace_file_count_quota(tmp_path):
+async def test_workspace_file_count_quota(tmp_path):
     settings = make_settings(max_workspace_files=2)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
     workspace.write_text("a.txt", "a")
     workspace.write_text("b.txt", "b")
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -259,11 +260,11 @@ def test_workspace_file_count_quota(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_file_editor_create_view_replace_insert(tmp_path):
+async def test_file_editor_create_view_replace_insert(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -274,12 +275,12 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     assert obs.ok is True
     assert "notes/a.txt" in obs.text
 
-    obs = run_tool(source, workspace, "file_editor", command="view", path="notes/a.txt")
+    obs = await run_tool(source, workspace, "file_editor", command="view", path="notes/a.txt")
     assert obs.ok is True
     assert "hello" in obs.text and "world" in obs.text
     assert obs.data["path"] == "notes/a.txt"
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -291,7 +292,7 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     assert obs.ok is True
     assert workspace.read_text("notes/a.txt") == "hello\n世界\n"
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -303,7 +304,7 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     assert obs.ok is True
     assert workspace.read_text("notes/a.txt") == "hello\nmiddle\n世界\n"
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -316,12 +317,12 @@ def test_file_editor_create_view_replace_insert(tmp_path):
     assert workspace.read_text("notes/a.txt") == "top\nhello\nmiddle\n世界\n"
 
 
-def test_str_replace_missing_keeps_file(tmp_path):
+async def test_str_replace_missing_keeps_file(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     workspace.write_text("a.txt", "keep me")
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -336,7 +337,7 @@ def test_str_replace_missing_keeps_file(tmp_path):
 
     # 多处匹配时拒绝，避免替换到非预期位置
     workspace.write_text("b.txt", "dup dup")
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "file_editor",
@@ -349,14 +350,14 @@ def test_str_replace_missing_keeps_file(tmp_path):
     assert workspace.read_text("b.txt") == "dup dup"
 
 
-def test_file_editor_rejects_path_escape(tmp_path):
+async def test_file_editor_rejects_path_escape(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     for command, extra in (
         ("create", {"file_text": "x"}),
         ("view", {}),
     ):
-        obs = run_tool(
+        obs = await run_tool(
             source,
             workspace,
             "file_editor",
@@ -366,7 +367,7 @@ def test_file_editor_rejects_path_escape(tmp_path):
         )
         assert obs.ok is False
         assert "路径" in obs.text
-    obs = run_tool(source, workspace, "file_editor", command="view", path="/etc/passwd")
+    obs = await run_tool(source, workspace, "file_editor", command="view", path="/etc/passwd")
     assert obs.ok is False
 
 
@@ -375,7 +376,7 @@ def test_file_editor_rejects_path_escape(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_glob_ignores_dirs_and_limits(tmp_path):
+async def test_glob_ignores_dirs_and_limits(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     workspace.write_text("a.txt", "a")
@@ -385,7 +386,7 @@ def test_glob_ignores_dirs_and_limits(tmp_path):
     workspace.write_text("__pycache__/mod.pyc", "x")
     workspace.write_text(".venv/lib/z.py", "x")
 
-    obs = run_tool(source, workspace, "glob", pattern="**/*.py")
+    obs = await run_tool(source, workspace, "glob", pattern="**/*.py")
     assert obs.ok is True
     assert "sub/b.py" in obs.text
     for ignored in (".git", "node_modules", "__pycache__", ".venv"):
@@ -396,7 +397,7 @@ def test_glob_ignores_dirs_and_limits(tmp_path):
     many.mkdir()
     for index in range(RESULT_LIMIT + 20):
         (many / f"f{index:03}.txt").write_text("x")
-    obs = run_tool(source, workspace, "glob", pattern="many/*.txt")
+    obs = await run_tool(source, workspace, "glob", pattern="many/*.txt")
     assert obs.ok is True
     assert obs.data["truncated"] is True
     assert "[truncated]" in obs.text
@@ -404,17 +405,17 @@ def test_glob_ignores_dirs_and_limits(tmp_path):
     assert len(lines) == RESULT_LIMIT
 
 
-def test_glob_rejects_path_escape(tmp_path):
+async def test_glob_rejects_path_escape(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     for bad in ("../", "/etc", ".."):
-        obs = run_tool(source, workspace, "glob", pattern="*", path=bad)
+        obs = await run_tool(source, workspace, "glob", pattern="*", path=bad)
         assert obs.ok is False
-    obs = run_tool(source, workspace, "glob", pattern="../*.txt")
+    obs = await run_tool(source, workspace, "glob", pattern="../*.txt")
     assert obs.ok is False
 
 
-def test_grep_filters_binary_large_and_ignored(tmp_path):
+async def test_grep_filters_binary_large_and_ignored(tmp_path):
     settings = make_settings(max_file_bytes=50)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
@@ -426,7 +427,7 @@ def test_grep_filters_binary_large_and_ignored(tmp_path):
     (workspace.path / "binary.bin").write_bytes(b"\x00needle\n")
     (workspace.path / "large.txt").write_text("needle\n" + "x" * 200)
 
-    obs = run_tool(source, workspace, "grep", pattern="needle")
+    obs = await run_tool(source, workspace, "grep", pattern="needle")
     assert obs.ok is True
     assert "notes.txt:2:needle here" in obs.text
     assert "code.py:1:# needle" in obs.text
@@ -435,34 +436,34 @@ def test_grep_filters_binary_large_and_ignored(tmp_path):
     assert ".git" not in obs.text
     assert "node_modules" not in obs.text
 
-    obs = run_tool(source, workspace, "grep", pattern="needle", include="*.py")
+    obs = await run_tool(source, workspace, "grep", pattern="needle", include="*.py")
     assert obs.ok is True
     assert "code.py" in obs.text
     assert "notes.txt" not in obs.text
 
 
-def test_grep_invalid_regex_and_escape(tmp_path):
+async def test_grep_invalid_regex_and_escape(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     workspace.write_text("a.txt", "x")
 
-    obs = run_tool(source, workspace, "grep", pattern="[")
+    obs = await run_tool(source, workspace, "grep", pattern="[")
     assert obs.ok is False
     assert "正则" in obs.text
 
     for bad in ("../", "/etc"):
-        obs = run_tool(source, workspace, "grep", pattern="x", path=bad)
+        obs = await run_tool(source, workspace, "grep", pattern="x", path=bad)
         assert obs.ok is False
 
 
-def test_grep_result_limit(tmp_path):
+async def test_grep_result_limit(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
     (workspace.path / "many.txt").write_text(
         "\n".join(f"needle {index}" for index in range(RESULT_LIMIT + 50)) + "\n"
     )
 
-    obs = run_tool(source, workspace, "grep", pattern="needle")
+    obs = await run_tool(source, workspace, "grep", pattern="needle")
     assert obs.ok is True
     assert obs.data["truncated"] is True
     assert "[truncated]" in obs.text
@@ -476,32 +477,32 @@ def test_grep_result_limit(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_terminal_runs_in_workspace(tmp_path):
+async def test_terminal_runs_in_workspace(tmp_path):
     workspace = make_workspace(tmp_path)
     source = make_source()
 
-    obs = run_tool(source, workspace, "terminal", command="echo hello")
+    obs = await run_tool(source, workspace, "terminal", command="echo hello")
     assert obs.ok is True
     assert "exit code: 0" in obs.text
     assert "hello" in obs.text
 
-    obs = run_tool(source, workspace, "terminal", command="pwd")
+    obs = await run_tool(source, workspace, "terminal", command="pwd")
     output_lines = [line for line in obs.text.splitlines() if line.startswith("/")]
     assert output_lines
     assert Path(output_lines[-1]).resolve() == workspace.path.resolve()
 
-    obs = run_tool(source, workspace, "terminal", command="exit 7")
+    obs = await run_tool(source, workspace, "terminal", command="exit 7")
     assert obs.ok is False
     assert "exit code: 7" in obs.text
 
 
-def test_terminal_timeout_kills_command(tmp_path):
+async def test_terminal_timeout_kills_command(tmp_path):
     settings = make_settings(terminal_timeout=1)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
 
     started = time.monotonic()
-    obs = run_tool(source, workspace, "terminal", command="sleep 5")
+    obs = await run_tool(source, workspace, "terminal", command="sleep 5")
     elapsed = time.monotonic() - started
     assert obs.ok is False
     assert obs.data["timed_out"] is True
@@ -509,12 +510,12 @@ def test_terminal_timeout_kills_command(tmp_path):
     assert elapsed < 4.0
 
 
-def test_terminal_output_truncated(tmp_path):
+async def test_terminal_output_truncated(tmp_path):
     settings = make_settings(terminal_output_limit=100)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "terminal",
@@ -527,14 +528,14 @@ def test_terminal_output_truncated(tmp_path):
     assert len(obs.text) < 400
 
 
-def test_terminal_environment_is_whitelisted(tmp_path, monkeypatch):
+async def test_terminal_environment_is_whitelisted(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:dbsecret@db/app")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-api-secret")
     monkeypatch.setenv("AGENT_SECRET_TOKEN", "tok-secret")
     workspace = make_workspace(tmp_path)
     source = make_source()
 
-    obs = run_tool(source, workspace, "terminal", command='env; echo "HOME=$HOME"')
+    obs = await run_tool(source, workspace, "terminal", command='env; echo "HOME=$HOME"')
     assert obs.ok is True
     assert "DATABASE_URL" not in obs.text
     assert "OPENAI_API_KEY" not in obs.text
@@ -545,12 +546,12 @@ def test_terminal_environment_is_whitelisted(tmp_path, monkeypatch):
     assert str(workspace.path) in obs.text
 
 
-def test_terminal_resource_limits_applied(tmp_path):
+async def test_terminal_resource_limits_applied(tmp_path):
     settings = make_settings(terminal_timeout=2, max_file_bytes=1024 * 1024)
     workspace = make_workspace(tmp_path, settings)
     source = make_source(settings)
 
-    obs = run_tool(
+    obs = await run_tool(
         source,
         workspace,
         "terminal",
@@ -567,7 +568,7 @@ def test_terminal_resource_limits_applied(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_build_workspace_source_default_off(tmp_path):
+async def test_build_workspace_source_default_off(tmp_path):
     disabled = make_settings(
         workspace_tools_enabled=False, workspace_sandbox_url="http://sandbox:8000"
     )
@@ -589,7 +590,7 @@ def test_build_workspace_source_default_off(tmp_path):
     source = build_workspace_source(sandbox_settings, True)
     assert isinstance(source, SandboxToolSource)
     assert source.name == "workspace"
-    names = [spec.name for spec in source.list_specs(make_ctx(None))]
+    names = [spec.name for spec in await source.list_specs(make_ctx(None))]
     assert names == ["file_editor", "glob", "grep", "terminal"] or names == [
         "terminal",
         "file_editor",
@@ -599,17 +600,17 @@ def test_build_workspace_source_default_off(tmp_path):
     assert set(names) == {"terminal", "file_editor", "glob", "grep"}
 
 
-def test_execute_requires_workspace_and_matching_session(tmp_path):
+async def test_execute_requires_workspace_and_matching_session(tmp_path):
     source = make_source()
-    spec = get_spec(source, "terminal")
+    spec = await get_spec(source, "terminal")
 
     ctx = make_ctx(None)
-    obs = source.execute(spec, {"command": "echo hi"}, ctx)
+    obs = await source.execute(spec, {"command": "echo hi"}, ctx)
     assert obs.ok is False
     assert "工作区" in obs.text
 
     workspace = make_workspace(tmp_path, session_id="s1")
     ctx = make_ctx(workspace, session_id="other")
-    obs = source.execute(spec, {"command": "echo hi"}, ctx)
+    obs = await source.execute(spec, {"command": "echo hi"}, ctx)
     assert obs.ok is False
     assert "不匹配" in obs.text

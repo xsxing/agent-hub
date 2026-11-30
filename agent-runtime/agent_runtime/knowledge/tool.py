@@ -1,4 +1,4 @@
-"""运行时知识库工具：search_knowledge。
+"""运行时知识库工具：search_knowledge（全异步）。
 
 只检索 ``ToolContext.extra["kb_ids"]`` 里的知识库；该集合由服务端根据会话绑定
 校验后写入，模型参数不能扩大范围。
@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from flask import current_app
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..extensions import db
+from ..extensions import get_session_factory
+from ..framework.config import Settings
 from ..framework.models import Observation, ToolSpec
 from ..framework.tools import ToolContext
 from .embeddings import get_provider
@@ -20,16 +23,30 @@ from .retrieval import format_citations, search
 from .service import KnowledgeError
 
 
+@asynccontextmanager
+async def _session_scope(ctx: ToolContext) -> AsyncIterator[AsyncSession]:
+    if ctx.db_session is not None:
+        yield ctx.db_session
+        return
+    async with get_session_factory()() as owned:
+        yield owned
+
+
+def _settings(ctx: ToolContext) -> Settings:
+    return ctx.settings if ctx.settings is not None else Settings.from_env()
+
+
 class KnowledgeToolSource:
     name = "knowledge"
 
-    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+    async def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         kb_ids = ctx.extra.get("kb_ids") or []
         names: list[str] = []
         if kb_ids:
-            rows = db.session.scalars(
-                select(KnowledgeBase).where(KnowledgeBase.id.in_(kb_ids))
-            ).all()
+            async with _session_scope(ctx) as session:
+                rows = (
+                    await session.scalars(select(KnowledgeBase).where(KnowledgeBase.id.in_(kb_ids)))
+                ).all()
             names = [row.name for row in rows]
         suffix = f"当前会话可检索：{'、'.join(names)}。" if names else ""
         return [
@@ -58,7 +75,9 @@ class KnowledgeToolSource:
             )
         ]
 
-    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
+    async def execute(
+        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
+    ) -> Observation:
         if spec.name != "search_knowledge":
             return Observation(ok=False, text=f"未知工具: {spec.name}")
         kb_ids = ctx.extra.get("kb_ids") or []
@@ -71,19 +90,21 @@ class KnowledgeToolSource:
         if kb_id is not None and not isinstance(kb_id, str):
             return Observation(ok=False, text="kb_id 必须是字符串")
 
-        settings = current_app.config["AGENT_SETTINGS"]
-        provider = get_provider(current_app.config, settings)
-        try:
-            chunks = search(
-                query,
-                list(kb_ids),
-                settings,
-                provider,
-                top_k=arguments.get("top_k"),
-                kb_id=kb_id,
-            )
-        except KnowledgeError as exc:
-            return Observation(ok=False, text=str(exc))
+        settings = _settings(ctx)
+        provider = get_provider(ctx.app_config, settings)
+        async with _session_scope(ctx) as session:
+            try:
+                chunks = await search(
+                    session,
+                    query,
+                    list(kb_ids),
+                    settings,
+                    provider,
+                    top_k=arguments.get("top_k"),
+                    kb_id=kb_id,
+                )
+            except KnowledgeError as exc:
+                return Observation(ok=False, text=str(exc))
         if not chunks:
             return Observation(ok=False, text="知识库中没有找到相关内容")
         return Observation(

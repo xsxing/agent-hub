@@ -27,15 +27,15 @@ class DeepseekError(Exception):
 
 
 class DeepseekClient:
-    """包装 openai.OpenAI，chat() 返回 (content, tool_calls)。"""
+    """包装 openai.AsyncOpenAI，chat() 返回 (content, tool_calls)。"""
 
     def __init__(self, api_key: str | None = None, base_url: str = BASE_URL):
         key = api_key or os.environ.get(API_KEY_ENV)
         if not key:
             raise RuntimeError(f"未设置环境变量 {API_KEY_ENV}，无法调用 DeepSeek")
-        self._client = openai.OpenAI(api_key=key, base_url=base_url)
+        self._client = openai.AsyncOpenAI(api_key=key, base_url=base_url)
 
-    def chat(
+    async def chat(
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
@@ -61,7 +61,7 @@ class DeepseekClient:
         if tools:
             kwargs["tools"] = tools
         try:
-            response = self._client.chat.completions.create(**kwargs)
+            response = await self._client.chat.completions.create(**kwargs)
         except openai.AuthenticationError as e:
             raise DeepseekError("auth", f"DeepSeek 认证失败: {e}") from None
         except (openai.APIConnectionError, httpx2.HTTPError, OSError) as e:
@@ -91,10 +91,7 @@ class DeepseekClient:
         return content, tool_calls
 
 
-# 模块级单例：create_app(deepseek=None) 时的生产默认值。
-# 惰性构造缓存在这里；测试注入 fake 时永远不会触发它，
-# 但这层缓存会让"先创建过 app、后删掉 Key"的用例绕过 fail fast，
-# 所以测试里应通过 monkeypatch 重置 _default_client。
+# 模块级单例：显式使用 DeepseekClient 的调用方按需惰性构造。
 _default_client: DeepseekClient | None = None
 
 

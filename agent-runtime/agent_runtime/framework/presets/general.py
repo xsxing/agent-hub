@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..models import AgentSpec, ToolBinding
-from ..tools import FastMcpSource, RestMcpProxySource, direct_mcp_enabled
+from ..tools import RestMcpProxySource
 
 SYSTEM_PROMPT = (
     "你是一个可以使用 MCP 工具的通用中文助手。"
@@ -18,12 +18,9 @@ SYSTEM_PROMPT = (
 DENY_TOOLS = frozenset({"delete_resume"})
 
 
-def build_general_agent(direct: bool | None = None) -> AgentSpec:
-    """构造通用助手；direct=True 时额外加入 fastmcp 直连工具源。"""
-    use_direct = direct_mcp_enabled() if direct is None else direct
+def build_general_agent() -> AgentSpec:
+    """构造通用助手：工具统一经 Tool Bridge 的 REST 代理发现与执行。"""
     sources: list[object] = [RestMcpProxySource()]
-    if use_direct:
-        sources.append(FastMcpSource())
     return AgentSpec(
         name="general",
         title="通用助手",

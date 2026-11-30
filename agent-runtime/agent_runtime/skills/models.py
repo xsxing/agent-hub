@@ -23,10 +23,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from ..extensions import db
+from ..extensions import Base
 
 
-class Skill(db.Model):
+class Skill(Base):
     """一个用户上传的技能。"""
 
     __tablename__ = "skills"
@@ -68,7 +68,7 @@ class Skill(db.Model):
     )
 
 
-class SkillFile(db.Model):
+class SkillFile(Base):
     """技能包里的一个附属文件；SKILL.md 的正文单独存在 ``skills.body``。"""
 
     __tablename__ = "skill_files"
@@ -88,7 +88,7 @@ class SkillFile(db.Model):
     )
 
 
-class SessionSkill(db.Model):
+class SessionSkill(Base):
     """会话与技能的绑定；删除任一资源都会级联解绑。"""
 
     __tablename__ = "session_skills"

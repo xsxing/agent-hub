@@ -1,13 +1,16 @@
 """统一 agent API：注册表、通用端点、事件回放、取消与用量。"""
 
 import pytest
-from agent_runtime import resume_agent
 from agent_runtime.app import create_app
+from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
+from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
 from agent_runtime.history import create_session
+from asgi_lifespan import LifespanManager
 
+from tests.asgi_utils import async_client
 from tests.conftest import login, register
 
 
@@ -16,30 +19,20 @@ def auth(token):
 
 
 @pytest.fixture
-def agent_deepseek():
-    """脚本化 fake：按序弹出 (content, tool_calls)，记录 messages/tools。"""
-    seen = []
-    script = []
-
-    def fake(messages, tools=None, temperature=0.3, session_override=None):
-        seen.append({"messages": list(messages), "tools": tools, "override": session_override})
-        return script.pop(0)
-
-    fake.seen = seen
-    fake.script = script
-    return fake
+def agent_gateway():
+    return FakeGateway()
 
 
 @pytest.fixture
-def token(client):
-    register(client, "apiagentuser")
-    return login(client, "apiagentuser")["access_token"]
+async def token(client):
+    await register(client, "apiagentuser")
+    return (await login(client, "apiagentuser"))["access_token"]
 
 
 @pytest.fixture
-def token_b(client):
-    register(client, "apiagentother")
-    return login(client, "apiagentother")["access_token"]
+async def token_b(client):
+    await register(client, "apiagentother")
+    return (await login(client, "apiagentother"))["access_token"]
 
 
 def _text_reply(fake, text):
@@ -47,16 +40,19 @@ def _text_reply(fake, text):
 
 
 def _patch_rest_source(monkeypatch, specs, observation=None):
-    """把 REST 工具源替换成内存实现，避免真实Tool Bridge网络依赖。"""
-    monkeypatch.setattr(RestMcpProxySource, "list_specs", lambda self, ctx: list(specs))
-    monkeypatch.setattr(
-        RestMcpProxySource,
-        "execute",
-        lambda self, spec, args, ctx: observation or Observation(ok=True, text="[]", data=[]),
-    )
+    """把 REST 工具源替换成内存实现，避免真实 Tool Bridge 网络依赖。"""
+
+    async def list_specs(self, ctx):
+        return list(specs)
+
+    async def execute(self, spec, args, ctx):
+        return observation or Observation(ok=True, text="[]", data=[])
+
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", list_specs)
+    monkeypatch.setattr(RestMcpProxySource, "execute", execute)
 
 
-def test_list_agents(agent_client, token, monkeypatch):
+async def test_list_agents(agent_client, token, monkeypatch):
     _patch_rest_source(
         monkeypatch,
         [
@@ -64,79 +60,84 @@ def test_list_agents(agent_client, token, monkeypatch):
             ToolSpec(name="delete_resume", description="删除简历", destructive=True),
         ],
     )
-    response = agent_client.get("/api/agents", headers=auth(token))
+    response = await agent_client.get("/api/agents", headers=auth(token))
     assert response.status_code == 200
-    agents = {item["name"]: item for item in response.get_json()}
+    agents = {item["name"]: item for item in response.json()}
     assert {"chat", "resume", "general"} <= set(agents)
     assert "save_resume" in agents["resume"]["tools"]
     assert "list_resumes" in agents["general"]["tools"]
-    # 默认 deny 破坏性工具
     assert "delete_resume" not in agents["general"]["tools"]
     assert agents["chat"]["tools"] == []
 
 
-def test_generic_chat_endpoint_persists_messages_and_events(agent_client, agent_deepseek, token):
-    _text_reply(agent_deepseek, "通用回复")
-    first = agent_client.post(
+async def test_generic_chat_endpoint_persists_messages_and_events(
+    agent_client, agent_gateway, token
+):
+    _text_reply(agent_gateway, "通用回复")
+    first = await agent_client.post(
         "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
     )
-    assert first.status_code == 200, first.data
-    body = first.get_json()
+    assert first.status_code == 200, first.text
+    body = first.json()
     assert body["reply"] == "通用回复"
     sid = body["session_id"]
 
-    messages = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/messages", headers=auth(token)
-    ).get_json()
-    assert [(row["role"], row["content"]) for row in messages] == [
+    messages = await agent_client.get(f"/api/agents/chat/chat/{sid}/messages", headers=auth(token))
+    assert [(row["role"], row["content"]) for row in messages.json()] == [
         ("user", "你好"),
         ("assistant", "通用回复"),
     ]
 
-    events = agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token)).get_json()
-    kinds = [event["kind"] for event in events]
+    events = await agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token))
+    kinds = [event["kind"] for event in events.json()]
     assert kinds == ["user_message", "assistant_message", "finish"]
-    assert events[-1]["stop_reason"] == "completed"
+    assert events.json()[-1]["stop_reason"] == "completed"
 
 
-def test_generic_endpoint_unknown_agent_404(agent_client, token):
-    response = agent_client.post(
+async def test_generic_endpoint_unknown_agent_404(agent_client, token):
+    response = await agent_client.post(
         "/api/agents/nope/chat", json={"message": "hi"}, headers=auth(token)
     )
     assert response.status_code == 404
 
 
-def test_generic_endpoint_session_kind_isolation(agent_client, agent_deepseek, token):
-    _text_reply(agent_deepseek, "聊天回复")
-    sid = agent_client.post(
-        "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
-    ).get_json()["session_id"]
+async def test_generic_endpoint_session_kind_isolation(agent_client, agent_gateway, token):
+    _text_reply(agent_gateway, "聊天回复")
+    sid = (
+        await agent_client.post(
+            "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+        )
+    ).json()["session_id"]
 
-    response = agent_client.get(f"/api/agents/resume/chat/{sid}/messages", headers=auth(token))
+    response = await agent_client.get(
+        f"/api/agents/resume/chat/{sid}/messages", headers=auth(token)
+    )
     assert response.status_code == 404
 
 
-def test_resume_generic_endpoint_suggested_actions(
-    agent_client, agent_deepseek, token, monkeypatch
+async def test_resume_generic_endpoint_suggested_actions(
+    agent_client, agent_gateway, token, monkeypatch
 ):
-    agent_deepseek.script.append(
+    agent_gateway.script.append(
         ("", [{"name": "save_resume", "arguments": {"title": "t", "content": "c"}, "id": "1"}])
     )
-    agent_deepseek.script.append(("已保存这份简历。", []))
-    monkeypatch.setattr(
-        resume_agent, "call_mcp_tool", lambda name, args, tok, url: (True, {"id": 1})
-    )
+    agent_gateway.script.append(("已保存这份简历。", []))
 
-    response = agent_client.post(
+    async def saved(name, args, tok, url):
+        return True, {"id": 1}
+
+    monkeypatch.setattr(resume_preset, "call_mcp_tool", saved)
+
+    response = await agent_client.post(
         "/api/agents/resume/chat", json={"message": "保存简历"}, headers=auth(token)
     )
-    assert response.status_code == 200, response.data
-    actions = [item["action"] for item in response.get_json()["suggested_actions"]]
+    assert response.status_code == 200, response.text
+    actions = [item["action"] for item in response.json()["suggested_actions"]]
     assert actions == ["cover_letter", "tailor_company"]
 
 
-def test_general_agent_can_call_tool_and_denies_destructive(
-    agent_client, agent_deepseek, token, monkeypatch
+async def test_general_agent_can_call_tool_and_denies_destructive(
+    agent_client, agent_gateway, token, monkeypatch
 ):
     _patch_rest_source(
         monkeypatch,
@@ -146,128 +147,137 @@ def test_general_agent_can_call_tool_and_denies_destructive(
         ],
         Observation(ok=True, text='[{"title":"旧简历"}]', data=[{"title": "旧简历"}]),
     )
-    agent_deepseek.script.append(("", [{"name": "list_resumes", "arguments": {}, "id": "1"}]))
-    agent_deepseek.script.append(("你有一份旧简历。", []))
+    agent_gateway.script.append(("", [{"name": "list_resumes", "arguments": {}, "id": "1"}]))
+    agent_gateway.script.append(("你有一份旧简历。", []))
 
-    response = agent_client.post(
+    response = await agent_client.post(
         "/api/agents/general/chat", json={"message": "我有简历吗"}, headers=auth(token)
     )
-    assert response.status_code == 200, response.data
-    assert response.get_json()["reply"] == "你有一份旧简历。"
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "你有一份旧简历。"
 
-    tool_names = [item["function"]["name"] for item in agent_deepseek.seen[0]["tools"]]
+    tool_names = [item["function"]["name"] for item in agent_gateway.seen[0]["tools"]]
     assert "list_resumes" in tool_names
     assert "delete_resume" not in tool_names
-    tool_messages = [m for m in agent_deepseek.seen[1]["messages"] if m["role"] == "tool"]
+    tool_messages = [m for m in agent_gateway.seen[1]["messages"] if m["role"] == "tool"]
     assert tool_messages[-1]["content"] == '[{"title":"旧简历"}]'
 
 
-def test_planning_endpoint_delegates_to_executor(agent_client, agent_deepseek, token, monkeypatch):
+async def test_planning_endpoint_delegates_to_executor(
+    agent_client, agent_gateway, token, monkeypatch
+):
     _patch_rest_source(monkeypatch, [ToolSpec(name="list_resumes", description="列出简历")])
-    agent_deepseek.script.append(
+    agent_gateway.script.append(
         ("", [{"name": "delegate", "arguments": {"agent": "executor", "task": "做"}, "id": "d1"}])
     )
-    agent_deepseek.script.append(("执行结果", []))
-    agent_deepseek.script.append(("计划完成", []))
+    agent_gateway.script.append(("执行结果", []))
+    agent_gateway.script.append(("计划完成", []))
 
-    response = agent_client.post(
+    response = await agent_client.post(
         "/api/agents/planning/chat", json={"message": "请规划并执行"}, headers=auth(token)
     )
-    assert response.status_code == 200, response.data
-    sid = response.get_json()["session_id"]
-    assert response.get_json()["reply"] == "计划完成"
+    assert response.status_code == 200, response.text
+    sid = response.json()["session_id"]
+    assert response.json()["reply"] == "计划完成"
 
-    events = agent_client.get(
-        f"/api/agents/planning/chat/{sid}/events", headers=auth(token)
-    ).get_json()
-    assert any(event["agent"] == "executor" for event in events)
-    assert any(event["agent"] == "executor" and event.get("parent_run_id") for event in events)
+    events = await agent_client.get(f"/api/agents/planning/chat/{sid}/events", headers=auth(token))
+    body = events.json()
+    assert any(event["agent"] == "executor" for event in body)
+    assert any(event["agent"] == "executor" and event.get("parent_run_id") for event in body)
 
 
-def test_workspace_tools_gated_by_env_and_preset(
-    monkeypatch, tmp_path, live_server, agent_database_url, agent_deepseek, client
+async def test_workspace_tools_gated_by_env_and_preset(
+    monkeypatch, tmp_path, live_server, agent_database_url, agent_gateway, client
 ):
     _patch_rest_source(monkeypatch, [])
     monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", "true")
-    # 启用工作区工具后必须配置 sandbox；本用例只列工具，不执行网络调用
     monkeypatch.setenv("AGENT_WORKSPACE_SANDBOX_URL", "http://sandbox:8000")
     monkeypatch.setenv("AGENT_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("HUB_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
-    app = create_app(deepseek=agent_deepseek)
-    test_client = app.test_client()
+    app = create_app(llm_gateway=agent_gateway)
 
-    register(client, "wsagent")
-    token = login(client, "wsagent")["access_token"]
+    await register(client, "wsagent")
+    token = (await login(client, "wsagent"))["access_token"]
 
-    agent_deepseek.script.append(("ok", []))
-    response = test_client.post(
-        "/api/agents/general/chat", json={"message": "hi"}, headers=auth(token)
-    )
-    assert response.status_code == 200, response.data
-    general_tools = [item["function"]["name"] for item in agent_deepseek.seen[0]["tools"]]
-    assert {"terminal", "file_editor", "glob", "grep"} <= set(general_tools)
+    async with LifespanManager(app):
+        async with async_client(app) as test_client:
+            agent_gateway.script.append(("ok", []))
+            response = await test_client.post(
+                "/api/agents/general/chat", json={"message": "hi"}, headers=auth(token)
+            )
+            assert response.status_code == 200, response.text
+            general_tools = [item["function"]["name"] for item in agent_gateway.seen[0]["tools"]]
+            assert {"terminal", "file_editor", "glob", "grep"} <= set(general_tools)
 
-    agent_deepseek.script.append(("ok", []))
-    response = test_client.post(
-        "/api/agents/chat/chat", json={"message": "hi"}, headers=auth(token)
-    )
-    assert response.status_code == 200, response.data
-    chat_tools = [item["function"]["name"] for item in agent_deepseek.seen[-1]["tools"] or []]
-    assert "terminal" not in chat_tools
+            agent_gateway.script.append(("ok", []))
+            response = await test_client.post(
+                "/api/agents/chat/chat", json={"message": "hi"}, headers=auth(token)
+            )
+            assert response.status_code == 200, response.text
+            chat_tools = [
+                item["function"]["name"] for item in agent_gateway.seen[-1]["tools"] or []
+            ]
+            assert "terminal" not in chat_tools
 
 
-def test_events_are_owner_only_and_paginated(agent_client, agent_deepseek, token, token_b):
-    _text_reply(agent_deepseek, "第一轮")
-    _text_reply(agent_deepseek, "第二轮")
-    sid = agent_client.post(
-        "/api/agents/chat/chat", json={"message": "一"}, headers=auth(token)
-    ).get_json()["session_id"]
-    agent_client.post(
+async def test_events_are_owner_only_and_paginated(agent_client, agent_gateway, token, token_b):
+    _text_reply(agent_gateway, "第一轮")
+    _text_reply(agent_gateway, "第二轮")
+    sid = (
+        await agent_client.post(
+            "/api/agents/chat/chat", json={"message": "一"}, headers=auth(token)
+        )
+    ).json()["session_id"]
+    await agent_client.post(
         "/api/agents/chat/chat",
         json={"session_id": sid, "message": "二"},
         headers=auth(token),
     )
 
-    first_page = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/events?limit=2", headers=auth(token)
-    ).get_json()
+    first_page = (
+        await agent_client.get(f"/api/agents/chat/chat/{sid}/events?limit=2", headers=auth(token))
+    ).json()
     assert len(first_page) == 2
     after = first_page[-1]["id"]
-    second_page = agent_client.get(
-        f"/api/agents/chat/chat/{sid}/events?after_id={after}&limit=2",
-        headers=auth(token),
-    ).get_json()
+    second_page = (
+        await agent_client.get(
+            f"/api/agents/chat/chat/{sid}/events?after_id={after}&limit=2",
+            headers=auth(token),
+        )
+    ).json()
     ids = [event["id"] for event in first_page + second_page]
     assert ids == sorted(ids)
     assert len(set(ids)) == len(ids)
 
-    other = agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token_b))
+    other = await agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token_b))
     assert other.status_code == 404
 
 
-def test_cancel_endpoint_idempotent_and_running(agent_client, agent_db, token):
-    sid = create_session(1, "chat", session=agent_db)
-    run_id = RunStore(agent_db).start(sid, "chat")
+async def test_cancel_endpoint_idempotent_and_running(agent_client, agent_db, token):
+    sid = await create_session(1, "chat", session=agent_db)
+    run_id = await RunStore(agent_db).start(sid, "chat")
     assert run_id
 
-    first = agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
+    first = await agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
     assert first.status_code == 200
-    assert first.get_json()["cancelled"] is True
+    assert first.json()["cancelled"] is True
 
-    second = agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
+    second = await agent_client.post(f"/api/agents/chat/chat/{sid}/cancel", headers=auth(token))
     assert second.status_code == 200
-    assert second.get_json()["cancelled"] is False
+    assert second.json()["cancelled"] is False
 
 
-def test_usage_endpoint(agent_client, agent_deepseek, token):
-    _text_reply(agent_deepseek, "回复")
-    sid = agent_client.post(
-        "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
-    ).get_json()["session_id"]
+async def test_usage_endpoint(agent_client, agent_gateway, token):
+    _text_reply(agent_gateway, "回复")
+    sid = (
+        await agent_client.post(
+            "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+        )
+    ).json()["session_id"]
 
-    response = agent_client.get(f"/api/agents/chat/chat/{sid}/usage", headers=auth(token))
+    response = await agent_client.get(f"/api/agents/chat/chat/{sid}/usage", headers=auth(token))
     assert response.status_code == 200
-    body = response.get_json()
+    body = response.json()
     assert body["runs"] == 1
     assert body["llm_calls"] >= 1

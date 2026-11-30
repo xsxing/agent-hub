@@ -67,9 +67,9 @@ def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
 
 
 def build_client(config: EffectiveConfig) -> DeepseekClient:
-    """按生效配置构造 DeepSeek 客户端（内部构造 openai.OpenAI，无网络调用）。
+    """按生效配置构造 DeepSeek 客户端（内部构造 openai.AsyncOpenAI，无网络调用）。
 
-    必须返回 DeepseekClient 而不是裸 openai.OpenAI：生产路径直接调用
-    `client.chat(...)`，而裸客户端的 `.chat` 是资源对象、不可调用。
+    必须返回 DeepseekClient 而不是裸 openai.AsyncOpenAI：生产路径直接
+    ``await client.chat(...)``，而裸客户端的 ``.chat`` 是资源对象、不可调用。
     """
     return DeepseekClient(api_key=config.api_key, base_url=config.base_url)

@@ -5,7 +5,7 @@
 - 所有相对路径在 ``Path.resolve()`` 后必须位于会话根内，绝对路径、``..``
   与指向根外的符号链接一律拒绝；
 - 单文件、单会话总字节数与文件数都有上限，超限写入在落盘前失败；
-- 本模块的 ``WorkspaceToolSource`` 保留本地实现（路径/配额/终端），仅用于单元测试与兼容；
+- 本模块的 ``WorkspaceToolSource`` 保留本地实现（路径/配额/终端），仅用于单元测试；
 - 生产启用工作区工具时，``build_workspace_source`` 返回 ``SandboxToolSource``，
   由 sandbox 服务在会话隔离容器内执行（无网络、只读根、非 root、资源限制）；
 - 默认关闭：只有 ``AGENT_WORKSPACE_TOOLS_ENABLED`` 打开且 agent 显式启用时才暴露工具。
@@ -21,17 +21,19 @@ import re
 import stat as stat_module
 import subprocess
 import tempfile
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from pathlib import Path, PurePath
 from typing import Any
+
+import httpx
+from starlette.concurrency import run_in_threadpool
 
 try:  # Linux/POSIX 才有 resource；导入失败时终端资源限制自动降级
     import resource
 except ImportError:  # pragma: no cover - 非 POSIX 平台
     resource = None  # type: ignore[assignment]
 
+from .. import mcp_tools
 from .config import Settings
 from .models import Observation, ToolSpec
 from .tools import ToolContext
@@ -506,7 +508,7 @@ class WorkspaceToolSource:
 
     # -- ToolSource 协议 --------------------------------------------------
 
-    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+    async def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         """返回 4 个工作区工具定义（顺序稳定）。"""
         return [
             ToolSpec(
@@ -626,8 +628,10 @@ class WorkspaceToolSource:
             ),
         ]
 
-    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
-        """分派并执行工具；所有可预期错误都转为错误观察。"""
+    async def execute(
+        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
+    ) -> Observation:
+        """分派并执行工具；同步文件/子进程操作放到线程池，所有可预期错误转为错误观察。"""
         workspace = getattr(ctx, "workspace", None)
         if workspace is None:
             return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
@@ -651,8 +655,8 @@ class WorkspaceToolSource:
             return Observation(ok=False, text=f"未知的工作区工具: {spec.name}")
 
         try:
-            workspace.ensure()
-            return handler(workspace, arguments)
+            await run_in_threadpool(workspace.ensure)
+            return await run_in_threadpool(handler, workspace, arguments)
         except WorkspacePathError as exc:
             return Observation(ok=False, text=f"路径不安全，已拒绝: {exc}")
         except WorkspaceQuotaError as exc:
@@ -1036,7 +1040,7 @@ class SandboxToolSource:
 
     name = "workspace"
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, client: httpx.AsyncClient | None = None) -> None:
         base_url = (settings.workspace_sandbox_url or "").strip().rstrip("/")
         if not base_url:
             raise WorkspaceConfigError(
@@ -1045,9 +1049,9 @@ class SandboxToolSource:
         self.settings = settings
         self.base_url = base_url
         self._token = settings.workspace_sandbox_token
-        # sandbox 是 compose 内部服务，不能继承开发者/系统 HTTP(S)_PROXY；
-        # 否则 127/sandbox 可能被代理转发并返回 502。
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # 可注入共享客户端；默认每次调用创建 trust_env=False 的临时客户端，
+        # 避免 sandbox 内部地址被开发者/系统 HTTP(S)_PROXY 转发。
+        self._client = client
         terminal_timeout = max(1, int(settings.terminal_timeout))
         configured = max(1, int(settings.workspace_sandbox_timeout))
         # 客户端必须比服务端终端超时更晚超时，才能拿到 timeout 结果而不是
@@ -1056,12 +1060,14 @@ class SandboxToolSource:
 
     # -- ToolSource 协议 --------------------------------------------------
 
-    def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
+    async def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         """返回与本地实现完全一致的 4 个工具定义（描述、参数、顺序不变）。"""
-        return WorkspaceToolSource(self.settings).list_specs(ctx)
+        return await WorkspaceToolSource(self.settings).list_specs(ctx)
 
-    def execute(self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
-        """把一次工具调用转发给 sandbox；所有可预期错误都转为错误观察。"""
+    async def execute(
+        self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
+    ) -> Observation:
+        """把一次工具调用异步转发给 sandbox；所有可预期错误都转为错误观察。"""
         if spec.name not in SANDBOX_TOOL_NAMES:
             return Observation(ok=False, text=f"未知的工作区工具: {spec.name}")
         if not isinstance(arguments, dict):
@@ -1078,7 +1084,7 @@ class SandboxToolSource:
 
         try:
             # 会话目录必须先存在：sandbox 的 volume-subpath 要求子目录已创建
-            workspace.ensure()
+            await run_in_threadpool(workspace.ensure)
         except WorkspaceError as exc:
             return Observation(ok=False, text=str(exc))
         except (OSError, ValueError) as exc:
@@ -1090,7 +1096,7 @@ class SandboxToolSource:
             "arguments": arguments,
         }
         try:
-            return self._post(spec.name, payload)
+            return await self._post(spec.name, payload)
         except Exception as exc:  # noqa: BLE001 - 工具边界不允许把异常抛给运行时
             logger.warning(
                 "sandbox 工作区工具调用失败: tool=%s error=%s",
@@ -1101,53 +1107,52 @@ class SandboxToolSource:
 
     # -- HTTP -------------------------------------------------------------
 
-    def _post(self, tool: str, payload: dict[str, Any]) -> Observation:
+    async def _post(self, tool: str, payload: dict[str, Any]) -> Observation:
         """POST 到 sandbox 内部 API，并把结果映射为 Observation。"""
         try:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            json.dumps(payload, ensure_ascii=False)
         except (TypeError, ValueError):
             return Observation(ok=False, text="工具参数无法序列化为 JSON")
         headers = {
             "Content-Type": "application/json",
             "X-Sandbox-Token": self._token,
         }
-        request = urllib.request.Request(
-            f"{self.base_url}/v1/tools/{tool}",
-            data=body,
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                status = getattr(response, "status", None)
-                if status is None:  # pragma: no cover - 兼容旧 HTTPResponse 形态
-                    status = response.getcode()
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            return Observation(ok=False, text=self._http_error_text(exc))
-        except TimeoutError:
-            return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", None)
-            if isinstance(reason, TimeoutError):
+
+        async with mcp_tools.http_client_scope(
+            self._client, timeout=self.timeout, trust_env=False
+        ) as client:
+            try:
+                response = await client.post(
+                    f"{self.base_url}/v1/tools/{tool}",
+                    json=payload,
+                    headers=headers,
+                    timeout=self.timeout,
+                )
+            except httpx.TimeoutException:
                 return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
+            except httpx.RequestError as exc:
+                return Observation(
+                    ok=False,
+                    text=f"sandbox 服务不可达: {type(exc).__name__}",
+                )
+            except (OSError, ValueError) as exc:
+                return Observation(ok=False, text=f"sandbox 请求失败: {type(exc).__name__}")
+
+        status_code = response.status_code
+        if status_code == 401:
             return Observation(
                 ok=False,
-                text=f"sandbox 服务不可达: {type(reason or exc).__name__}",
+                text="sandbox 服务认证失败（HTTP 401）：内部令牌无效或未配置",
             )
-        except (OSError, ValueError) as exc:
-            return Observation(ok=False, text=f"sandbox 请求失败: {type(exc).__name__}")
-
-        try:
-            status_code = int(status)
-        except (TypeError, ValueError):
-            return Observation(ok=False, text="sandbox 响应状态异常")
         if not 200 <= status_code < 300:
-            return Observation(ok=False, text=f"sandbox 服务返回异常状态（HTTP {status_code}）")
+            return Observation(
+                ok=False,
+                text=self._http_error_text(status_code, response.content),
+            )
 
         try:
-            result = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            result = response.json()
+        except ValueError:
             return Observation(ok=False, text="sandbox 响应不是合法 JSON")
         if (
             not isinstance(result, dict)
@@ -1158,25 +1163,21 @@ class SandboxToolSource:
         return Observation(ok=result["ok"], text=result["text"], data=result.get("data"))
 
     @staticmethod
-    def _http_error_text(exc: urllib.error.HTTPError) -> str:
-        """把 HTTP 错误转成可读文本；401 不区分令牌缺失/错误，避免泄漏细节。"""
-        status = exc.code
-        if status == 401:
-            return "sandbox 服务认证失败（HTTP 401）：内部令牌无效或未配置"
+    def _http_error_text(status: int, raw: bytes) -> str:
+        """把 HTTP 错误转成可读文本；401 已在外层单独处理，避免泄漏细节。"""
         detail = ""
         try:
-            parsed = json.loads(exc.read().decode("utf-8", errors="replace"))
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
             if isinstance(parsed, dict):
                 candidate = parsed.get("text") or parsed.get("message")
+                if not candidate:
+                    inner = parsed.get("detail")
+                    if isinstance(inner, dict):
+                        candidate = inner.get("message") or inner.get("code")
                 if isinstance(candidate, str):
                     detail = " ".join(candidate.split())[:300]
         except Exception:  # noqa: BLE001 - 错误响应不可解析时只返回状态码
             detail = ""
-        finally:
-            try:
-                exc.close()
-            except Exception:  # noqa: BLE001
-                pass
         suffix = f": {detail}" if detail else ""
         return f"sandbox 服务返回异常状态（HTTP {status}）{suffix}"
 

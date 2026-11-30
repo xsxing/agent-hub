@@ -2,13 +2,13 @@
 
 import datetime as dt
 
-from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .extensions import db
+from .extensions import Base
 
 
-class User(db.Model):
+class User(Base):
     """用户：第一个注册的是管理员（见 auth.create_user）。"""
 
     __tablename__ = "users"
@@ -30,7 +30,7 @@ class User(db.Model):
         }
 
 
-class RefreshToken(db.Model):
+class RefreshToken(Base):
     """refresh token 只存 SHA-256 哈希，每用一次就轮换。"""
 
     __tablename__ = "refresh_tokens"
@@ -47,7 +47,7 @@ class RefreshToken(db.Model):
         }
 
 
-class Resume(db.Model):
+class Resume(Base):
     """简历：归属用户，(user_id, title) 唯一，同名保存即更新。"""
 
     __tablename__ = "resumes"
@@ -62,7 +62,7 @@ class Resume(db.Model):
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
-    __table_args__ = (db.UniqueConstraint("user_id", "title"),)
+    __table_args__ = (UniqueConstraint("user_id", "title"),)
 
     def as_dict(self) -> dict:
         return {
@@ -75,7 +75,7 @@ class Resume(db.Model):
         }
 
 
-class Order(db.Model):
+class Order(Base):
     """订单：归属用户，普通用户只看得到自己的。"""
 
     __tablename__ = "orders"
@@ -98,7 +98,7 @@ class Order(db.Model):
         }
 
 
-class ModelConfig(db.Model):
+class ModelConfig(Base):
     """全局模型配置（单例行，id=1）。api_key 以 Fernet 密文存储。"""
 
     __tablename__ = "model_configs"

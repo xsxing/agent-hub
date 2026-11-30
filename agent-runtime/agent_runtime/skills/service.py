@@ -1,4 +1,4 @@
-"""Skill 的数据访问与权限：CRUD、共享发布/复制、会话绑定。"""
+"""Skill 的数据访问与权限：CRUD、共享发布/复制、会话绑定（全异步）。"""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import uuid
 from typing import Any
 
 from sqlalchemy import and_, delete, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..extensions import db
 from ..framework.config import Settings
 from .models import SessionSkill, Skill, SkillFile
 from .package import ParsedSkill, guess_content_type
@@ -54,7 +54,7 @@ def can_bind(skill: Skill, user: dict[str, Any]) -> bool:
     return skill.owner_user_id is None and skill.visibility == "shared"
 
 
-def list_skills(user: dict[str, Any]) -> list[Skill]:
+async def list_skills(session: AsyncSession, user: dict[str, Any]) -> list[Skill]:
     stmt = select(Skill)
     if not is_admin(user):
         stmt = stmt.where(
@@ -68,33 +68,36 @@ def list_skills(user: dict[str, Any]) -> list[Skill]:
             )
         )
     stmt = stmt.order_by(Skill.updated_at.desc(), Skill.name)
-    return list(db.session.scalars(stmt).all())
+    return list((await session.scalars(stmt)).all())
 
 
-def require_read(skill_id: str, user: dict[str, Any]) -> Skill:
-    skill = db.session.get(Skill, skill_id)
+async def require_read(session: AsyncSession, skill_id: str, user: dict[str, Any]) -> Skill:
+    skill = await session.get(Skill, skill_id)
     if skill is None or not can_read(skill, user):
         raise SkillError("技能不存在", 404, "not_found")
     return skill
 
 
-def require_write(skill_id: str, user: dict[str, Any]) -> Skill:
-    skill = db.session.get(Skill, skill_id)
+async def require_write(session: AsyncSession, skill_id: str, user: dict[str, Any]) -> Skill:
+    skill = await session.get(Skill, skill_id)
     if skill is None or not can_write(skill, user):
         raise SkillError("技能不存在", 404, "not_found")
     return skill
 
 
-def find_by_owner_name(owner_user_id: int | None, name: str) -> Skill | None:
+async def find_by_owner_name(
+    session: AsyncSession, owner_user_id: int | None, name: str
+) -> Skill | None:
     stmt = select(Skill).where(Skill.name == name)
     if owner_user_id is None:
         stmt = stmt.where(Skill.owner_user_id.is_(None))
     else:
         stmt = stmt.where(Skill.owner_user_id == owner_user_id)
-    return db.session.scalars(stmt).first()
+    return (await session.scalars(stmt)).first()
 
 
-def create_skill(
+async def create_skill(
+    session: AsyncSession,
     user: dict[str, Any],
     parsed: ParsedSkill,
     visibility: str = "private",
@@ -106,13 +109,13 @@ def create_skill(
         raise SkillError("只有管理员可以创建共享技能", 403, "forbidden")
 
     owner = None if visibility == "shared" else user["id"]
-    existing = find_by_owner_name(owner, parsed.name)
+    existing = await find_by_owner_name(session, owner, parsed.name)
     if existing is not None:
         if not replace:
             raise SkillError("同名技能已存在", 409, "skill_exists")
         _apply_parsed(existing, parsed)
-        _replace_files(existing.id, parsed)
-        db.session.commit()
+        await _replace_files(session, existing.id, parsed)
+        await session.commit()
         return existing
 
     now = _now()
@@ -132,14 +135,16 @@ def create_skill(
         created_at=now,
         updated_at=now,
     )
-    db.session.add(skill)
-    _replace_files(skill.id, parsed)
-    db.session.commit()
+    session.add(skill)
+    await _replace_files(session, skill.id, parsed)
+    await session.commit()
     return skill
 
 
-def update_skill(skill_id: str, user: dict[str, Any], fields: dict[str, Any]) -> Skill:
-    skill = require_write(skill_id, user)
+async def update_skill(
+    session: AsyncSession, skill_id: str, user: dict[str, Any], fields: dict[str, Any]
+) -> Skill:
+    skill = await require_write(session, skill_id, user)
     allowed = {"title", "description", "when_to_use", "status"}
     for key, value in fields.items():
         if key not in allowed:
@@ -152,39 +157,41 @@ def update_skill(skill_id: str, user: dict[str, Any], fields: dict[str, Any]) ->
     if not skill.description:
         raise SkillError("description 不能为空")
     skill.updated_at = _now()
-    db.session.commit()
+    await session.commit()
     return skill
 
 
-def delete_skill(skill_id: str, user: dict[str, Any]) -> None:
-    skill = require_write(skill_id, user)
-    db.session.delete(skill)
-    db.session.commit()
+async def delete_skill(session: AsyncSession, skill_id: str, user: dict[str, Any]) -> None:
+    skill = await require_write(session, skill_id, user)
+    await session.delete(skill)
+    await session.commit()
 
 
-def publish_skill(skill_id: str, user: dict[str, Any]) -> Skill:
+async def publish_skill(session: AsyncSession, skill_id: str, user: dict[str, Any]) -> Skill:
     if not is_admin(user):
         raise SkillError("只有管理员可以发布共享技能", 403, "forbidden")
-    source = require_read(skill_id, user)
+    source = await require_read(session, skill_id, user)
     if source.owner_user_id is None:
         raise SkillError("该技能已经是共享技能")
-    if find_by_owner_name(None, source.name) is not None:
+    if await find_by_owner_name(session, None, source.name) is not None:
         raise SkillError("共享技能中已存在同名技能", 409, "skill_exists")
-    return _copy_skill(source, owner_user_id=None, visibility="shared")
+    return await _copy_skill(session, source, owner_user_id=None, visibility="shared")
 
 
-def fork_skill(skill_id: str, user: dict[str, Any]) -> Skill:
-    source = require_read(skill_id, user)
+async def fork_skill(session: AsyncSession, skill_id: str, user: dict[str, Any]) -> Skill:
+    source = await require_read(session, skill_id, user)
     if not (source.owner_user_id is None and source.visibility == "shared"):
         raise SkillError("只能复制共享技能", 400, "not_shared")
     if source.status != "active":
         raise SkillError("共享技能已停用", 400, "skill_disabled")
-    if find_by_owner_name(user["id"], source.name) is not None:
+    if await find_by_owner_name(session, user["id"], source.name) is not None:
         raise SkillError("你的技能库中已存在同名技能", 409, "skill_exists")
-    return _copy_skill(source, owner_user_id=user["id"], visibility="private")
+    return await _copy_skill(session, source, owner_user_id=user["id"], visibility="private")
 
 
-def _copy_skill(source: Skill, owner_user_id: int | None, visibility: str) -> Skill:
+async def _copy_skill(
+    session: AsyncSession, source: Skill, owner_user_id: int | None, visibility: str
+) -> Skill:
     now = _now()
     copy = Skill(
         id=str(uuid.uuid4()),
@@ -202,9 +209,9 @@ def _copy_skill(source: Skill, owner_user_id: int | None, visibility: str) -> Sk
         created_at=now,
         updated_at=now,
     )
-    db.session.add(copy)
-    for row in files_for(source.id):
-        db.session.add(
+    session.add(copy)
+    for row in await files_for(session, source.id):
+        session.add(
             SkillFile(
                 id=str(uuid.uuid4()),
                 skill_id=copy.id,
@@ -214,7 +221,7 @@ def _copy_skill(source: Skill, owner_user_id: int | None, visibility: str) -> Sk
                 size=row.size,
             )
         )
-    db.session.commit()
+    await session.commit()
     return copy
 
 
@@ -229,10 +236,10 @@ def _apply_parsed(skill: Skill, parsed: ParsedSkill) -> None:
     skill.updated_at = _now()
 
 
-def _replace_files(skill_id: str, parsed: ParsedSkill) -> None:
-    db.session.execute(delete(SkillFile).where(SkillFile.skill_id == skill_id))
+async def _replace_files(session: AsyncSession, skill_id: str, parsed: ParsedSkill) -> None:
+    await session.execute(delete(SkillFile).where(SkillFile.skill_id == skill_id))
     for path, content in parsed.files.items():
-        db.session.add(
+        session.add(
             SkillFile(
                 id=str(uuid.uuid4()),
                 skill_id=skill_id,
@@ -244,18 +251,21 @@ def _replace_files(skill_id: str, parsed: ParsedSkill) -> None:
         )
 
 
-def files_for(skill_id: str) -> list[SkillFile]:
+async def files_for(session: AsyncSession, skill_id: str) -> list[SkillFile]:
     stmt = select(SkillFile).where(SkillFile.skill_id == skill_id).order_by(SkillFile.path)
-    return list(db.session.scalars(stmt).all())
+    return list((await session.scalars(stmt)).all())
 
 
-def get_file(skill_id: str, path: str) -> SkillFile | None:
+async def get_file(session: AsyncSession, skill_id: str, path: str) -> SkillFile | None:
     stmt = select(SkillFile).where(SkillFile.skill_id == skill_id, SkillFile.path == path)
-    return db.session.scalars(stmt).first()
+    return (await session.scalars(stmt)).first()
 
 
-def resolve_skill_ids(
-    skill_ids: list[Any], user: dict[str, Any], settings: Settings
+async def resolve_skill_ids(
+    session: AsyncSession,
+    skill_ids: list[Any],
+    user: dict[str, Any],
+    settings: Settings,
 ) -> list[Skill]:
     """校验并去重一次绑定请求；保持用户选择顺序，拒绝重名。"""
     if not isinstance(skill_ids, list):
@@ -275,7 +285,7 @@ def resolve_skill_ids(
     if not ordered:
         return []
 
-    rows = list(db.session.scalars(select(Skill).where(Skill.id.in_(ordered))).all())
+    rows = list((await session.scalars(select(Skill).where(Skill.id.in_(ordered)))).all())
     by_id = {row.id: row for row in rows}
     result: list[Skill] = []
     names: set[str] = set()
@@ -290,32 +300,37 @@ def resolve_skill_ids(
     return result
 
 
-def set_session_skills(session_id: str, skills: list[Skill]) -> None:
-    db.session.execute(delete(SessionSkill).where(SessionSkill.session_id == session_id))
+async def set_session_skills(session: AsyncSession, session_id: str, skills: list[Skill]) -> None:
+    await session.execute(delete(SessionSkill).where(SessionSkill.session_id == session_id))
     for position, skill in enumerate(skills):
-        db.session.add(SessionSkill(session_id=session_id, skill_id=skill.id, position=position))
-    db.session.commit()
+        session.add(SessionSkill(session_id=session_id, skill_id=skill.id, position=position))
+    await session.commit()
 
 
-def get_bound_skills(session_id: str, user: dict[str, Any], settings: Settings) -> list[Skill]:
+async def get_bound_skills(
+    session: AsyncSession,
+    session_id: str,
+    user: dict[str, Any],
+    settings: Settings,
+) -> list[Skill]:
     stmt = (
         select(Skill, SessionSkill.position)
         .join(SessionSkill, SessionSkill.skill_id == Skill.id)
         .where(SessionSkill.session_id == session_id)
         .order_by(SessionSkill.position)
     )
-    rows = db.session.execute(stmt).all()
+    rows = (await session.execute(stmt)).all()
     result = [skill for skill, _ in rows if can_bind(skill, user)]
     return result[: settings.max_session_skills]
 
 
-def session_skill_ids(session_id: str) -> list[str]:
+async def session_skill_ids(session: AsyncSession, session_id: str) -> list[str]:
     stmt = (
         select(SessionSkill.skill_id)
         .where(SessionSkill.session_id == session_id)
         .order_by(SessionSkill.position)
     )
-    return list(db.session.scalars(stmt).all())
+    return list((await session.scalars(stmt)).all())
 
 
 def skill_payload(

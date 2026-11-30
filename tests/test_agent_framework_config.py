@@ -8,7 +8,6 @@ def _clear(monkeypatch):
     for name in (
         "AGENT_WORKSPACE_ROOT",
         "AGENT_WORKSPACE_TOOLS_ENABLED",
-        "AGENT_MCP_DIRECT",
         "AGENT_RETENTION_DAYS",
         "AGENT_MAX_FILE_BYTES",
         "AGENT_MAX_WORKSPACE_BYTES",
@@ -39,7 +38,6 @@ def test_defaults(monkeypatch):
     settings = Settings.from_env()
     assert settings.workspace_root == "/tmp/agent-hub-workspaces"
     assert settings.workspace_tools_enabled is False
-    assert settings.mcp_direct is False
     assert settings.retention_days == 30
     assert settings.max_file_bytes == 1024 * 1024
     assert settings.max_workspace_bytes == 20 * 1024 * 1024
@@ -85,8 +83,8 @@ def test_boolean_parsing(monkeypatch, raw, expected):
 
 def test_invalid_boolean(monkeypatch):
     _clear(monkeypatch)
-    monkeypatch.setenv("AGENT_MCP_DIRECT", "maybe")
-    with pytest.raises(ConfigError, match="AGENT_MCP_DIRECT"):
+    monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_WORKSPACE_TOOLS_ENABLED"):
         Settings.from_env()
 
 
@@ -108,13 +106,11 @@ def test_custom_values(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_WORKSPACE_ROOT", "/data/ws")
     monkeypatch.setenv("AGENT_WORKSPACE_TOOLS_ENABLED", "true")
-    monkeypatch.setenv("AGENT_MCP_DIRECT", "1")
     monkeypatch.setenv("AGENT_RETENTION_DAYS", "7")
     monkeypatch.setenv("AGENT_MAX_TOTAL_LLM_CALLS", "64")
     settings = Settings.from_env()
     assert settings.workspace_root == "/data/ws"
     assert settings.workspace_tools_enabled is True
-    assert settings.mcp_direct is True
     assert settings.retention_days == 7
     assert settings.max_total_llm_calls == 64
 

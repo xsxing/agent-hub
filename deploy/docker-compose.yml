@@ -47,7 +47,7 @@ services:
     entrypoint: []
     command: ["python", "-m", "alembic", "-c", "hub_server/alembic.ini", "upgrade", "head"]
     environment:
-      HUB_SERVER_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-hub_server}
+      HUB_SERVER_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-hub_server}
     depends_on:
       db:
         condition: service_healthy
@@ -61,7 +61,7 @@ services:
       dockerfile: agent-runtime/Dockerfile
     command: ["python", "-m", "alembic", "-c", "agent_runtime/alembic.ini", "upgrade", "head"]
     environment:
-      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
+      AGENT_RUNTIME_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
     depends_on:
       db:
         condition: service_healthy
@@ -73,7 +73,7 @@ services:
       context: ..
       dockerfile: hub-server/Dockerfile
     environment:
-      HUB_SERVER_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-hub_server}
+      HUB_SERVER_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/${POSTGRES_DB:-hub_server}
       JWT_SECRET: ${JWT_SECRET}
     depends_on:
       db:
@@ -148,7 +148,7 @@ services:
     environment:
       TOOL_BRIDGE_URL: http://tool-bridge:8000
       HUB_SERVER_URL: http://hub-server:8000
-      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
+      AGENT_RUNTIME_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       AGENT_WORKSPACE_ROOT: /data/workspaces
       # 工作区工具默认关闭；开启后通过 sandbox 服务在隔离容器内执行（不再进程内执行）
@@ -156,7 +156,6 @@ services:
       AGENT_WORKSPACE_SANDBOX_URL: http://sandbox:8000
       AGENT_WORKSPACE_SANDBOX_TOKEN: ${SANDBOX_TOKEN:-change-me-in-production}
       AGENT_WORKSPACE_SANDBOX_TIMEOUT: ${AGENT_WORKSPACE_SANDBOX_TIMEOUT:-30}
-      AGENT_MCP_DIRECT: ${AGENT_MCP_DIRECT:-false}
       AGENT_RETENTION_DAYS: ${AGENT_RETENTION_DAYS:-30}
       AGENT_MAX_SESSION_SKILLS: ${AGENT_MAX_SESSION_SKILLS:-10}
       AGENT_SKILL_INLINE_BYTES: ${AGENT_SKILL_INLINE_BYTES:-16384}
@@ -202,7 +201,7 @@ services:
       dockerfile: agent-runtime/Dockerfile
     command: ["python", "-m", "agent_runtime.kb_worker"]
     environment:
-      AGENT_RUNTIME_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
+      AGENT_RUNTIME_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
       AGENT_EMBEDDING_BASE_URL: ${AGENT_EMBEDDING_BASE_URL:-}
       AGENT_EMBEDDING_API_KEY: ${AGENT_EMBEDDING_API_KEY:-}
       AGENT_EMBEDDING_MODEL: ${AGENT_EMBEDDING_MODEL:-bge-m3}

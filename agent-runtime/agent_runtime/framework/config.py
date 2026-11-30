@@ -70,7 +70,6 @@ class Settings:
     # HTTP 客户端超时下限；实际超时取 max(本值, terminal_timeout + 余量)，
     # 保证服务端终端超时先于客户端超时发生，能拿到完整的 timeout 结果。
     workspace_sandbox_timeout: int = 30
-    mcp_direct: bool = False
     retention_days: int = 30
 
     max_file_bytes: int = 1024 * 1024
@@ -137,7 +136,6 @@ class Settings:
             workspace_sandbox_timeout=_env_int(
                 "AGENT_WORKSPACE_SANDBOX_TIMEOUT", cls.workspace_sandbox_timeout
             ),
-            mcp_direct=_env_bool("AGENT_MCP_DIRECT", cls.mcp_direct),
             retention_days=_env_int("AGENT_RETENTION_DAYS", cls.retention_days),
             max_file_bytes=_env_int("AGENT_MAX_FILE_BYTES", cls.max_file_bytes, minimum=1),
             max_workspace_bytes=_env_int(

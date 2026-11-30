@@ -1,4 +1,4 @@
-"""工具注册表：用 @tool 装饰普通函数，根据类型注解自动生成入参 schema。"""
+"""工具注册表：用 @tool 装饰（同步或 async）函数，根据类型注解自动生成入参 schema。"""
 
 import datetime as dt
 import inspect
@@ -34,7 +34,7 @@ def _param_schema(annotation) -> dict[str, str]:
 
 
 def tool(description: str):
-    """把函数注册为 MCP 工具，工具名即函数名。"""
+    """把函数（同步或 async）注册为 MCP 工具，工具名即函数名。"""
 
     def decorator(fn):
         hints = get_type_hints(fn)
@@ -75,13 +75,16 @@ def _to_text(value) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2, default=serialize)
 
 
-def call_tool(name: str, arguments: dict) -> tuple[str, bool]:
-    """执行工具，返回 (文本结果, 是否出错)。"""
+async def call_tool(name: str, arguments: dict) -> tuple[str, bool]:
+    """执行工具（同步 handler 直接调用，async handler await），返回 (文本, 是否出错)。"""
     spec = TOOLS.get(name)
     if spec is None:
         return f"Unknown tool: {name}", True
     try:
-        return _to_text(spec["handler"](**arguments)), False
+        result = spec["handler"](**arguments)
+        if inspect.isawaitable(result):
+            result = await result
+        return _to_text(result), False
     except ToolError as e:
         return str(e), True
     except Exception as e:
