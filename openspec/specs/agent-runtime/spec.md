@@ -44,7 +44,7 @@
 
 ### Requirement: 工具绑定支持静态、REST 代理与 MCP 直连来源
 
-系统 SHALL 支持多种工具来源：静态定义、经Tool Bridge的 REST 代理（默认）、以及可选的 fastmcp 直连Hub Server；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
+系统 SHALL 支持静态定义与经 Tool Bridge 的 REST 代理两种工具来源；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
 
 #### Scenario: 动态发现Tool Bridge工具
 - **WHEN** agent 配置使用 REST 代理来源
@@ -94,22 +94,36 @@
 - **WHEN** 客户端对已结束的会话调用取消接口
 - **THEN** 系统返回幂等结果，不报错、不改变已完成记录
 
-### Requirement: 统一 API 与旧端点兼容
+### Requirement: 统一 Agent API
 
-系统 SHALL 提供 `/api/agents`、`/api/agents/<name>/chat`、消息历史、会话级模型配置、取消与事件回放端点；现有 `/api/chat` 与 `/api/resume/chat` MUST 保持请求与响应形状不变，并分别映射到 chat 与 resume preset。
+系统 SHALL 提供 `/api/agents`、`/api/agents/{name}/chat`、消息历史、会话级模型配置、资源绑定、取消与事件回放端点，作为唯一的聊天/简历接口。旧 `/api/chat` 与 `/api/resume/chat` 兼容端点 MUST NOT 再提供；`/api/resume/list`、`/api/resume/{id}` 等简历 CRUD 保持不变。错误响应 MUST 遵循 `service-runtime` 的统一错误契约，状态码语义保持不变。
 
 #### Scenario: 列出可用 agent
+
 - **WHEN** 已登录用户请求 `GET /api/agents`
 - **THEN** 返回启用 agent 的 name、title、description 与工具名，不返回系统提示词
 
-#### Scenario: 旧聊天端点
-- **WHEN** 客户端调用 `/api/chat`
-- **THEN** 行为与改造前一致：无工具、多轮历史、返回 `{session_id, reply}`
+#### Scenario: 统一聊天端点
 
-#### Scenario: 旧简历端点
-- **WHEN** 客户端调用 `/api/resume/chat`
-- **THEN** 行为与改造前一致：带简历工具循环，并返回 `suggested_actions`
+- **WHEN** 客户端调用 `POST /api/agents/chat/chat`
+- **THEN** 行为与旧 `/api/chat` 一致：无工具、多轮历史、返回 `{session_id, reply}`
+
+#### Scenario: 统一简历端点
+
+- **WHEN** 客户端调用 `POST /api/agents/resume/chat`
+- **THEN** 行为与旧 `/api/resume/chat` 一致：带简历工具循环，并返回 `suggested_actions`
+
+#### Scenario: 旧兼容端点已移除
+
+- **WHEN** 客户端请求 `/api/chat`、`/api/resume/chat` 或它们的历史/模型配置子路径
+- **THEN** 返回 404 或 405，不再提供兼容行为
 
 #### Scenario: 会话种类与 agent 不匹配
+
 - **WHEN** 客户端用 chat 端点访问一个 resume 会话，或反之
 - **THEN** 返回 404，不区分"不存在"与"非本人"，避免泄漏会话归属
+
+#### Scenario: 错误响应
+
+- **WHEN** 统一 agent 端点因未认证、请求校验失败或业务错误而失败
+- **THEN** 状态码语义与改造前一致，业务错误体为 `{"detail": {"code": "...", "message": "..."}}`，参数校验失败为 FastAPI 默认 422 结构
