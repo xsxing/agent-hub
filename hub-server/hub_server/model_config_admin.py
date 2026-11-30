@@ -21,6 +21,7 @@ from .model_config import (
     get_config,
     get_preset,
     normalize_provider,
+    parse_context_window,
     preset_models,
     provider_public_list,
     public_view,
@@ -135,7 +136,16 @@ async def save_admin_config(
     api_key = body.get("api_key")
     if api_key is not None and not isinstance(api_key, str):
         raise invalid_request("api_key 必须是字符串")
-    await save_config(session, base_url, api_key or None, model.strip(), effort or None, provider)
+    context_window = parse_context_window(body.get("context_window"))
+    await save_config(
+        session,
+        base_url,
+        api_key or None,
+        model.strip(),
+        effort or None,
+        provider,
+        context_window,
+    )
     return await public_view(session)
 
 

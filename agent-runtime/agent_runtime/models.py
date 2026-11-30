@@ -34,6 +34,8 @@ class ChatSession(Base):
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)  # "chat" / "resume"
+    # 当前活动的 LangGraph thread；回退 fork 后更新
+    langgraph_thread_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 会话级模型覆盖（None = 用全局配置）；只覆盖 model 与思考等级
     model_override: Mapped[str | None] = mapped_column(Text, nullable=True)
     effort_override: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -139,10 +141,11 @@ class AgentEvent(Base):
         ForeignKey("sessions.session_id", ondelete="CASCADE"),
         nullable=False,
     )
-    run_id: Mapped[str] = mapped_column(
+    # 会话级事件（checkpoint/压缩）可能没有绑定 run，允许为空
+    run_id: Mapped[str | None] = mapped_column(
         Text,
         ForeignKey("agent_runs.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     agent: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
@@ -175,3 +178,112 @@ class AgentFile(Base):
     )
 
     __table_args__ = (UniqueConstraint("session_id", "path", name="uq_agent_files_session_path"),)
+
+
+# ---------------------------------------------------------------------------
+# LangGraph 时代的会话能力：checkpoint、审批、memory 设置、上下文摘要
+# ---------------------------------------------------------------------------
+
+
+class AgentCheckpoint(Base):
+    """产品级 checkpoint：映射到 LangGraph thread/checkpoint 与业务快照。"""
+
+    __tablename__ = "agent_checkpoints"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)  # auto / manual
+    label: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    langgraph_thread_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    langgraph_checkpoint_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    state: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (Index("ix_agent_checkpoints_session_created", "session_id", "created_at"),)
+
+
+class AgentApproval(Base):
+    """一次工具审批；由 LangGraph interrupt 产生，经决策接口恢复。"""
+
+    __tablename__ = "agent_approvals"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    # 暂停的 LangGraph thread；跨进程恢复审批时使用
+    langgraph_thread_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 超时 sweeper 恢复图所需的用户令牌（Fernet 加密，决策/超时后清除）
+    encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tool: Mapped[str] = mapped_column(Text, nullable=False)
+    arguments: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index("ix_agent_approvals_session_status", "session_id", "status"),
+        Index("ix_agent_approvals_run_id", "run_id"),
+    )
+
+
+class AgentMemorySettings(Base):
+    """每用户 memory 总开关；memory 条目本身存在 LangGraph Store。"""
+
+    __tablename__ = "agent_memory_settings"
+
+    user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class SessionSummary(Base):
+    """会话上下文摘要；每个会话最多一条 active。"""
+
+    __tablename__ = "session_summaries"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    sections: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    covered_until_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_session_summaries_active_session",
+            "session_id",
+            unique=True,
+            postgresql_where=text("active"),
+        ),
+        Index("ix_session_summaries_session_version", "session_id", "version"),
+    )

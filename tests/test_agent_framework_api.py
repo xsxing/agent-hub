@@ -90,8 +90,9 @@ async def test_generic_chat_endpoint_persists_messages_and_events(
 
     events = await agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token))
     kinds = [event["kind"] for event in events.json()]
-    assert kinds == ["user_message", "assistant_message", "finish"]
-    assert events.json()[-1]["stop_reason"] == "completed"
+    assert kinds == ["user_message", "assistant_message", "finish", "checkpoint_created"]
+    finish = next(event for event in events.json() if event["kind"] == "finish")
+    assert finish["stop_reason"] == "completed"
 
 
 async def test_generic_endpoint_unknown_agent_404(agent_client, token):
@@ -132,7 +133,20 @@ async def test_resume_generic_endpoint_suggested_actions(
         "/api/agents/resume/chat", json={"message": "保存简历"}, headers=auth(token)
     )
     assert response.status_code == 200, response.text
-    actions = [item["action"] for item in response.json()["suggested_actions"]]
+    pending = response.json()
+    assert pending["status"] == "requires_approval"
+    sid = pending["session_id"]
+    approval_id = pending["approval"]["id"]
+
+    decided = await agent_client.post(
+        f"/api/agents/resume/chat/{sid}/approvals/{approval_id}",
+        json={"decision": "approve"},
+        headers=auth(token),
+    )
+    assert decided.status_code == 200, decided.text
+    body = decided.json()
+    assert body["status"] == "completed"
+    actions = [item["action"] for item in body["suggested_actions"]]
     assert actions == ["cover_letter", "tailor_company"]
 
 

@@ -50,6 +50,9 @@ async function onLogout() {
         <router-link to="/knowledge" class="nav-link" :class="{ active: route.path.startsWith('/knowledge') }">
           知识库
         </router-link>
+        <router-link to="/memories" class="nav-link" :class="{ active: route.path === '/memories' }">
+          记忆
+        </router-link>
         <router-link v-if="isAdmin" to="/settings" class="nav-link" :class="{ active: route.path === '/settings' }">
           设置
         </router-link>

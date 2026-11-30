@@ -101,6 +101,16 @@ def fast_bcrypt(monkeypatch):
     monkeypatch.setattr(bcrypt, "gensalt", lambda: original(rounds=4))
 
 
+@pytest.fixture(autouse=True)
+def disable_memory_extraction(monkeypatch):
+    """默认关闭异步 memory 提炼。
+
+    多数用例用脚本化 FakeGateway；后台提炼会竞争同一个脚本队列。需要验证
+    提炼的用例在自己的 app 创建前显式打开 ``AGENT_MEMORY_EXTRACTION_ENABLED``。
+    """
+    monkeypatch.setenv("AGENT_MEMORY_EXTRACTION_ENABLED", "false")
+
+
 @pytest.fixture
 def app(database_url, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret-" * 4)
@@ -174,13 +184,24 @@ def agent_gateway():
 
 @pytest.fixture
 def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_gateway):
-    """复用 conftest.live_server（Hub Server 真跑起来）做鉴权后端；库用已迁移的用例库。"""
+    """复用 conftest.live_server（Hub Server 真跑起来）做鉴权后端；库用已迁移的用例库。
+
+    LangGraph checkpointer/store 用内存实现：审批恢复、memory、checkpoint 在
+    同一 app 生命周期内共享状态，且不需要为每个用例创建 LangGraph 的 Postgres 表。
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
     monkeypatch.setenv("HUB_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
     from agent_runtime.app import create_app as _agent_create_app
 
-    return _agent_create_app(llm_gateway=agent_gateway)
+    return _agent_create_app(
+        llm_gateway=agent_gateway,
+        checkpointer=InMemorySaver(),
+        store=InMemoryStore(),
+    )
 
 
 @pytest.fixture

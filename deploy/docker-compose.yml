@@ -59,7 +59,10 @@ services:
     build:
       context: ..
       dockerfile: agent-runtime/Dockerfile
-    command: ["python", "-m", "alembic", "-c", "agent_runtime/alembic.ini", "upgrade", "head"]
+    command:
+      - "sh"
+      - "-c"
+      - "python -m alembic -c agent_runtime/alembic.ini upgrade head && python -m agent_runtime.setup_langgraph"
     environment:
       AGENT_RUNTIME_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
     depends_on:
@@ -149,6 +152,10 @@ services:
       TOOL_BRIDGE_URL: http://tool-bridge:8000
       HUB_SERVER_URL: http://hub-server:8000
       AGENT_RUNTIME_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-agent_hub}:${POSTGRES_PASSWORD:-agent_hub_dev}@db:5432/agent_runtime
+      # 审批超时恢复需要加密保存用户令牌；未单独设置时从 JWT_SECRET 派生密钥
+      JWT_SECRET: ${JWT_SECRET}
+      AGENT_APPROVAL_TOKEN_KEY: ${AGENT_APPROVAL_TOKEN_KEY:-}
+      AGENT_APPROVAL_TIMEOUT: ${AGENT_APPROVAL_TIMEOUT:-600}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
       AGENT_WORKSPACE_ROOT: /data/workspaces
       # 工作区工具默认关闭；开启后通过 sandbox 服务在隔离容器内执行（不再进程内执行）

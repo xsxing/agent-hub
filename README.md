@@ -87,20 +87,26 @@ gateway/nginx :8080
 
 ```
 agent-runtime/agent_runtime/
-├── app.py               FastAPI 端点：鉴权、参数校验、会话归属、事件落库
+├── app.py               FastAPI：鉴权、统一 run 响应、审批/checkpoint/memory/context 路由
 ├── agents.py            Agent 注册表：name -> AgentSpec
+├── graph_persistence.py LangGraph Postgres checkpointer/store 生命周期
+├── setup_langgraph.py   部署迁移：初始化 LangGraph checkpointer/store 表
+├── approvals/           ApprovalStore / 审批 API / 超时 sweeper
+├── checkpoints/         CheckpointStore / 回退 / 简历快照
+├── context/             token 预算 / 工具结果清理 / 结构化摘要 / context API
+├── memory/              LangGraph Store memory / 提炼 / 管理 API
 ├── framework/
-│   ├── models.py        pydantic：Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
-│   ├── agent.py         通用循环：LLM -> tool_calls -> observations -> finish
-│   ├── llm.py           LLMGateway：litellm / OpenAI 兼容 / Callable / Fake
-│   ├── tools.py         ToolSource：静态 / Tool Bridge REST / fastmcp 直连
-│   ├── persistence.py   RunStore / EventStore / FileStore / 过期清理
-│   ├── workspace.py     会话工作区 + 工作区工具 sandbox 客户端（沙箱容器内执行）
-│   ├── orchestration.py delegate / handoff / planner-executor
+│   ├── models.py        pydantic：Event / ToolSpec / AgentSpec / AgentResult
+│   ├── agent.py         LangGraph StateGraph：prepare_context -> model -> execute_tools
+│   ├── llm_adapter.py   BaseChatModel 适配现有 LLMGateway
+│   ├── tools.py         ToolSource / ResolvedTools（Tool Bridge REST / 工作区）
+│   ├── persistence.py   RunStore / EventStore / FileStore
+│   ├── workspace.py     会话工作区 + sandbox 客户端
+│   ├── orchestration.py planning/executor、delegate、handoff 编排子图
 │   └── presets/         chat / resume / general / planning
-├── chat_agent.py        旧聊天兼容薄层（build_messages）
-├── resume_agent.py      旧简历兼容薄层（run -> 运行时）
-└── models.py            SQLAlchemy ORM：sessions / messages / agent_runs / agent_events / agent_files
+├── knowledge/ skills/   知识库与技能
+└── models.py            ORM：sessions / messages / agent_runs / agent_events /
+                         agent_checkpoints / agent_approvals / session_summaries
 ```
 
 ### 一次 agent 请求流程
@@ -110,42 +116,23 @@ POST /api/agents/<name>/chat
         │
         ▼
 [1] 鉴权：Authorization: Bearer -> hub-server GET /api/auth/me
+[2] RunStore.start(session_id)：已有 running -> 409 session_busy
+[3] 追加 user 消息；thread_id = sessions.langgraph_thread_id
+[4] LangGraph 图：
+      prepare_context（memory 注入 + 上下文压缩）
+        -> model（LLMGateway 适配器）
+        -> execute_tools（写/破坏性工具先 interrupt）
+             ├── 需要审批 -> 返回 status=requires_approval
+             └── 不需要 -> 执行工具 -> 回到 model
+[5] 事件写 agent_events；RunStore.finish；messages 追加 assistant
+[6] 自动创建 checkpoint（消息/事件游标 + 简历/资源/摘要快照）
         │
         ▼
-[2] 校验 body / agent 是否存在 / session 是否属于当前用户
-        │
-        ▼
-[3] RunStore.start(session_id)
-        ├── 已有 running ──▶ 409 session_busy
-        └── 超过 15 分钟的遗留 running 自动置为 error
-        │
-        ▼
-[4] 取 messages 历史；追加本次 user 消息
-        │
-        ▼
-[5] build_messages(system + 最近 N 条 + 本次消息)
-        │
-        ▼
-[6] 选择网关：litellm / OpenAI 兼容 / 测试注入 fake
-        │
-        ▼
-[7] 工具循环（最多 max_loops）：
-        LLM.chat(tools)
-          ├── 无 tool_calls ──▶ 完成
-          └── 有 tool_calls
-                ├── ToolSource.execute()
-                │     └── tool-bridge REST ──MCP──▶ hub-server /mcp
-                └── 回填 tool 消息，继续
-        │
-        ▼
-[8] 每条事件写 agent_events；RunStore.finish(status, metrics)
-        │
-        ▼
-[9] messages 追加 assistant；resume 追加 suggested_actions
-        │
-        ▼
-返回 {session_id, reply, ...}
+{run_id, session_id, status:"completed", reply, suggested_actions?}
+{run_id, session_id, status:"requires_approval", approval}
 ```
+
+审批决策端点用 `Command(resume=...)` 恢复同一 thread，返回同一结构（completed 或下一次审批）。
 
 ### 工具与编排流程
 
@@ -336,9 +323,10 @@ agent 由"系统提示词 + 工具集 + 模型配置"声明：
 | `general` | 动态发现Tool Bridge全部 MCP 工具，默认排除 `delete_resume` |
 | `planner` / `executor` / `planning` | 只读规划、执行、planner→executor 编排 |
 
-- 统一端点：`GET /api/agents`、`POST /api/agents/<name>/chat`、消息历史、
-  会话模型覆盖、取消、事件回放与用量；旧 `/api/chat`、`/api/resume/chat` 兼容。
-- 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答。
+- 统一端点：`GET /api/agents`、`POST /api/agents/<name>/chat`、消息历史、会话模型覆盖、
+  取消、事件回放、用量、checkpoint/回退、审批、上下文与 memory。
+- 运行时由 LangGraph StateGraph + Postgres checkpointer 驱动；写/破坏性工具默认需要用户审批。
+- 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答；成功运行后自动创建 checkpoint。
 - 工作区与 Terminal/FileEditor 工具默认关闭，详见 `docs/agent-framework.md`。
 - **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，聊天、简历与 `/agents` 会话里可多选绑定；
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
@@ -611,22 +599,25 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/chat` | 日常聊天，请求体 `{message, session_id?, kb_ids?, skill_ids?}`；返回 `{session_id, reply}` |
-| GET | `/api/chat/<session_id>/messages` | 聊天历史，`[{role, content, created_at}, …]` |
-| POST | `/api/resume/chat` | 简历助手（可触发 `save_resume` / `list_resumes` 工具），请求体同聊天（支持 `kb_ids?` / `skill_ids?`） |
-| GET | `/api/resume/chat/<session_id>/messages` | 简历会话历史，形状同聊天历史（只存最终问答） |
+| GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, kb_ids?, skill_ids?}`；返回 `{run_id, session_id, status, reply?, approval?}` |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史 |
+| GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
+| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
+| GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
+| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/成本/耗时聚合 |
+| GET / POST | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表 / 手动创建（`{label?}`） |
+| POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
+| GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
+| POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve|reject, reason?}`，恢复图并返回统一 run 结果 |
+| GET | `/api/agents/<name>/chat/<sid>/context` | 上下文占用、阈值与 active 摘要 |
+| POST | `/api/agents/<name>/chat/<sid>/compact` | 手动压缩一次 |
+| GET / POST | `/api/memories` | 当前用户 memory 列表 / 手动新增 |
+| PATCH / DELETE | `/api/memories/<id>` | 编辑/启停 / 删除 |
+| GET / PATCH | `/api/memories/settings` | 记忆总开关 |
 | GET | `/api/resume/list` | 当前用户简历列表，`?limit=<n>` 可选；返回 `{"success": true, "data": […]}` |
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
-| GET / PATCH | `/api/chat/<session_id>/model-config` | 聊天会话的模型/思考等级覆盖（null = 用全局） |
-| GET / PATCH | `/api/resume/chat/<session_id>/model-config` | 简历会话的模型/思考等级覆盖 |
-| GET | `/api/agents` | 列出启用的 agent 与工具名 |
-| POST | `/api/agents/<name>/chat` | 统一 agent 入口，`{message, session_id?}` |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | agent 会话消息历史 |
-| GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | agent 会话的模型/思考等级覆盖 |
-| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
-| GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
-| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/成本/耗时聚合 |
 | GET | `/health` | 健康检查（免鉴权） |
 
 出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；
@@ -688,6 +679,11 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个会话容器进程数上限 |
 | `SANDBOX_EXEC_TIMEOUT` | Sandbox | `30` | 单次命令/工具执行超时（秒） |
 | `SANDBOX_OUTPUT_LIMIT` | Sandbox | `65536` | 命令输出截断字节数 |
+| `AGENT_APPROVAL_TIMEOUT` | Agent Runtime | `600` | 工具审批等待超时（秒）；超时按拒绝恢复图并继续 |
+| `AGENT_APPROVAL_TOKEN_KEY` | Agent Runtime | 空（回退 `JWT_SECRET`） | 审批等待期间保存用户令牌的 Fernet 加密密钥；决策/超时后清除 |
+| `AGENT_MEMORY_ENABLED` | Agent Runtime | `true` | 是否允许 memory 注入与提炼的总开关（用户可在页面关闭） |
+| `AGENT_MEMORY_EXTRACTION_ENABLED` | Agent Runtime | `true` | 是否在成功 run 后后台提炼 memory |
+| `AGENT_CONTEXT_WINDOW` | Agent Runtime | 空 | 覆盖模型上下文窗口（token）；为空时用模型配置/供应商预设/保守默认值 |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/工作区保留天数 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |
@@ -800,18 +796,22 @@ agent-hub/
 │   ├── pyproject.toml
 │   ├── requirements.txt     同上，导出产物
 │   └── agent_runtime/
-│       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 agent 端点）
+│       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 run 响应 + 新能力路由）
 │       ├── agents.py        agent 注册表（chat/resume/general/planning）
-│       ├── framework/       自研 agent 框架（模型/循环/工具/持久化/工作区/编排）
+│       ├── framework/       LangGraph 图运行时（图/模型适配/工具/编排/持久化）
+│       ├── approvals/       工具审批状态机、API、超时 sweeper
+│       ├── checkpoints/     checkpoint、回退与简历快照
+│       ├── context/         模型感知预算、工具清理、结构化摘要
+│       ├── memory/          LangGraph Store memory、提炼与管理 API
+│       ├── graph_persistence.py  checkpointer/store 生命周期
+│       ├── setup_langgraph.py    部署迁移：LangGraph 表初始化
 │       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
 │       ├── knowledge/       知识库/RAG：jobs 任务、文档入库、pgvector 检索、search_knowledge
 │       ├── kb_worker.py     异步入库 worker（python -m agent_runtime.kb_worker）
-│       ├── chat_agent.py    日常聊天兼容薄层
-│       ├── resume_agent.py  简历 agent 兼容薄层
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
 │       ├── mcp_tools.py     Tool Bridge REST 工具代理（call_mcp_tool）
 │       ├── history.py       会话与消息存储（PostgreSQL）
-│       ├── models.py        agent 的 ORM 模型（会话/消息/运行/事件/文件）
+│       ├── models.py        ORM：会话/消息/运行/事件/文件/checkpoint/审批/摘要
 │       ├── alembic.ini      Agent Runtime自己的 Alembic 配置
 │       └── alembic/         Agent Runtime迁移环境与版本文件
 ├── gateway/                 nginx 网关：静态/SPA + /api 与 MCP（/mcp、/sse、/messages/）反向代理（唯一入口）

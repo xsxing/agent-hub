@@ -24,6 +24,7 @@ const baseUrl = ref("");
 const apiKey = ref("");
 const model = ref("");
 const effort = ref("");
+const contextWindow = ref(""); // 正整数或空（空 = 供应商预设兜底）
 const maskedKey = ref("");
 const provider = ref("custom"); // 当前下拉选择
 const savedProvider = ref("custom"); // 已保存的供应商，用于判断是否换了供应商
@@ -87,6 +88,10 @@ async function loadConfig() {
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
+    contextWindow.value =
+      cfg.context_window === null || cfg.context_window === undefined
+        ? ""
+        : String(cfg.context_window);
     maskedKey.value = cfg.api_key_masked || "";
   } catch (error) {
     errorMessage.value = msg(error, "加载模型配置失败");
@@ -162,6 +167,16 @@ async function onSave() {
     errorMessage.value = "更换供应商后请重新填写 API Key";
     return;
   }
+  // 上下文窗口：正整数或留空（留空 = 按供应商预设兜底）
+  const rawContextWindow = String(contextWindow.value).trim();
+  let contextWindowValue = null;
+  if (rawContextWindow) {
+    if (!/^\d+$/.test(rawContextWindow) || Number(rawContextWindow) <= 0) {
+      errorMessage.value = "上下文窗口必须是正整数，或留空";
+      return;
+    }
+    contextWindowValue = Number(rawContextWindow);
+  }
   saving.value = true;
   try {
     const payload = {
@@ -169,6 +184,7 @@ async function onSave() {
       base_url: url,
       model: selected,
       reasoning_effort: supportsEffort.value ? effort.value || null : null,
+      context_window: contextWindowValue,
     };
     if (apiKey.value.trim()) payload.api_key = apiKey.value.trim();
     const cfg = await saveAdminModelConfig(payload);
@@ -178,6 +194,10 @@ async function onSave() {
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
+    contextWindow.value =
+      cfg.context_window === null || cfg.context_window === undefined
+        ? ""
+        : String(cfg.context_window);
     maskedKey.value = cfg.api_key_masked || "";
     await loadOptions();
     successMessage.value = "已保存，配置即时生效";
@@ -261,6 +281,22 @@ onMounted(async () => {
         </select>
       </label>
 
+      <label class="field">
+        <span class="label">上下文窗口</span>
+        <input
+          v-model="contextWindow"
+          type="number"
+          min="1"
+          step="1"
+          inputmode="numeric"
+          placeholder="例如 131072"
+          autocomplete="off"
+        />
+        <span class="help">
+          模型可用的最大上下文 token 数，用于上下文压缩预算；留空表示按供应商预设兜底。
+        </span>
+      </label>
+
       <fieldset v-if="supportsEffort" class="field effort">
         <legend class="label">思考等级</legend>
         <label v-for="choice in effortChoices" :key="choice.value" class="radio">
@@ -330,6 +366,7 @@ onMounted(async () => {
 
 .field input[type="url"],
 .field input[type="password"],
+.field input[type="number"],
 .field select {
   padding: 8px 10px;
   border: 1px solid #d0d3d9;

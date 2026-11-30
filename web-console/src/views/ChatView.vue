@@ -10,6 +10,9 @@ import SessionModelControls from "../components/SessionModelControls.vue";
 import SkillPicker from "../components/SkillPicker.vue";
 import KnowledgePicker from "../components/KnowledgePicker.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
+import ApprovalCard from "../components/ApprovalCard.vue";
+import CheckpointPanel from "../components/CheckpointPanel.vue";
+import ContextPanel from "../components/ContextPanel.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
@@ -37,13 +40,48 @@ const selectedKbIds = ref([]);
 const kbError = ref("");
 const skillHint = ref("");
 
-const { messages, sessionId, loading, sending, errorMessage, restore, sendUserMessage, startNew } =
-  useConversation({
-    storageKey: STORAGE_KEY,
-    // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
-    send: (sid, message) => sendChatMessage(sid, message, buildResourceExtra()),
-    fetchMessages: getChatMessages,
-  });
+const {
+  messages,
+  sessionId,
+  loading,
+  sending,
+  deciding,
+  busy,
+  errorMessage,
+  pendingApproval,
+  checkpoints,
+  checkpointsLoading,
+  checkpointCreating,
+  restoringCheckpointId,
+  context,
+  contextLoading,
+  compacting,
+  restore,
+  sendUserMessage,
+  startNew,
+  sendApprovalDecision,
+  loadCheckpoints,
+  createCheckpoint,
+  restoreCheckpoint,
+  compactContext,
+} = useConversation({
+  agent: "chat",
+  storageKey: STORAGE_KEY,
+  // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
+  send: (sid, message) => sendChatMessage(sid, message, buildResourceExtra()),
+  fetchMessages: getChatMessages,
+});
+
+const showCheckpoints = ref(false);
+
+function onApprovalDecide({ decision, reason }) {
+  sendApprovalDecision(decision, reason);
+}
+
+function toggleCheckpoints() {
+  showCheckpoints.value = !showCheckpoints.value;
+  if (showCheckpoints.value) loadCheckpoints();
+}
 
 function buildResourceExtra() {
   return {
@@ -135,7 +173,7 @@ function onKeydown(event) {
 
 function submit() {
   const text = draft.value;
-  if (!text.trim() || sending.value) return;
+  if (!text.trim() || busy.value) return;
   const result = consume();
   if (result.needsText) {
     // 只有 `/技能名`、没有正文：提示且不发送
@@ -153,29 +191,54 @@ function submit() {
     <header class="chat-head">
       <h1>聊天</h1>
       <div class="head-actions">
-        <SessionModelControls kind="chat" :session-id="sessionId" :disabled="sending" />
+        <SessionModelControls kind="chat" :session-id="sessionId" :disabled="busy" />
         <SkillPicker
           v-model="selectedSkillIds"
           :skills="skills"
-          :disabled="sending"
+          :disabled="busy"
           :error="skillError"
         />
         <KnowledgePicker
           v-model="selectedKbIds"
           :knowledge-bases="knowledgeBases"
-          :disabled="sending"
+          :disabled="busy"
           :error="kbError"
         />
         <button
           type="button"
           class="btn btn-secondary btn-new"
-          :disabled="sending"
+          :disabled="busy"
+          @click="toggleCheckpoints"
+        >
+          检查点
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-new"
+          :disabled="busy"
           @click="startNew"
         >
           新建会话
         </button>
       </div>
     </header>
+
+    <ContextPanel
+      :context="context"
+      :loading="contextLoading"
+      :compacting="compacting"
+      @compact="compactContext"
+    />
+    <CheckpointPanel
+      v-if="showCheckpoints"
+      :checkpoints="checkpoints"
+      :loading="checkpointsLoading"
+      :creating="checkpointCreating"
+      :restoring-id="restoringCheckpointId"
+      @create="createCheckpoint"
+      @restore="restoreCheckpoint"
+      @close="showCheckpoints = false"
+    />
 
     <div ref="listEl" class="chat-list">
       <div v-if="loading" class="hint">正在加载历史会话…</div>
@@ -188,7 +251,14 @@ function submit() {
         :role="m.role"
         :content="m.content"
       />
+      <ApprovalCard
+        v-if="pendingApproval"
+        :approval="pendingApproval"
+        :busy="deciding"
+        @decide="onApprovalDecide"
+      />
       <div v-if="sending" class="hint thinking">对方正在输入…</div>
+      <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
     </div>
 
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
@@ -205,16 +275,16 @@ function submit() {
         v-model="draft"
         rows="2"
         placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-        :disabled="sending"
+        :disabled="busy"
         @keydown="onKeydown"
       ></textarea>
       <button
         type="button"
         class="btn btn-primary btn-send"
-        :disabled="sending || !draft.trim()"
+        :disabled="busy || !draft.trim()"
         @click="submit"
       >
-        {{ sending ? "发送中…" : "发送" }}
+        {{ sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
       </button>
     </footer>
   </main>

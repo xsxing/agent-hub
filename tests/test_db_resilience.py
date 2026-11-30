@@ -79,4 +79,7 @@ async def test_agent_survives_database_restart(
         headers=headers,
     )
     assert second.status_code == 200, second.text
-    assert second.json() == {"session_id": session_id, "reply": "收到：第二条"}
+    second_body = second.json()
+    assert second_body["session_id"] == session_id
+    assert second_body["status"] == "completed"
+    assert second_body["reply"] == "收到：第二条"

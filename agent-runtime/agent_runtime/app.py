@@ -13,35 +13,70 @@ lifespan 中检查 alembic_version 表存在，不存在即 fail fast（提示�
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
+import json
 import logging
 import os
-from contextlib import asynccontextmanager
+import uuid
+from contextlib import asynccontextmanager, suppress
 from typing import Any, NoReturn
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, field_validator
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_tools
 from .agents import AGENTS, get_agent, list_agents
+from .approvals import ApprovalSweeper
+from .approvals import router as approvals_router
+from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
+from .approvals.store import ApprovalStore
+from .approvals.tokens import decrypt_token, encrypt_token
+from .checkpoints import CheckpointStore
+from .checkpoints import router as checkpoints_router
+from .checkpoints.fork import fork_checkpoint
+from .checkpoints.resume_snapshot import collect_resumes, restore_resumes
 from .config_forward_proxy import ConfigFetchError
+from .context import (
+    compress_context,
+    compute_budget,
+    estimate_messages,
+    estimate_tokens,
+    render_summary,
+)
+from .context import router as context_router
+from .context.store import context_payload, get_active_summary, save_summary
+from .context.summary import is_summary_message, normalize_summary
+from .context.tokens import message_content_text, message_role
 from .deepseek import DeepseekError
 from .extensions import (
     build_engine,
     ensure_database_ready,
     get_session,
 )
+from .framework.agent import AgentInterrupted
 from .framework.agent import build_messages as build_agent_messages
+from .framework.agent import resume as resume_agent_runtime
 from .framework.agent import run as run_agent_runtime
 from .framework.config import Settings
 from .framework.llm import LitellmGateway, LLMConfig, LLMGatewayError
-from .framework.models import ToolBinding
-from .framework.orchestration import run_orchestrated
+from .framework.models import (
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
+    CheckpointCreatedEvent,
+    ContextCompressedEvent,
+    MemoryUpdatedEvent,
+    ToolBinding,
+)
+from .framework.orchestration import resume_orchestrated, run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.tools import ToolContext, resolve_tools
 from .framework.workspace import (
@@ -49,8 +84,10 @@ from .framework.workspace import (
     WorkspaceConfigError,
     build_workspace_source,
 )
+from .graph_persistence import GraphPersistence
 from .history import append_message, create_session, get_session_row, list_messages
 from .knowledge.api import router as knowledge_router
+from .knowledge.embeddings import EmbeddingUnavailable, get_provider
 from .knowledge.prompt import apply_knowledge
 from .knowledge.service import (
     KnowledgeError,
@@ -60,8 +97,12 @@ from .knowledge.service import (
     set_session_kbs,
 )
 from .mcp_tools import ToolAuthError, ToolProxyError, http_client_scope
+from .memory import LangGraphMemoryStore, MemoryExtractor, MemoryService
+from .memory import router as memory_router
+from .memory.service import memory_enabled_from_env
+from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
-from .models import ChatSession
+from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .skills.api import router as skills_router
 from .skills.package import SkillParseError
 from .skills.runtime import apply_skills
@@ -81,6 +122,92 @@ DEFAULT_DATABASE_URL = "postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5
 MAX_REQUEST_BYTES = 25 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
+
+_APPROVAL_SUMMARY_LIMIT = 240
+
+
+def _approval_timeout() -> int:
+    try:
+        return max(1, int(os.environ.get("AGENT_APPROVAL_TIMEOUT", DEFAULT_APPROVAL_TIMEOUT)))
+    except ValueError:
+        return DEFAULT_APPROVAL_TIMEOUT
+
+
+def _arguments_summary(arguments: dict[str, Any] | None) -> str:
+    try:
+        text = json.dumps(arguments or {}, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        text = str(arguments)
+    return (
+        text
+        if len(text) <= _APPROVAL_SUMMARY_LIMIT
+        else text[: _APPROVAL_SUMMARY_LIMIT - 3] + "..."
+    )
+
+
+def _extension_event(payload: dict[str, Any]) -> Any | None:
+    """把扩展事件 dict 映射为可持久化的事件模型。"""
+    kind = payload.get("kind")
+    base: dict[str, Any] = {
+        "session_id": payload.get("session_id") or "",
+        "run_id": payload.get("run_id") or "",
+        "agent": payload.get("agent") or "",
+        "parent_run_id": payload.get("parent_run_id"),
+    }
+    if kind == "approval_requested":
+        return ApprovalRequestedEvent(
+            **base,
+            approval_id=str(payload.get("approval_id") or ""),
+            tool=str(payload.get("tool") or ""),
+            arguments_summary=payload.get("arguments_summary") or {},
+        )
+    if kind == "approval_resolved":
+        return ApprovalResolvedEvent(
+            **base,
+            approval_id=str(payload.get("approval_id") or ""),
+            tool=str(payload.get("tool") or ""),
+            decision=str(payload.get("decision") or ""),
+            reason=str(payload.get("reason") or ""),
+        )
+    if kind == "checkpoint_created":
+        return CheckpointCreatedEvent(
+            **base,
+            checkpoint_id=str(payload.get("checkpoint_id") or ""),
+            checkpoint_kind=str(payload.get("checkpoint_kind") or ""),
+            label=payload.get("label"),
+        )
+    if kind == "context_compressed":
+        return ContextCompressedEvent(
+            **base,
+            summary_version=int(payload.get("summary_version") or 0),
+            estimated_before=int(payload.get("estimated_before") or 0),
+            estimated_after=int(payload.get("estimated_after") or 0),
+            degraded=bool(payload.get("degraded")),
+            pruned_tool_results=int(payload.get("pruned_tool_results") or 0),
+            summarized_messages=int(payload.get("summarized_messages") or 0),
+        )
+    if kind == "memory_updated":
+        return MemoryUpdatedEvent(
+            **base,
+            count=int(payload.get("count") or 0),
+            memory_ids=list(payload.get("memory_ids") or []),
+        )
+    return None
+
+
+def _approval_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """聊天响应中的审批信息；arguments 里的 summary 是安全摘要。"""
+    arguments = row.get("arguments") or {}
+    summary = arguments.get("summary", arguments) if isinstance(arguments, dict) else arguments
+    requested_at = row.get("requested_at") or dt.datetime.now(dt.UTC)
+    return {
+        "id": row["id"],
+        "tool": row["tool"],
+        "arguments_summary": _arguments_summary(
+            summary if isinstance(summary, dict) else {"value": summary}
+        ),
+        "expires_at": requested_at + dt.timedelta(seconds=_approval_timeout()),
+    }
 
 
 class AuthError(Exception):
@@ -268,6 +395,8 @@ def create_app(
     auth_url: str | None = None,
     llm_gateway=None,
     embedding_provider=None,
+    checkpointer=None,
+    store=None,
 ) -> AgentApp:
     settings = Settings.from_env()
     # 工作区工具启用后只允许走 sandbox；缺少配置时在启动阶段 fail fast，
@@ -286,11 +415,85 @@ def create_app(
         http_client = httpx.AsyncClient(timeout=30.0)
         app.state.http_client = http_client
         token = mcp_tools.set_http_client(http_client)
+        persistence = None
+        sweeper = None
         try:
             await ensure_database_ready(engine)
+
+            # 生产模式启动 LangGraph 持久化；测试可注入 InMemorySaver/Store，
+            # 避免每个用例都建 Postgres 表。
+            effective_checkpointer = checkpointer
+            effective_store = store
+            if effective_checkpointer is None or effective_store is None:
+                store_index: dict | None = None
+                try:
+                    provider = get_provider(getattr(app, "config", {}), settings)
+                    if provider is not None:
+                        store_index = {
+                            "dims": provider.dim,
+                            "embed": provider.embed,
+                            "fields": ["content"],
+                        }
+                except EmbeddingUnavailable as exc:
+                    logger.warning("memory 向量索引未启用: %s", exc)
+                persistence = GraphPersistence(database_url, store_index=store_index)
+                await persistence.__aenter__()
+                await persistence.setup()
+                if effective_checkpointer is None:
+                    effective_checkpointer = persistence.saver
+                if effective_store is None:
+                    effective_store = persistence.store
+
+            app.state.checkpointer = effective_checkpointer
+            app.state.store = effective_store
+            app.config["LANGGRAPH_CHECKPOINTER"] = effective_checkpointer  # type: ignore[attr-defined]
+
+            memory_service = None
+            if effective_store is not None:
+                memory_store = LangGraphMemoryStore(effective_store)
+                settings_store = SqlMemorySettingsStore(sessionmaker)
+                raw_extraction = os.environ.get("AGENT_MEMORY_EXTRACTION_ENABLED", "true")
+                extraction_enabled = raw_extraction.strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                )
+                memory_service = MemoryService(
+                    memory_store,
+                    settings_store=settings_store,
+                    extractor=(
+                        MemoryExtractor(_default_memory_llm()) if extraction_enabled else None
+                    ),
+                    enabled=memory_enabled_from_env(),
+                )
+            app.state.memory_service = memory_service
+            app.state.memory_tasks = set()
+
+            # 超时恢复依赖请求期的用户令牌；注入内存组件（测试）时不启动后台
+            # sweeper，避免跨事件循环恢复不属于本进程的暂停图。
+            if checkpointer is None and store is None:
+                sweeper = ApprovalSweeper(
+                    sessionmaker,
+                    lambda row: _expire_approval(row),
+                    timeout_seconds=_approval_timeout(),
+                )
+                app.state.approval_sweeper = sweeper
+                sweeper.start()
+
             yield
         finally:
+            if sweeper is not None:
+                await sweeper.stop()
+            tasks = list(getattr(app.state, "memory_tasks", ()) or ())
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with suppress(asyncio.CancelledError):
+                    await task
             mcp_tools.reset_http_client(token)
+            if persistence is not None:
+                await persistence.__aexit__(None, None, None)
             await http_client.aclose()
             await engine.dispose()
 
@@ -313,6 +516,31 @@ def create_app(
     app.state.sessionmaker = sessionmaker
     app.state.http_client = None
     app.state.settings = settings
+    app.state.checkpointer = checkpointer
+    app.state.store = store
+    app.state.memory_service = None
+    app.state.memory_tasks = set()
+    app.state.approval_sweeper = None
+    # 审批/超时恢复需要用户令牌，但令牌不落库：进程内按 run/session 暂存。
+    # 单进程部署可恢复；多 worker 命中其他进程时降级为明确错误（见风险说明）。
+
+    def _default_memory_llm():
+        """提炼器默认 LLM；注入网关优先，否则用环境里的生产配置。"""
+        injected = app.config.get("LLM_GATEWAY")
+
+        async def call(messages):
+            config = LLMConfig(
+                provider="injected" if injected is not None else "deepseek",
+                base_url="" if injected is not None else "https://api.deepseek.com",
+                api_key="" if injected is not None else os.environ.get("DEEPSEEK_API_KEY", ""),
+                model=""
+                if injected is not None
+                else os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+            )
+            gateway = injected or LitellmGateway()
+            return (await gateway.chat(messages, None, config)).content
+
+        return call
 
     app.add_middleware(_RuntimeMiddleware, max_body=MAX_REQUEST_BYTES)
     # CORS 只放行前端开发服务器（部署时 nginx 同源反代，无需 CORS）；
@@ -423,14 +651,22 @@ def create_app(
         ]
 
     async def _gateway_for(agent, override: dict | None, token: str):
-        """选择网关：显式注入（测试/自定义）优先，否则生产 litellm。"""
+        """选择网关：显式注入（测试/自定义）优先，否则生产 litellm。
+
+        返回 ``(gateway, config, backend)``；backend 保留 Hub Server 的
+        ``context_window`` 等预算字段（注入网关时为空 dict）。
+        """
         if app.config.get("LLM_GATEWAY") is not None:
-            return app.config["LLM_GATEWAY"], LLMConfig(
-                provider="injected",
-                base_url="",
-                api_key="",
-                model="",
-                temperature=agent.temperature,
+            return (
+                app.config["LLM_GATEWAY"],
+                LLMConfig(
+                    provider="injected",
+                    base_url="",
+                    api_key="",
+                    model="",
+                    temperature=agent.temperature,
+                ),
+                {},
             )
         try:
             from .config_forward_proxy import fetch_backend_config as _fetch
@@ -449,7 +685,229 @@ def create_app(
             temperature=agent.temperature,
             supports_effort=backend.get("supports_effort") is not False,
         )
-        return LitellmGateway(), config
+        return LitellmGateway(), config, backend
+
+    def _budget_config(config: LLMConfig, backend: dict | None) -> dict[str, Any]:
+        """压缩预算配置：透传 Hub Server 的 context_window，测试可用环境变量覆盖。"""
+        window = (backend or {}).get("context_window")
+        if window is None:
+            raw = os.environ.get("AGENT_CONTEXT_WINDOW")
+            if raw:
+                try:
+                    window = int(raw)
+                except ValueError:
+                    window = None
+        return {
+            "provider": config.provider,
+            "base_url": config.base_url,
+            "model": config.model,
+            "context_window": window,
+        }
+
+    async def _ensure_thread(session: AsyncSession, session_id: str) -> str:
+        row = await session.get(ChatSession, session_id)
+        if row is None:
+            _http_error(404, "not_found", "会话不存在")
+        if not row.langgraph_thread_id:
+            row.langgraph_thread_id = str(uuid.uuid4())
+            await session.commit()
+        return row.langgraph_thread_id
+
+    async def _latest_ids(session: AsyncSession, session_id: str) -> tuple[int, int]:
+        """checkpoint 游标：没有消息/事件时写 0（绝不能是 NULL）。"""
+        message_id = await session.scalar(
+            select(func.max(Message.id)).where(Message.session_id == session_id)
+        )
+        event_id = await session.scalar(
+            select(func.max(AgentEvent.id)).where(AgentEvent.session_id == session_id)
+        )
+        return int(message_id or 0), int(event_id or 0)
+
+    async def _run_rejected(session: AsyncSession, session_id: str, run_id: str) -> bool:
+        """被拒绝的 run 不创建自动 checkpoint（规范要求）。"""
+        rows = await ApprovalStore(session).list(session_id, status="rejected")
+        return any(row["run_id"] == run_id for row in rows)
+
+    async def _thread_has_state(thread_id: str | None) -> bool:
+        saver = getattr(app.state, "checkpointer", None)
+        if saver is None or not thread_id:
+            return False
+        try:
+            tup = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        except Exception:  # noqa: BLE001 - 读取失败按无状态处理
+            return False
+        return tup is not None
+
+    async def _langgraph_checkpoint_id(thread_id: str | None) -> str | None:
+        saver = getattr(app.state, "checkpointer", None)
+        if saver is None or not thread_id:
+            return None
+        try:
+            tup = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        except Exception:  # noqa: BLE001 - checkpoint id 只是审计信息
+            return None
+        checkpoint = getattr(tup, "checkpoint", None) if tup is not None else None
+        if isinstance(checkpoint, dict):
+            value = checkpoint.get("id")
+            return str(value) if value else None
+        value = getattr(checkpoint, "id", None)
+        return str(value) if value else None
+
+    async def _call_tool(name: str, arguments: dict, token: str, url: str):
+        return await mcp_tools.call_mcp_tool(
+            name, arguments, token, url, client=app.state.http_client
+        )
+
+    async def _snapshot_state(
+        *,
+        agent,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+        token: str,
+        skill_ids: list[str],
+        kb_ids: list[str],
+        session_row: ChatSession | None,
+    ) -> dict[str, Any]:
+        summary_row = await get_active_summary(session, session_id)
+        summary_version = int(summary_row["version"]) if summary_row else 0
+        memory_ids: list[str] = []
+        service = getattr(app.state, "memory_service", None)
+        if service is not None:
+            try:
+                records = await service.store.list(user["id"], limit=1000)
+                memory_ids = [
+                    record.id for record in records if record.source_session_id == session_id
+                ]
+            except Exception:  # noqa: BLE001 - 快照不是关键路径
+                memory_ids = []
+
+        snapshots: list[dict[str, Any]] = []
+        if agent.name == "resume" and token:
+            try:
+                snapshots = await collect_resumes(_call_tool, token, app.config["TOOL_BRIDGE_URL"])
+            except Exception:  # noqa: BLE001 - Tool Bridge 不可达不阻塞 checkpoint
+                snapshots = []
+
+        return {
+            "resume_snapshots": snapshots,
+            "skill_ids": list(skill_ids),
+            "kb_ids": list(kb_ids),
+            "model_override": session_row.model_override if session_row else None,
+            "reasoning_effort_override": (session_row.effort_override if session_row else None),
+            "summary_id": summary_row["id"] if summary_row else None,
+            "summary_version": summary_version,
+            "memory_ids": memory_ids,
+        }
+
+    async def _create_checkpoint(
+        *,
+        agent,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+        token: str,
+        kind: str,
+        run_id: str | None = None,
+        label: str | None = None,
+        skill_ids: list[str] | None = None,
+        kb_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        row = await session.get(ChatSession, session_id)
+        if row is None:
+            _http_error(404, "not_found", "会话不存在")
+        thread_id = row.langgraph_thread_id
+        message_id, event_id = await _latest_ids(session, session_id)
+        if skill_ids is None or kb_ids is None:
+            bound_skills = await get_bound_skills(session, session_id, user, settings)
+            bound_kbs = await get_bound_kbs(session, session_id, user, settings)
+            skill_ids = skill_ids if skill_ids is not None else [s.id for s in bound_skills]
+            kb_ids = kb_ids if kb_ids is not None else [k.id for k in bound_kbs]
+        state = await _snapshot_state(
+            agent=agent,
+            session=session,
+            session_id=session_id,
+            user=user,
+            token=token,
+            skill_ids=skill_ids,
+            kb_ids=kb_ids,
+            session_row=row,
+        )
+        created = await CheckpointStore(session).create(
+            session_id=session_id,
+            kind=kind,
+            label=label,
+            run_id=run_id,
+            message_id=message_id,
+            event_id=event_id,
+            langgraph_thread_id=thread_id,
+            langgraph_checkpoint_id=await _langgraph_checkpoint_id(thread_id),
+            state=state,
+        )
+        await EventStore(session).append(
+            CheckpointCreatedEvent(
+                session_id=session_id,
+                run_id=run_id or "",
+                agent=agent.name,
+                checkpoint_id=created["id"],
+                checkpoint_kind=kind,
+                label=label,
+            )
+        )
+        return created
+
+    def _schedule_memory_ingest(
+        *,
+        user: dict,
+        session_id: str,
+        run_id: str,
+        messages: list[dict[str, Any]],
+        gateway,
+        config: LLMConfig,
+        extension_sink,
+    ) -> None:
+        service = getattr(app.state, "memory_service", None)
+        if service is None or service.extractor is None:
+            return
+
+        async def extract(messages):
+            response = await gateway.chat(messages, None, config)
+            return response.content
+
+        async def run_ingest():
+            try:
+                scoped = MemoryService(
+                    service.store,
+                    settings_store=service.settings_store,
+                    extractor=MemoryExtractor(extract),
+                    enabled=service.enabled,
+                    similarity_threshold=service.similarity_threshold,
+                    max_prompt_memories=service.max_prompt_memories,
+                    prompt_token_budget=service.prompt_token_budget,
+                )
+                saved = await scoped.ingest_run(
+                    user["id"],
+                    messages,
+                    source_session_id=session_id,
+                    source_run_id=run_id,
+                )
+                if saved:
+                    await extension_sink(
+                        {
+                            "kind": "memory_updated",
+                            "session_id": session_id,
+                            "run_id": run_id,
+                            "count": len(saved),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001 - 提炼失败不影响聊天
+                logger.warning("memory ingest failed (%s)", type(exc).__name__)
+
+        task = asyncio.create_task(run_ingest())
+        tasks = getattr(app.state, "memory_tasks", None)
+        if tasks is not None:
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
 
     async def _agent_tool_names(agent, token: str, user: dict) -> list[str]:
         """列出 agent 的工具名；动态来源失败时降级为空列表。"""
@@ -487,6 +945,118 @@ def create_app(
         workspace = Workspace(settings.workspace_root, user["id"], session_id, settings)
         return agent.model_copy(update={"tools": binding}), workspace
 
+    def _make_prepare_hook(
+        *,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+        gateway,
+        config: LLMConfig,
+        backend: dict | None,
+        extension_sink,
+    ):
+        """prepare_context 节点钩子：memory 注入 + 读取摘要 + 压缩。
+
+        返回的状态更新只含可序列化数据与消息列表；summary/context_tokens 会
+        写回图状态，压缩成功时镜像写入 session_summaries。
+        """
+
+        async def hook(state: dict[str, Any]) -> dict[str, Any]:
+            messages = list(state.get("messages") or [])
+            if not messages:
+                return {}
+            updates: dict[str, Any] = {}
+            working = list(messages)
+
+            service = getattr(app.state, "memory_service", None)
+            if service is not None:
+                last_user = next((m for m in reversed(messages) if message_role(m) == "user"), None)
+                query = message_content_text(last_user) if last_user is not None else None
+                memory = await service.build_context(user["id"], query)
+                if memory.text:
+                    for index, message in enumerate(working):
+                        if message_role(message) != "system" or is_summary_message(message):
+                            continue
+                        existing = message_content_text(message)
+                        working[index] = message.model_copy(
+                            update={"content": f"{existing}\n\n{memory.text}"}
+                        )
+                        updates["memory"] = [record.to_value() for record in memory.memories]
+                        updates["memory_context_tokens"] = memory.tokens
+                        break
+
+            summary_row = await get_active_summary(session, session_id)
+            summary = state.get("summary") or (summary_row["sections"] if summary_row else None)
+            if not isinstance(summary, dict):
+                summary = None
+
+            async def llm_call(prompt: list[dict[str, Any]]) -> Any:
+                response = await gateway.chat(prompt, None, config)
+                return response.content
+
+            result = await compress_context(
+                messages=working,
+                summary=summary,
+                model_config=_budget_config(config, backend),
+                llm_call=llm_call,
+                last_prompt_tokens=state.get("last_prompt_tokens"),
+                last_estimated_tokens=state.get("context_tokens"),
+            )
+            stats = result.stats
+
+            if result.messages is working:
+                if working != messages:
+                    # 只更新了 system prompt（memory），按 id 原位替换。
+                    updates["messages"] = working
+            else:
+                removals = [
+                    RemoveMessage(id=message.id)
+                    for message in messages
+                    if getattr(message, "id", None)
+                ]
+                updates["messages"] = [*removals, *result.messages]
+
+            updates["context_tokens"] = stats.estimated_after
+            updates["last_prompt_tokens"] = int(state.get("last_prompt_tokens") or 0)
+            if result.summary is not None:
+                updates["summary"] = result.summary
+                updates["summary_version"] = stats.summary_version
+
+            if stats.compressed:
+                if not stats.degraded and result.summary is not None:
+                    try:
+                        latest_message_id = await session.scalar(
+                            select(func.max(Message.id)).where(Message.session_id == session_id)
+                        )
+                        await save_summary(
+                            session,
+                            session_id,
+                            normalize_summary(result.summary),
+                            covered_until_message_id=(
+                                int(latest_message_id) if latest_message_id else None
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 摘要落库失败不阻塞
+                        logger.warning("保存上下文摘要失败 (%s)", type(exc).__name__)
+                await extension_sink(
+                    {
+                        "kind": "context_compressed",
+                        "session_id": session_id,
+                        "run_id": state.get("run_id"),
+                        "agent": state.get("agent"),
+                        "compressed": True,
+                        "degraded": stats.degraded,
+                        "estimated_before": stats.estimated_before,
+                        "estimated_after": stats.estimated_after,
+                        "summary_version": stats.summary_version,
+                        "threshold_tokens": stats.trigger_tokens,
+                        "degrade_reason": stats.degrade_reason,
+                    }
+                )
+            return updates
+
+        return hook
+
     async def _handle_agent(
         agent_name: str,
         body: ChatBody,
@@ -494,7 +1064,7 @@ def create_app(
         user: dict,
         session: AsyncSession,
     ):
-        """统一 agent 端点：校验、会话、运行、事件落库、消息视图与建议动作。"""
+        """统一 agent 端点：校验、会话、运行、事件落库、统一 run 响应。"""
         agent = get_agent(agent_name)
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
@@ -518,7 +1088,6 @@ def create_app(
         requested_kbs = await _resolve_kbs(body.kb_ids) if body.kb_ids is not None else None
 
         session_id = body.session_id
-        session_row = None
         if session_id is None:
             session_id = await create_session(user["id"], agent.name, session=session)
             if requested_skills is not None:
@@ -526,21 +1095,22 @@ def create_app(
             if requested_kbs is not None:
                 await set_session_kbs(session, session_id, requested_kbs)
         else:
-            session_row = await _owned_session(session, session_id, agent.name, user)
-            if session_row is None:
+            owned = await _owned_session(session, session_id, agent.name, user)
+            if owned is None:
                 _http_error(404, "not_found", "会话不存在")
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
                 await set_session_kbs(session, session_id, requested_kbs)
-        override = (
-            {
-                "model": session_row.get("model_override"),
-                "reasoning_effort": session_row.get("effort_override"),
-            }
-            if session_row
-            else None
-        )
+
+        session_row = await session.get(ChatSession, session_id)
+        if session_row is None:
+            _http_error(404, "not_found", "会话不存在")
+        thread_id = await _ensure_thread(session, session_id)
+        override = {
+            "model": session_row.model_override,
+            "reasoning_effort": session_row.effort_override,
+        }
 
         agent, workspace = _agent_with_workspace(agent, session_id, user)
         bound_skills = (
@@ -571,31 +1141,82 @@ def create_app(
         messages = build_agent_messages(
             history_rows, body.message, agent.system_prompt, agent.history_limit
         )
+        # system prompt 使用稳定 id：同一 thread 的后续轮次（delta input）按 id
+        # 替换，而不是追加第二条 system 消息。
+        system_id = f"system:{thread_id}"
+        messages[0]["id"] = system_id
+        input_state: dict[str, Any] | None = None
+        if await _thread_has_state(thread_id):
+            latest_message_id = await session.scalar(
+                select(func.max(Message.id)).where(Message.session_id == session_id)
+            )
+            input_state = {
+                "messages": [
+                    SystemMessage(content=agent.system_prompt, id=system_id),
+                    HumanMessage(
+                        content=body.message,
+                        id=f"msg:{int(latest_message_id)}" if latest_message_id else None,
+                    ),
+                ],
+                "run_id": run_id,
+                "session_id": session_id,
+                "agent": agent.name,
+                "cancel_requested": False,
+                "phase": "loop",
+                "loop_iterations": 0,
+                "pending_tool_calls": [],
+                "metrics": {},
+                "executed_tools": [],
+                "last_text": "",
+                "reply": None,
+                "stop_reason": None,
+                "finished": False,
+                "approval": None,
+            }
         event_store = EventStore(session)
 
         async def sink(event):
             await event_store.append(event)
 
+        async def extension_sink(event: dict[str, Any]) -> None:
+            converted = _extension_event(event)
+            if converted is None:
+                return
+            async with app.state.sessionmaker() as ext_session:
+                await EventStore(ext_session).append(converted)
+
         async def cancel_check() -> bool:
             return await RunStore(session).is_cancelled(run_id)
 
-        gateway, config = await _gateway_for(agent, override, token)
-        ctx = ToolContext(
-            token=token,
-            tool_bridge_url=app.config["TOOL_BRIDGE_URL"],
-            user_id=user["id"],
-            session_id=session_id,
-            agent_name=agent.name,
-            workspace=workspace,
-            db_session=session,
-            settings=settings,
-            app_config=app.config,
-            extra={
-                "skill_ids": bound_skill_ids,
-                "kb_ids": bound_kb_ids,
-            },
-        )
         try:
+            gateway, config, backend = await _gateway_for(agent, override, token)
+            prepare_hook = _make_prepare_hook(
+                session=session,
+                session_id=session_id,
+                user=user,
+                gateway=gateway,
+                config=config,
+                backend=backend,
+                extension_sink=extension_sink,
+            )
+            ctx = ToolContext(
+                token=token,
+                tool_bridge_url=app.config["TOOL_BRIDGE_URL"],
+                user_id=user["id"],
+                session_id=session_id,
+                agent_name=agent.name,
+                workspace=workspace,
+                db_session=session,
+                settings=settings,
+                app_config=app.config,
+                extra={
+                    "skill_ids": bound_skill_ids,
+                    "kb_ids": bound_kb_ids,
+                    "langgraph_thread_id": thread_id,
+                    "prepare_context_hook": prepare_hook,
+                    "event_extension_sink": extension_sink,
+                },
+            )
             if agent.name == "planning":
                 result = await run_orchestrated(
                     agent,
@@ -606,6 +1227,9 @@ def create_app(
                     AGENTS,
                     event_sink=sink,
                     run_id=run_id,
+                    checkpointer=app.state.checkpointer,
+                    thread_id=thread_id,
+                    input_state=input_state,
                 )
             else:
                 result = await run_agent_runtime(
@@ -617,8 +1241,39 @@ def create_app(
                     event_sink=sink,
                     run_id=run_id,
                     cancel_check=cancel_check,
+                    checkpointer=app.state.checkpointer,
+                    thread_id=thread_id,
+                    input_state=input_state,
                 )
-            await run_store.finish(run_id, result.stop_reason, result.metrics)
+        except AgentInterrupted as exc:
+            # 等待审批：run 保持 running（会话继续互斥），不写 assistant 消息。
+            paused_thread = exc.thread_id or thread_id
+            approval = await ApprovalStore(session).create(
+                session_id=session_id,
+                run_id=run_id,
+                agent=agent.name,
+                tool=str(exc.tool or "unknown"),
+                arguments={"summary": exc.arguments_summary or {}},
+                langgraph_thread_id=paused_thread,
+                encrypted_token=encrypt_token(token),
+            )
+            await extension_sink(
+                {
+                    "kind": "approval_requested",
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "agent": agent.name,
+                    "tool": approval["tool"],
+                    "approval_id": approval["id"],
+                    "arguments_summary": exc.arguments_summary or {},
+                }
+            )
+            return {
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": "requires_approval",
+                "approval": _approval_payload(approval),
+            }
         except Exception:
             # 事件已尽量落库；运行记录必须离开 running，避免会话永久 409
             try:
@@ -627,11 +1282,764 @@ def create_app(
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
             raise
 
+        await run_store.finish(run_id, result.stop_reason, result.metrics)
         await append_message(session_id, "assistant", result.reply, session=session)
-        payload: dict[str, Any] = {"session_id": session_id, "reply": result.reply}
+
+        payload: dict[str, Any] = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "status": "completed",
+            "reply": result.reply,
+        }
         if agent.suggest_actions:
             payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
+
+        if result.stop_reason not in ("error", "cancelled"):
+            try:
+                if not await _run_rejected(session, session_id, run_id):
+                    await _create_checkpoint(
+                        agent=agent,
+                        session=session,
+                        session_id=session_id,
+                        user=user,
+                        token=token,
+                        kind="auto",
+                        run_id=run_id,
+                        skill_ids=bound_skill_ids,
+                        kb_ids=bound_kb_ids,
+                    )
+            except Exception as exc:  # noqa: BLE001 - checkpoint 失败不影响聊天
+                logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
+
+        memory_messages = [{"role": row["role"], "content": row["content"]} for row in history_rows]
+        memory_messages.extend(
+            [
+                {"role": "user", "content": body.message},
+                {"role": "assistant", "content": result.reply},
+            ]
+        )
+        _schedule_memory_ingest(
+            user=user,
+            session_id=session_id,
+            run_id=run_id,
+            messages=memory_messages,
+            gateway=gateway,
+            config=config,
+            extension_sink=extension_sink,
+        )
+
         return payload
+
+    async def _agent_for_session(
+        agent_name: str,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+        *,
+        requested_skills=None,
+        requested_kbs=None,
+    ):
+        spec = get_agent(agent_name)
+        if spec is None:
+            _http_error(404, "not_found", "agent 不存在")
+        agent, workspace = _agent_with_workspace(spec, session_id, user)
+        bound_skills = (
+            requested_skills
+            if requested_skills is not None
+            else await get_bound_skills(session, session_id, user, settings)
+        )
+        bound_kbs = (
+            requested_kbs
+            if requested_kbs is not None
+            else await get_bound_kbs(session, session_id, user, settings)
+        )
+        agent = apply_knowledge(agent, bound_kbs, settings)
+        agent = apply_skills(agent, bound_skills, settings)
+        return (
+            agent,
+            workspace,
+            [skill.id for skill in bound_skills],
+            [kb.id for kb in bound_kbs],
+        )
+
+    async def _resume_run(
+        *,
+        agent_name: str,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+        token: str,
+        run_id: str,
+        thread_id: str,
+        resume_value: dict[str, Any],
+    ) -> dict[str, Any]:
+        """用 Command(resume=...) 恢复暂停的图，返回统一 run 结果。"""
+        session_row = await session.get(ChatSession, session_id)
+        if session_row is None:
+            _http_error(404, "not_found", "会话不存在")
+        agent, workspace, skill_ids, kb_ids = await _agent_for_session(
+            agent_name, session, session_id, user
+        )
+        override = {
+            "model": session_row.model_override,
+            "reasoning_effort": session_row.effort_override,
+        }
+        event_store = EventStore(session)
+
+        async def sink(event):
+            await event_store.append(event)
+
+        async def extension_sink(event: dict[str, Any]) -> None:
+            converted = _extension_event(event)
+            if converted is None:
+                return
+            async with app.state.sessionmaker() as ext_session:
+                await EventStore(ext_session).append(converted)
+
+        async def cancel_check() -> bool:
+            return await RunStore(session).is_cancelled(run_id)
+
+        run_store = RunStore(session)
+        try:
+            gateway, config, backend = await _gateway_for(agent, override, token)
+            prepare_hook = _make_prepare_hook(
+                session=session,
+                session_id=session_id,
+                user=user,
+                gateway=gateway,
+                config=config,
+                backend=backend,
+                extension_sink=extension_sink,
+            )
+            ctx = ToolContext(
+                token=token,
+                tool_bridge_url=app.config["TOOL_BRIDGE_URL"],
+                user_id=user["id"],
+                session_id=session_id,
+                agent_name=agent.name,
+                workspace=workspace,
+                db_session=session,
+                settings=settings,
+                app_config=app.config,
+                extra={
+                    "skill_ids": skill_ids,
+                    "kb_ids": kb_ids,
+                    "langgraph_thread_id": thread_id,
+                    "prepare_context_hook": prepare_hook,
+                    "event_extension_sink": extension_sink,
+                },
+            )
+            if agent.name == "planning":
+                result = await resume_orchestrated(
+                    agent,
+                    gateway,
+                    config,
+                    ctx,
+                    AGENTS,
+                    resume_value,
+                    event_sink=sink,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    checkpointer=app.state.checkpointer,
+                )
+            else:
+                result = await resume_agent_runtime(
+                    agent,
+                    gateway,
+                    config,
+                    ctx,
+                    resume_value,
+                    event_sink=sink,
+                    cancel_check=cancel_check,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    checkpointer=app.state.checkpointer,
+                )
+        except AgentInterrupted as exc:
+            paused_thread = exc.thread_id or thread_id
+            approval = await ApprovalStore(session).create(
+                session_id=session_id,
+                run_id=run_id,
+                agent=agent.name,
+                tool=str(exc.tool or "unknown"),
+                arguments={"summary": exc.arguments_summary or {}},
+                langgraph_thread_id=paused_thread,
+                encrypted_token=encrypt_token(token),
+            )
+            await extension_sink(
+                {
+                    "kind": "approval_requested",
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "agent": agent.name,
+                    "tool": approval["tool"],
+                    "approval_id": approval["id"],
+                    "arguments_summary": exc.arguments_summary or {},
+                }
+            )
+            return {
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": "requires_approval",
+                "approval": _approval_payload(approval),
+            }
+        except Exception:
+            try:
+                await run_store.finish(run_id, "error")
+            except Exception:  # noqa: BLE001 - 保留原始异常
+                logger.exception("标记运行失败时出错 run_id=%s", run_id)
+            raise
+
+        await run_store.finish(run_id, result.stop_reason, result.metrics)
+        if result.reply:
+            await append_message(session_id, "assistant", result.reply, session=session)
+        payload: dict[str, Any] = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "status": "completed",
+            "reply": result.reply,
+        }
+        if agent.suggest_actions:
+            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
+
+        if result.stop_reason not in ("error", "cancelled"):
+            try:
+                if not await _run_rejected(session, session_id, run_id):
+                    await _create_checkpoint(
+                        agent=agent,
+                        session=session,
+                        session_id=session_id,
+                        user=user,
+                        token=token,
+                        kind="auto",
+                        run_id=run_id,
+                        skill_ids=skill_ids,
+                        kb_ids=kb_ids,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
+
+        history_rows = await list_messages(session_id, session=session)
+        _schedule_memory_ingest(
+            user=user,
+            session_id=session_id,
+            run_id=run_id,
+            messages=[{"role": row["role"], "content": row["content"]} for row in history_rows],
+            gateway=gateway,
+            config=config,
+            extension_sink=extension_sink,
+        )
+        return payload
+
+    async def _completed_or_pending(
+        *,
+        session: AsyncSession,
+        agent: str,
+        session_id: str,
+        run_id: str,
+    ) -> dict[str, Any] | None:
+        pending = [
+            item
+            for item in await ApprovalStore(session).list(session_id, status="pending")
+            if item["run_id"] == run_id
+        ]
+        if pending:
+            return {
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": "requires_approval",
+                "approval": _approval_payload(pending[0]),
+            }
+        run = await RunStore(session).get(session_id)
+        if run is not None and run["id"] == run_id and run["status"] == "completed":
+            rows = await list_messages(session_id, session=session)
+            reply = next(
+                (row["content"] for row in reversed(rows) if row["role"] == "assistant"),
+                "",
+            )
+            return {
+                "run_id": run_id,
+                "session_id": session_id,
+                "status": "completed",
+                "reply": reply,
+            }
+        return None
+
+    async def _decide_approval(
+        *,
+        agent: str,
+        session_id: str,
+        approval_id: str,
+        decision: str,
+        reason: str | None,
+        user: dict,
+        token: str,
+    ) -> dict[str, Any]:
+        """审批决策：校验状态 -> 恢复图 -> 统一 run 结果。"""
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if (
+                session_row is None
+                or session_row.user_id != user["id"]
+                or session_row.kind != agent
+            ):
+                _http_error(404, "not_found", "会话不存在")
+            approval = await ApprovalStore(session).get(session_id, approval_id)
+            if approval is None:
+                _http_error(404, "not_found", "审批不存在")
+            if approval["status"] != "pending":
+                existing = await _completed_or_pending(
+                    session=session,
+                    agent=agent,
+                    session_id=session_id,
+                    run_id=approval["run_id"],
+                )
+                if existing is not None:
+                    return existing
+                _http_error(409, "approval_decided", "审批已处理")
+
+            expected = "approved" if decision == "approve" else "rejected"
+            decided = await ApprovalStore(session).decide(
+                session_id,
+                approval_id,
+                decision,
+                decided_by=user["id"],
+                reason=reason,
+            )
+            if decided is None:
+                _http_error(404, "not_found", "审批不存在")
+            if decided["status"] != expected:
+                existing = await _completed_or_pending(
+                    session=session,
+                    agent=agent,
+                    session_id=session_id,
+                    run_id=decided["run_id"],
+                )
+                if existing is not None:
+                    return existing
+                _http_error(409, "approval_decided", "审批状态已变化")
+
+            run_id = decided["run_id"]
+            thread_id = decided.get("langgraph_thread_id") or session_row.langgraph_thread_id
+            if not token or not thread_id:
+                _http_error(
+                    409,
+                    "approval_unavailable",
+                    "审批恢复所需的会话上下文已失效，请重新发起对话",
+                )
+            resume_value: dict[str, Any] = {"decision": decision}
+            if reason:
+                resume_value["reason"] = reason
+            return await _resume_run(
+                agent_name=agent,
+                session=session,
+                session_id=session_id,
+                user=user,
+                token=token,
+                run_id=run_id,
+                thread_id=thread_id,
+                resume_value=resume_value,
+            )
+
+    async def _expire_approval(row: dict[str, Any]) -> None:
+        """审批超时：按拒绝恢复图并继续；缺少可恢复令牌时结束运行。"""
+        run_id = row.get("run_id")
+        session_id = row.get("session_id")
+        if not run_id or not session_id:
+            return
+        token = decrypt_token(row.get("encrypted_token"))
+        thread_id = row.get("langgraph_thread_id")
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if session_row is None:
+                return
+            if token and thread_id:
+                try:
+                    await _resume_run(
+                        agent_name=session_row.kind,
+                        session=session,
+                        session_id=session_id,
+                        user={"id": session_row.user_id},
+                        token=token,
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        resume_value={"decision": "reject", "reason": "审批超时"},
+                    )
+                    await ApprovalStore(session).clear_token(row["id"])
+                    return
+                except Exception:  # noqa: BLE001 - 回退到结束运行
+                    logger.exception("超时恢复审批失败 approval_id=%s", row.get("id"))
+            try:
+                await RunStore(session).finish(run_id, "error")
+                await append_message(
+                    session_id,
+                    "assistant",
+                    "工具审批超时，操作未执行。",
+                    session=session,
+                )
+                await ApprovalStore(session).clear_token(row["id"])
+            except Exception:  # noqa: BLE001 - sweeper 不能因单个恢复失败退出
+                logger.exception("结束超时审批运行失败 approval_id=%s", row.get("id"))
+
+    async def _create_manual_checkpoint(
+        *,
+        agent: str,
+        session_id: str,
+        label: str | None,
+        user: dict,
+        token: str,
+    ) -> dict[str, Any]:
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if (
+                session_row is None
+                or session_row.user_id != user["id"]
+                or session_row.kind != agent
+            ):
+                _http_error(404, "not_found", "会话不存在")
+            spec = get_agent(agent)
+            if spec is None:
+                _http_error(404, "not_found", "agent 不存在")
+            if not session_row.langgraph_thread_id:
+                session_row.langgraph_thread_id = str(uuid.uuid4())
+                await session.commit()
+            return await _create_checkpoint(
+                agent=spec,
+                session=session,
+                session_id=session_id,
+                user=user,
+                token=token,
+                kind="manual",
+                label=label,
+            )
+
+    async def _resume_ids_created_after(
+        session: AsyncSession,
+        session_id: str,
+        event_id: int,
+        existing_ids: set[int],
+    ) -> list[int]:
+        rows = (
+            await session.scalars(
+                select(AgentEvent)
+                .where(
+                    AgentEvent.session_id == session_id,
+                    AgentEvent.id > event_id,
+                    AgentEvent.kind == "tool_result",
+                )
+                .order_by(AgentEvent.id)
+            )
+        ).all()
+        created: list[int] = []
+        for row in rows:
+            payload = row.payload or {}
+            if payload.get("tool_name") != "save_resume":
+                continue
+            meta = payload.get("meta") or {}
+            data = meta.get("data") if isinstance(meta, dict) else None
+            resume_id = data.get("id") if isinstance(data, dict) else None
+            if (
+                isinstance(resume_id, int)
+                and resume_id not in existing_ids
+                and resume_id not in created
+            ):
+                created.append(resume_id)
+        return created
+
+    async def _restore_checkpoint(
+        *,
+        agent: str,
+        session_id: str,
+        checkpoint_id: str,
+        confirm: bool,
+        user: dict,
+        token: str,
+    ) -> dict[str, Any]:
+        if not confirm:
+            _http_error(400, "invalid_request", "回退需要 confirm=true")
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if (
+                session_row is None
+                or session_row.user_id != user["id"]
+                or session_row.kind != agent
+            ):
+                _http_error(404, "not_found", "会话不存在")
+            run = await RunStore(session).get(session_id)
+            if run is not None and run["status"] == "running":
+                _http_error(409, "session_busy", "会话有运行中的请求，暂时不能回退")
+
+            checkpoint = await CheckpointStore(session).get(session_id, checkpoint_id)
+            if checkpoint is None:
+                _http_error(404, "not_found", "checkpoint 不存在")
+            state = checkpoint.get("state") or {}
+            new_thread_id = str(uuid.uuid4())
+            forked = False
+            if app.state.checkpointer is not None:
+                try:
+                    forked = await fork_checkpoint(
+                        app.state.checkpointer,
+                        source_thread_id=checkpoint.get("langgraph_thread_id")
+                        or session_row.langgraph_thread_id
+                        or "",
+                        source_checkpoint_id=checkpoint.get("langgraph_checkpoint_id") or "",
+                        target_thread_id=new_thread_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fork 失败时回退到业务状态重建
+                    logger.warning("复制 LangGraph checkpoint 状态失败 (%s)", type(exc).__name__)
+
+            snapshots = state.get("resume_snapshots") or []
+            if snapshots and token:
+                created_ids = await _resume_ids_created_after(
+                    session,
+                    session_id,
+                    int(checkpoint.get("event_id") or 0),
+                    {
+                        item["id"]
+                        for item in snapshots
+                        if isinstance(item, dict) and isinstance(item.get("id"), int)
+                    },
+                )
+                try:
+                    await restore_resumes(
+                        _call_tool,
+                        token,
+                        app.config["TOOL_BRIDGE_URL"],
+                        snapshots=snapshots,
+                        created_ids=created_ids,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 外部副作用失败不阻塞截断
+                    logger.warning("恢复简历快照失败 (%s)", type(exc).__name__)
+
+            summary_version = int(state.get("summary_version") or 0)
+            deleted = await CheckpointStore(session).delete_after(
+                checkpoint, summary_version=summary_version
+            )
+
+            skill_ids = state.get("skill_ids") or []
+            kb_ids = state.get("kb_ids") or []
+            try:
+                skills = await resolve_skill_ids(session, skill_ids, user, settings)
+            except SkillError:
+                skills = []
+            try:
+                kbs = await resolve_kb_ids(session, kb_ids, user, settings)
+            except KnowledgeError:
+                kbs = []
+            await set_session_skills(session, session_id, skills)
+            await set_session_kbs(session, session_id, kbs)
+
+            session_row.model_override = state.get("model_override")
+            session_row.effort_override = state.get("reasoning_effort_override")
+            await session.execute(
+                update(SessionSummary)
+                .where(SessionSummary.session_id == session_id)
+                .values(active=False)
+            )
+            summary_id = state.get("summary_id")
+            if summary_id:
+                summary_row = await session.get(SessionSummary, summary_id)
+                if summary_row is not None:
+                    summary_row.active = True
+
+            service = getattr(app.state, "memory_service", None)
+            if service is not None and state.get("memory_ids") is not None:
+                keep = set(state.get("memory_ids") or [])
+                try:
+                    records = await service.store.list(user["id"], limit=1000)
+                    for record in records:
+                        if record.source_session_id == session_id and record.id not in keep:
+                            await service.store.delete(user["id"], record.id)
+                except Exception as exc:  # noqa: BLE001 - memory 清理失败不阻塞回退
+                    logger.warning("回退清理 memory 失败 (%s)", type(exc).__name__)
+
+            # 不直接改写 LangGraph append-only 表：优先从目标 checkpoint 复制状态，
+            # 复制失败时新 thread 为空，下一次运行会从业务消息重建。
+            session_row.langgraph_thread_id = new_thread_id
+            await session.commit()
+            label = checkpoint.get("label") or checkpoint_id
+            await append_message(
+                session_id,
+                "assistant",
+                f"已回退到检查点「{label}」。可以继续对话。",
+                session=session,
+            )
+            return {
+                "session_id": session_id,
+                "checkpoint_id": checkpoint_id,
+                "status": "restored",
+                "langgraph_thread_id": session_row.langgraph_thread_id,
+                "state_forked": forked,
+                "deleted": deleted,
+            }
+
+    async def _context_agent_model(
+        agent_name: str,
+        session_row: ChatSession,
+        token: str,
+    ):
+        spec = get_agent(agent_name)
+        if spec is None:
+            _http_error(404, "not_found", "agent 不存在")
+        override = {
+            "model": session_row.model_override,
+            "reasoning_effort": session_row.effort_override,
+        }
+        if app.config.get("LLM_GATEWAY") is not None:
+            return (
+                app.config["LLM_GATEWAY"],
+                LLMConfig(
+                    provider="injected",
+                    base_url="",
+                    api_key="",
+                    model=session_row.model_override or "deepseek-chat",
+                    temperature=spec.temperature,
+                ),
+                {},
+            )
+        try:
+            return await _gateway_for(spec, override, token)
+        except Exception:  # noqa: BLE001 - 上下文查询不因配置不可达而失败
+            return (
+                LitellmGateway(),
+                LLMConfig(
+                    provider="deepseek",
+                    base_url="https://api.deepseek.com",
+                    api_key=os.environ.get("DEEPSEEK_API_KEY", ""),
+                    model=session_row.model_override or "deepseek-chat",
+                    temperature=spec.temperature,
+                ),
+                {},
+            )
+
+    async def _context_payload_for(
+        session: AsyncSession,
+        session_id: str,
+        config: LLMConfig,
+        backend: dict | None,
+    ) -> dict[str, Any]:
+        budget = compute_budget(_budget_config(config, backend))
+        rows = await list_messages(session_id, session=session)
+        estimated = estimate_messages(rows)
+        summary_row = await get_active_summary(session, session_id)
+        if summary_row is not None:
+            summary = summary_row.get("sections") or {}
+            estimated += estimate_tokens(render_summary(summary))
+        payload = context_payload(
+            context_window=budget.context_window,
+            threshold_tokens=budget.trigger_tokens,
+            estimated_tokens=estimated,
+            summary=(
+                {
+                    "id": summary_row["id"],
+                    "version": summary_row["version"],
+                    "summary": summary_row["summary"],
+                    "sections": summary_row["sections"],
+                    "covered_until_message_id": summary_row["covered_until_message_id"],
+                }
+                if summary_row is not None
+                else None
+            ),
+        )
+        payload["summary_version"] = summary_row["version"] if summary_row is not None else None
+        payload["covered_until"] = (
+            summary_row["covered_until_message_id"] if summary_row is not None else None
+        )
+        payload["last_prompt_tokens"] = None
+        payload["can_compact"] = True
+        return payload
+
+    async def _get_context_state(
+        *, agent: str, session_id: str, user: dict, token: str
+    ) -> dict[str, Any]:
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if (
+                session_row is None
+                or session_row.user_id != user["id"]
+                or session_row.kind != agent
+            ):
+                _http_error(404, "not_found", "会话不存在")
+            _, config, backend = await _context_agent_model(agent, session_row, token)
+            return await _context_payload_for(session, session_id, config, backend)
+
+    async def _compact_context(
+        *, agent: str, session_id: str, user: dict, token: str
+    ) -> dict[str, Any]:
+        async with app.state.sessionmaker() as session:
+            session_row = await session.get(ChatSession, session_id)
+            if (
+                session_row is None
+                or session_row.user_id != user["id"]
+                or session_row.kind != agent
+            ):
+                _http_error(404, "not_found", "会话不存在")
+            gateway, config, backend = await _context_agent_model(agent, session_row, token)
+            rows = await list_messages(session_id, session=session)
+            summary_row = await get_active_summary(session, session_id)
+            summary = (summary_row.get("sections") if summary_row else None) or None
+
+            async def llm_call(prompt: list[dict[str, Any]]) -> Any:
+                response = await gateway.chat(prompt, None, config)
+                return response.content
+
+            result = await compress_context(
+                messages=rows,
+                summary=summary,
+                model_config=_budget_config(config, backend),
+                llm_call=llm_call,
+            )
+            payload = await _context_payload_for(session, session_id, config, backend)
+            payload["compressed"] = result.stats.compressed
+            payload["degraded"] = result.stats.degraded
+            payload["estimated_before"] = result.stats.estimated_before
+            payload["estimated_tokens"] = result.stats.estimated_after
+            payload["summary_version"] = result.stats.summary_version or payload.get(
+                "summary_version"
+            )
+            if result.stats.compressed and not result.stats.degraded and result.summary:
+                try:
+                    latest_message_id = await session.scalar(
+                        select(func.max(Message.id)).where(Message.session_id == session_id)
+                    )
+                    saved = await save_summary(
+                        session,
+                        session_id,
+                        normalize_summary(result.summary),
+                        covered_until_message_id=(
+                            int(latest_message_id) if latest_message_id else None
+                        ),
+                    )
+                    payload["summary"] = {
+                        "id": saved["id"],
+                        "version": saved["version"],
+                        "summary": saved["summary"],
+                        "sections": saved["sections"],
+                        "covered_until_message_id": saved["covered_until_message_id"],
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("保存上下文摘要失败 (%s)", type(exc).__name__)
+            if result.stats.compressed:
+                await EventStore(session).append(
+                    ContextCompressedEvent(
+                        session_id=session_id,
+                        run_id="",
+                        agent=agent,
+                        summary_version=result.stats.summary_version,
+                        estimated_before=result.stats.estimated_before,
+                        estimated_after=result.stats.estimated_after,
+                        degraded=result.stats.degraded,
+                        pruned_tool_results=result.stats.pruned_tool_results,
+                        summarized_messages=result.stats.summarized_messages,
+                    )
+                )
+            return payload
+
+    app.state.decide_approval = _decide_approval
+    app.state.create_manual_checkpoint = _create_manual_checkpoint
+    app.state.restore_checkpoint = _restore_checkpoint
+    app.state.get_context_state = _get_context_state
+    app.state.compact_context = _compact_context
 
     @app.get("/api/agents")
     async def agents_list(
@@ -792,13 +2200,45 @@ def create_app(
     async def agent_cancel(
         agent_name: str,
         session_id: str,
+        request: Request,
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
         agent = get_agent(agent_name)
         if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
             _http_error(404, "not_found", "会话不存在")
+        run = await RunStore(session).get(session_id)
+        run_id = run["id"] if run is not None and run["status"] == "running" else None
+        pending = []
+        if run_id is not None:
+            pending = [
+                item
+                for item in await ApprovalStore(session).list(session_id, status="pending")
+                if item["run_id"] == run_id
+            ]
         cancelled = await RunStore(session).request_cancel(session_id)
+        if run_id is not None:
+            await ApprovalStore(session).cancel_for_run(run_id)
+            session_row = await session.get(ChatSession, session_id)
+            thread_id = (pending[0].get("langgraph_thread_id") if pending else None) or (
+                session_row.langgraph_thread_id if session_row is not None else None
+            )
+            if pending and thread_id:
+                try:
+                    await _resume_run(
+                        agent_name=agent.name,
+                        session=session,
+                        session_id=session_id,
+                        user=user,
+                        token=request.state.token,
+                        run_id=run_id,
+                        thread_id=thread_id,
+                        resume_value={"decision": "cancel"},
+                    )
+                except AgentInterrupted:
+                    pass
+                except Exception as exc:  # noqa: BLE001 - 取消请求不因恢复失败 5xx
+                    logger.warning("取消暂停运行失败 (%s)", type(exc).__name__)
         return {"session_id": session_id, "cancelled": cancelled}
 
     @app.get("/api/agents/{agent_name}/chat/{session_id}/events")
@@ -892,6 +2332,22 @@ def create_app(
     )
     app.include_router(
         knowledge_router,
+        dependencies=[Depends(get_current_user)],
+    )
+    app.include_router(
+        approvals_router,
+        dependencies=[Depends(get_current_user)],
+    )
+    app.include_router(
+        checkpoints_router,
+        dependencies=[Depends(get_current_user)],
+    )
+    app.include_router(
+        context_router,
+        dependencies=[Depends(get_current_user)],
+    )
+    app.include_router(
+        memory_router,
         dependencies=[Depends(get_current_user)],
     )
 

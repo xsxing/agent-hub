@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
@@ -22,6 +23,29 @@ logger = logging.getLogger(__name__)
 
 # reasoning_effort 的合法值；空串/None 表示用模型默认
 VALID_EFFORTS = ("low", "high", "max")
+
+
+def parse_context_window(value: Any) -> int | None:
+    """校验可选的上下文窗口：None/空串 → None，其余必须是正整数。
+
+    接受 JSON 数字或纯数字字符串（表单/前端兼容）；bool、浮点数、负数和 0
+    都按非法值拒绝，避免把错误窗口带进压缩预算。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise invalid_request("context_window 必须是正整数或留空")
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if not raw.isdigit():
+            raise invalid_request("context_window 必须是正整数或留空")
+        value = int(raw)
+    if not isinstance(value, int) or value <= 0:
+        raise invalid_request("context_window 必须是正整数或留空")
+    return value
+
 
 # 供应商预设：后端单一来源。fallback_models 用于供应商 /models 不可用时的兜底。
 PROVIDER_PRESETS: dict[str, dict] = {
@@ -178,12 +202,13 @@ async def save_config(
     model: str,
     reasoning_effort: str | None,
     provider: str | None = None,
+    context_window: int | None = None,
 ) -> ModelConfig:
     """保存单行配置（api_key 为 None/空 = 保持旧值）。
 
     预设供应商强制预设 base_url；custom 必须带 base_url；不支持思考等级的
     预设会清空 reasoning_effort。换供应商但没给新 Key 时拒绝，避免旧 Key
-    与新的 base_url 错配。
+    与新的 base_url 错配。context_window 为 None 表示未配置（清空旧值）。
     """
     provider_id, resolved_base_url = normalize_provider(provider, base_url)
     preset = get_preset(provider_id)
@@ -200,6 +225,7 @@ async def save_config(
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
     row.model = model
     row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
+    row.context_window = context_window
     session.add(row)
     await session.commit()
     return row
@@ -247,6 +273,7 @@ async def resolve_effective(session: AsyncSession) -> dict:
                 "api_key": key,
                 "model": row.model or "deepseek-chat",
                 "reasoning_effort": row.reasoning_effort or None,
+                "context_window": row.context_window,
                 "provider": provider_id,
                 "supports_effort": preset["supports_effort"],
                 "source": "db",
@@ -258,6 +285,7 @@ async def resolve_effective(session: AsyncSession) -> dict:
         "api_key": env_key or "",
         "model": "deepseek-chat",
         "reasoning_effort": None,
+        "context_window": None,
         "provider": "deepseek",
         "supports_effort": True,
         "source": "env",
@@ -273,6 +301,7 @@ async def public_view(session: AsyncSession) -> dict:
             "api_key_masked": "",
             "model": "",
             "reasoning_effort": "",
+            "context_window": None,
             "provider": "custom",
             "configured": False,
         }
@@ -283,6 +312,7 @@ async def public_view(session: AsyncSession) -> dict:
         "api_key_masked": masked,
         "model": row.model or "",
         "reasoning_effort": row.reasoning_effort or "",
+        "context_window": row.context_window,
         # 历史配置没有 provider：按 base_url 推导，匹配不到为 custom
         "provider": row.provider or derive_provider(row.base_url),
         # JWT_SECRET 轮换导致解密失败时按"未配置"处理，避免页面误显示可用

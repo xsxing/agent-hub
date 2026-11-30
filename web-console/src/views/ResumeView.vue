@@ -15,6 +15,9 @@ import SessionModelControls from "../components/SessionModelControls.vue";
 import SkillPicker from "../components/SkillPicker.vue";
 import KnowledgePicker from "../components/KnowledgePicker.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
+import ApprovalCard from "../components/ApprovalCard.vue";
+import CheckpointPanel from "../components/CheckpointPanel.vue";
+import ContextPanel from "../components/ContextPanel.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
@@ -50,17 +53,44 @@ const {
   sessionId,
   loading,
   sending,
+  deciding,
+  busy: conversationBusy,
   errorMessage,
   suggestedActions,
+  pendingApproval,
+  checkpoints,
+  checkpointsLoading,
+  checkpointCreating,
+  restoringCheckpointId,
+  context,
+  contextLoading,
+  compacting,
   restore,
   sendUserMessage,
   startNew,
+  sendApprovalDecision,
+  loadCheckpoints,
+  createCheckpoint,
+  restoreCheckpoint,
+  compactContext,
 } = useConversation({
-    storageKey: STORAGE_KEY,
-    // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
-    send: (sid, message) => sendResumeChatMessage(sid, message, buildResourceExtra()),
-    fetchMessages: getResumeChatMessages,
-  });
+  agent: "resume",
+  storageKey: STORAGE_KEY,
+  // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
+  send: (sid, message) => sendResumeChatMessage(sid, message, buildResourceExtra()),
+  fetchMessages: getResumeChatMessages,
+});
+
+const showCheckpoints = ref(false);
+
+function onApprovalDecide({ decision, reason }) {
+  sendApprovalDecision(decision, reason);
+}
+
+function toggleCheckpoints() {
+  showCheckpoints.value = !showCheckpoints.value;
+  if (showCheckpoints.value) loadCheckpoints();
+}
 
 function buildResourceExtra() {
   return {
@@ -137,7 +167,7 @@ const deletingId = ref(""); // 正在删除的简历 id
 
 // 打开简历序列（getResume → startNew → 注入首条消息）期间整体置忙：
 // 输入框与发送禁用，避免交错场景（取详情期间手动发送 / 打开期间再点击）静默丢消息
-const busy = computed(() => sending.value || !!openingId.value);
+const busy = computed(() => conversationBusy.value || !!openingId.value);
 
 // 当前打开的简历（用于预览种子与"删除后重置工作台"判断）
 const openResume = ref(null); // {id, title, content}
@@ -181,7 +211,7 @@ async function onKeydown(event) {
 
 function submit() {
   const text = draft.value;
-  if (!text.trim() || sending.value) return;
+  if (!text.trim() || busy.value) return;
   const result = consume();
   if (result.needsText) {
     // 只有 `/技能名`、没有正文：提示且不发送
@@ -217,7 +247,7 @@ async function sendResumeMessage(text) {
  * - 注入的首条消息一定被发出，不会静默丢弃。
  */
 async function openResumeItem(item) {
-  if (openingId.value || sending.value) return;
+  if (openingId.value || busy.value) return;
   openError.value = "";
   errorMessage.value = "";
   skillHint.value = "";
@@ -367,8 +397,33 @@ onMounted(() => {
             :disabled="busy"
             :error="kbError"
           />
+          <button
+            type="button"
+            class="btn btn-secondary btn-new"
+            :disabled="busy"
+            @click="toggleCheckpoints"
+          >
+            检查点
+          </button>
         </div>
       </header>
+
+      <ContextPanel
+        :context="context"
+        :loading="contextLoading"
+        :compacting="compacting"
+        @compact="compactContext"
+      />
+      <CheckpointPanel
+        v-if="showCheckpoints"
+        :checkpoints="checkpoints"
+        :loading="checkpointsLoading"
+        :creating="checkpointCreating"
+        :restoring-id="restoringCheckpointId"
+        @create="createCheckpoint"
+        @restore="restoreCheckpoint"
+        @close="showCheckpoints = false"
+      />
 
       <div ref="listEl" class="chat-list">
         <div v-if="loading" class="hint">正在加载历史会话…</div>
@@ -381,7 +436,14 @@ onMounted(() => {
           :role="m.role"
           :content="m.content"
         />
+        <ApprovalCard
+          v-if="pendingApproval"
+          :approval="pendingApproval"
+          :busy="deciding"
+          @decide="onApprovalDecide"
+        />
         <div v-if="sending" class="hint thinking">对方正在输入…</div>
+        <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
       </div>
 
       <div v-if="openError" class="error-bar" role="alert">{{ openError }}</div>
@@ -420,7 +482,7 @@ onMounted(() => {
           :disabled="busy || !draft.trim()"
           @click="submit"
         >
-          {{ sending ? "发送中…" : "发送" }}
+          {{ sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
         </button>
       </footer>
     </section>

@@ -75,7 +75,10 @@ async def test_full_flow_register_chat_save_resume(
         headers=auth(alice),
     )
     assert second.status_code == 200
-    assert second.json() == {"session_id": chat_sid, "reply": "回复：我叫什么名字？"}
+    second_body = second.json()
+    assert second_body["session_id"] == chat_sid
+    assert second_body["status"] == "completed"
+    assert second_body["reply"] == "回复：我叫什么名字？"
 
     second_call = agent_gateway.seen[1]["messages"]
     assert {"role": "user", "content": "我叫张三。"} in second_call
@@ -105,7 +108,18 @@ async def test_full_flow_register_chat_save_resume(
     assert saved.status_code == 200
     saved_body = saved.json()
     resume_sid = saved_body["session_id"]
-    assert saved_body["reply"] == "已保存，可在左侧列表查看。"
+    assert saved_body["status"] == "requires_approval"
+    approval_id = saved_body["approval"]["id"]
+
+    decided = await agent_client_with_p2.post(
+        f"/api/agents/resume/chat/{resume_sid}/approvals/{approval_id}",
+        json={"decision": "approve"},
+        headers=auth(alice),
+    )
+    assert decided.status_code == 200, decided.text
+    decided_body = decided.json()
+    assert decided_body["status"] == "completed"
+    assert decided_body["reply"] == "已保存，可在左侧列表查看。"
 
     assert agent_gateway.seen[2]["messages"][0] == {
         "role": "system",

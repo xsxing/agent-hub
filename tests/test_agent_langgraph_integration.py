@@ -1,0 +1,469 @@
+"""A2 集成：统一响应、审批恢复、checkpoint、memory 注入与上下文压缩。
+
+全部使用 conftest 注入的 InMemorySaver/InMemoryStore 与脚本化 FakeGateway，
+不依赖 LangGraph 的 Postgres 表。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from agent_runtime.framework.llm import FakeGateway
+from agent_runtime.framework.models import Observation, ToolSpec
+from agent_runtime.framework.presets import resume as resume_preset
+from agent_runtime.framework.tools import RestMcpProxySource
+from agent_runtime.models import Message
+
+from tests.conftest import login, register
+
+
+def auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def agent_gateway():
+    return FakeGateway()
+
+
+@pytest.fixture
+async def token(client):
+    await register(client, "lguser")
+    return (await login(client, "lguser"))["access_token"]
+
+
+async def _chat(client, token, message, session_id=None, agent="chat"):
+    payload = {"message": message}
+    if session_id is not None:
+        payload["session_id"] = session_id
+    response = await client.post(f"/api/agents/{agent}/chat", json=payload, headers=auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _approve(client, token, agent, session_id, approval_id, decision="approve"):
+    response = await client.post(
+        f"/api/agents/{agent}/chat/{session_id}/approvals/{approval_id}",
+        json={"decision": decision},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _patch_resume_tool(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    async def call(name, arguments, token, url):
+        calls.append((name, arguments))
+        return True, {"id": len(calls), "title": arguments.get("title", "")}
+
+    monkeypatch.setattr(resume_preset, "call_mcp_tool", call)
+    return calls
+
+
+async def test_chat_unified_response_and_auto_checkpoint(agent_client, agent_gateway, token):
+    agent_gateway.add("你好，有什么可以帮你？")
+
+    body = await _chat(agent_client, token, "你好")
+
+    assert body["status"] == "completed"
+    assert body["reply"] == "你好，有什么可以帮你？"
+    assert body["run_id"]
+    assert body["session_id"]
+
+    events = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/events", headers=auth(token)
+    )
+    kinds = [event["kind"] for event in events.json()]
+    assert kinds == ["user_message", "assistant_message", "finish", "checkpoint_created"]
+
+    checkpoints = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/checkpoints",
+        headers=auth(token),
+    )
+    assert checkpoints.status_code == 200
+    rows = checkpoints.json()
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "auto"
+    assert rows[0]["message_id"] > 0
+
+
+async def test_approval_approve_blocks_session_and_records_checkpoint(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    calls = _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "张三", "content": "简历正文"},
+                "id": "call-1",
+            }
+        ],
+    )
+    agent_gateway.add("已保存。")
+
+    body = await _chat(agent_client, token, "保存简历", agent="resume")
+    assert body["status"] == "requires_approval"
+    assert body["approval"]["tool"] == "save_resume"
+    assert "content" in body["approval"]["arguments_summary"]
+    session_id = body["session_id"]
+
+    # 等待审批的 run 仍占用会话互斥。
+    busy = await agent_client.post(
+        "/api/agents/resume/chat",
+        json={"session_id": session_id, "message": "再试一次"},
+        headers=auth(token),
+    )
+    assert busy.status_code == 409
+    assert busy.json()["detail"]["code"] == "session_busy"
+
+    completed = await _approve(agent_client, token, "resume", session_id, body["approval"]["id"])
+    assert completed["status"] == "completed"
+    assert completed["reply"] == "已保存。"
+    assert calls and calls[0][0] == "save_resume"
+
+    approvals = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/approvals",
+        params={"status": "pending"},
+        headers=auth(token),
+    )
+    assert approvals.json() == []
+
+    messages = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/messages", headers=auth(token)
+    )
+    assert [(row["role"], row["content"]) for row in messages.json()] == [
+        ("user", "保存简历"),
+        ("assistant", "已保存。"),
+    ]
+
+
+async def test_orchestrated_approval_resumes_child_agent(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    async def list_specs(self, ctx):
+        return [
+            ToolSpec(name="list_resumes", description="列出简历"),
+            ToolSpec(name="save_resume", description="保存简历"),
+        ]
+
+    async def execute(self, spec, arguments, ctx):
+        return Observation(ok=True, text="ok")
+
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", list_specs)
+    monkeypatch.setattr(RestMcpProxySource, "execute", execute)
+
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "delegate",
+                "arguments": {"agent": "executor", "task": "保存简历"},
+                "id": "d1",
+            }
+        ],
+    )
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "t", "content": "c"},
+                "id": "s1",
+            }
+        ],
+    )
+    agent_gateway.add("执行完成")
+
+    body = await _chat(agent_client, token, "规划并保存", agent="planning")
+    assert body["status"] == "requires_approval"
+    assert body["approval"]["tool"] == "save_resume"
+
+    completed = await _approve(
+        agent_client,
+        token,
+        "planning",
+        body["session_id"],
+        body["approval"]["id"],
+    )
+    assert completed["status"] == "completed"
+    assert completed["reply"] == "执行完成"
+
+
+async def test_approval_reject_continues_without_running_tool(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    calls = _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "t", "content": "c"},
+                "id": "call-r",
+            }
+        ],
+    )
+    agent_gateway.add("好的，不保存。")
+
+    body = await _chat(agent_client, token, "保存", agent="resume")
+    assert body["status"] == "requires_approval"
+
+    completed = await _approve(
+        agent_client,
+        token,
+        "resume",
+        body["session_id"],
+        body["approval"]["id"],
+        decision="reject",
+    )
+    assert completed["status"] == "completed"
+    assert completed["reply"] == "好的，不保存。"
+    assert calls == []
+
+
+async def test_approval_can_interrupt_multiple_times(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "1", "content": "a"},
+                "id": "call-1",
+            }
+        ],
+    )
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "2", "content": "b"},
+                "id": "call-2",
+            }
+        ],
+    )
+    agent_gateway.add("两份都保存了。")
+
+    first = await _chat(agent_client, token, "保存两份", agent="resume")
+    assert first["status"] == "requires_approval"
+
+    second = await _approve(
+        agent_client, token, "resume", first["session_id"], first["approval"]["id"]
+    )
+    assert second["status"] == "requires_approval"
+    assert second["approval"]["id"] != first["approval"]["id"]
+
+    final = await _approve(
+        agent_client, token, "resume", first["session_id"], second["approval"]["id"]
+    )
+    assert final["status"] == "completed"
+    assert final["reply"] == "两份都保存了。"
+
+
+async def test_cancel_waiting_approval_releases_session(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "t", "content": "c"},
+                "id": "call-c",
+            }
+        ],
+    )
+
+    body = await _chat(agent_client, token, "保存", agent="resume")
+    assert body["status"] == "requires_approval"
+    session_id = body["session_id"]
+
+    cancelled = await agent_client.post(
+        f"/api/agents/resume/chat/{session_id}/cancel", headers=auth(token)
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["cancelled"] is True
+
+    pending = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/approvals",
+        params={"status": "pending"},
+        headers=auth(token),
+    )
+    assert pending.json() == []
+
+    # 取消后会话不再被占用，可以继续对话。
+    agent_gateway.add("继续。")
+    follow_up = await _chat(agent_client, token, "继续", session_id, agent="resume")
+    assert follow_up["status"] == "completed"
+    assert follow_up["reply"] == "继续。"
+
+
+async def test_checkpoint_manual_and_restore(agent_client, agent_gateway, token):
+    agent_gateway.add("第一轮")
+    first = await _chat(agent_client, token, "第一轮")
+    session_id = first["session_id"]
+
+    manual = await agent_client.post(
+        f"/api/agents/chat/chat/{session_id}/checkpoints",
+        json={"label": "第一轮之后"},
+        headers=auth(token),
+    )
+    assert manual.status_code == 201, manual.text
+    manual_body = manual.json()
+    assert manual_body["kind"] == "manual"
+    assert manual_body["label"] == "第一轮之后"
+
+    agent_gateway.add("第二轮")
+    second = await _chat(agent_client, token, "第二轮", session_id)
+    assert second["status"] == "completed"
+
+    restored = await agent_client.post(
+        f"/api/agents/chat/chat/{session_id}/checkpoints/{manual_body['id']}/restore",
+        json={"confirm": True},
+        headers=auth(token),
+    )
+    assert restored.status_code == 200, restored.text
+    restored_body = restored.json()
+    assert restored_body["status"] == "restored"
+    assert restored_body["deleted"]["messages"] >= 2
+
+    messages = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/messages", headers=auth(token)
+    )
+    roles = [(row["role"], row["content"]) for row in messages.json()]
+    assert roles[0] == ("user", "第一轮")
+    assert roles[1] == ("assistant", "第一轮")
+    assert "已回退到检查点" in roles[-1][1]
+    assert all("第二轮" not in content for _, content in roles)
+
+    # 回退后继续对话：使用新的 thread，只带保留的历史。
+    agent_gateway.add("回退后继续")
+    resumed = await _chat(agent_client, token, "回退后继续", session_id)
+    assert resumed["status"] == "completed"
+    model_messages = agent_gateway.seen[-1]["messages"]
+    user_contents = [m["content"] for m in model_messages if m["role"] == "user"]
+    assert "第一轮" in user_contents
+    assert "第二轮" not in user_contents
+
+
+async def test_restore_rejected_while_run_is_waiting_approval(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "t", "content": "c"},
+                "id": "call-x",
+            }
+        ],
+    )
+    body = await _chat(agent_client, token, "保存", agent="resume")
+    session_id = body["session_id"]
+
+    checkpoints = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/checkpoints", headers=auth(token)
+    )
+    # 还没有成功 run，因此没有 checkpoint；用任意 id 验证运行中优先返回 409。
+    response = await agent_client.post(
+        f"/api/agents/resume/chat/{session_id}/checkpoints/any/restore",
+        json={"confirm": True},
+        headers=auth(token),
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "session_busy"
+    assert checkpoints.status_code == 200
+
+
+async def test_memory_injection_and_delete(agent_client, agent_gateway, token):
+    created = await agent_client.post(
+        "/api/memories",
+        json={"kind": "preference", "content": "用户偏好深色模式"},
+        headers=auth(token),
+    )
+    assert created.status_code == 201, created.text
+    memory_id = created.json()["id"]
+
+    agent_gateway.add("好的。")
+    await _chat(agent_client, token, "帮我看看")
+    system_prompt = agent_gateway.seen[0]["messages"][0]
+    assert system_prompt["role"] == "system"
+    assert "[用户长期记忆]" in system_prompt["content"]
+    assert "深色模式" in system_prompt["content"]
+
+    deleted = await agent_client.delete(f"/api/memories/{memory_id}", headers=auth(token))
+    assert deleted.status_code == 200
+
+    agent_gateway.add("好的。")
+    await _chat(agent_client, token, "再看看")
+    system_prompt = agent_gateway.seen[-1]["messages"][0]
+    assert "[用户长期记忆]" not in system_prompt["content"]
+    assert "深色模式" not in system_prompt["content"]
+
+
+async def test_context_query_and_manual_compact(agent_client, agent_db, agent_gateway, token):
+    agent_gateway.add("好的。")
+    body = await _chat(agent_client, token, "开始")
+    session_id = body["session_id"]
+
+    context = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/context", headers=auth(token)
+    )
+    assert context.status_code == 200, context.text
+    payload = context.json()
+    assert payload["context_window"] > 0
+    assert payload["threshold_tokens"] > 0
+    assert payload["estimated_tokens"] >= 0
+    assert 0 <= payload["ratio"] <= 1
+
+    # 直接写入长历史，触发压缩阈值（默认 deepseek 预设窗口 128k）。
+    chunk = "x" * 60_000
+    agent_db.add_all(
+        [Message(session_id=session_id, role="user", content=f"任务{i} {chunk}") for i in range(12)]
+        + [
+            Message(session_id=session_id, role="assistant", content=f"结果{i} {chunk}")
+            for i in range(12)
+        ]
+    )
+    await agent_db.commit()
+
+    agent_gateway.add(
+        json.dumps(
+            {
+                "goal": "完成长任务",
+                "constraints": ["中文"],
+                "decisions": [],
+                "completed_actions": ["读取任务"],
+                "artifacts": [],
+                "open_questions": [],
+                "next_steps": ["继续"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    compacted = await agent_client.post(
+        f"/api/agents/chat/chat/{session_id}/compact", headers=auth(token)
+    )
+    assert compacted.status_code == 200, compacted.text
+    compact_body = compacted.json()
+    assert compact_body["compressed"] is True
+    assert compact_body["summary"] is not None
+    assert compact_body["summary_version"] >= 1
+    assert compact_body["estimated_tokens"] < compact_body["estimated_before"]
+
+    after = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/context", headers=auth(token)
+    )
+    assert after.json()["summary"] is not None
+    assert after.json()["summary_version"] >= 1

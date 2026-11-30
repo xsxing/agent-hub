@@ -14,6 +14,68 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff"]
+ApprovalMode = Literal["destructive", "all", "none"]
+
+# 写操作工具名启发式：默认审批策略下，这些工具执行前需要用户确认。
+# 名字前缀覆盖常见 CRUD/工作区写入操作；显式 ``destructive`` 标记与
+# ``ApprovalPolicy.tools`` 会在此基础上追加。
+_WRITE_TOOL_PREFIXES = (
+    "add_",
+    "append_",
+    "apply_",
+    "commit_",
+    "create_",
+    "delete_",
+    "deploy_",
+    "edit_",
+    "execute_",
+    "insert_",
+    "install_",
+    "move_",
+    "patch_",
+    "post_",
+    "push_",
+    "put_",
+    "remove_",
+    "rename_",
+    "run_",
+    "save_",
+    "send_",
+    "set_",
+    "start_",
+    "stop_",
+    "submit_",
+    "update_",
+    "upload_",
+    "upsert_",
+    "write_",
+)
+_WRITE_TOOL_NAMES = frozenset(
+    {
+        "apply_patch",
+        "delete_file",
+        "file_editor",
+        "kill_process",
+        "terminal",
+        "write_file",
+    }
+)
+
+
+def is_write_tool(tool_name: str) -> bool:
+    """判断工具是否可能产生副作用（默认审批策略据此拦截）。
+
+    该判断只用于审批提示，不用于工具过滤；真正的工具可见性仍由
+    ``ToolBinding.allow/deny`` 决定。
+    """
+    name = (tool_name or "").strip().lower()
+    if not name:
+        return False
+    if name in _WRITE_TOOL_NAMES:
+        return True
+    return name.startswith(_WRITE_TOOL_PREFIXES)
+
+
 EventKind = Literal[
     "user_message",
     "assistant_message",
@@ -22,6 +84,11 @@ EventKind = Literal[
     "error",
     "finish",
     "handoff",
+    "approval_requested",
+    "approval_resolved",
+    "checkpoint_created",
+    "context_compressed",
+    "memory_updated",
 ]
 
 
@@ -94,6 +161,33 @@ class ToolBinding(BaseModel):
         return name in self.allow
 
 
+class ApprovalPolicy(BaseModel):
+    """工具审批策略（design D3）。
+
+    - ``destructive``（默认）：写操作与 ``ToolSpec.destructive`` 工具需要审批；
+    - ``all``：所有工具都需要审批；
+    - ``none``：不审批。
+
+    ``tools`` 是显式追加的审批工具集合，与模式取并集；只读工具在默认
+    策略下直接执行。
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: ApprovalMode = "destructive"
+    tools: frozenset[str] = Field(default_factory=frozenset)
+
+    def requires(self, tool_name: str, *, destructive: bool = False) -> bool:
+        """返回执行该工具前是否需要用户审批。"""
+        if self.mode == "none":
+            return False
+        if self.mode == "all":
+            return True
+        if tool_name in self.tools:
+            return True
+        return bool(destructive) or is_write_tool(tool_name)
+
+
 class AgentSpec(BaseModel):
     """声明式 agent 配置；运行时只依赖这个对象，不依赖具体业务代码。"""
 
@@ -104,6 +198,7 @@ class AgentSpec(BaseModel):
     description: str = ""
     system_prompt: str
     tools: ToolBinding = Field(default_factory=ToolBinding)
+    approval: ApprovalPolicy = Field(default_factory=ApprovalPolicy)
     max_loops: int = 8
     history_limit: int = 40
     temperature: float = 0.3
@@ -212,6 +307,44 @@ class HandoffEvent(_EventBase):
     reason: str = ""
 
 
+class ApprovalRequestedEvent(_EventBase):
+    kind: Literal["approval_requested"] = "approval_requested"
+    approval_id: str
+    tool: str
+    arguments_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApprovalResolvedEvent(_EventBase):
+    kind: Literal["approval_resolved"] = "approval_resolved"
+    approval_id: str
+    tool: str
+    decision: str
+    reason: str = ""
+
+
+class CheckpointCreatedEvent(_EventBase):
+    kind: Literal["checkpoint_created"] = "checkpoint_created"
+    checkpoint_id: str
+    checkpoint_kind: str
+    label: str | None = None
+
+
+class ContextCompressedEvent(_EventBase):
+    kind: Literal["context_compressed"] = "context_compressed"
+    summary_version: int = 0
+    estimated_before: int = 0
+    estimated_after: int = 0
+    degraded: bool = False
+    pruned_tool_results: int = 0
+    summarized_messages: int = 0
+
+
+class MemoryUpdatedEvent(_EventBase):
+    kind: Literal["memory_updated"] = "memory_updated"
+    count: int = 0
+    memory_ids: list[str] = Field(default_factory=list)
+
+
 Event = Annotated[
     UserMessageEvent
     | AssistantMessageEvent
@@ -219,7 +352,12 @@ Event = Annotated[
     | ToolResultEvent
     | ErrorEvent
     | FinishEvent
-    | HandoffEvent,
+    | HandoffEvent
+    | ApprovalRequestedEvent
+    | ApprovalResolvedEvent
+    | CheckpointCreatedEvent
+    | ContextCompressedEvent
+    | MemoryUpdatedEvent,
     Field(discriminator="kind"),
 ]
 

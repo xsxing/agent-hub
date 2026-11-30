@@ -2,7 +2,17 @@
 
 import datetime as dt
 
-from sqlalchemy import DateTime, ForeignKey, Identity, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Identity,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .extensions import Base
@@ -108,6 +118,8 @@ class ModelConfig(Base):
     api_key_cipher: Mapped[str] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(Text, nullable=False)
     reasoning_effort: Mapped[str] = mapped_column(Text, nullable=True)  # low/high/max
+    # 模型上下文窗口（token），供 agent 压缩预算使用；空 = 未配置
+    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # 供应商预设 id（deepseek/glm/custom）；历史配置为空时按 base_url 推导
     provider: Mapped[str] = mapped_column(Text, nullable=True)
     # 管理员"测试连接"拉到的模型列表（JSON 文本），供所有登录用户的会话切换控件使用

@@ -14,7 +14,11 @@ function buildChatBody(sessionId, message, extra = {}) {
   return body;
 }
 
-/** POST /api/agents/chat/chat → {session_id, reply} */
+/**
+ * POST /api/agents/chat/chat → 统一 run 结果
+ * `{run_id, session_id, status:"completed", reply, suggested_actions?}` 或
+ * `{run_id, session_id, status:"requires_approval", approval:{id, tool, arguments_summary, expires_at}}`
+ */
 export function sendChatMessage(sessionId, message, extra = {}) {
   return request("/api/agents/chat/chat", {
     method: "POST",
@@ -27,7 +31,7 @@ export function getChatMessages(sessionId) {
   return request(`/api/agents/chat/chat/${encodeURIComponent(sessionId)}/messages`);
 }
 
-/** POST /api/agents/resume/chat → {session_id, reply} */
+/** POST /api/agents/resume/chat → 统一 run 结果（形状同 sendChatMessage） */
 export function sendResumeChatMessage(sessionId, message, extra = {}) {
   return request("/api/agents/resume/chat", {
     method: "POST",
@@ -62,7 +66,7 @@ export function listAgents() {
   return request("/api/agents");
 }
 
-/** POST /api/agents/<name>/chat → {session_id, reply, suggested_actions?} */
+/** POST /api/agents/<name>/chat → 统一 run 结果（completed 或 requires_approval） */
 export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   const body = sessionId ? { session_id: sessionId, message } : { message };
   if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
@@ -140,4 +144,69 @@ export function getAgentUsage(agent, sessionId) {
   return request(
     `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/usage`
   );
+}
+
+// —— 会话级扩展端点：审批 / checkpoint / 上下文 ——
+// 统一以 agent + session_id 定位，返回体形状见 design.md D6。
+
+function chatSessionPath(agent, sessionId) {
+  return `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}`;
+}
+
+/**
+ * GET .../approvals?status=pending → [{id, tool, arguments_summary, expires_at}]
+ * 页面刷新后用于恢复待审批卡片。
+ */
+export function listApprovals(agent, sessionId, { status = "pending" } = {}) {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return request(`${chatSessionPath(agent, sessionId)}/approvals${query}`);
+}
+
+/**
+ * POST .../approvals/<approval_id> → 同一 run 结果
+ * body `{decision: "approve"|"reject", reason?}`；返回 completed 或下一次 requires_approval。
+ */
+export function decideApproval(agent, sessionId, approvalId, decision, reason = "") {
+  const body = { decision };
+  if (typeof reason === "string" && reason.trim()) body.reason = reason.trim();
+  return request(
+    `${chatSessionPath(agent, sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+    { method: "POST", body }
+  );
+}
+
+/** GET .../checkpoints → [{id, kind:"auto"|"manual", label, created_at, restorable}] */
+export function listCheckpoints(agent, sessionId) {
+  return request(`${chatSessionPath(agent, sessionId)}/checkpoints`);
+}
+
+/** POST .../checkpoints body `{label?}` → 新建的手动 checkpoint */
+export function createCheckpoint(agent, sessionId, label = "") {
+  const body = {};
+  if (typeof label === "string" && label.trim()) body.label = label.trim();
+  return request(`${chatSessionPath(agent, sessionId)}/checkpoints`, {
+    method: "POST",
+    body,
+  });
+}
+
+/**
+ * POST .../checkpoints/<id>/restore → 回退结果
+ * 显式确认（D9）：body 与 query 都带 confirm=true，兼容后端的任一读取方式。
+ */
+export function restoreCheckpoint(agent, sessionId, checkpointId) {
+  return request(
+    `${chatSessionPath(agent, sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore?confirm=true`,
+    { method: "POST", body: { confirm: true } }
+  );
+}
+
+/** GET .../context → 上下文占用、触发阈值与 active 摘要 */
+export function getAgentContext(agent, sessionId) {
+  return request(`${chatSessionPath(agent, sessionId)}/context`);
+}
+
+/** POST .../compact → 手动压缩一次，返回新的摘要与占用 */
+export function compactAgentContext(agent, sessionId) {
+  return request(`${chatSessionPath(agent, sessionId)}/compact`, { method: "POST" });
 }

@@ -43,6 +43,7 @@ async def test_save_and_read_masked_key(client, admin_and_user):
             "api_key": "sk-abcdef123456",
             "model": "deepseek-flash",
             "reasoning_effort": "high",
+            "context_window": 131072,
         },
         headers=bearer(admin_tokens),
     )
@@ -51,9 +52,54 @@ async def test_save_and_read_masked_key(client, admin_and_user):
     assert body["configured"] is True
     assert body["api_key_masked"].startswith("sk-a") and "****" in body["api_key_masked"]
     assert "abcdef123456" not in json.dumps(body)  # 任何字段都不含明文 key
+    assert body["context_window"] == 131072
 
     r = await client.get(CFG_URL, headers=bearer(admin_tokens))
     assert r.json()["api_key_masked"].startswith("sk-a")
+    assert r.json()["context_window"] == 131072
+
+
+async def test_context_window_saved_and_cleared(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    payload = {
+        "provider": "deepseek",
+        "api_key": "sk-context-window",
+        "model": "deepseek-chat",
+    }
+
+    r = await client.post(
+        CFG_URL, json={**payload, "context_window": "65536"}, headers=bearer(admin_tokens)
+    )
+    assert r.status_code == 200, r.json()
+    assert r.json()["context_window"] == 65536
+
+    # current 端点供 agent 使用，必须包含窗口供压缩预算读取
+    current = (await client.get(CURRENT_URL, headers=bearer(admin_tokens))).json()
+    assert current["context_window"] == 65536
+
+    # 再次保存不带窗口 = 清空为未配置（agent 回退预设/默认）
+    r = await client.post(CFG_URL, json=payload, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.json()
+    assert r.json()["context_window"] is None
+    current = (await client.get(CURRENT_URL, headers=bearer(admin_tokens))).json()
+    assert current["context_window"] is None
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True, "abc", "1.5"])
+async def test_invalid_context_window_rejected(client, admin_and_user, value):
+    admin_tokens, _ = admin_and_user
+    r = await client.post(
+        CFG_URL,
+        json={
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-x",
+            "model": "m",
+            "context_window": value,
+        },
+        headers=bearer(admin_tokens),
+    )
+    assert r.status_code == 400
+    assert "context_window" in r.json()["detail"]["message"]
 
 
 async def test_empty_api_key_keeps_old_value(client, admin_and_user):
@@ -99,6 +145,7 @@ async def test_current_fallback_to_env(client, admin_and_user, monkeypatch):
         and body["api_key"] == "sk-envkey999"
         and body["model"] == "deepseek-chat"
     )
+    assert body["context_window"] is None
 
 
 async def test_current_no_env_no_config(client, admin_and_user, monkeypatch):

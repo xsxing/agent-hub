@@ -41,7 +41,10 @@ def _to_specs() -> list[ToolSpec]:
 async def _execute(spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
     ok, payload = await call_mcp_tool(spec.name, arguments, ctx.token, ctx.tool_bridge_url)
     if ok:
-        return Observation(ok=True, text=tool_result_text(payload), data=payload)
+        # meta.data 让工具结果事件带上简历 id，checkpoint 回退可据此撤销新建简历
+        return Observation(
+            ok=True, text=tool_result_text(payload), data=payload, meta={"data": payload}
+        )
     return Observation(ok=False, text=str(payload))
 
 

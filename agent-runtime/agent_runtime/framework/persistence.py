@@ -235,7 +235,7 @@ class EventStore:
         payload = event.model_dump(mode="json")
         row = AgentEvent(
             session_id=event.session_id,
-            run_id=event.run_id,
+            run_id=event.run_id or None,
             agent=event.agent,
             kind=event.kind,
             payload=payload,

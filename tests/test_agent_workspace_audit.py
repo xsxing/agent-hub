@@ -3,7 +3,7 @@
 from agent_runtime.framework.agent import run
 from agent_runtime.framework.config import Settings
 from agent_runtime.framework.llm import FakeGateway, LLMConfig
-from agent_runtime.framework.models import AgentSpec, ToolBinding
+from agent_runtime.framework.models import AgentSpec, ApprovalPolicy, ToolBinding
 from agent_runtime.framework.tools import ToolContext
 from agent_runtime.framework.workspace import Workspace, WorkspaceToolSource
 
@@ -24,6 +24,8 @@ async def test_terminal_call_and_result_are_audited(tmp_path):
         title="审计",
         system_prompt="你是测试",
         tools=ToolBinding(sources=(source,)),
+        # 本用例只验证审计事件；审批属于独立能力的测试范围。
+        approval=ApprovalPolicy(mode="none"),
         workspace_tools=True,
     )
     ctx = ToolContext(

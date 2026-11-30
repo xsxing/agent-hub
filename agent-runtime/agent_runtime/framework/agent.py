@@ -1,7 +1,13 @@
-"""通用 agent 循环：LLM -> 工具调用 -> 观察结果 -> 继续，直到结束或达到上限。
+"""LangGraph 图运行时：prepare_context -> model -> execute_tools/finish。
 
-工具中间消息只在当前请求的内存里；调用方负责把最终的 user/assistant
-消息写入 messages 表。
+本模块替代原自研 ``while`` 循环，保留对外的 :func:`build_messages` 与
+:func:`run` 签名。图状态只包含可持久化的普通数据；请求级的 gateway、
+ToolContext、已解析工具与事件 sink 通过闭包注入，不进入 checkpoint。
+
+审批使用 LangGraph ``interrupt()``：执行写/破坏性工具前暂停，调用方用
+``Command(resume={"decision": "approve"|"reject"|"cancel", ...})`` 恢复。
+中断通过 :class:`AgentInterrupted` 抛出，应用层负责持久化待审批项并返回
+``requires_approval``；本模块不接触审批表或 API。
 """
 
 from __future__ import annotations
@@ -10,9 +16,22 @@ import inspect
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Annotated, Any, TypedDict
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
 
 from .llm import LLMConfig, LLMGateway
+from .llm_adapter import LLMGatewayChatModel, build_llm_gateway_model, message_text
 from .models import (
     AgentResult,
     AgentSpec,
@@ -29,6 +48,92 @@ from .models import (
 from .tools import ResolvedTools, ToolContext, resolve_tools
 
 LOOP_CAP_TEXT = "工具调用次数已达上限，未能完成本次请求，请简化要求后重试。"
+
+# 审批/压缩/memory 的事件扩展点：通过 ctx.extra["event_extension_sink"] 注入。
+# 这些事件暂不进入 agent_events（Event 判别联合），后续能力落地时再持久化。
+EXTENSION_APPROVAL_REQUESTED = "approval_requested"
+EXTENSION_APPROVAL_RESOLVED = "approval_resolved"
+EXTENSION_CONTEXT_COMPRESSED = "context_compressed"
+EXTENSION_MEMORY_UPDATED = "memory_updated"
+EXTENSION_EVENT_KINDS = (
+    EXTENSION_APPROVAL_REQUESTED,
+    EXTENSION_APPROVAL_RESOLVED,
+    EXTENSION_CONTEXT_COMPRESSED,
+    EXTENSION_MEMORY_UPDATED,
+)
+
+
+# 图状态 schema：字段形状见 design D1。运行元数据均可在 checkpoint 中序列化。
+class AgentGraphState(TypedDict, total=False):
+    messages: Annotated[list[Any], add_messages]
+    summary: dict[str, Any]
+    summary_version: int
+    memory: list[dict[str, Any]]
+    memory_context_tokens: int
+    cancel_requested: bool
+    run_id: str
+    session_id: str
+    agent: str
+    last_prompt_tokens: int
+    context_tokens: int
+    approval: dict[str, Any] | None
+    # 运行时内部游标（非对外契约）
+    phase: str  # loop / final
+    loop_iterations: int
+    pending_tool_calls: list[dict[str, Any]]
+    metrics: dict[str, Any]
+    executed_tools: list[str]
+    last_text: str
+    reply: str | None
+    stop_reason: str | None
+    finished: bool
+
+
+class AgentInterrupted(Exception):
+    """图在 ``interrupt()`` 处暂停；调用方应持久化审批并返回 requires_approval。"""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        interrupts: list[dict[str, Any]],
+        state: dict[str, Any] | None = None,
+        events: Iterable[Event] | None = None,
+        thread_id: str | None = None,
+    ):
+        self.run_id = run_id
+        self.session_id = session_id
+        self.interrupts = interrupts
+        self.state = state
+        self.events = list(events or [])
+        # 暂停所在的 LangGraph thread；应用层据此恢复同一 thread（编排子图也会是
+        # 子 thread，而不是会话主 thread）。
+        self.thread_id = thread_id
+        first = interrupts[0].get("value") if interrupts else {}
+        self.approval: dict[str, Any] = first if isinstance(first, dict) else {"value": first}
+        self.tool = self.approval.get("tool")
+        self.arguments_summary = self.approval.get("arguments_summary")
+        super().__init__(f"agent 运行暂停等待审批: {self.tool}")
+
+
+@dataclass
+class _GraphRuntime:
+    """一次图运行/恢复所需的请求级依赖（不进入 checkpoint）。"""
+
+    agent: AgentSpec
+    gateway: LLMGateway
+    config: LLMConfig
+    ctx: ToolContext
+    event_sink: Callable[[Event], Awaitable[None] | None] | None
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None
+    run_id: str
+    parent_run_id: str | None
+    events: list[Event] = field(default_factory=list)
+    extension_sink: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+    resolved: ResolvedTools | None = None
+    model: LLMGatewayChatModel | None = None
+    spec_by_name: dict[str, Any] = field(default_factory=dict)
 
 
 def build_messages(
@@ -50,36 +155,562 @@ def build_messages(
     )
 
 
-def _assistant_tool_call_message(content: str, tool_calls: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "role": "assistant",
-        "content": content or "",
-        "tool_calls": [
+# ---------------------------------------------------------------------------
+# 消息转换与指标
+# ---------------------------------------------------------------------------
+
+
+def _dict_to_message(row: dict[str, Any]) -> BaseMessage:
+    """把 build_messages 产出的字典转换为 LangChain 消息。
+
+    ``id`` 用于稳定身份：同一 thread 的后续轮次按 id 覆盖 system prompt，
+    而不是追加重复消息。
+    """
+    role = row.get("role")
+    content = row.get("content") or ""
+    message_id = row.get("id")
+    if role == "system":
+        return SystemMessage(content=content, id=message_id)
+    if role == "assistant":
+        tool_calls: list[dict[str, Any]] = []
+        for call in row.get("tool_calls") or []:
+            function = call.get("function") or {}
+            arguments = function.get("arguments") or "{}"
+            try:
+                parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+            except (TypeError, ValueError):
+                parsed = {}
+            tool_calls.append(
+                {
+                    "name": str(function.get("name", "")),
+                    "args": parsed if isinstance(parsed, dict) else {},
+                    "id": str(call.get("id", "")),
+                    "type": "tool_call",
+                }
+            )
+        return AIMessage(content=content, tool_calls=tool_calls, id=message_id)
+    if role == "tool":
+        return ToolMessage(
+            content=content,
+            tool_call_id=str(row.get("tool_call_id", "")),
+            id=message_id,
+        )
+    return HumanMessage(content=content, id=message_id)
+
+
+def _assistant_tool_calls(message: AIMessage) -> list[dict[str, Any]]:
+    """把 AIMessage.tool_calls 归一为图内使用的普通 dict。
+
+    适配器把非 dict 的原始参数保存在 ``additional_kwargs``；这里还原它们，
+    让 ``execute_tools`` 继续走“非法参数 -> 未知工具”的既有分支。
+    """
+    raw_arguments = (message.additional_kwargs or {}).get("raw_tool_arguments") or {}
+    calls: list[dict[str, Any]] = []
+    for index, call in enumerate(message.tool_calls):
+        arguments = raw_arguments.get(str(index), call.get("args"))
+        calls.append(
             {
-                "id": call.get("id", ""),
-                "type": "function",
-                "function": {
-                    "name": call.get("name", ""),
-                    "arguments": json.dumps(call.get("arguments", {}), ensure_ascii=False),
-                },
+                "name": str(call.get("name", "")),
+                "arguments": arguments,
+                "id": str(call.get("id", "")),
             }
-            for call in tool_calls
-        ],
+        )
+    return calls
+
+
+def _normalize_decision(value: Any) -> dict[str, Any]:
+    """把 Command(resume=...) 的恢复值归一为 {decision, reason}。"""
+    if isinstance(value, dict):
+        decision = value.get("decision", value.get("action", "reject"))
+        reason = value.get("reason", "")
+        return {"decision": str(decision).lower(), "reason": str(reason or "")}
+    if isinstance(value, bool):
+        return {"decision": "approve" if value else "reject", "reason": ""}
+    if isinstance(value, str):
+        return {"decision": value.lower(), "reason": ""}
+    return {"decision": "reject", "reason": ""}
+
+
+def summarize_arguments(arguments: Any, *, limit: int = 200) -> dict[str, Any]:
+    """生成可安全展示/落库的参数摘要：截断长值并隐藏凭据字段。"""
+    if not isinstance(arguments, dict):
+        return {"value": str(arguments)[:limit]}
+    secret_markers = ("token", "key", "secret", "password", "authorization")
+    summary: dict[str, Any] = {}
+    for key, value in arguments.items():
+        name = str(key)
+        if any(marker in name.lower() for marker in secret_markers):
+            summary[name] = "***"
+        elif isinstance(value, str):
+            summary[name] = value if len(value) <= limit else value[: limit - 3] + "..."
+        elif isinstance(value, (int, float, bool)) or value is None:
+            summary[name] = value
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                text = str(value)
+            summary[name] = text if len(text) <= limit else text[: limit - 3] + "..."
+    return summary
+
+
+def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
+    """把 AIMessage.response_metadata 中的网关指标累加到运行指标。"""
+    metadata = message.response_metadata or {}
+    usage = metadata.get("gateway_usage") or {}
+    if isinstance(usage, dict):
+        for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = usage.get(name)
+            if isinstance(value, int):
+                metrics[name] = (metrics.get(name) or 0) + value
+    cost = metadata.get("gateway_cost")
+    if cost is not None:
+        metrics["cost"] = (metrics.get("cost") or 0.0) + float(cost)
+    latency = metadata.get("gateway_latency_ms")
+    if latency is not None:
+        metrics["latency_ms"] = (metrics.get("latency_ms") or 0.0) + float(latency)
+    metrics["llm_calls"] = int(metrics.get("llm_calls") or 0) + 1
+
+
+def _usage_from_state(state: AgentGraphState) -> Usage:
+    metrics = state.get("metrics") or {}
+    return Usage(
+        prompt_tokens=metrics.get("prompt_tokens"),
+        completion_tokens=metrics.get("completion_tokens"),
+        total_tokens=metrics.get("total_tokens"),
+        cost=metrics.get("cost"),
+        latency_ms=metrics.get("latency_ms"),
+        llm_calls=int(metrics.get("llm_calls") or 0),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 事件与取消
+# ---------------------------------------------------------------------------
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+async def _emit(runtime: _GraphRuntime, event: Event) -> None:
+    runtime.events.append(event)
+    if runtime.event_sink is not None:
+        await _maybe_await(runtime.event_sink(event))
+
+
+async def _emit_extension(runtime: _GraphRuntime, kind: str, **payload: Any) -> None:
+    """写入审批/压缩/memory 的预留扩展事件（默认不落库）。"""
+    if runtime.extension_sink is None:
+        return
+    event = {
+        "kind": kind,
+        "session_id": runtime.ctx.session_id,
+        "run_id": runtime.run_id,
+        "agent": runtime.agent.name,
+        "parent_run_id": runtime.parent_run_id,
+        **payload,
+    }
+    await _maybe_await(runtime.extension_sink(event))
+
+
+async def _is_cancelled(runtime: _GraphRuntime) -> bool:
+    check = runtime.cancel_check or runtime.ctx.cancel_check
+    if check is None:
+        return False
+    result = check()
+    if inspect.isawaitable(result):
+        result = await result
+    return bool(result)
+
+
+async def _emit_error(runtime: _GraphRuntime, exc: BaseException) -> None:
+    await _emit(
+        runtime,
+        ErrorEvent(
+            session_id=runtime.ctx.session_id,
+            run_id=runtime.run_id,
+            agent=runtime.agent.name,
+            parent_run_id=runtime.parent_run_id,
+            error_kind=str(getattr(exc, "kind", "error")),
+            message=str(exc)[:500],
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 图构建
+# ---------------------------------------------------------------------------
+
+
+def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> AgentGraphState:
+    return {
+        "messages": [_dict_to_message(row) for row in messages],
+        "summary": {},
+        "summary_version": 0,
+        "memory": [],
+        "memory_context_tokens": 0,
+        "cancel_requested": False,
+        "run_id": runtime.run_id,
+        "session_id": runtime.ctx.session_id,
+        "agent": runtime.agent.name,
+        "last_prompt_tokens": 0,
+        "context_tokens": 0,
+        "approval": None,
+        "phase": "loop",
+        "loop_iterations": 0,
+        "pending_tool_calls": [],
+        "metrics": {},
+        "executed_tools": [],
+        "last_text": "",
+        "reply": None,
+        "stop_reason": None,
+        "finished": False,
     }
 
 
-def _accumulate(metrics: Usage, response) -> None:
-    usage = response.usage or {}
-    for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        value = usage.get(field)
-        if isinstance(value, int):
-            current = getattr(metrics, field)
-            setattr(metrics, field, (current or 0) + value)
-    if response.cost is not None:
-        metrics.cost = (metrics.cost or 0.0) + response.cost
-    if response.latency_ms is not None:
-        metrics.latency_ms = (metrics.latency_ms or 0.0) + response.latency_ms
-    metrics.llm_calls += 1
+def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
+    """按一次请求的依赖构建并编译状态图。
+
+    重新恢复时用同一 builder 重新编译即可继续同一 thread；state 中不含
+    请求级对象，checkpointer 只持久化 messages/summary/memory 等普通数据。
+    """
+
+    async def prepare_context(state: AgentGraphState) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if await _is_cancelled(runtime):
+            updates.update(cancel_requested=True, stop_reason="cancelled")
+        # memory/压缩的扩展点：后续任务通过 ctx.extra["prepare_context_hook"]
+        # 注入检索或压缩结果，节点本身只负责合并状态。
+        hook = (runtime.ctx.extra or {}).get("prepare_context_hook")
+        if hook is not None:
+            result = await _maybe_await(hook(state))
+            if isinstance(result, dict):
+                updates.update(result)
+        return updates
+
+    async def model_node(state: AgentGraphState) -> dict[str, Any]:
+        if await _is_cancelled(runtime):
+            return {"cancel_requested": True, "stop_reason": "cancelled"}
+        assert runtime.model is not None
+        messages = list(state.get("messages") or [])
+        message = await runtime.model.ainvoke(messages)
+        metrics = dict(state.get("metrics") or {})
+        _accumulate_message(metrics, message)
+        content = message_text(message)
+        last_text = content or state.get("last_text", "")
+        await _emit(
+            runtime,
+            AssistantMessageEvent(
+                session_id=runtime.ctx.session_id,
+                run_id=runtime.run_id,
+                agent=runtime.agent.name,
+                parent_run_id=runtime.parent_run_id,
+                content=content,
+            ),
+        )
+        updates: dict[str, Any] = {
+            "messages": [message],
+            "metrics": metrics,
+            "last_text": last_text,
+        }
+        usage = (message.response_metadata or {}).get("gateway_usage") or {}
+        prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if isinstance(prompt_tokens, int):
+            updates["last_prompt_tokens"] = prompt_tokens
+            updates["context_tokens"] = prompt_tokens
+        tool_calls = _assistant_tool_calls(message)
+        if not tool_calls:
+            updates.update(reply=content, stop_reason="completed", pending_tool_calls=[])
+            return updates
+        if state.get("phase") == "final":
+            updates.update(reply=LOOP_CAP_TEXT, stop_reason="loop_cap", pending_tool_calls=[])
+            return updates
+        iterations = int(state.get("loop_iterations") or 0) + 1
+        updates.update(pending_tool_calls=tool_calls, loop_iterations=iterations)
+        return updates
+
+    async def begin_final(state: AgentGraphState) -> dict[str, Any]:
+        return {"phase": "final"}
+
+    async def execute_tools(state: AgentGraphState) -> dict[str, Any]:
+        pending = list(state.get("pending_tool_calls") or [])
+        if not pending:
+            return {}
+        if await _is_cancelled(runtime):
+            return {"cancel_requested": True, "stop_reason": "cancelled"}
+
+        call = pending[0]
+        remaining = pending[1:]
+        name = str(call.get("name", ""))
+        arguments = call.get("arguments")
+        call_id = str(call.get("id", ""))
+        spec = runtime.spec_by_name.get(name)
+        policy = runtime.agent.approval
+
+        observation: Observation
+        executed_name: str | None = None
+        cancel = False
+        # 未知工具不会执行，无需审批；直接走“未知工具”观察。
+        needs_approval = spec is not None and policy.requires(
+            name, destructive=bool(spec.destructive)
+        )
+        if needs_approval:
+            payload = {
+                "tool": name,
+                "arguments_summary": summarize_arguments(arguments),
+                "run_id": runtime.run_id,
+            }
+            # approval_requested 由检测到 Interrupt 的应用层写入（D3）；节点在
+            # 恢复时会从头重跑，不能在这里发，否则会重复。
+            decision = _normalize_decision(interrupt(payload))
+            await _emit_extension(
+                runtime,
+                EXTENSION_APPROVAL_RESOLVED,
+                tool=name,
+                decision=decision["decision"],
+                reason=decision["reason"],
+            )
+            if decision["decision"] in ("reject", "rejected", "deny", "denied"):
+                reason = decision["reason"]
+                observation = Observation(
+                    ok=False,
+                    text="用户拒绝了该操作" + (f"：{reason}" if reason else ""),
+                )
+                await _emit_tool_events(runtime, name, arguments, call_id, observation)
+            elif decision["decision"] in ("cancel", "cancelled", "canceled"):
+                observation = Observation(ok=False, text="用户取消了该操作")
+                await _emit_tool_events(runtime, name, arguments, call_id, observation)
+                cancel = True
+            else:
+                observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
+        else:
+            observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
+
+        executed = list(state.get("executed_tools") or [])
+        if executed_name is not None:
+            executed.append(executed_name)
+        tool_message = ToolMessage(
+            content=observation.text,
+            tool_call_id=call_id,
+            name=name or None,
+        )
+        updates: dict[str, Any] = {
+            "messages": [tool_message],
+            "pending_tool_calls": remaining,
+            "executed_tools": executed,
+            "approval": None,
+        }
+        if cancel:
+            updates.update(cancel_requested=True, stop_reason="cancelled", pending_tool_calls=[])
+        return updates
+
+    async def finish_node(state: AgentGraphState) -> dict[str, Any]:
+        stop_reason = state.get("stop_reason") or "completed"
+        reply = state.get("reply")
+        if reply is None:
+            reply = state.get("last_text") or ""
+        metrics = _usage_from_state(state)
+        await _emit(
+            runtime,
+            FinishEvent(
+                session_id=runtime.ctx.session_id,
+                run_id=runtime.run_id,
+                agent=runtime.agent.name,
+                parent_run_id=runtime.parent_run_id,
+                stop_reason=stop_reason,  # type: ignore[arg-type]
+                usage=metrics,
+            ),
+        )
+        return {
+            "reply": reply,
+            "stop_reason": stop_reason,
+            "finished": True,
+            "pending_tool_calls": [],
+        }
+
+    def route_after_prepare(state: AgentGraphState) -> str:
+        return "finish" if state.get("cancel_requested") else "model"
+
+    def route_after_model(state: AgentGraphState) -> str:
+        if state.get("stop_reason"):
+            return "finish"
+        return "execute_tools" if state.get("pending_tool_calls") else "finish"
+
+    def route_after_tools(state: AgentGraphState) -> str:
+        if state.get("cancel_requested") or state.get("stop_reason") == "cancelled":
+            return "finish"
+        if state.get("pending_tool_calls"):
+            return "execute_tools"
+        if int(state.get("loop_iterations") or 0) >= runtime.agent.max_loops:
+            return "begin_final"
+        return "model"
+
+    builder = StateGraph(AgentGraphState)
+    builder.add_node("prepare_context", prepare_context)
+    builder.add_node("model", model_node)
+    builder.add_node("execute_tools", execute_tools)
+    builder.add_node("begin_final", begin_final)
+    builder.add_node("finish", finish_node)
+    builder.add_edge(START, "prepare_context")
+    builder.add_conditional_edges(
+        "prepare_context", route_after_prepare, {"model": "model", "finish": "finish"}
+    )
+    builder.add_conditional_edges(
+        "model", route_after_model, {"execute_tools": "execute_tools", "finish": "finish"}
+    )
+    builder.add_conditional_edges(
+        "execute_tools",
+        route_after_tools,
+        {
+            "execute_tools": "execute_tools",
+            "model": "model",
+            "begin_final": "begin_final",
+            "finish": "finish",
+        },
+    )
+    builder.add_edge("begin_final", "model")
+    builder.add_edge("finish", END)
+    if checkpointer is not None:
+        return builder.compile(checkpointer=checkpointer)
+    return builder.compile()
+
+
+async def _emit_tool_events(
+    runtime: _GraphRuntime,
+    name: str,
+    arguments: Any,
+    call_id: str,
+    observation: Observation,
+) -> None:
+    await _emit(
+        runtime,
+        ToolCallEvent(
+            session_id=runtime.ctx.session_id,
+            run_id=runtime.run_id,
+            agent=runtime.agent.name,
+            parent_run_id=runtime.parent_run_id,
+            tool_name=name,
+            arguments=arguments if isinstance(arguments, dict) else {},
+            tool_call_id=call_id,
+        ),
+    )
+    await _emit(
+        runtime,
+        ToolResultEvent(
+            session_id=runtime.ctx.session_id,
+            run_id=runtime.run_id,
+            agent=runtime.agent.name,
+            parent_run_id=runtime.parent_run_id,
+            tool_name=name,
+            tool_call_id=call_id,
+            ok=observation.ok,
+            text=observation.text,
+            meta=observation.meta,
+        ),
+    )
+
+
+async def _run_tool(
+    runtime: _GraphRuntime,
+    name: str,
+    arguments: Any,
+    call_id: str,
+) -> tuple[Observation, str | None]:
+    """执行单个工具；事件、allow/deny 与异常语义与迁移前一致。"""
+    executed_name: str | None = None
+    if runtime.resolved is not None and runtime.resolved.has(name) and isinstance(arguments, dict):
+        executed_name = name
+        observation = await runtime.resolved.execute(name, arguments, runtime.ctx)
+    else:
+        # 未知工具与非法参数都回“未知工具”，让模型自纠。
+        observation = Observation(ok=False, text=f"未知工具: {name}")
+    await _emit_tool_events(runtime, name, arguments, call_id, observation)
+    return observation, executed_name
+
+
+# ---------------------------------------------------------------------------
+# 运行时装配
+# ---------------------------------------------------------------------------
+
+
+def _make_runtime(
+    agent: AgentSpec,
+    gateway: LLMGateway,
+    config: LLMConfig,
+    ctx: ToolContext,
+    *,
+    event_sink: Callable[[Event], Awaitable[None] | None] | None,
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None,
+    run_id: str,
+    parent_run_id: str | None,
+) -> _GraphRuntime:
+    extra = ctx.extra or {}
+    return _GraphRuntime(
+        agent=agent,
+        gateway=gateway,
+        config=config,
+        ctx=ctx,
+        event_sink=event_sink,
+        cancel_check=cancel_check,
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+        extension_sink=extra.get("event_extension_sink"),
+    )
+
+
+async def _prepare_runtime(runtime: _GraphRuntime) -> None:
+    runtime.resolved = await resolve_tools(runtime.agent.tools, runtime.ctx)
+    runtime.spec_by_name = {spec.name: spec for spec in runtime.resolved.specs}
+    runtime.model = build_llm_gateway_model(
+        runtime.gateway,
+        runtime.config,
+        runtime.resolved.openai_definitions() or None,
+    )
+
+
+def _resolve_checkpointer(ctx: ToolContext, checkpointer: Any | None) -> Any | None:
+    if checkpointer is not None:
+        return checkpointer
+    return (ctx.app_config or {}).get("LANGGRAPH_CHECKPOINTER")
+
+
+def _run_config(runtime: _GraphRuntime, thread_id: str) -> dict[str, Any]:
+    return {
+        "configurable": {"thread_id": thread_id},
+        # 一次工具调用一个 super-step；预留足够余量避免图递归上限误伤。
+        "recursion_limit": max(25, runtime.agent.max_loops * 8 + 10),
+    }
+
+
+def _extract_interrupts(state: Any) -> list[dict[str, Any]]:
+    if not isinstance(state, dict):
+        return []
+    raw = state.get("__interrupt__") or []
+    interrupts: list[dict[str, Any]] = []
+    for item in raw:
+        interrupts.append(
+            {
+                "id": getattr(item, "id", None),
+                "value": getattr(item, "value", item),
+            }
+        )
+    return interrupts
+
+
+def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentResult:
+    reply = state.get("reply")
+    if reply is None:
+        reply = state.get("last_text") or ""
+    return AgentResult(
+        reply=reply,
+        executed_tools=list(state.get("executed_tools") or []),
+        events=list(runtime.events),
+        stop_reason=state.get("stop_reason") or "completed",  # type: ignore[arg-type]
+        metrics=_usage_from_state(state),
+    )
 
 
 async def run(
@@ -93,168 +724,152 @@ async def run(
     cancel_check: Callable[[], bool | Awaitable[bool]] | None = None,
     run_id: str | None = None,
     parent_run_id: str | None = None,
+    checkpointer: Any | None = None,
+    thread_id: str | None = None,
+    input_state: dict[str, Any] | None = None,
 ) -> AgentResult:
     """异步执行一次 agent 运行。
 
-    messages 首条应是 system，末条是本次用户消息。任何未捕获异常都会先
-    写入 error 事件再向上抛，便于持久化排障；应用层负责映射 HTTP 状态。
-    event_sink 可以是同步或 async callable（持久化层是 async）。
+    messages 首条应是 system，末条是本次用户消息。需要审批时抛出
+    :class:`AgentInterrupted`（图状态已写入 checkpointer），调用方用
+    :func:`resume` 恢复。checkpointer 未显式传入时读取
+    ``ctx.app_config["LANGGRAPH_CHECKPOINTER"]``。
+
+    ``input_state`` 供同一 thread 的后续轮次使用：只传增量状态（新用户消息、
+    运行元数据），由 LangGraph 的 add_messages reducer 合并到既有 checkpoint，
+    避免把完整历史重复追加。
     """
     run_id = run_id or str(uuid.uuid4())
-    events: list[Event] = []
-    executed: list[str] = []
-    metrics = Usage()
-    last_text = ""
-
-    async def emit(event: Event) -> None:
-        events.append(event)
-        if event_sink is not None:
-            result = event_sink(event)
-            if inspect.isawaitable(result):
-                await result
-
-    async def cancelled() -> bool:
-        check = cancel_check or ctx.cancel_check
-        if check is None:
-            return False
-        result = check()
-        if inspect.isawaitable(result):
-            result = await result
-        return bool(result)
-
-    def result(reply: str, stop_reason: str) -> AgentResult:
-        return AgentResult(
-            reply=reply,
-            executed_tools=executed,
-            events=events,
-            stop_reason=stop_reason,  # type: ignore[arg-type]
-            metrics=metrics,
-        )
-
-    async def finish(reply: str, stop_reason: str) -> AgentResult:
-        await emit(
-            FinishEvent(
-                session_id=ctx.session_id,
-                run_id=run_id,
-                agent=agent.name,
-                parent_run_id=parent_run_id,
-                stop_reason=stop_reason,  # type: ignore[arg-type]
-                usage=metrics,
-            )
-        )
-        return result(reply, stop_reason)
-
-    resolved: ResolvedTools | None = None
+    runtime = _make_runtime(
+        agent,
+        gateway,
+        config,
+        ctx,
+        event_sink=event_sink,
+        cancel_check=cancel_check,
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+    )
     try:
-        if messages and messages[-1].get("role") == "user":
-            await emit(
+        last = messages[-1] if messages else None
+        if last and last.get("role") == "user":
+            await _emit(
+                runtime,
                 UserMessageEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
                     agent=agent.name,
                     parent_run_id=parent_run_id,
-                    content=str(messages[-1].get("content", "")),
-                )
+                    content=str(last.get("content", "")),
+                ),
             )
-
-        if await cancelled():
-            return await finish(last_text, "cancelled")
-
-        resolved = await resolve_tools(agent.tools, ctx)
-        tool_schema = resolved.openai_definitions()
-
-        for _ in range(agent.max_loops):
-            if await cancelled():
-                return await finish(last_text, "cancelled")
-            response = await gateway.chat(messages, tool_schema or None, config)
-            _accumulate(metrics, response)
-            if response.content:
-                last_text = response.content
-            await emit(
-                AssistantMessageEvent(
+        if await _is_cancelled(runtime):
+            await _emit(
+                runtime,
+                FinishEvent(
                     session_id=ctx.session_id,
                     run_id=run_id,
                     agent=agent.name,
                     parent_run_id=parent_run_id,
-                    content=response.content or "",
-                )
+                    stop_reason="cancelled",
+                ),
             )
-            if not response.tool_calls:
-                return await finish(response.content or "", "completed")
+            return AgentResult(
+                reply="",
+                events=list(runtime.events),
+                stop_reason="cancelled",
+            )
 
-            messages.append(
-                _assistant_tool_call_message(response.content or "", response.tool_calls)
-            )
-            for call in response.tool_calls:
-                name = str(call.get("name", ""))
-                arguments = call.get("arguments")
-                call_id = str(call.get("id", ""))
-                await emit(
-                    ToolCallEvent(
-                        session_id=ctx.session_id,
-                        run_id=run_id,
-                        agent=agent.name,
-                        parent_run_id=parent_run_id,
-                        tool_name=name,
-                        arguments=arguments if isinstance(arguments, dict) else {},
-                        tool_call_id=call_id,
-                    )
-                )
-                if resolved.has(name) and isinstance(arguments, dict):
-                    executed.append(name)
-                    observation = await resolved.execute(name, arguments, ctx)
-                else:
-                    # 未知工具与非法参数都回“未知工具”，让模型自纠。
-                    observation = Observation(ok=False, text=f"未知工具: {name}")
-                await emit(
-                    ToolResultEvent(
-                        session_id=ctx.session_id,
-                        run_id=run_id,
-                        agent=agent.name,
-                        parent_run_id=parent_run_id,
-                        tool_name=name,
-                        tool_call_id=call_id,
-                        ok=observation.ok,
-                        text=observation.text,
-                        meta=observation.meta,
-                    )
-                )
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": observation.text,
-                    }
-                )
-
-        # 最后一搏：不再执行工具，模型给纯文本就用它，否则告知已达上限
-        if await cancelled():
-            return await finish(last_text, "cancelled")
-        response = await gateway.chat(messages, tool_schema or None, config)
-        _accumulate(metrics, response)
-        if response.content:
-            last_text = response.content
-        await emit(
-            AssistantMessageEvent(
-                session_id=ctx.session_id,
+        await _prepare_runtime(runtime)
+        saver = _resolve_checkpointer(ctx, checkpointer)
+        effective_thread = thread_id or (ctx.extra or {}).get("langgraph_thread_id") or run_id
+        graph = _compile_graph(runtime, saver)
+        start_state = input_state if input_state is not None else _initial_state(messages, runtime)
+        state = await graph.ainvoke(start_state, _run_config(runtime, effective_thread))
+        interrupts = _extract_interrupts(state)
+        if interrupts:
+            raise AgentInterrupted(
                 run_id=run_id,
-                agent=agent.name,
-                parent_run_id=parent_run_id,
-                content=response.content or "",
-            )
-        )
-        if response.tool_calls:
-            return await finish(LOOP_CAP_TEXT, "loop_cap")
-        return await finish(response.content or "", "completed")
-    except Exception as exc:
-        await emit(
-            ErrorEvent(
                 session_id=ctx.session_id,
-                run_id=run_id,
-                agent=agent.name,
-                parent_run_id=parent_run_id,
-                error_kind=str(getattr(exc, "kind", "error")),
-                message=str(exc)[:500],
+                interrupts=interrupts,
+                state=state,
+                events=runtime.events,
+                thread_id=effective_thread,
             )
-        )
+        return _to_agent_result(state, runtime)
+    except AgentInterrupted:
         raise
+    except Exception as exc:
+        await _emit_error(runtime, exc)
+        raise
+
+
+async def resume(
+    agent: AgentSpec,
+    gateway: LLMGateway,
+    config: LLMConfig,
+    ctx: ToolContext,
+    resume_value: Any,
+    *,
+    event_sink: Callable[[Event], Awaitable[None] | None] | None = None,
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None = None,
+    run_id: str | None = None,
+    parent_run_id: str | None = None,
+    checkpointer: Any | None = None,
+    thread_id: str | None = None,
+) -> AgentResult:
+    """用 ``Command(resume=resume_value)`` 恢复暂停在同一 thread 上的图。
+
+    ``thread_id``（或 ``ctx.extra["langgraph_thread_id"]``）必须与首次运行
+    一致；``run_id`` 建议沿用首次运行，保证事件归属与运行记录一致。
+    """
+    saver = _resolve_checkpointer(ctx, checkpointer)
+    if saver is None:
+        raise RuntimeError("恢复 agent 运行需要 LangGraph checkpointer")
+    effective_thread = thread_id or (ctx.extra or {}).get("langgraph_thread_id") or run_id
+    if not effective_thread:
+        raise RuntimeError("恢复 agent 运行需要 thread_id 或 run_id")
+    run_id = run_id or effective_thread
+    runtime = _make_runtime(
+        agent,
+        gateway,
+        config,
+        ctx,
+        event_sink=event_sink,
+        cancel_check=cancel_check,
+        run_id=run_id,
+        parent_run_id=parent_run_id,
+    )
+    try:
+        await _prepare_runtime(runtime)
+        graph = _compile_graph(runtime, saver)
+        state = await graph.ainvoke(
+            Command(resume=resume_value),
+            _run_config(runtime, effective_thread),
+        )
+        interrupts = _extract_interrupts(state)
+        if interrupts:
+            raise AgentInterrupted(
+                run_id=run_id,
+                session_id=ctx.session_id,
+                interrupts=interrupts,
+                state=state,
+                events=runtime.events,
+                thread_id=effective_thread,
+            )
+        return _to_agent_result(state, runtime)
+    except AgentInterrupted:
+        raise
+    except Exception as exc:
+        await _emit_error(runtime, exc)
+        raise
+
+
+__all__ = [
+    "AgentGraphState",
+    "AgentInterrupted",
+    "LOOP_CAP_TEXT",
+    "build_messages",
+    "resume",
+    "run",
+]

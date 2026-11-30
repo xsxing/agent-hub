@@ -395,8 +395,21 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 | POST | `/api/knowledge/search` | 直接检索可读知识库 `{kb_ids, query, top_k?}`，返回 `{chunks}`；需 `can_read`，embedding 不可用返回 503 |
 | GET | `/api/knowledge/status` | embedding 是否配置（不发起网络请求） |
 
-`chat` / `resume` 现已开启知识库与技能：`POST /api/agents/<name>/chat` 与旧 `/api/chat`、
-`/api/resume/chat` 均接受 `kb_ids` / `skill_ids`；不传时保持原有行为，消息/模型配置端点保持兼容。
+`chat` / `resume` 现已开启知识库与技能：统一入口 `POST /api/agents/<name>/chat` 接受
+`kb_ids` / `skill_ids`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
+
+### LangGraph 运行时与新增能力
+
+- 运行时：`framework/agent.py` 使用 LangGraph `StateGraph`（`prepare_context -> model -> execute_tools`），
+  session 映射到 `langgraph_thread_id`，状态由 Postgres checkpointer 持久化；编排使用子图。
+- 审批：写/破坏性工具通过 `interrupt()` 暂停，聊天返回 `status=requires_approval`，
+  `POST .../approvals/<id>` 用 `Command(resume=...)` 恢复；超时默认 600s，
+  超时后按拒绝恢复图并继续（令牌加密保存，决策/超时后清除）。
+- Checkpoint：成功 run 自动创建，支持手动创建与回退；回退截断后续消息/事件，
+  并从目标 LangGraph checkpoint 复制完整图状态到新 thread 继续。
+- Memory：用户级 LangGraph Store，成功 run 后后台提炼，`/api/memories` 管理，注入受 token 预算限制。
+- 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；`/context` 查看、`/compact` 手动压缩。
+- 模型配置新增 `context_window` 字段；未配置时按供应商预设/保守默认值计算。
 
 ## 9. 运维与部署
 
