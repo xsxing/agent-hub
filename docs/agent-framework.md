@@ -1,27 +1,34 @@
-# 自研 agent 框架（Agent Runtime）
+# LangGraph agent 运行时（Agent Runtime）
 
-这套框架参考 OpenHands 的 custom agent 模式，但不引入 `openhands-sdk`：
-agent 由**系统提示词 + 工具集 + 模型配置**声明，运行时负责工具循环、事件、
-持久化与编排。
+Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型：agent 由
+**系统提示词 + 工具集 + 模型配置**声明，图状态由 Postgres checkpointer 持久化；
+运行时负责模型/工具节点、审批 interrupt/resume、checkpoint/回退、memory、
+上下文压缩与编排。
 
 ## 1. 分层
 
 ```
 agent-runtime/agent_runtime/
 ├── framework/
-│   ├── models.py         pydantic: Action / Observation / Event / ToolSpec / AgentSpec / AgentResult
-│   ├── agent.py          通用循环 run() + build_messages()
-│   ├── tools.py          ToolSource 协议、静态/REST/fastmcp 工具源、绑定解析
-│   ├── llm.py            LLMGateway 协议、litellm 实现、OpenAI 兼容兜底
+│   ├── models.py         pydantic: Event / ToolSpec / AgentSpec / AgentResult / ApprovalPolicy
+│   ├── agent.py          LangGraph StateGraph：prepare_context -> model -> execute_tools
+│   ├── llm_adapter.py    BaseChatModel 适配现有 LLMGateway
+│   ├── tools.py          ToolSource 协议、静态/REST 工具源、绑定解析
 │   ├── persistence.py    RunStore / EventStore / FileStore / 过期清理
 │   ├── workspace.py      会话工作区 + 工作区工具的 sandbox 客户端（容器内执行）
-│   ├── orchestration.py  delegate / handoff / planner-executor
+│   ├── orchestration.py  delegate / handoff / planner-executor 编排子图
 │   └── presets/          chat / resume / general / planning
+├── approvals/            ApprovalStore / 审批 API / 超时 sweeper / 令牌加密
+├── checkpoints/          CheckpointStore / 回退 / LangGraph 状态复制 / 简历快照
+├── context/              token 预算 / 工具结果清理 / 结构化摘要 / context API
+├── memory/               LangGraph Store memory / 提炼 / 管理 API
+├── graph_persistence.py  checkpointer/store 生命周期
+├── setup_langgraph.py    部署迁移：初始化 LangGraph checkpointer/store 表
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
 ├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge
 ├── kb_worker.py          异步入库 worker（python -m agent_runtime.kb_worker）
 ├── agents.py             AGENTS 注册表
-└── app.py                FastAPI 端点（薄封装）
+└── app.py                FastAPI 端点（统一 run 响应 + 新能力路由）
 ```
 
 ## 2. Agent 注册表与 preset
@@ -57,32 +64,31 @@ POST /api/agents/<name>/chat
         └── 超过 15 分钟的遗留 running 自动置为 error
         │
         ▼
-[4] 取 messages 历史；追加本次 user 消息
+[4] 追加本次 user 消息；thread_id = sessions.langgraph_thread_id
         │
         ▼
-[5] build_messages(system + 最近 N 条 + 本次消息)
+[5] LangGraph StateGraph：
+        prepare_context（memory 注入 + 上下文压缩）
+          -> model（LLMGateway 适配器）
+          -> execute_tools（写/破坏性工具先 interrupt）
+               ├── 需要审批 -> 返回 status=requires_approval
+               └── 不需要 -> 执行工具 -> 回到 model
         │
         ▼
-[6] 选择网关：litellm / OpenAI 兼容 / 测试注入 fake
+[6] 每条事件写 agent_events；RunStore.finish(status, metrics)
         │
         ▼
-[7] 工具循环（最多 max_loops）：
-        LLM.chat(tools)
-          ├── 无 tool_calls ──▶ 完成
-          └── 有 tool_calls
-                ├── ToolSource.execute()
-                │     └── client REST ──MCP──▶ server /mcp
-                └── 回填 tool 消息，继续
+[7] messages 追加 assistant；resume 追加 suggested_actions
         │
         ▼
-[8] 每条事件写 agent_events；RunStore.finish(status, metrics)
+[8] 自动创建 checkpoint（消息/事件游标 + 简历/资源/摘要快照）
         │
         ▼
-[9] messages 追加 assistant；resume 追加 suggested_actions
-        │
-        ▼
-返回 {session_id, reply, ...}
+{run_id, session_id, status:"completed", reply, suggested_actions?}
+{run_id, session_id, status:"requires_approval", approval}
 ```
+
+审批决策端点用 `Command(resume=...)` 恢复同一 thread，返回同一结构；超时按拒绝恢复图。
 
 - 工具调用统一经 Tool Bridge `POST /api/tools/<name>/call`。
 - 业务失败用 `Observation(ok=False)` 回填，不抛异常；传输/认证失败向上抛，
@@ -239,8 +245,14 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | 表 | 用途 |
 |---|---|
 | `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
-| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff） |
+| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory 扩展事件） |
+| `agent_checkpoints` | 产品级 checkpoint：LangGraph thread/checkpoint id、消息/事件游标与领域快照 |
+| `agent_approvals` | 工具审批：pending/approved/rejected/expired/cancelled、暂停 thread、加密令牌 |
+| `session_summaries` | 上下文摘要：每会话一条 active、版本与覆盖游标 |
+| `agent_memory_settings` | 每用户 memory 总开关（memory 条目本身在 LangGraph Store） |
 | `agent_files` | 数据库版 FileStore（按会话隔离） |
+| LangGraph 自有表 | `checkpoints` / `store` 等由 `agent_runtime.setup_langgraph` 初始化 |
+| `model_configs.context_window` | 模型上下文窗口，供压缩预算使用 |
 | `skills` | 用户上传技能：元数据、正文、frontmatter、私有/共享 |
 | `skill_files` | 技能包附属资源（按技能隔离，二进制存储） |
 | `session_skills` | 会话-技能绑定与选择顺序（`position`） |
@@ -250,8 +262,8 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
 
-`messages` 仍是旧历史接口的视图，只存最终 user/assistant 两条；工具中间消息
-只在 `agent_events` 里。
+`sessions` 额外保存 `langgraph_thread_id`；`messages` 只存最终 user/assistant 问答，
+工具中间消息与状态只在 `agent_events` 和 LangGraph checkpointer 里。
 
 ## 5. Workspace 与内置工具
 
@@ -488,6 +500,9 @@ docker compose exec -T agent-runtime python -c \
   workspace）。sandbox 挂载 Docker socket，属于高权限服务，启用前请完成隔离与安全验证。
 
 ## 10. 性能观测（本机实测）
+
+> 以下数值是 LangGraph 迁移前的基线；迁移后新增 checkpointer、审批与压缩节点，
+> 启动时间、镜像体积与推理链路的耗时需以最新压测为准。
 
 | 指标 | 实测值 | 说明 |
 |---|---|---|

@@ -1,8 +1,9 @@
 # Agent Hub（agent-hub）：Hub Server + Tool Bridge + Agent Runtime + Web Console
 
 单仓库内的三个后端服务、gateway、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
-Agent Runtime 内置自研 agent 框架（不依赖 `openhands-sdk`）：agent 由"系统提示词 + 工具集 + 模型配置"声明，
-支持事件持久化、工作区工具（按会话容器隔离执行）与 planner/executor 编排。
+Agent Runtime 基于 LangGraph：agent 由"系统提示词 + 工具集 + 模型配置"声明，
+状态由 Postgres checkpointer 持久化，支持事件、审批、checkpoint/回退、用户级 memory、
+上下文压缩、工作区工具（按会话容器隔离执行）与 planner/executor 编排。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
@@ -312,10 +313,10 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，
   提示去 `/settings` 配置（这是"运行期可配"后的语义变化）。
 
-### 自研 agent 框架（多 agent / 事件 / 编排）
+### LangGraph agent 运行时（多 agent / 事件 / 编排）
 
-Agent Runtime在 2026-11 起自研了一层轻量 agent 框架（不依赖 `openhands-sdk`），
-agent 由"系统提示词 + 工具集 + 模型配置"声明：
+Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
+"系统提示词 + 工具集 + 模型配置"声明，图状态由 Postgres checkpointer 持久化：
 
 | preset | 说明 |
 |---|---|
@@ -741,7 +742,7 @@ uv run pre-commit run --all-files
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-600 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
+650+ 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、
 工具注册、MCP 端点的 JSON-RPC 行为与标准 MCP 传输（Streamable HTTP / SSE）、resources、
 prompts、进度通知与 401、Tool Bridge MCP 会话池（复用/TTL/LRU/错误回收/并发/token 隔离）、
 agent 服务（含数据库弹性回归、生产配置路径回归、MCP 客户端的代理环境隔离）、集成测试
@@ -757,9 +758,10 @@ Hub Server + Tool Bridge 真跑在随机端口，agent 用 FastAPI ASGI 测试�
 工作区沙箱用例覆盖容器参数、`--network none`、只读根/非 root、路径逃逸、
 资源限制、跨会话隔离与 sandbox 故障降级。
 
-新增的 agent 框架用例覆盖：pydantic 模型/事件、通用循环、litellm 与 OpenAI 兼容网关、
-REST/fastmcp 工具源、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与
-配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实
+新增的 agent 运行用例覆盖：pydantic 模型/事件、LangGraph 图运行时、litellm 与 OpenAI 兼容网关、
+REST 工具源、checkpoint/回退与状态复制、审批 interrupt/resume 与超时、memory 提炼/注入、
+上下文压缩、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与配额、
+Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实
 Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/去重/分页权限/失败重试/取消/stale/多 worker 领取（`tests/test_knowledge_jobs.py`）。
 
 ## 目录结构
