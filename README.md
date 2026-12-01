@@ -11,7 +11,7 @@ Agent Runtime 基于 LangGraph：agent 由"系统提示词 + 工具集 + 模型�
 | `tool-bridge/` | Tool Bridge：调用方，进程内复用 MCP 会话调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
 | `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
 | `sandbox/` | 工作区沙箱：按 `(user_id, workspace_id)` 创建/复用隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
-| `web-console/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
+| `web-console/` | Web Console：Vue 3 前端源码（统一对话 `/agents/chat`、简历工作台、技能、知识库、设置与用户） | 5173（Vite dev） |
 | `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 与 MCP（`/mcp`、`/sse`、`/messages/`）反向代理（整套应用唯一入口） | 8080 |
 
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
@@ -21,9 +21,9 @@ Agent Runtime 基于 LangGraph：agent 由"系统提示词 + 工具集 + 模型�
 
 ## 界面预览
 
-![Agent Hub 聊天页：知识库与技能检索](docs/images/app-chat.png)
+![Agent Hub 对话页：知识库与技能检索](docs/images/app-chat.png)
 
-> 截图来自远端真实运行环境：聊天页绑定「退款政策」技能和「产品知识库」，回答带 `[1]` 引用。
+> 截图来自远端真实运行环境：对话页绑定「退款政策」技能和「产品知识库」，回答带 `[1]` 引用。
 
 ```
 浏览器 / MCP 客户端
@@ -46,7 +46,7 @@ gateway/nginx :8080
 
 ```
 ┌────────────────────────────── 浏览器 ──────────────────────────────┐
-│  Vue 3 前端：聊天 / 简历工作台 / 助手（/agents）/ 设置 / 用户      │
+│  Vue 3 前端：对话（/agents/chat）/ 简历工作台 / 技能 / 知识库      │
 └────────────────────────────────┬───────────────────────────────────┘
                                  │ 同源 HTTP
                     ┌────────────▼────────────┐
@@ -308,7 +308,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 3. GLM 不支持思考等级（页面自动隐藏）；供应商 `/models` 不可用时用内置清单兜底。
 4. 换供应商后保存必须重新填 Key（旧 Key 通常对新供应商无效）。
 5. 打开 `/agents` 进入通用 agent 页：可切换 `chat` / `resume` / `general` / `planner` /
-   `executor` / `planning`，每个 agent 的会话相互隔离；`/chat`、`/resume` 保留原有页面。
+   `executor` / `planning`，每个 agent 的会话相互隔离；`/chat` 重定向到统一对话页 `/agents/chat`，`/resume` 保留独立简历工作台。
 
 ### Agent Runtime 说明
 
@@ -385,7 +385,7 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
 
 #### 聊天 / 简历会话的知识库、技能与 `/` 触发
 
-- 聊天页与简历工作台都可在发送前多选知识库和技能：请求携带 `kb_ids` / `skill_ids`，按会话保存；
+- 对话页与简历工作台都可在发送前多选知识库和技能：请求携带 `kb_ids` / `skill_ids`，按会话保存；
   重新打开会话时从 `/api/agents/<chat|resume>/chat/<sid>/resources` 恢复选中项。**不选择任何资源时
   发送空数组，清除该会话的资源绑定；行为与改动前一致**（普通聊天 / 普通简历助手）。
 - 输入框开头（允许前导空白）输入 `/` 弹出当前可用技能并继续输入过滤；选中后该技能加入当前会话
@@ -400,7 +400,7 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
 
 ## 用户管理与模型配置（/users、/settings）
 
-顶栏主航只保留聊天 / 简历工作台 / 助手 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「用户管理」「记忆」「退出登录」，普通用户看不到两个管理项，非管理员访问由路由守卫送回 `/chat`。
+顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「用户管理」「记忆」「退出登录」，普通用户看不到两个管理项，非管理员访问由路由守卫送回 `/agents/chat`。
 
 **`/settings`（管理员）**——全局模型配置，单份存 PostgreSQL：
 
@@ -426,7 +426,7 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
 
 > 截图位：`docs/screenshots/users.png`（待补）
 
-**会话级覆盖**：聊天页与简历页头部有"模型 / 思考"两个下拉（仅在全局配置已保存时显示）。
+**会话级覆盖**：对话页与简历页头部有"模型 / 思考"两个下拉（仅在全局配置已保存时显示）。
 改动只写当前会话的覆盖（`PATCH .../model-config`），其他会话与全局配置不受影响；
 "新建会话"回到全局值；尚未发消息（没有会话）时控件禁用。全局供应商不支持思考等级
 （如 GLM）时，控件只显示模型选择。

@@ -10,14 +10,12 @@ import { ApiError } from "../api";
 import { getSessionMeta } from "../api/workspaces";
 import { useWorkspaceStore } from "../stores/workspace";
 
-/** 由 agent 名称得到页面路由（chat/resume 是固定页面，其余走 /agents/:name） */
+/** 由 agent 名称得到页面路由（resume 保留独立工作台，其余走统一 /agents/:name） */
 export function sessionRoute(agent, workspaceId = "", sessionId = "") {
   const path =
-    agent === "chat"
-      ? "/chat"
-      : agent === "resume"
-        ? "/resume"
-        : `/agents/${encodeURIComponent(agent || "")}`;
+    agent === "resume"
+      ? "/resume"
+      : `/agents/${encodeURIComponent(agent || "chat")}`;
   const query = {};
   if (workspaceId) query.workspace = workspaceId;
   if (sessionId) query.session = sessionId;

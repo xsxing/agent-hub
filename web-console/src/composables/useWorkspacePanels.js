@@ -1,5 +1,5 @@
 // 工作区相关弹窗（删除确认 / 移动会话 / 文件抽屉）的共享状态与动作。
-// ChatView、ResumeView、AgentView 复用，避免三处重复实现（tasks 5.2–5.4）。
+// 统一对话页（AgentView）与 ResumeView 复用，避免重复实现（tasks 5.2–5.4）。
 import { computed, ref } from "vue";
 import { useWorkspaceStore } from "../stores/workspace";
 

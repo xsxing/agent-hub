@@ -1,7 +1,6 @@
 import { createRouter, createWebHistory } from "vue-router";
 import { useAuthStore } from "./stores/auth";
 import LoginView from "./views/LoginView.vue";
-import ChatView from "./views/ChatView.vue";
 import ResumeView from "./views/ResumeView.vue";
 import AgentView from "./views/AgentView.vue";
 import SkillsView from "./views/SkillsView.vue";
@@ -14,9 +13,10 @@ import MemoryView from "./views/MemoryView.vue";
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: "/", redirect: "/chat" },
+    { path: "/", redirect: "/agents/chat" },
     { path: "/login", name: "login", component: LoginView },
-    { path: "/chat", name: "chat", component: ChatView },
+    // 聊天与助手已合并：/chat 兼容重定向到统一对话页
+    { path: "/chat", redirect: "/agents/chat" },
     { path: "/resume", name: "resume", component: ResumeView },
     { path: "/agents/:name?", name: "agents", component: AgentView },
     { path: "/skills", name: "skills", component: SkillsView },
@@ -25,7 +25,7 @@ const router = createRouter({
     { path: "/memories", name: "memories", component: MemoryView },
     { path: "/settings", name: "settings", component: SettingsView, meta: { admin: true } },
     { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
-    { path: "/:pathMatch(.*)*", redirect: "/chat" },
+    { path: "/:pathMatch(.*)*", redirect: "/agents/chat" },
   ],
 });
 
@@ -37,12 +37,12 @@ router.beforeEach((to) => {
   if (to.path !== "/login" && !auth.accessToken) {
     return { path: "/login", query: { redirect: to.fullPath } };
   }
-  // 管理员页面：非管理员重定向到 /chat
+  // 管理员页面：非管理员重定向到统一对话页
   if (to.meta.admin && auth.user?.role !== "admin") {
-    return { path: "/chat" };
+    return { path: "/agents/chat" };
   }
   if (to.path === "/login" && auth.accessToken) {
-    return { path: "/chat" };
+    return { path: "/agents/chat" };
   }
   return true;
 });

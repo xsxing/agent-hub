@@ -55,6 +55,14 @@ const activeSessionId = computed(() =>
   typeof route.query.session === "string" ? route.query.session : ""
 );
 
+// 当前会话标题：侧栏会话列表里已有 AI 标题/回退标题
+const activeSessionTitle = computed(() => {
+  const sid = activeSessionId.value;
+  if (!sid) return "";
+  const found = store.sessions.find((session) => session.sessionId === sid);
+  return found ? found.title : "";
+});
+
 function selectedAgentName() {
   return typeof route.params.name === "string" ? route.params.name : "";
 }
@@ -223,7 +231,10 @@ onMounted(() => {
 
     <main class="agent-page">
     <header class="agent-head">
-      <h1>助手</h1>
+      <div class="agent-title">
+        <h1>对话</h1>
+        <p class="agent-subtitle">选择 agent，在当前工作区对话</p>
+      </div>
       <label class="agent-picker">
         <span>Agent</span>
         <select :value="selected" :disabled="loading || agents.length === 0" @change="selectAgent">
@@ -242,6 +253,7 @@ onMounted(() => {
       :key="selected"
       :agent="selected"
       :title="currentTitle()"
+      :session-title="activeSessionTitle"
       :capabilities="currentCapabilities()"
     />
     </main>
@@ -303,10 +315,22 @@ onMounted(() => {
 
 .agent-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 0 0;
+  padding: 18px 0 8px;
+}
+
+.agent-title h1 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.agent-subtitle {
+  margin: 2px 0 0;
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 
 .agent-head h1 {

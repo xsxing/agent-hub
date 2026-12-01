@@ -13,13 +13,13 @@ const password = ref("");
 const errorMessage = ref("");
 const busy = ref(false);
 
-const redirectTarget = typeof route.query.redirect === "string" ? route.query.redirect : "/chat";
+const redirectTarget = typeof route.query.redirect === "string" ? route.query.redirect : "/agents/chat";
 
 function goAfterLogin() {
   // 只允许站内路径，避免开放重定向
   const target = redirectTarget.startsWith("/") && !redirectTarget.startsWith("//")
     ? redirectTarget
-    : "/chat";
+    : "/agents/chat";
   router.push(target);
 }
 

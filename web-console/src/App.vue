@@ -77,14 +77,15 @@ async function onLogout() {
         <span class="brand-text">Agent Hub</span>
       </div>
       <nav class="nav">
-        <router-link to="/chat" class="nav-link" :class="{ active: route.path === '/chat' }">
-          聊天
+        <router-link
+          to="/agents/chat"
+          class="nav-link"
+          :class="{ active: route.path.startsWith('/agents') || route.path === '/chat' }"
+        >
+          对话
         </router-link>
         <router-link to="/resume" class="nav-link" :class="{ active: route.path === '/resume' }">
           简历工作台
-        </router-link>
-        <router-link to="/agents" class="nav-link" :class="{ active: route.path.startsWith('/agents') }">
-          助手
         </router-link>
         <router-link to="/skills" class="nav-link" :class="{ active: route.path === '/skills' }">
           技能

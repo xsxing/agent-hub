@@ -9,7 +9,9 @@ import KnowledgePicker from "./KnowledgePicker.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
+import SkillCommandMenu from "./SkillCommandMenu.vue";
 import { useConversation } from "../composables/useConversation";
+import { useSkillCommand } from "../composables/useSkillCommand";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -24,6 +26,7 @@ import { useWorkspaceStore } from "../stores/workspace";
 const props = defineProps({
   agent: { type: String, required: true },
   title: { type: String, default: "" },
+  sessionTitle: { type: String, default: "" },
   capabilities: { type: Object, default: () => ({}) },
 });
 
@@ -38,6 +41,17 @@ const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
 const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
+const skillHint = ref("");
+
+// `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
+const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
+  useSkillCommand({
+    draft,
+    skills,
+    onAddSkill: (id) => {
+      if (id && !selectedSkillIds.value.includes(id)) selectedSkillIds.value.push(id);
+    },
+  });
 
 const conversation = useConversation({
   agent: props.agent,
@@ -160,6 +174,10 @@ watch(
   }
 );
 
+watch(draft, () => {
+  if (skillHint.value) skillHint.value = "";
+});
+
 function onKeydown(event) {
   if (shouldSendOnEnter(event)) {
     event.preventDefault();
@@ -177,8 +195,14 @@ async function submit() {
     return;
   }
   sessionError.value = "";
+  const result = consume();
+  if (result.needsText) {
+    skillHint.value = needsTextHint;
+    return;
+  }
+  skillHint.value = "";
   draft.value = "";
-  await sendUserMessage(text);
+  await sendUserMessage(result.message);
   refreshSessions();
 }
 </script>
@@ -186,7 +210,7 @@ async function submit() {
 <template>
   <main class="agent-chat">
     <header class="chat-head">
-      <h2>{{ title || agent }}</h2>
+      <h2>{{ sessionTitle || title || agent }}</h2>
       <div class="head-actions">
         <SessionModelControls
           kind="agent"
@@ -235,8 +259,10 @@ async function submit() {
 
     <div ref="listEl" class="chat-list">
       <div v-if="loading" class="hint">正在加载历史会话…</div>
-      <div v-else-if="messages.length === 0" class="hint">
-        开始新对话吧——给 {{ title || agent }} 发一条消息。
+      <div v-else-if="messages.length === 0" class="chat-empty">
+        <div class="chat-empty-icon" aria-hidden="true">✦</div>
+        <h2>开始新的对话</h2>
+        <p>在左侧工作区里新建会话；同一工作区的文件会在这里共享。</p>
       </div>
       <MessageBubble
         v-for="(m, i) in messages"
@@ -255,6 +281,13 @@ async function submit() {
     </div>
 
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+
+    <div v-if="skillHint" class="skill-hint" role="alert">{{ skillHint }}</div>
+    <SkillCommandMenu
+      :open="menuOpen"
+      :skills="filteredSkills"
+      @select="selectSkill"
+    />
 
     <footer class="composer">
       <textarea
@@ -362,5 +395,104 @@ async function submit() {
 
 .btn-send {
   min-width: 76px;
+}
+
+/* 与统一对话页视觉保持一致 */
+.chat-head h2 {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 46vh;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.chat-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 16px;
+  border: 1px solid var(--brand-100);
+  border-radius: 20px;
+  background: linear-gradient(135deg, var(--brand-50), #fff);
+  color: var(--brand-500);
+  font-size: 26px;
+  box-shadow: var(--shadow-sm);
+}
+
+.chat-empty h2 {
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.chat-empty p {
+  max-width: 380px;
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.skill-hint {
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: 10px;
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: 13px;
+}
+
+.composer {
+  align-items: flex-end;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.composer:focus-within {
+  border-color: var(--brand-200);
+  box-shadow:
+    0 0 0 3px var(--brand-50),
+    var(--shadow-sm);
+}
+
+.composer textarea {
+  min-height: 44px;
+  max-height: 160px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+.composer textarea:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+.btn-send {
+  min-width: 84px;
+  min-height: 44px;
+  border-radius: 12px;
 }
 </style>

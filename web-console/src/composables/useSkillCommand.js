@@ -5,7 +5,7 @@
 // - selectSkill(skill)：自动补全选中后，把技能写入会话选择，并把草稿改成 `/name `；
 // - consume()：发送前调用，解析当前草稿，命中技能时写入会话选择；返回解析结果。
 //
-// 用法（ChatView.vue / ResumeView.vue 后续接入）：
+// 用法（AgentChat.vue / ResumeView.vue）：
 //
 //   const draft = ref("");
 //   const skills = ref([]); // 已按 active + owned/shared 过滤

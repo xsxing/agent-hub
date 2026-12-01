@@ -56,7 +56,7 @@ async function onDelete(user) {
 
 onMounted(async () => {
   if (auth.user && auth.user.role !== "admin") {
-    router.replace("/chat");
+    router.replace("/agents/chat");
     return;
   }
   await refresh();

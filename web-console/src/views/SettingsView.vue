@@ -220,7 +220,7 @@ async function onSave() {
 
 onMounted(async () => {
   if (auth.user && auth.user.role !== "admin") {
-    router.replace("/chat");
+    router.replace("/agents/chat");
     return;
   }
   await Promise.all([modelStore.loadProviders(), loadConfig(), loadOptions()]);
