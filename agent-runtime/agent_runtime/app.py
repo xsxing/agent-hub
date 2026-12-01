@@ -2036,6 +2036,7 @@ def create_app(
             return payload
 
     app.state.decide_approval = _decide_approval
+    app.state.expire_approval = _expire_approval
     app.state.create_manual_checkpoint = _create_manual_checkpoint
     app.state.restore_checkpoint = _restore_checkpoint
     app.state.get_context_state = _get_context_state

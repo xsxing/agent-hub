@@ -6,14 +6,17 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 
 import pytest
+from agent_runtime.approvals import ApprovalSweeper
 from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
-from agent_runtime.models import Message
+from agent_runtime.models import AgentApproval, ChatSession, Message
+from sqlalchemy import update
 
 from tests.conftest import login, register
 
@@ -307,7 +310,9 @@ async def test_cancel_waiting_approval_releases_session(
     assert follow_up["reply"] == "继续。"
 
 
-async def test_checkpoint_manual_and_restore(agent_client, agent_gateway, token):
+async def test_checkpoint_manual_and_restore(
+    agent_client, agent_app, agent_db, agent_gateway, token
+):
     agent_gateway.add("第一轮")
     first = await _chat(agent_client, token, "第一轮")
     session_id = first["session_id"]
@@ -334,7 +339,19 @@ async def test_checkpoint_manual_and_restore(agent_client, agent_gateway, token)
     assert restored.status_code == 200, restored.text
     restored_body = restored.json()
     assert restored_body["status"] == "restored"
+    assert restored_body["state_forked"] is True
     assert restored_body["deleted"]["messages"] >= 2
+
+    session_row = await agent_db.get(ChatSession, session_id)
+    assert session_row is not None
+    target_thread = session_row.langgraph_thread_id
+    assert target_thread
+    forked_state = await agent_app.state.checkpointer.aget_tuple(
+        {"configurable": {"thread_id": target_thread}}
+    )
+    assert forked_state is not None
+    forked_messages = forked_state.checkpoint["channel_values"].get("messages") or []
+    assert any(getattr(message, "content", None) == "第一轮" for message in forked_messages)
 
     messages = await agent_client.get(
         f"/api/agents/chat/chat/{session_id}/messages", headers=auth(token)
@@ -467,3 +484,188 @@ async def test_context_query_and_manual_compact(agent_client, agent_db, agent_ga
     )
     assert after.json()["summary"] is not None
     assert after.json()["summary_version"] >= 1
+
+
+async def test_approval_timeout_auto_reject_resumes(
+    agent_client, agent_app, agent_db, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "超时简历", "content": "c"},
+                "id": "s1",
+            }
+        ],
+    )
+    agent_gateway.add("审批超时后继续")
+
+    body = await _chat(agent_client, token, "保存简历", agent="resume")
+    assert body["status"] == "requires_approval"
+    approval_id = body["approval"]["id"]
+
+    await agent_db.execute(
+        update(AgentApproval)
+        .where(AgentApproval.id == approval_id)
+        .values(requested_at=dt.datetime.now(dt.UTC) - dt.timedelta(hours=1))
+    )
+    await agent_db.commit()
+
+    sweeper = ApprovalSweeper(
+        agent_app.state.sessionmaker,
+        agent_app.state.expire_approval,
+        timeout_seconds=60,
+    )
+    assert await sweeper.sweep_once() == 1
+
+    row = await agent_db.get(AgentApproval, approval_id)
+    assert row is not None and row.status == "expired"
+    messages = (
+        await agent_client.get(
+            f"/api/agents/resume/chat/{body['session_id']}/messages", headers=auth(token)
+        )
+    ).json()
+    assert any(
+        message["role"] == "assistant" and "超时" in message["content"] for message in messages
+    )
+
+
+async def test_orchestrated_two_approvals_and_parent_summary(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    async def list_specs(self, ctx):
+        return [
+            ToolSpec(name="list_resumes", description="列出简历"),
+            ToolSpec(name="save_resume", description="保存简历"),
+        ]
+
+    async def execute(self, spec, arguments, ctx):
+        return Observation(ok=True, text="ok")
+
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", list_specs)
+    monkeypatch.setattr(RestMcpProxySource, "execute", execute)
+
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "delegate",
+                "arguments": {"agent": "executor", "task": "保存简历 A"},
+                "id": "d1",
+            }
+        ],
+    )
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "A", "content": "a"},
+                "id": "s1",
+            }
+        ],
+    )
+    agent_gateway.add("子结果 A")
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "delegate",
+                "arguments": {"agent": "executor", "task": "保存简历 B"},
+                "id": "d2",
+            }
+        ],
+    )
+    agent_gateway.add(
+        "",
+        [
+            {
+                "name": "save_resume",
+                "arguments": {"title": "B", "content": "b"},
+                "id": "s2",
+            }
+        ],
+    )
+    agent_gateway.add("子结果 B")
+    agent_gateway.add("父汇总完成")
+
+    body = await _chat(agent_client, token, "规划并保存两份简历", agent="planning")
+    assert body["status"] == "requires_approval"
+
+    first = await _approve(
+        agent_client, token, "planning", body["session_id"], body["approval"]["id"]
+    )
+    assert first["status"] == "requires_approval"
+    assert first["approval"]["id"] != body["approval"]["id"]
+
+    second = await _approve(
+        agent_client, token, "planning", body["session_id"], first["approval"]["id"]
+    )
+    assert second["status"] == "completed"
+    assert second["reply"] == "父汇总完成"
+
+    events = (
+        await agent_client.get(
+            f"/api/agents/planning/chat/{body['session_id']}/events", headers=auth(token)
+        )
+    ).json()
+    kinds = [event["kind"] for event in events]
+    assert kinds.count("approval_requested") == 2
+    assert kinds.count("approval_resolved") == 2
+
+
+async def test_chat_triggers_automatic_context_compression(
+    agent_client, agent_db, agent_gateway, token
+):
+    from agent_runtime.context.store import get_active_summary
+
+    agent_gateway.add("开始")
+    first = await _chat(agent_client, token, "开始")
+    session_id = first["session_id"]
+
+    chunk = "x" * 60_000
+    agent_db.add_all(
+        [Message(session_id=session_id, role="user", content=f"任务{i} {chunk}") for i in range(12)]
+        + [
+            Message(session_id=session_id, role="assistant", content=f"结果{i} {chunk}")
+            for i in range(12)
+        ]
+    )
+    await agent_db.commit()
+
+    # 让下一次运行从业务消息重建输入（没有 LangGraph thread 状态），
+    # 从而让 prepare_context 看到刚注入的长历史并触发自动压缩。
+    session_row = await agent_db.get(ChatSession, session_id)
+    assert session_row is not None
+    session_row.langgraph_thread_id = None
+    await agent_db.commit()
+
+    agent_gateway.add(
+        json.dumps(
+            {
+                "goal": "完成长任务",
+                "constraints": ["中文"],
+                "decisions": [],
+                "completed_actions": ["读取任务"],
+                "artifacts": [],
+                "open_questions": [],
+                "next_steps": ["继续"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    agent_gateway.add("压缩后回复")
+
+    second = await _chat(agent_client, token, "继续", session_id)
+    assert second["status"] == "completed"
+    assert second["reply"] == "压缩后回复"
+
+    events = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}/events", headers=auth(token))
+    ).json()
+    assert "context_compressed" in [event["kind"] for event in events]
+    summary = await get_active_summary(agent_db, session_id)
+    assert summary is not None
+    assert summary["version"] >= 1

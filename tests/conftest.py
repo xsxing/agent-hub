@@ -195,6 +195,7 @@ def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_gate
     monkeypatch.setenv("HUB_SERVER_URL", live_server)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)  # 已由 Alembic 迁移到 head
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    monkeypatch.setenv("AGENT_APPROVAL_TOKEN_KEY", "test-approval-key-0123456789abcdef")
     from agent_runtime.app import create_app as _agent_create_app
 
     return _agent_create_app(
