@@ -25,6 +25,8 @@ class ToolContext:
     user_id: int
     session_id: str
     agent_name: str
+    # 会话所属工作区；有值时工作区工具按它做作用域校验与 sandbox 挂载。
+    workspace_id: str | None = None
     hub_server_url: str | None = None
     workspace: Any | None = None
     cancel_check: Callable[[], bool | Awaitable[bool]] | None = None

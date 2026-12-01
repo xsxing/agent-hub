@@ -9,6 +9,7 @@ import {
   setAuthHooks,
   setUnauthorizedHandler,
 } from "./api";
+import { configureWorkspaceRouter } from "./stores/workspace";
 
 const app = createApp(App);
 
@@ -19,6 +20,9 @@ app.use(createPinia());
 restoreAuth();
 
 app.use(router);
+
+// 工作区 store 需要同步 ?workspace=&session=；注入 router 避免静态循环 import
+configureWorkspaceRouter(router);
 
 // api.js 与 auth store 通过注入解耦，避免循环 import
 setTokenProvider(() => useAuthStore().accessToken);

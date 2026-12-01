@@ -15,7 +15,7 @@ agent-runtime/agent_runtime/
 │   ├── llm_adapter.py    BaseChatModel 适配现有 LLMGateway
 │   ├── tools.py          ToolSource 协议、静态/REST 工具源、绑定解析
 │   ├── persistence.py    RunStore / EventStore / FileStore / 过期清理
-│   ├── workspace.py      会话工作区 + 工作区工具的 sandbox 客户端（容器内执行）
+│   ├── workspace.py      工作区（<user_id>/workspaces/<workspace_id>）+ sandbox 客户端
 │   ├── orchestration.py  delegate / handoff / planner-executor 编排子图
 │   └── presets/          chat / resume / general / planning
 ├── approvals/            ApprovalStore / 审批 API / 超时 sweeper / 令牌加密
@@ -111,9 +111,9 @@ resume agent：
 workspace 工具（默认关闭）：
   WorkspaceToolSource（sandbox facade）
     └── POST http://sandbox:8000/v1/tools/<tool>（X-Sandbox-Token）
-         └── sandbox 服务在会话容器内执行 terminal / file_editor / glob / grep
-              （--network none、只读根、非 root、仅挂当前会话 workspace）
-        只在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 preset 显式启用时出现
+         └── sandbox 服务在工作区容器内执行 terminal / file_editor / glob / grep
+              （--network none、只读根、非 root、仅挂当前工作区目录）
+        只在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 preset 的 workspace_tools 启用时出现
 ```
 
 Hub Server 的 `/mcp` 是标准 MCP 服务端（`hub_server.asgi:app`，uvicorn）：同时提供
@@ -160,6 +160,10 @@ planning 入口
 ### 3.4 数据模型
 
 ```
+workspaces 1 ─── N sessions       （每用户一个不可删除的默认工作区）
+    │
+    └── 磁盘目录 <workspace_root>/<user_id>/workspaces/<workspace_id>
+
 sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
@@ -172,6 +176,9 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     └── N ─── N knowledge_bases     （session_knowledge_bases：会话级知识库绑定）
 ```
+
+`sessions.workspace_id` 是 NOT NULL 外键；同一工作区的会话共享工作区文件与 sandbox 容器。
+`agent_files` 仍是数据库版 FileStore（按会话），与磁盘上的工作区文件是两套存储。
 
 ### 3.5 技能加载
 
@@ -244,6 +251,7 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 
 | 表 | 用途 |
 |---|---|
+| `workspaces` | 用户可见的一级工作区：`(user_id, name)` 唯一、部分唯一索引保证每用户一个 `is_default` |
 | `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
 | `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory 扩展事件） |
 | `agent_checkpoints` | 产品级 checkpoint：LangGraph thread/checkpoint id、消息/事件游标与领域快照 |
@@ -262,38 +270,47 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
 
-`sessions` 额外保存 `langgraph_thread_id`；`messages` 只存最终 user/assistant 问答，
+`sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
+（消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
 工具中间消息与状态只在 `agent_events` 和 LangGraph checkpointer 里。
 
 ## 5. Workspace 与内置工具
 
-- 目录：`<AGENT_WORKSPACE_ROOT>/<user_id>/<session_id>`，0700。
-- 路径必须 resolve 后位于会话根内；拒绝绝对路径、`..`、符号链接逃逸。
-- 单文件 / 单会话总量 / 文件数有配额。
-- **默认关闭**：`AGENT_WORKSPACE_TOOLS_ENABLED=true` 且 agent preset 显式启用时
-  才向模型暴露；chat/resume 永不启用。
+- 目录：`<AGENT_WORKSPACE_ROOT>/<user_id>/workspaces/<workspace_id>`，0700。
+  同一工作区的所有会话解析到同一目录并共享文件；不同工作区/用户互不可见。
+- 路径必须 resolve 后位于工作区根内；拒绝绝对路径、`..`、越界符号链接。
+- 单文件 / 单工作区总字节 / 单工作区文件数有配额（作用域从旧“每会话”改为“每工作区”）。
+- **默认关闭**：只有 `AGENT_WORKSPACE_TOOLS_ENABLED=true` 且 agent preset 的
+  `workspace_tools=true` 时才向模型暴露；chat/resume 永不启用。
+- 工作区文件浏览 API 与工作区工具开关**解耦**：开关关闭时仍可列表/上传/下载/删除文件，
+  只是模型看不到 Terminal/FileEditor/Glob/Grep。
 
 ### 5.1 通过 sandbox 容器执行（启用时）
 
 启用工作区工具后，**进程内执行不再是生产执行路径**。`SandboxToolSource` 只做
-facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服务
-（`POST http://sandbox:8000/v1/tools/<tool>`，带内部 `X-Sandbox-Token`），由 sandbox
-在会话专属容器内执行 Terminal / FileEditor / Glob / Grep。
+facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计）、工具名和参数
+发给 `sandbox` 服务（`POST http://sandbox:8000/v1/tools/<tool>`，带内部
+`X-Sandbox-Token`），由 sandbox 在工作区容器内执行 Terminal / FileEditor / Glob / Grep。
 
+- 隔离单元：容器键固定为 `(user_id, workspace_id)`；同一工作区的会话复用同一容器与
+  `/workspace` 挂载，不同工作区使用不同容器。**不保留旧会话作用域容器**。
 - 服务与网络：sandbox 是独立 compose 服务，不发布宿主机端口，只监听 compose 网络；
   未被 gateway 反向代理。
 - 容器规格：固定镜像 `agent-hub-sandbox:local`；`--network none`（无互联网、无
   compose 服务、无宿主机端口）、`--read-only` 根 + `--tmpfs /tmp`、非 root
   （1000:1000）、`--cap-drop ALL`、`no-new-privileges`，并限制 pids / 内存 / CPU /
   单次执行超时 / 输出大小。
-- 文件系统：只挂当前会话的 workspace 子目录（`volume-subpath=<user_id>/<session_id>`），
-  不挂宿主目录、其他会话目录或 Docker socket；文件工具仍拒绝 `..`、绝对路径和符号
+- 文件系统：只挂当前工作区目录（`volume-subpath=<user_id>/workspaces/<workspace_id>`），
+  不挂宿主目录、其他工作区目录或 Docker socket；文件工具仍拒绝 `..`、绝对路径和符号
   链接越界。
-- 生命周期：按 `(user_id, session_id)` 复用容器；空闲超过 `SANDBOX_IDLE_SECONDS`
-  回收，超过 `SANDBOX_MAX_CONTAINERS` 按 LRU 回收；容器带 user/session labels，
-  便于会话删除/保留期清理。不同会话不共享容器。
+- 生命周期：按 `(user_id, workspace_id)` 复用容器；空闲超过 `SANDBOX_IDLE_SECONDS`
+  回收，超过 `SANDBOX_MAX_CONTAINERS` 按 LRU 回收；容器 labels 带
+  `user_id` / `workspace_id` / `session_id`，便于工作区删除与保留期清理。
 - 安全边界：只有 sandbox 服务持有 `/var/run/docker.sock`（高权限，等同宿主机 Docker
   控制权），agent-runtime 不持有；Docker socket 只应在受信任的宿主机部署。
+- 部署顺序：**先升级 sandbox，再升级 agent-runtime**。sandbox 要求请求携带
+  `workspace_id` 且不接受旧会话作用域；滚动升级窗口内旧 agent 的工作区工具会失败，
+  不会回退到进程内执行。
 - 失败降级：sandbox 不可达、容器启动失败或 Docker API 出错时，工作区工具返回可读的
   `ok=false` 观察，聊天 / 知识库 / 技能主流程继续可用；**不会静默回退到进程内执行**，
   也不允许在未配置 sandbox URL 时启用工作区工具（启动失败）。
@@ -307,9 +324,9 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 | `AGENT_WORKSPACE_SANDBOX_TOKEN` | agent-runtime | 无 | 内部令牌，须与 `SANDBOX_TOKEN` 一致 |
 | `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | agent-runtime | `30` | 调用 sandbox 的 HTTP 超时（秒） |
 | `SANDBOX_TOKEN` | sandbox | `change-me-in-production` | 内部服务令牌；生产必须改随机值 |
-| `SANDBOX_IMAGE` | sandbox | `agent-hub-sandbox:local` | 会话容器固定镜像 |
-| `WORKSPACE_VOLUME` | sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名 |
-| `SANDBOX_MAX_CONTAINERS` | sandbox | `20` | 会话容器上限 |
+| `SANDBOX_IMAGE` | sandbox | `agent-hub-sandbox:local` | 工作区容器固定镜像 |
+| `WORKSPACE_VOLUME` | sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按 `(user_id, workspace_id)` 挂子目录） |
+| `SANDBOX_MAX_CONTAINERS` | sandbox | `20` | 工作区容器上限 |
 | `SANDBOX_IDLE_SECONDS` | sandbox | `900` | 空闲回收秒数 |
 | `SANDBOX_MEMORY_MB` | sandbox | `256` | 每容器内存上限 |
 | `SANDBOX_CPUS` | sandbox | `1` | 每容器 CPU 上限 |
@@ -319,6 +336,22 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 
 > 仍非 VM/Firecracker 级多租户隔离；无网络的容器无法 `curl`/`wget`/访问外部服务，
 > 需要联网的操作应改用 Tool Bridge / MCP 工具。
+
+### 5.2 存储布局、回填与旧目录下线
+
+- 布局：`<AGENT_WORKSPACE_ROOT>/<user_id>/workspaces/<workspace_id>`；目录按需创建并设为
+  0700，路径中的每一层都拒绝符号链接。
+- Alembic 回填（`agent-runtime` 库）：创建 `workspaces` 与部分唯一索引；给 `sessions`
+  增加可空 `workspace_id` / `updated_at`；按 `DISTINCT sessions.user_id` 插入默认工作区并
+  回填已有会话；最后把 `workspace_id` 设为 NOT NULL 并加 FK/索引。升级后旧会话继续对话，
+  历史消息保留。
+- **旧按会话目录不迁移、不读取**：本变更不把 `<root>/<user_id>/<session_id>/` 复制到新布局，
+  新版本也不提供兼容读取路径；升级后这些旧文件不属于任何工作区。仓库**不存在**
+  `migrate_legacy_workspaces` 之类的迁移脚本，也没有 `legacy/<session_id>/` 目录约定。
+- 运维处理：升级前备份数据库与工作区命名卷；确认不再需要旧文件后，由运维手动备份/删除旧目录。
+  保留清理脚本不会删除仍存在的用户工作区。
+- 回滚：回滚应用并执行 Alembic downgrade（删除 `sessions.workspace_id` 与 `workspaces`）；
+  旧按会话目录未被改动，回滚后仍按旧路径存在；新工作区目录可保留或由清理脚本回收孤儿。
 
 ## 6. 编排
 
@@ -332,15 +365,15 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录；compose 挂卷 |
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关；开启后由 sandbox 容器执行 |
+| `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录，布局 `<user_id>/workspaces/<workspace_id>`；compose 挂卷 |
+| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关；开启后由 sandbox 工作区容器执行 |
 | `AGENT_WORKSPACE_SANDBOX_URL` | 无（compose `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必填 |
 | `AGENT_WORKSPACE_SANDBOX_TOKEN` | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
 | `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | `30` | 调用 sandbox 的 HTTP 超时（秒） |
-| `AGENT_RETENTION_DAYS` | `30` | 事件/文件/工作区保留天数 |
+| `AGENT_RETENTION_DAYS` | `30` | 运行/事件/文件/过期会话数据保留天数；不删除仍存在的用户工作区 |
 | `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
-| `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单会话总量上限 |
-| `AGENT_MAX_WORKSPACE_FILES` | `1000` | 单会话文件数上限 |
+| `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单工作区总量上限 |
+| `AGENT_MAX_WORKSPACE_FILES` | `1000` | 单工作区文件数上限 |
 | `AGENT_TERMINAL_TIMEOUT` | `30` | 终端命令超时秒数 |
 | `AGENT_TERMINAL_OUTPUT_LIMIT` | `65536` | 终端输出截断字节数 |
 | `AGENT_TOOL_CACHE_TTL` | `60` | 工具发现缓存秒数 |
@@ -382,7 +415,9 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用 agent、工具名与 `capabilities`（如 `skills`） |
-| POST | `/api/agents/<name>/chat` | `{message, session_id?, skill_ids?, kb_ids?}` |
+| POST | `/api/agents/<name>/chat` | `{message, session_id?, workspace_id?, skill_ids?, kb_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致 |
+| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
@@ -409,6 +444,33 @@ facade：把 `user_id`、`session_id`、工具名和参数发给 `sandbox` 服�
 
 `chat` / `resume` 现已开启知识库与技能：统一入口 `POST /api/agents/<name>/chat` 接受
 `kb_ids` / `skill_ids`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
+
+### 工作区接口
+
+所有接口要求 Bearer 令牌，并按工作区所有者隔离；跨用户或不存在统一 404（不泄漏存在性）。
+**管理员不因管理员身份获得他人私有工作区或其文件的隐式访问**。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/workspaces` | 工作区列表，含 `is_default`、`session_count`、`bytes`、`file_count`；首次调用懒创建默认工作区 |
+| POST | `/api/workspaces` | 创建 `{name}`，名称在用户内大小写不敏感唯一 |
+| PATCH | `/api/workspaces/<id>` | 重命名 `{name}`；默认工作区也可改名 |
+| DELETE | `/api/workspaces/<id>` | 永久删除；`confirm_name`（体或 query）必须匹配名称，默认工作区 409 |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 会话列表，按 `updated_at desc`，含标题与消息数 |
+| GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项 |
+| POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
+| GET | `/api/workspaces/<id>/files/content?path=` | 下载文件，`Content-Disposition: attachment` + `nosniff` |
+| DELETE | `/api/workspaces/<id>/files?path=&recursive=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根 |
+
+错误码（统一 `{"detail": {"code", "message"}}`）：`workspace_not_found`（404）、
+`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、
+`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、
+`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。
+
+- 会话列表标题取首条 user 消息截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序。
+- 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
+- 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，
+  DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。
 
 ### LangGraph 运行时与新增能力
 
@@ -443,7 +505,8 @@ docker compose ps           # 等 db/hub-server/tool-bridge/sandbox/agent-runtim
 - 迁移由一次性服务 `migrate-hub-server` / `migrate-agent-runtime` 自动执行。
 - `sandbox` 服务挂载 `/var/run/docker.sock`（高权限，只应在受信任宿主机部署），
   不发布宿主机端口；`agent-runtime` 通过 `http://sandbox:8000` 调用它，自身不挂 socket。
-- 工作区工具默认关闭；关闭时 sandbox 不创建会话容器，开启后按会话懒创建并复用。
+- 工作区工具默认关闭；关闭时 sandbox 不创建工作区容器，开启后按 `(user_id, workspace_id)`
+  懒创建并复用。升级时先部署 sandbox，再部署 agent-runtime。
 - 只改 agent 代码时：
 
 ```bash
@@ -482,22 +545,26 @@ uv run uvicorn agent_runtime.app:app --host 0.0.0.0 --port 8003 --workers 2 --ac
 uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head
 uv run alembic -c agent-runtime/agent_runtime/alembic.ini heads
 
-# 按保留天数清理运行/事件/文件/工作区
+# 按保留天数清理过期数据与工作区孤儿；加 --dry-run 只报告不修改
 AGENT_RUNTIME_DATABASE_URL='postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
-uv run python scripts/cleanup_agent_data.py
+uv run python scripts/cleanup_agent_data.py --dry-run
 
 # 健康检查（容器内）
 docker compose exec -T agent-runtime python -c \
   "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read())"
 ```
 
+- 清理规则：**不删除仍存在于 `workspaces` 表中的工作区目录**（无论 mtime 多旧）；
+  只删除已不存在工作区且超过保留期的孤儿目录 `<root>/<user>/workspaces/<id>`，以及超过
+  保留期且数据库会话已不存在的旧按会话目录。数据库过期运行/事件/FileStore 文件仍由
+  `purge_older_than` 处理。旧按会话目录不迁移，需要保留/立即清理时由运维手动处理。
 - `GET /api/agents` 需要 Bearer 令牌；登录后可用于确认注册表与工具发现是否正常。
 - 多 worker：运行互斥与事件顺序由数据库保证；FileStore 默认使用数据库实现。
 - 超过 15 分钟的 `running` 运行会在下次 `RunStore.start` 时自动置为 `error`，
   避免进程崩溃后会话永久 409。
-- 工作区工具默认关闭；启用时走 `sandbox` 会话容器（无网络、只读根、非 root、仅挂当前会话
-  workspace）。sandbox 挂载 Docker socket，属于高权限服务，启用前请完成隔离与安全验证。
+- 工作区工具默认关闭；启用时走 `sandbox` 工作区容器（无网络、只读根、非 root、仅挂当前
+  工作区目录）。sandbox 挂载 Docker socket，属于高权限服务，启用前请完成隔离与安全验证。
 
 ## 10. 性能观测（本机实测）
 

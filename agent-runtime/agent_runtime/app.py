@@ -23,14 +23,15 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any, NoReturn
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from starlette.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse, JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_tools
@@ -103,6 +104,7 @@ from .memory.service import memory_enabled_from_env
 from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
+from .models import Workspace as WorkspaceRow
 from .skills.api import router as skills_router
 from .skills.package import SkillParseError
 from .skills.runtime import apply_skills
@@ -114,6 +116,22 @@ from .skills.service import (
     skill_payload,
 )
 from .suggest_actions import suggest_actions
+from .workspaces import files as workspace_files
+from .workspaces.errors import (
+    WorkspaceNotFound,
+    WorkspacePathInvalid,
+    WorkspaceQuotaExceeded,
+    WorkspaceServiceError,
+)
+from .workspaces.service import (
+    create_workspace,
+    delete_workspace,
+    ensure_default_workspace,
+    get_owned_workspace,
+    list_workspaces,
+    rename_workspace,
+    require_owned_workspace,
+)
 
 # 环境变量默认值（见全局约束）
 DEFAULT_TOOL_BRIDGE_URL = "http://127.0.0.1:8002"
@@ -143,6 +161,19 @@ def _arguments_summary(arguments: dict[str, Any] | None) -> str:
         if len(text) <= _APPROVAL_SUMMARY_LIMIT
         else text[: _APPROVAL_SUMMARY_LIMIT - 3] + "..."
     )
+
+
+SESSION_TITLE_LENGTH = 80
+
+
+def _session_title(content: str | None) -> str:
+    """会话标题：首条 user 消息压缩空白后截断，没有消息时为“新会话”。"""
+    if not content:
+        return "新会话"
+    text = " ".join(content.split())
+    if not text:
+        return "新会话"
+    return text[:SESSION_TITLE_LENGTH]
 
 
 def _extension_event(payload: dict[str, Any]) -> Any | None:
@@ -304,6 +335,8 @@ class ChatBody(BaseModel):
 
     message: str
     session_id: str | None = None
+    # 新会话可指定自己的工作区；缺省落到默认工作区。已有会话必须一致。
+    workspace_id: str | None = None
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
 
@@ -313,6 +346,24 @@ class ChatBody(BaseModel):
         if not value.strip():
             raise ValueError("message 必须是非空字符串")
         return value
+
+
+class WorkspaceNameBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+
+
+class WorkspaceDeleteBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    confirm_name: str | None = None
+
+
+class MoveSessionBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    workspace_id: str
 
 
 class ResourcesBody(BaseModel):
@@ -609,6 +660,13 @@ def create_app(
 
     @app.exception_handler(KnowledgeError)
     async def _knowledge_failed(request: Request, exc: KnowledgeError):
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
+
+    @app.exception_handler(WorkspaceServiceError)
+    async def _workspace_failed(request: Request, exc: WorkspaceServiceError):
         return JSONResponse(
             status_code=exc.status,
             content={"detail": {"code": exc.code, "message": str(exc)}},
@@ -926,8 +984,11 @@ def create_app(
             logger.warning("列出 agent %s 的工具失败: %s", agent.name, e)
             return []
 
-    def _agent_with_workspace(agent, session_id: str, user: dict):
-        """按双重开关给 agent 追加工作区工具源，并构造本会话 Workspace。"""
+    def _agent_with_workspace(agent, session_id: str, user: dict, workspace_id: str | None):
+        """按双重开关给 agent 追加工作区工具源，并构造会话所属的 Workspace。
+
+        ``workspace_id`` 来自会话行；会话必须归属工作区，缺少时按配置错误处理。
+        """
         source = build_workspace_source(settings, agent.workspace_tools)
         if source is None:
             return agent, None
@@ -942,7 +1003,15 @@ def create_app(
             allow=allow,
             deny=agent.tools.deny,
         )
-        workspace = Workspace(settings.workspace_root, user["id"], session_id, settings)
+        if workspace_id is None:
+            # 会话必须归属工作区；缺少时按配置错误处理，不落到任何隐式目录。
+            raise WorkspaceConfigError("会话未归属工作区，无法启用工作区工具")
+        workspace = Workspace(
+            settings.workspace_root,
+            user["id"],
+            workspace_id,
+            settings,
+        )
         return agent.model_copy(update={"tools": binding}), workspace
 
     def _make_prepare_hook(
@@ -1089,7 +1158,16 @@ def create_app(
 
         session_id = body.session_id
         if session_id is None:
-            session_id = await create_session(user["id"], agent.name, session=session)
+            # 新会话：指定自己的工作区，缺省懒创建并落到默认工作区。
+            if body.workspace_id is not None:
+                target = await get_owned_workspace(session, body.workspace_id, user["id"])
+                if target is None:
+                    _http_error(404, "workspace_not_found", "工作区不存在")
+                workspace_id = target.id
+            else:
+                default = await ensure_default_workspace(user["id"], session)
+                workspace_id = default.id
+            session_id = await create_session(user["id"], agent.name, workspace_id, session=session)
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
@@ -1098,6 +1176,12 @@ def create_app(
             owned = await _owned_session(session, session_id, agent.name, user)
             if owned is None:
                 _http_error(404, "not_found", "会话不存在")
+            if body.workspace_id is not None and body.workspace_id != owned["workspace_id"]:
+                _http_error(
+                    400,
+                    "workspace_mismatch",
+                    "已有会话不属于指定工作区",
+                )
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
@@ -1112,7 +1196,7 @@ def create_app(
             "reasoning_effort": session_row.effort_override,
         }
 
-        agent, workspace = _agent_with_workspace(agent, session_id, user)
+        agent, workspace = _agent_with_workspace(agent, session_id, user, session_row.workspace_id)
         bound_skills = (
             requested_skills
             if requested_skills is not None
@@ -1205,6 +1289,7 @@ def create_app(
                 user_id=user["id"],
                 session_id=session_id,
                 agent_name=agent.name,
+                workspace_id=session_row.workspace_id,
                 workspace=workspace,
                 db_session=session,
                 settings=settings,
@@ -1342,7 +1427,10 @@ def create_app(
         spec = get_agent(agent_name)
         if spec is None:
             _http_error(404, "not_found", "agent 不存在")
-        agent, workspace = _agent_with_workspace(spec, session_id, user)
+        session_row = await session.get(ChatSession, session_id)
+        if session_row is None:
+            _http_error(404, "not_found", "会话不存在")
+        agent, workspace = _agent_with_workspace(spec, session_id, user, session_row.workspace_id)
         bound_skills = (
             requested_skills
             if requested_skills is not None
@@ -1417,6 +1505,7 @@ def create_app(
                 user_id=user["id"],
                 session_id=session_id,
                 agent_name=agent.name,
+                workspace_id=session_row.workspace_id,
                 workspace=workspace,
                 db_session=session,
                 settings=settings,
@@ -2041,6 +2130,326 @@ def create_app(
     app.state.restore_checkpoint = _restore_checkpoint
     app.state.get_context_state = _get_context_state
     app.state.compact_context = _compact_context
+
+    # —— 工作区 CRUD、文件与会话归属 API ——
+
+    async def _workspace_base(session: AsyncSession, workspace_id: str, user: dict):
+        """校验所有权并返回 (工作区行, 已创建的工作区根目录)。"""
+        row = await require_owned_workspace(session, workspace_id, user["id"])
+        base = await run_in_threadpool(
+            workspace_files.ensure_workspace_dir,
+            settings.workspace_root,
+            user["id"],
+            row.id,
+        )
+        return row, base
+
+    async def _workspace_sessions_payload(
+        session: AsyncSession, workspace_id: str, limit: int, offset: int
+    ) -> list[dict[str, Any]]:
+        rows = (
+            await session.scalars(
+                select(ChatSession)
+                .where(ChatSession.workspace_id == workspace_id)
+                .order_by(ChatSession.updated_at.desc(), ChatSession.session_id)
+                .limit(limit)
+                .offset(offset)
+            )
+        ).all()
+        ids = [row.session_id for row in rows]
+        counts: dict[str, int] = {}
+        first_user: dict[str, str] = {}
+        if ids:
+            counts = {
+                session_id: int(count)
+                for session_id, count in (
+                    await session.execute(
+                        select(Message.session_id, func.count())
+                        .where(Message.session_id.in_(ids))
+                        .group_by(Message.session_id)
+                    )
+                ).all()
+            }
+            # 每个会话只取 id 最小的 user 消息作为标题来源（窗口函数，不额外加列）。
+            ranked = (
+                select(
+                    Message.session_id.label("session_id"),
+                    Message.content.label("content"),
+                    func.row_number()
+                    .over(partition_by=Message.session_id, order_by=Message.id)
+                    .label("rn"),
+                )
+                .where(Message.session_id.in_(ids), Message.role == "user")
+                .subquery()
+            )
+            first_user = {
+                session_id: content
+                for session_id, content in (
+                    await session.execute(
+                        select(ranked.c.session_id, ranked.c.content).where(ranked.c.rn == 1)
+                    )
+                ).all()
+            }
+        return [
+            {
+                "session_id": row.session_id,
+                "agent": row.kind,
+                "title": _session_title(first_user.get(row.session_id)),
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "message_count": counts.get(row.session_id, 0),
+            }
+            for row in rows
+        ]
+
+    @app.get("/api/workspaces")
+    async def workspaces_list(
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return await list_workspaces(user["id"], session, root=settings.workspace_root)
+
+    @app.post("/api/workspaces")
+    async def workspaces_create(
+        body: WorkspaceNameBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return await create_workspace(user["id"], body.name, session)
+
+    @app.patch("/api/workspaces/{workspace_id}")
+    async def workspaces_rename(
+        workspace_id: str,
+        body: WorkspaceNameBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return await rename_workspace(user["id"], workspace_id, body.name, session)
+
+    @app.delete("/api/workspaces/{workspace_id}")
+    async def workspaces_delete(
+        workspace_id: str,
+        body: WorkspaceDeleteBody | None = None,
+        confirm_name: str | None = Query(default=None),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        requested = body.confirm_name if body is not None else confirm_name
+        deleted = await delete_workspace(
+            user["id"],
+            workspace_id,
+            requested,
+            session,
+            root=settings.workspace_root,
+            saver=getattr(app.state, "checkpointer", None),
+            session_factory=app.state.sessionmaker,
+        )
+        return {"deleted": deleted}
+
+    @app.get("/api/workspaces/{workspace_id}/sessions")
+    async def workspaces_sessions(
+        workspace_id: str,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        await require_owned_workspace(session, workspace_id, user["id"])
+        return await _workspace_sessions_payload(session, workspace_id, limit, offset)
+
+    @app.get("/api/workspaces/{workspace_id}/files")
+    async def workspace_files_list(
+        workspace_id: str,
+        path: str = Query(default=""),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        _row, base = await _workspace_base(session, workspace_id, user)
+        entries, truncated = await run_in_threadpool(workspace_files.list_directory, base, path)
+        bytes_used, file_count = await run_in_threadpool(workspace_files.usage, base)
+        return {
+            "path": path or ".",
+            "entries": entries,
+            "truncated": truncated,
+            "usage": {"bytes": bytes_used, "files": file_count},
+        }
+
+    @app.post("/api/workspaces/{workspace_id}/files")
+    async def workspace_files_upload(
+        workspace_id: str,
+        path: str = Query(default=""),
+        files: list[UploadFile] = File(...),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        row, base = await _workspace_base(session, workspace_id, user)
+        target_dir = await run_in_threadpool(workspace_files.resolve_relative, base, path)
+        if target_dir.exists() and not target_dir.is_dir():
+            raise WorkspacePathInvalid(f"不是目录: {path or '/'}")
+        await run_in_threadpool(target_dir.mkdir, parents=True, exist_ok=True)
+
+        # 先流式写入同目录临时文件，避免整文件进内存；配额检查在行锁内。
+        prepared: list[tuple[str, Any, int, int | None]] = []
+        try:
+            for upload in files:
+                name = workspace_files.validate_filename(upload.filename or "")
+                target = await run_in_threadpool(workspace_files.resolve_relative, target_dir, name)
+                if target.exists() and target.is_dir():
+                    raise WorkspacePathInvalid(f"目标是目录，不能覆盖: {name}")
+                fd, temp_name = await run_in_threadpool(
+                    workspace_files.make_temp_upload, target_dir
+                )
+                try:
+                    size = 0
+                    with os.fdopen(fd, "wb") as handle:
+                        while True:
+                            chunk = await upload.read(workspace_files.UPLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > settings.max_file_bytes:
+                                raise WorkspaceQuotaExceeded(
+                                    f"文件超过单文件上限 {settings.max_file_bytes} 字节"
+                                )
+                            handle.write(chunk)
+                except BaseException:
+                    try:
+                        os.unlink(temp_name)
+                    except OSError:
+                        pass
+                    raise
+                old_size = target.stat().st_size if target.exists() and target.is_file() else None
+                prepared.append((temp_name, target, size, old_size))
+
+            locked = (
+                await session.scalars(
+                    select(WorkspaceRow)
+                    .where(
+                        WorkspaceRow.id == row.id,
+                        WorkspaceRow.user_id == user["id"],
+                    )
+                    .with_for_update()
+                )
+            ).first()
+            if locked is None:
+                raise WorkspaceNotFound("工作区不存在")
+            total, count = await run_in_threadpool(workspace_files.usage, base)
+            await run_in_threadpool(
+                workspace_files.check_upload_quota,
+                total=total,
+                count=count,
+                incoming=[(size, old) for _temp, _target, size, old in prepared],
+                max_file_bytes=settings.max_file_bytes,
+                max_workspace_bytes=settings.max_workspace_bytes,
+                max_workspace_files=settings.max_workspace_files,
+            )
+            for temp_name, target, _size, _old in prepared:
+                await run_in_threadpool(os.replace, temp_name, target)
+            await session.commit()
+        except BaseException:
+            for temp_name, _target, _size, _old in prepared:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+            raise
+
+        uploaded = [
+            {"path": workspace_files.display_relative(base, target), "size": size}
+            for _temp, target, size, _old in prepared
+        ]
+        bytes_used, file_count = await run_in_threadpool(workspace_files.usage, base)
+        return {
+            "uploaded": uploaded,
+            "usage": {"bytes": bytes_used, "files": file_count},
+        }
+
+    @app.get("/api/workspaces/{workspace_id}/files/content")
+    async def workspace_files_download(
+        workspace_id: str,
+        path: str = Query(...),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        _row, base = await _workspace_base(session, workspace_id, user)
+        target = await run_in_threadpool(workspace_files.resolve_relative, base, path)
+        if not target.exists() or not target.is_file():
+            raise WorkspacePathInvalid(f"文件不存在: {path}")
+        # 统一按附件下载并禁止 MIME 嗅探，避免内联渲染 HTML。
+        return FileResponse(
+            str(target),
+            media_type="application/octet-stream",
+            filename=target.name,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.delete("/api/workspaces/{workspace_id}/files")
+    async def workspace_files_delete(
+        workspace_id: str,
+        path: str = Query(...),
+        recursive: bool = Query(default=False),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        _row, base = await _workspace_base(session, workspace_id, user)
+        await run_in_threadpool(workspace_files.delete_target, base, path, recursive=recursive)
+        return {"deleted": path}
+
+    @app.get("/api/agents/{agent_name}/chat/{session_id}")
+    async def agent_session_metadata(
+        agent_name: str,
+        session_id: str,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        row = await _owned_session(session, session_id, agent.name, user)
+        if row is None:
+            _http_error(404, "not_found", "会话不存在")
+        first = await session.scalar(
+            select(Message.content)
+            .where(Message.session_id == session_id, Message.role == "user")
+            .order_by(Message.id)
+            .limit(1)
+        )
+        return {
+            "session_id": session_id,
+            "agent": row["kind"],
+            "workspace_id": row["workspace_id"],
+            "title": _session_title(first),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @app.patch("/api/agents/{agent_name}/chat/{session_id}/workspace")
+    async def agent_session_move(
+        agent_name: str,
+        session_id: str,
+        body: MoveSessionBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        row = await _owned_session(session, session_id, agent.name, user)
+        if row is None:
+            _http_error(404, "not_found", "会话不存在")
+        target = await get_owned_workspace(session, body.workspace_id, user["id"])
+        if target is None:
+            _http_error(404, "workspace_not_found", "工作区不存在")
+        chat_row = await session.get(ChatSession, session_id)
+        if chat_row is None:
+            _http_error(404, "not_found", "会话不存在")
+        chat_row.workspace_id = target.id
+        await session.commit()
+        return {
+            "session_id": session_id,
+            "agent": chat_row.kind,
+            "workspace_id": chat_row.workspace_id,
+        }
 
     @app.get("/api/agents")
     async def agents_list(

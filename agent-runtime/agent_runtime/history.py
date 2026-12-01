@@ -23,7 +23,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .extensions import get_session_factory
@@ -50,14 +50,32 @@ async def _session_scope(session: AsyncSession | None) -> AsyncIterator[AsyncSes
         yield owned
 
 
-async def create_session(user_id: int, kind: str, session: AsyncSession | None = None) -> str:
-    """新建一个会话，返回 uuid4 生成的 session_id。kind 为 "chat" 或 "resume"。"""
+async def create_session(
+    user_id: int,
+    kind: str,
+    workspace_id: str,
+    session: AsyncSession | None = None,
+) -> str:
+    """新建一个归属工作区的会话，返回 uuid4 生成的 session_id。
+
+    ``workspace_id`` 是必填：每个会话必须恰好属于一个工作区（数据库列为
+    NOT NULL + FK）。调用方负责把用户指定的工作区或默认工作区解析成 id。
+    """
     kinds = _kinds()
     if kind not in kinds:
         raise ValueError(f"kind 必须是 {kinds} 之一，收到 {kind!r}")
+    if not isinstance(workspace_id, str) or not workspace_id:
+        raise ValueError("workspace_id 必须是非空字符串")
     session_id = str(uuid.uuid4())
     async with _session_scope(session) as db:
-        db.add(ChatSession(session_id=session_id, user_id=user_id, kind=kind))
+        db.add(
+            ChatSession(
+                session_id=session_id,
+                user_id=user_id,
+                kind=kind,
+                workspace_id=workspace_id,
+            )
+        )
         await db.commit()
     return session_id
 
@@ -65,7 +83,8 @@ async def create_session(user_id: int, kind: str, session: AsyncSession | None =
 async def get_session_row(session_id: str, session: AsyncSession | None = None) -> dict | None:
     """按 session_id 查会话；不存在返回 None。
 
-    返回 dict 的键：session_id, user_id, kind, created_at。
+    返回 dict 的键：session_id, user_id, kind, workspace_id, model_override,
+    effort_override, created_at, updated_at。
     """
     stmt = select(ChatSession).where(ChatSession.session_id == session_id)
     async with _session_scope(session) as db:
@@ -79,11 +98,19 @@ async def append_message(
     content: str,
     session: AsyncSession | None = None,
 ) -> None:
-    """向会话追加一条消息（role: "user"/"assistant"/"tool"）。"""
+    """向会话追加一条消息（role: "user"/"assistant"/"tool"）。
+
+    同时刷新 ``sessions.updated_at``：工作区会话列表按最近活动排序。
+    """
     if role not in ROLES:
         raise ValueError(f"role 必须是 {ROLES} 之一，收到 {role!r}")
     async with _session_scope(session) as db:
         db.add(Message(session_id=session_id, role=role, content=content))
+        await db.execute(
+            update(ChatSession)
+            .where(ChatSession.session_id == session_id)
+            .values(updated_at=func.now())
+        )
         await db.commit()
 
 

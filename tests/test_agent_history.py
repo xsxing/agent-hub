@@ -11,8 +11,16 @@ from agent_runtime.history import (
 )
 
 
+async def _create_session(db, user_id, kind="chat"):
+    """测试辅助：先确保默认工作区，再创建归属它的会话。"""
+    from agent_runtime.workspaces.service import ensure_default_workspace_id
+
+    workspace_id = await ensure_default_workspace_id(user_id, db)
+    return await create_session(user_id, kind, workspace_id, session=db)
+
+
 async def test_create_and_get_session(agent_db):
-    sid = await create_session(1, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 1, "chat")
     row = await get_session_row(sid, session=agent_db)
     assert row["user_id"] == 1 and row["kind"] == "chat"
     assert row["session_id"] == sid
@@ -25,11 +33,11 @@ async def test_create_and_get_session(agent_db):
 
 async def test_create_session_rejects_unknown_kind(agent_db):
     with pytest.raises(ValueError):
-        await create_session(1, "other", session=agent_db)
+        await _create_session(agent_db, 1, "other")
 
 
 async def test_append_and_list_messages_ordered(agent_db):
-    sid = await create_session(2, "resume", session=agent_db)
+    sid = await _create_session(agent_db, 2, "resume")
     await append_message(sid, "user", "第一条", session=agent_db)
     await append_message(sid, "assistant", "第二条", session=agent_db)
     await append_message(sid, "user", "第三条", session=agent_db)
@@ -45,13 +53,13 @@ async def test_append_and_list_messages_ordered(agent_db):
 
 
 async def test_append_message_rejects_unknown_role(agent_db):
-    sid = await create_session(2, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 2, "chat")
     with pytest.raises(ValueError):
         await append_message(sid, "system", "hi", session=agent_db)
 
 
 async def test_list_messages_limit_keeps_latest(agent_db):
-    sid = await create_session(3, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 3, "chat")
     for i in range(5):
         await append_message(sid, "user", f"msg-{i}", session=agent_db)
 
@@ -61,7 +69,7 @@ async def test_list_messages_limit_keeps_latest(agent_db):
 
 
 async def test_list_messages_default_limit_200(agent_db):
-    sid = await create_session(3, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 3, "chat")
     for i in range(205):
         await append_message(sid, "user", f"m{i}", session=agent_db)
     rows = await list_messages(sid, session=agent_db)  # 默认 limit=200
@@ -71,8 +79,8 @@ async def test_list_messages_default_limit_200(agent_db):
 
 
 async def test_messages_of_other_sessions_not_listed(agent_db):
-    sid_a = await create_session(1, "chat", session=agent_db)
-    sid_b = await create_session(2, "chat", session=agent_db)
+    sid_a = await _create_session(agent_db, 1, "chat")
+    sid_b = await _create_session(agent_db, 2, "chat")
     await append_message(sid_a, "user", "a 的消息", session=agent_db)
     await append_message(sid_b, "user", "b 的消息", session=agent_db)
     assert [r["content"] for r in await list_messages(sid_a, session=agent_db)] == ["a 的消息"]

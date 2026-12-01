@@ -139,3 +139,69 @@ def test_agent_result_serialization():
     assert data["events"][0]["kind"] == "finish"
     assert data["metrics"]["total_tokens"] == 15
     assert AgentResult.model_validate(data).stop_reason == "completed"
+
+
+# ---------------------------------------------------------------------------
+# 工作区 ORM（设计 D2/D7）
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_orm_definition():
+    from agent_runtime.models import Workspace
+    from sqlalchemy import UniqueConstraint
+
+    table = Workspace.__table__
+    assert table.name == "workspaces"
+    assert {column.name for column in table.columns} == {
+        "id",
+        "user_id",
+        "name",
+        "is_default",
+        "created_at",
+        "updated_at",
+    }
+    assert table.c.id.primary_key is True
+    assert table.c.user_id.nullable is False
+    assert table.c.name.nullable is False
+    assert table.c.is_default.nullable is False
+    assert table.c.is_default.server_default is not None
+
+    unique_names = {
+        constraint.name
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert "uq_workspaces_user_name" in unique_names
+
+    indexes = {index.name: index for index in table.indexes}
+    default_index = indexes["uq_workspaces_default_per_user"]
+    assert default_index.unique is True
+    assert [column.name for column in default_index.columns] == ["user_id"]
+    assert default_index.dialect_options["postgresql"]["where"] is not None
+
+
+def test_chat_session_workspace_definition_and_as_dict():
+    from agent_runtime.models import ChatSession
+
+    table = ChatSession.__table__
+    assert "workspace_id" in table.c
+    assert "updated_at" in table.c
+    assert table.c.workspace_id.nullable is False
+    assert table.c.updated_at.nullable is False
+
+    foreign_keys = list(table.c.workspace_id.foreign_keys)
+    assert len(foreign_keys) == 1
+    assert foreign_keys[0].column.table.name == "workspaces"
+    assert foreign_keys[0].ondelete == "CASCADE"
+
+    indexes = {index.name: index for index in table.indexes}
+    workspace_index = indexes["ix_sessions_workspace_updated"]
+    assert [column.name for column in workspace_index.columns] == [
+        "workspace_id",
+        "updated_at",
+    ]
+
+    row = ChatSession(session_id="s-1", user_id=7, kind="chat", workspace_id="w-1")
+    data = row.as_dict()
+    assert data["workspace_id"] == "w-1"
+    assert "updated_at" in data

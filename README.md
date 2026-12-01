@@ -3,14 +3,14 @@
 单仓库内的三个后端服务、gateway、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
 Agent Runtime 基于 LangGraph：agent 由"系统提示词 + 工具集 + 模型配置"声明，
 状态由 Postgres checkpointer 持久化，支持事件、审批、checkpoint/回退、用户级 memory、
-上下文压缩、工作区工具（按会话容器隔离执行）与 planner/executor 编排。
+上下文压缩、工作区工具（按工作区容器隔离执行）与 planner/executor 编排。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|
 | `hub-server/` | Hub Server：MCP 服务端（Streamable HTTP `/mcp`、SSE `/sse`+`/messages/`；tools/resources/prompts/进度通知）+ 用户系统 | 8001 |
 | `tool-bridge/` | Tool Bridge：调用方，进程内复用 MCP 会话调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
 | `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
-| `sandbox/` | 工作区沙箱：按会话创建隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
+| `sandbox/` | 工作区沙箱：按 `(user_id, workspace_id)` 创建/复用隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
 | `web-console/` | Web Console：Vue 3 前端源码（聊天、简历工作台、通用助手 `/agents`、设置、用户） | 5173（Vite dev） |
 | `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 与 MCP（`/mcp`、`/sse`、`/messages/`）反向代理（整套应用唯一入口） | 8080 |
 
@@ -36,7 +36,7 @@ gateway/nginx :8080
                                                                              │
                         agent-runtime ── JWT ──▶ hub-server GET /api/auth/me │
                         agent-runtime ── 工具发现/调用 ──▶ tool-bridge :8002 ──MCP──▶ hub-server /mcp
-                        agent-runtime ── 工作区工具 ──▶ sandbox :8000 ──▶ 会话容器（--network none）
+                        agent-runtime ── 工作区工具 ──▶ sandbox :8000 ──▶ 工作区容器（--network none）
                         MCP 客户端 ── Streamable HTTP /mcp 或 SSE /sse+/messages/ ──▶ gateway :8080
 ```
 
@@ -79,10 +79,11 @@ gateway/nginx :8080
 
 > **工作区沙箱**：启用工作区工具时，`agent-runtime` 不再在自身进程内执行 Terminal/FileEditor/
 > Glob/Grep，而是带内部令牌调用 `sandbox` 服务（`http://sandbox:8000`）。`sandbox` 是唯一挂载
-> `/var/run/docker.sock` 的服务：它为每个 `(user_id, session_id)` 创建/复用一个隔离容器
-> （`--network none`、只读根、非 root、cap-drop、pids/内存/CPU 限制），只把当前会话的 workspace
-> 子目录挂进容器。`sandbox` 不发布宿主机端口，也不被 gateway 反向代理；`agent-runtime` 不持有
-> Docker socket。Docker socket 是高权限接口，只应在受信任的宿主机部署。
+> `/var/run/docker.sock` 的服务：它为每个 `(user_id, workspace_id)` 创建/复用一个隔离容器
+> （`--network none`、只读根、非 root、cap-drop、pids/内存/CPU 限制），只把当前工作区目录
+> `<user_id>/workspaces/<workspace_id>` 挂进容器。同一工作区的会话共享容器与 `/workspace`，
+> 不同工作区互不可见。`sandbox` 不发布宿主机端口，也不被 gateway 反向代理；`agent-runtime`
+> 不持有 Docker socket。Docker socket 是高权限接口，只应在受信任的宿主机部署。
 
 ### 模块设计
 
@@ -102,7 +103,7 @@ agent-runtime/agent_runtime/
 │   ├── llm_adapter.py   BaseChatModel 适配现有 LLMGateway
 │   ├── tools.py         ToolSource / ResolvedTools（Tool Bridge REST / 工作区）
 │   ├── persistence.py   RunStore / EventStore / FileStore
-│   ├── workspace.py     会话工作区 + sandbox 客户端
+│   ├── workspace.py     工作区（<user_id>/workspaces/<workspace_id>）+ sandbox 客户端
 │   ├── orchestration.py planning/executor、delegate、handoff 编排子图
 │   └── presets/         chat / resume / general / planning
 ├── knowledge/ skills/   知识库与技能
@@ -144,10 +145,11 @@ general agent（默认工具源）：
     └── POST /api/tools/<name>/call   ──▶ tool-bridge ──▶ hub-server /mcp（执行）
 
 workspace 工具（默认关闭）：
-  WorkspaceToolSource（sandbox facade）
+  WorkspaceToolSource（sandbox facade，按任务 / 会话的工作区归属）
     └── POST http://sandbox:8000/v1/tools/<tool>（X-Sandbox-Token）
-         └── sandbox 服务在会话容器内执行 terminal / file_editor / glob / grep
-              （容器：--network none、只读根、非 root、仅挂当前会话 workspace）
+         └── sandbox 服务在工作区容器内执行 terminal / file_editor / glob / grep
+              （容器：--network none、只读根、非 root、仅挂当前工作区目录）
+         仅在 AGENT_WORKSPACE_TOOLS_ENABLED=true 且 agent 的 workspace_tools 启用时出现
 
 planning 编排：
   planner（只读工具）
@@ -164,6 +166,10 @@ planning 编排：
 ### 数据模型
 
 ```
+workspaces 1 ─── N sessions       （每个用户一个不可删除的默认工作区）
+    │
+    └── 磁盘目录 <workspace_root>/<user_id>/workspaces/<workspace_id>
+
 sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
@@ -172,6 +178,9 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
 ```
+
+同一工作区的所有会话共享工作区文件与 sandbox 容器；`sessions.workspace_id` 为 NOT NULL
+外键，删除工作区会级联删除其会话与相关数据。
 
 更细的设计取舍、环境变量与运维方式见 [`docs/agent-framework.md`](docs/agent-framework.md)。
 四个服务的 FastAPI/ASGI 实现约定（错误体、异步会话、线程池边界与测试写法）见
@@ -211,7 +220,7 @@ docker compose ps         # 等 db/hub-server/tool-bridge/sandbox/agent-runtime 
 
 - 启动顺序：`db` → 一次性 `migrate-hub-server` / `migrate-agent-runtime`（自动执行 Alembic）→
   `hub-server` / `tool-bridge` → `agent-runtime` / `sandbox`（并行）→ `gateway`。
-- `sandbox` 需要访问宿主机 Docker（挂 `/var/run/docker.sock`）；工作区工具默认关闭时不创建任何会话容器。
+- `sandbox` 需要访问宿主机 Docker（挂 `/var/run/docker.sock`）；工作区工具默认关闭时不创建任何工作区容器。
 - **依赖或迁移有变化时必须加 `--build`**（例如 `requirements.txt` / Dockerfile 变更），
   否则旧镜像里可能缺新包。
 - 服务组成、日志、停止方式见下方「Docker Compose 部署」。
@@ -312,6 +321,18 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
   （经Tool Bridge转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，
   提示去 `/settings` 配置（这是"运行期可配"后的语义变化）。
+
+#### 工作区存储与升级迁移
+
+- **存储布局**：`<AGENT_WORKSPACE_ROOT>/<user_id>/workspaces/<workspace_id>`（0700）。
+  同一工作区的所有会话共享该目录；单文件、工作区总字节与文件数配额按工作区计算。
+- **Alembic 回填**：升级 `agent-runtime` 时，迁移会为有会话的每个用户创建默认工作区，
+  并把已有 `sessions.workspace_id` 回填到默认工作区，对话历史保留；没有会话的用户由运行时懒创建。
+- **旧目录不迁移、不读取**：本变更**不迁移**旧按会话目录 `<root>/<user_id>/<session_id>/`，
+  新版本也没有兼容路径；升级后这些旧文件不会出现在任何工作区。仓库**不存在**旧文件迁移脚本。
+  确认不再需要后，由运维手动备份/删除旧目录（清理脚本不会删除仍存在的用户工作区）。
+- **回滚**：回滚应用并执行 Alembic downgrade（删除 `sessions.workspace_id` 与 `workspaces`）；
+  旧按会话目录从未被改动，回滚后仍按旧路径存在。新工作区目录可保留，或由清理脚本回收孤儿目录。
 
 ### LangGraph agent 运行时（多 agent / 事件 / 编排）
 
@@ -601,7 +622,9 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, kb_ids?, skill_ids?}`；返回 `{run_id, session_id, status, reply?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, approval?}` |
+| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
@@ -621,8 +644,28 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
 
+工作区接口（全部要求 Bearer 令牌，按所有者隔离；跨用户或管理员访问他人工作区一律 404，
+管理员不因角色获得隐式访问）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/workspaces` | 工作区列表，含 `is_default`、`session_count`、`bytes`、`file_count`；首次调用懒创建默认工作区 |
+| POST | `/api/workspaces` | 创建 `{name}`；名称在用户内大小写不敏感唯一 |
+| PATCH | `/api/workspaces/<id>` | 重命名 `{name}`（默认工作区也可改名） |
+| DELETE | `/api/workspaces/<id>` | 永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count` |
+| GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，默认根目录 |
+| POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
+| GET | `/api/workspaces/<id>/files/content?path=` | 下载文件（附件 + `nosniff`） |
+| DELETE | `/api/workspaces/<id>/files?path=&recursive=` | 删除文件/目录；非空目录需 `recursive=true` |
+
+工作区错误码：`workspace_not_found`（404）、`workspace_name_conflict`（400）、
+`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、
+`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。
+错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
+
 出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；
-访问他人的会话一律 404（不区分"不存在"与"非本人"）。
+访问他人的会话或工作区一律 404（不区分"不存在"与"非本人"）。
 
 ## 新增一个工具
 
@@ -665,19 +708,19 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `PROVIDER_PRESET_BASE_URLS` | Hub Server | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `TOOL_BRIDGE_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
 | `HUB_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
-| `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 会话工作区根目录；compose 挂命名卷 |
+| `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 工作区根目录，布局 `<user_id>/workspaces/<workspace_id>`；compose 挂命名卷 |
 | `AGENT_WORKSPACE_TOOLS_ENABLED` | Agent Runtime | `false` | 是否向模型暴露 Terminal/FileEditor/Glob/Grep；开启后由 sandbox 容器执行 |
 | `AGENT_WORKSPACE_SANDBOX_URL` | Agent Runtime | 无（compose 为 `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必须配置 |
 | `AGENT_WORKSPACE_SANDBOX_TOKEN` | Agent Runtime | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
 | `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | Agent Runtime | `30` | 调用 sandbox 内部 API 的 HTTP 超时（秒） |
 | `SANDBOX_TOKEN` | Sandbox | `change-me-in-production`（compose） | sandbox 内部服务令牌；生产必须改成随机值 |
-| `SANDBOX_IMAGE` | Sandbox | `agent-hub-sandbox:local` | 会话容器固定镜像 |
-| `WORKSPACE_VOLUME` | Sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按会话挂子目录） |
-| `SANDBOX_MAX_CONTAINERS` | Sandbox | `20` | 同时存在的会话容器上限，超出按 LRU 回收 |
+| `SANDBOX_IMAGE` | Sandbox | `agent-hub-sandbox:local` | 工作区容器固定镜像 |
+| `WORKSPACE_VOLUME` | Sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按 `(user_id, workspace_id)` 挂子目录） |
+| `SANDBOX_MAX_CONTAINERS` | Sandbox | `20` | 同时存在的工作区容器上限，超出按 LRU 回收 |
 | `SANDBOX_IDLE_SECONDS` | Sandbox | `900` | 容器空闲回收时间（秒） |
-| `SANDBOX_MEMORY_MB` | Sandbox | `256` | 每个会话容器内存上限（MB） |
-| `SANDBOX_CPUS` | Sandbox | `1` | 每个会话容器 CPU 上限 |
-| `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个会话容器进程数上限 |
+| `SANDBOX_MEMORY_MB` | Sandbox | `256` | 每个工作区容器内存上限（MB） |
+| `SANDBOX_CPUS` | Sandbox | `1` | 每个工作区容器 CPU 上限 |
+| `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个工作区容器进程数上限 |
 | `SANDBOX_EXEC_TIMEOUT` | Sandbox | `30` | 单次命令/工具执行超时（秒） |
 | `SANDBOX_OUTPUT_LIMIT` | Sandbox | `65536` | 命令输出截断字节数 |
 | `AGENT_APPROVAL_TIMEOUT` | Agent Runtime | `600` | 工具审批等待超时（秒）；超时按拒绝恢复图并继续 |
@@ -685,7 +728,7 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `AGENT_MEMORY_ENABLED` | Agent Runtime | `true` | 是否允许 memory 注入与提炼的总开关（用户可在页面关闭） |
 | `AGENT_MEMORY_EXTRACTION_ENABLED` | Agent Runtime | `true` | 是否在成功 run 后后台提炼 memory |
 | `AGENT_CONTEXT_WINDOW` | Agent Runtime | 空 | 覆盖模型上下文窗口（token）；为空时用模型配置/供应商预设/保守默认值 |
-| `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/工作区保留天数 |
+| `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/过期会话数据的保留天数；不删除仍存在的用户工作区 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |
 | `AGENT_MAX_SESSION_SKILLS` | Agent Runtime | `10` | 单会话最多绑定技能数 |
@@ -756,7 +799,9 @@ Hub Server + Tool Bridge 真跑在随机端口，agent 用 FastAPI ASGI 测试�
 （conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 工作区沙箱用例覆盖容器参数、`--network none`、只读根/非 root、路径逃逸、
-资源限制、跨会话隔离与 sandbox 故障降级。
+资源限制、按工作区隔离（同工作区共享、跨工作区不可见）与 sandbox 故障降级。
+工作区用例还覆盖默认工作区、会话回填/移动、工作区 CRUD、文件配额/路径安全、删除级联，
+以及清理脚本不删除仍存在的工作区目录。
 
 新增的 agent 运行用例覆盖：pydantic 模型/事件、LangGraph 图运行时、litellm 与 OpenAI 兼容网关、
 REST 工具源、checkpoint/回退与状态复制、审批 interrupt/resume 与超时、memory 提炼/注入、
@@ -790,8 +835,8 @@ agent-hub/
 │       ├── client.py        MCP 客户端封装（基于官方 mcp SDK）
 │       ├── pool.py          MCP 会话池（按 URL+token 哈希复用，TTL/LRU）
 │       └── call.py          命令行
-├── sandbox/                 工作区沙箱服务（uv workspace 成员）：会话容器编排与内部工具 API
-│   ├── Dockerfile           会话容器镜像（bash/coreutils/grep/find/python3 + workspace_ops.py）
+├── sandbox/                 工作区沙箱服务（uv workspace 成员）：按工作区容器编排与内部工具 API
+│   ├── Dockerfile           工作区容器镜像（bash/coreutils/grep/find/python3 + workspace_ops.py）
 │   └── ...
 ├── agent-runtime/                   Agent Runtime（uv workspace 成员）：聊天与简历 agent
 │   ├── Dockerfile
@@ -874,7 +919,7 @@ cd deploy && docker compose up -d --no-build gateway
 | `hub-server` | Hub Server（ASGI/uvicorn）：MCP 服务端（Streamable HTTP/SSE）+ 用户系统 | 不开放 |
 | `tool-bridge` | Tool Bridge：调用 MCP 的一方，进程内复用 MCP 会话 | 不开放 |
 | `agent-runtime` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
-| `sandbox` | 工作区沙箱：按会话创建隔离容器执行工作区工具；唯一挂载 Docker socket 的服务 | 不开放 |
+| `sandbox` | 工作区沙箱：按 `(user_id, workspace_id)` 创建/复用隔离容器执行工作区工具；唯一挂载 Docker socket 的服务 | 不开放 |
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面）与 MCP（`/mcp`、`/sse`、`/messages/`） | 8080 |
 
@@ -890,11 +935,14 @@ Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 80
 数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出
 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime
 容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按
-`volume-subpath=<user_id>/<session_id>` 只把当前会话子目录挂进会话容器，其他会话目录不可见。
+`volume-subpath=<user_id>/workspaces/<workspace_id>` 只把当前工作区目录挂进工作区容器，
+同工作区的会话共享挂载，其他工作区不可见。
 
 `sandbox` 与 `agent-runtime` 独立启动；sandbox 不可达时工作区工具返回错误，聊天/知识库/技能继续。
-`sandbox` 不向宿主机发布端口，只允许 compose 网络内
-携带 `X-Sandbox-Token` 的请求；它挂载 `/var/run/docker.sock` 以创建会话容器，这是高权限接口
+**升级顺序**：先升级 `sandbox`（要求请求携带 `workspace_id`），再升级 `agent-runtime`（发送它）；
+sandbox 只接受工作区作用域，不保留旧会话作用域，滚动升级窗口内旧 agent 的工作区工具会失败，
+不会回退到进程内执行。`sandbox` 不向宿主机发布端口，只允许 compose 网络内
+携带 `X-Sandbox-Token` 的请求；它挂载 `/var/run/docker.sock` 以创建工作区容器，这是高权限接口
 （等同于宿主机 Docker 控制权），只应在受信任的宿主机部署。`agent-runtime` 本身不持有 Docker socket。
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、
@@ -968,11 +1016,24 @@ docker compose exec -T agent-runtime python -c \
 清理过期 agent 数据（宿主机能访问 5432 时）：
 
 ```bash
-# 在仓库根执行
+# 在仓库根执行；先加 --dry-run 只看将删除的路径
+AGENT_RUNTIME_DATABASE_URL='postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
+AGENT_RETENTION_DAYS=30 \
+uv run python scripts/cleanup_agent_data.py --dry-run
+
+# 确认后去掉 --dry-run 实际删除
 AGENT_RUNTIME_DATABASE_URL='postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime' \
 AGENT_RETENTION_DAYS=30 \
 uv run python scripts/cleanup_agent_data.py
 ```
+
+- 脚本**不再删除仍存在的用户工作区目录**，无论目录 mtime 多旧；只清理：
+  已不在 `workspaces` 表中且超过保留期的孤儿工作区目录 `<root>/<user>/workspaces/<id>`，
+  以及超过保留期且数据库会话已不存在的旧按会话目录（过期会话数据）。
+- 数据库中的过期运行/事件/FileStore 文件仍由 `purge_older_than` 处理；`--dry-run`
+  同时报告数据库与文件系统的计划操作，但不修改任何数据。
+- 旧按会话目录（`<root>/<user>/<session_id>/`）不属于任何现有工作区，脚本只在“会话已不存在
+  且超过保留期”时才会回收；需要保留或立即清理时由运维手动备份/删除。
 
 > compose 的工作区在命名卷 `agent-runtime-workspaces` 内；脚本默认清理
 > `AGENT_WORKSPACE_ROOT` 指向的宿主机目录。要清理容器卷内工作区，需把
@@ -984,15 +1045,18 @@ uv run python scripts/cleanup_agent_data.py
   `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。
   `MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
-- 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**。开启后不再在 agent-runtime
-  进程内执行，而是由 `sandbox` 服务在按会话创建的隔离容器内执行：`--network none`（无网络）、
-  只读根文件系统 + tmpfs、非 root、cap-drop、no-new-privileges，并限制 pids/内存/CPU/超时/输出；
-  容器只挂当前会话的 workspace 子目录，不能访问其他会话或宿主文件系统。仍需注意：`sandbox`
-  服务挂载 `/var/run/docker.sock`（高权限），且这是单机 Docker 容器隔离，不是 VM/Firecracker
-  级多租户隔离；生产启用前应完成网络/文件系统/资源隔离的安全验证。
-  关闭时 sandbox 不创建任何会话容器。
+- 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**，由
+  `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制。开启后不再在
+  agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的
+  隔离容器内执行：`--network none`（无网络）、只读根文件系统 + tmpfs、非 root、cap-drop、
+  no-new-privileges，并限制 pids/内存/CPU/超时/输出；容器只挂当前工作区目录，不能访问其他
+  工作区或宿主文件系统。仍需注意：`sandbox` 服务挂载 `/var/run/docker.sock`（高权限），且这是
+  单机 Docker 容器隔离，不是 VM/Firecracker 级多租户隔离；生产启用前应完成网络/文件系统/
+  资源隔离的安全验证。关闭时 sandbox 不创建任何工作区容器。
+- 工作区文件浏览（列表/上传/下载/删除）不依赖工作区工具开关；开关关闭时 agent 只是没有
+  Terminal/FileEditor/Glob/Grep，用户仍可在侧栏管理工作区文件。
 - `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS`
-  定期运行 `scripts/cleanup_agent_data.py`。
+  定期运行 `scripts/cleanup_agent_data.py`；清理不会删除仍存在的用户工作区目录。
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，
   共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），

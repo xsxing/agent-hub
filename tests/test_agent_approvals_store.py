@@ -8,7 +8,17 @@ from sqlalchemy import update
 
 
 async def _make_session(db, session_id: str = "s-appr") -> None:
-    db.add(ChatSession(session_id=session_id, user_id=1, kind="chat"))
+    from agent_runtime.workspaces.service import ensure_default_workspace
+
+    workspace = await ensure_default_workspace(1, db)
+    db.add(
+        ChatSession(
+            session_id=session_id,
+            user_id=1,
+            kind="chat",
+            workspace_id=workspace.id,
+        )
+    )
     await db.commit()
 
 

@@ -34,6 +34,7 @@ async def test_terminal_call_and_result_are_audited(tmp_path):
         user_id=1,
         session_id="audit-session",
         agent_name=agent.name,
+        workspace_id="audit-session",
         workspace=workspace,
     )
     gateway = FakeGateway(

@@ -15,6 +15,9 @@ const auth = useAuthStore();
 const showBar = computed(() => route.path !== "/login");
 const username = computed(() => (auth.user && auth.user.username) || "");
 const isAdmin = computed(() => (auth.user && auth.user.role) === "admin");
+const userInitial = computed(() =>
+  username.value ? username.value.slice(0, 1).toUpperCase() : "?"
+);
 const loggingOut = ref(false);
 
 async function onLogout() {
@@ -33,7 +36,10 @@ async function onLogout() {
 <template>
   <div class="app-shell">
     <header v-if="showBar" class="top-bar">
-      <span class="brand">Agent Hub</span>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">✦</span>
+        <span class="brand-text">Agent Hub</span>
+      </div>
       <nav class="nav">
         <router-link to="/chat" class="nav-link" :class="{ active: route.path === '/chat' }">
           聊天
@@ -61,9 +67,13 @@ async function onLogout() {
         </router-link>
       </nav>
       <div class="user-area">
-        <span v-if="username" class="username">{{ username }}</span>
-        <button type="button" class="btn btn-secondary btn-logout" :disabled="loggingOut" @click="onLogout">
-          {{ loggingOut ? "登出中…" : "登出" }}
+        <span v-if="username" class="avatar" aria-hidden="true">{{ userInitial }}</span>
+        <div v-if="username" class="user-meta">
+          <span class="username">{{ username }}</span>
+          <span v-if="isAdmin" class="role">管理员</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-logout" :disabled="loggingOut" @click="onLogout">
+          {{ loggingOut ? "退出中…" : "退出" }}
         </button>
       </div>
     </header>
@@ -79,20 +89,51 @@ async function onLogout() {
 }
 
 .top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
   display: flex;
   align-items: center;
-  gap: 20px;
-  height: 48px;
-  padding: 0 16px;
-  background: #fff;
-  border-bottom: 1px solid #e5e7eb;
+  gap: 22px;
+  height: var(--topbar-h);
+  padding: 0 22px;
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(16px) saturate(1.2);
+  border-bottom: 1px solid rgba(229, 232, 240, 0.9);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.02);
   flex-shrink: 0;
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: #fff;
+  font-size: 16px;
+  line-height: 1;
+  background: linear-gradient(
+    135deg,
+    #5b8cff 0%,
+    var(--brand-500) 55%,
+    var(--brand-700) 100%
+  );
+  box-shadow: 0 6px 14px rgba(51, 112, 255, 0.28);
+}
+
+.brand-text {
+  font-size: 16px;
   font-weight: 700;
-  font-size: 15px;
-  color: #1f2329;
+  letter-spacing: -0.02em;
+  color: var(--text);
 }
 
 .nav {
@@ -100,58 +141,96 @@ async function onLogout() {
   gap: 4px;
   flex: 1;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
 }
 
 .nav-link {
-  padding: 5px 12px;
-  border-radius: 6px;
-  font-size: 14px;
-  color: #5b6472;
+  padding: 8px 12px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
   transition:
-    background-color 0.15s ease,
-    color 0.15s ease;
+    background-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease;
 }
 
 .nav-link:hover {
-  color: #3370ff;
-  background: #f0f5ff;
+  color: var(--brand-600);
+  background: var(--brand-50);
 }
 
 .nav-link.active {
-  color: #3370ff;
-  background: #f0f5ff;
-  font-weight: 500;
+  color: var(--brand-600);
+  background: var(--brand-50);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--brand-100);
 }
 
 .user-area {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
 }
 
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1px solid var(--brand-100);
+  background: linear-gradient(135deg, #eef4ff, #dbe8ff);
+  color: var(--brand-600);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.user-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+}
+
 .username {
-  font-size: 13px;
-  color: #5b6472;
-  max-width: 160px;
+  max-width: 140px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.role {
+  color: var(--text-muted);
+  font-size: 10.5px;
 }
 
 .btn-logout {
-  padding: 4px 12px;
-  font-size: 13px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
 }
 
-/* 手机宽度 */
-@media (max-width: 640px) {
+@media (max-width: 760px) {
   .top-bar {
-    gap: 10px;
-    padding: 0 12px;
+    gap: 12px;
+    padding: 0 14px;
   }
 
-  .username {
+  .brand-text,
+  .user-meta {
     display: none;
   }
 }

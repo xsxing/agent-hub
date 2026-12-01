@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 import pytest
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.models import ToolSpec
+from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.tools import ToolContext
 from agent_runtime.framework.workspace import (
     SandboxToolSource,
@@ -55,10 +55,10 @@ def make_workspace(
     settings: Settings,
     *,
     user_id: int = 1,
-    session_id: str = "s1",
+    workspace_id: str = "w1",
     ensure: bool = True,
 ) -> Workspace:
-    workspace = Workspace(tmp_path / "wsroot", user_id, session_id, settings)
+    workspace = Workspace(tmp_path / "wsroot", user_id, workspace_id, settings)
     if ensure:
         workspace.ensure()
     return workspace
@@ -68,16 +68,20 @@ def make_ctx(
     workspace: Workspace | None,
     *,
     user_id: int | None = None,
-    session_id: str | None = None,
+    workspace_id: str | None = None,
+    session_id: str = "s1",
 ) -> ToolContext:
     return ToolContext(
         token="bearer-token",
         tool_bridge_url="http://client",
         user_id=workspace.user_id if user_id is None and workspace else (user_id or 1),
-        session_id=(
-            workspace.session_id if session_id is None and workspace else (session_id or "s1")
-        ),
+        session_id=session_id,
         agent_name="test",
+        workspace_id=(
+            workspace.workspace_id
+            if workspace_id is None and workspace is not None
+            else workspace_id
+        ),
         workspace=workspace,
     )
 
@@ -285,6 +289,7 @@ async def test_execute_forwards_request_and_maps_response(
     assert request["body"] == {
         "user_id": 1,
         "session_id": "s1",
+        "workspace_id": "w1",
         "arguments": arguments,
     }
 
@@ -440,7 +445,7 @@ async def test_execute_unexpected_error_never_escapes(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def test_execute_requires_workspace_and_matching_session(tmp_path):
+async def test_execute_requires_workspace_and_matching_scope(tmp_path):
     settings = sandbox_settings("http://sandbox.invalid:8000")
     source = SandboxToolSource(settings)
     spec = await get_spec(source, "terminal")
@@ -449,12 +454,49 @@ async def test_execute_requires_workspace_and_matching_session(tmp_path):
     assert observation.ok is False
     assert "工作区" in observation.text
 
-    workspace = make_workspace(tmp_path, settings, session_id="s1")
+    workspace = make_workspace(tmp_path, settings, workspace_id="w1")
     observation = await source.execute(
-        spec, {"command": "echo hi"}, make_ctx(workspace, session_id="other")
+        spec, {"command": "echo hi"}, make_ctx(workspace, workspace_id="w2")
     )
     assert observation.ok is False
     assert "不匹配" in observation.text
+
+    observation = await source.execute(spec, {"command": "echo hi"}, make_ctx(workspace, user_id=2))
+    assert observation.ok is False
+    assert "不匹配" in observation.text
+
+
+async def test_same_workspace_reuses_payload_and_path(tmp_path):
+    """同一工作区的不同会话共享目录，且 payload 的 workspace_id 一致。"""
+    settings = sandbox_settings("http://sandbox.invalid:8000")
+    source = SandboxToolSource(settings)
+    spec = await get_spec(source, "glob")
+
+    ws_a = make_workspace(tmp_path, settings, workspace_id="shared")
+    ws_b = make_workspace(tmp_path, settings, workspace_id="shared")
+    assert ws_a.path == ws_b.path
+
+    seen: list[dict[str, Any]] = []
+
+    async def fake_post(tool, payload):
+        seen.append(payload)
+        return Observation(ok=True, text="ok")
+
+    source._post = fake_post  # type: ignore[method-assign]
+    for ws, sid in ((ws_a, "s1"), (ws_b, "s2")):
+        observation = await source.execute(spec, {"pattern": "*"}, make_ctx(ws, session_id=sid))
+        assert observation.ok is True
+    assert [entry["workspace_id"] for entry in seen] == ["shared", "shared"]
+    assert [entry["session_id"] for entry in seen] == ["s1", "s2"]
+
+
+async def test_different_workspaces_use_distinct_paths(tmp_path):
+    settings = sandbox_settings("http://sandbox.invalid:8000")
+    ws_a = make_workspace(tmp_path, settings, workspace_id="w1")
+    ws_b = make_workspace(tmp_path, settings, workspace_id="w2")
+    assert ws_a.path != ws_b.path
+    ws_a.write_text("only-a.txt", "a")
+    assert not (ws_b.path / "only-a.txt").exists()
 
 
 async def test_execute_rejects_unknown_tool_and_non_object_arguments(tmp_path):

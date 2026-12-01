@@ -1,0 +1,318 @@
+"""工作区服务：默认工作区、CRUD、所有权校验与删除级联。
+
+并发安全（design D2/D4）：
+- 默认工作区依赖部分唯一索引 ``uq_workspaces_default_per_user``，插入使用
+  ``ON CONFLICT DO NOTHING``；多个 worker 同时创建时只有一个成功，其余重查。
+- 删除在一个事务内删工作区行（FK CASCADE 带走会话与子表），提交后再删目录与
+  LangGraph thread；thread 清理是 best-effort，失败只记录日志。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import uuid
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from ..models import ChatSession, Workspace
+from .errors import (
+    DefaultWorkspaceUndeletable,
+    WorkspaceConfirmMismatch,
+    WorkspaceNameConflict,
+    WorkspaceNameInvalid,
+    WorkspaceNotFound,
+    WorkspaceServiceError,
+)
+from .files import remove_workspace_dir, usage, validate_workspace_id, workspace_path
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_WORKSPACE_NAME = "默认工作区"
+MAX_WORKSPACE_NAME_LENGTH = 100
+
+
+def _clean_name(name: str) -> str:
+    """去首尾空白并校验长度；名称不是身份，允许修改。"""
+    if not isinstance(name, str):
+        raise WorkspaceNameInvalid("工作区名称必须是字符串")
+    cleaned = name.strip()
+    if not cleaned:
+        raise WorkspaceNameInvalid("工作区名称不能为空")
+    if len(cleaned) > MAX_WORKSPACE_NAME_LENGTH:
+        raise WorkspaceNameInvalid(f"工作区名称不能超过 {MAX_WORKSPACE_NAME_LENGTH} 个字符")
+    return cleaned
+
+
+def workspace_dict(row: Workspace) -> dict[str, Any]:
+    """ORM 行转接口 dict（时间保持 datetime，由 FastAPI 序列化为 ISO）。"""
+    return {
+        "id": row.id,
+        "user_id": row.user_id,
+        "name": row.name,
+        "is_default": bool(row.is_default),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+async def _get_default(user_id: int, session: AsyncSession) -> Workspace | None:
+    stmt = select(Workspace).where(Workspace.user_id == user_id, Workspace.is_default.is_(True))
+    return (await session.scalars(stmt)).first()
+
+
+async def _name_exists(
+    user_id: int, name: str, session: AsyncSession, *, exclude_id: str | None = None
+) -> bool:
+    stmt = select(Workspace.id).where(
+        Workspace.user_id == user_id, func.lower(Workspace.name) == name.lower()
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(Workspace.id != exclude_id)
+    return (await session.scalar(stmt)) is not None
+
+
+async def _available_default_name(user_id: int, session: AsyncSession) -> str:
+    """默认工作区名称：``默认工作区``，用户已占用时追加数字后缀（大小写不敏感）。"""
+    used = {
+        name.lower()
+        for name in (
+            await session.scalars(select(Workspace.name).where(Workspace.user_id == user_id))
+        ).all()
+    }
+    candidate = DEFAULT_WORKSPACE_NAME
+    suffix = 2
+    while candidate.lower() in used:
+        candidate = f"{DEFAULT_WORKSPACE_NAME} {suffix}"
+        suffix += 1
+    return candidate
+
+
+async def ensure_default_workspace(user_id: int, session: AsyncSession) -> Workspace:
+    """返回用户的默认工作区；不存在时并发安全地创建。
+
+    ``ON CONFLICT DO NOTHING`` 不带目标，可同时吞掉默认工作区部分唯一索引与
+    ``(user_id, name)`` 唯一约束的冲突；随后重查。名称冲突但默认工作区仍不存在
+    时换一个名称重试。
+    """
+    row = await _get_default(user_id, session)
+    if row is not None:
+        return row
+    for _attempt in range(8):
+        name = await _available_default_name(user_id, session)
+        await session.execute(
+            pg_insert(Workspace)
+            .values(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                name=name,
+                is_default=True,
+            )
+            .on_conflict_do_nothing()
+        )
+        await session.commit()
+        row = await _get_default(user_id, session)
+        if row is not None:
+            return row
+    raise WorkspaceNameConflict("无法创建默认工作区，请稍后重试")
+
+
+async def ensure_default_workspace_id(user_id: int, session: AsyncSession) -> str:
+    """便捷函数：返回默认工作区 id。"""
+    row = await ensure_default_workspace(user_id, session)
+    return row.id
+
+
+async def get_owned_workspace(
+    session: AsyncSession, workspace_id: str, user_id: int
+) -> Workspace | None:
+    """按 id 与所有者查工作区；不存在或跨用户统一返回 None。"""
+    try:
+        validate_workspace_id(workspace_id)
+    except (WorkspaceServiceError, ValueError):
+        return None
+    stmt = select(Workspace).where(Workspace.id == workspace_id, Workspace.user_id == user_id)
+    return (await session.scalars(stmt)).first()
+
+
+async def require_owned_workspace(
+    session: AsyncSession, workspace_id: str, user_id: int
+) -> Workspace:
+    row = await get_owned_workspace(session, workspace_id, user_id)
+    if row is None:
+        raise WorkspaceNotFound("工作区不存在")
+    return row
+
+
+async def list_workspaces(
+    user_id: int, session: AsyncSession, *, root: str | Path
+) -> list[dict[str, Any]]:
+    """列出用户工作区（含会话数与会话/文件用量）；首次调用懒创建默认工作区。"""
+    await ensure_default_workspace(user_id, session)
+    rows = (
+        await session.scalars(
+            select(Workspace)
+            .where(Workspace.user_id == user_id)
+            .order_by(Workspace.is_default.desc(), Workspace.created_at, Workspace.id)
+        )
+    ).all()
+    counts: dict[str, int] = {}
+    if rows:
+        counts = {
+            workspace_id: int(count)
+            for workspace_id, count in (
+                await session.execute(
+                    select(ChatSession.workspace_id, func.count())
+                    .where(ChatSession.workspace_id.in_([row.id for row in rows]))
+                    .group_by(ChatSession.workspace_id)
+                )
+            ).all()
+        }
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        items = workspace_dict(row)
+        items["session_count"] = counts.get(row.id, 0)
+        base = workspace_path(root, user_id, row.id)
+        bytes_used, file_count = await run_in_threadpool(usage, base)
+        items["bytes"] = bytes_used
+        items["file_count"] = file_count
+        result.append(items)
+    return result
+
+
+async def create_workspace(user_id: int, name: str, session: AsyncSession) -> dict[str, Any]:
+    """创建工作区；名称在用户范围内大小写不敏感唯一。"""
+    cleaned = _clean_name(name)
+    if await _name_exists(user_id, cleaned, session):
+        raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}")
+    row = Workspace(id=str(uuid.uuid4()), user_id=user_id, name=cleaned, is_default=False)
+    session.add(row)
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        if await _name_exists(user_id, cleaned, session):
+            raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}") from None
+        raise
+    return workspace_dict(row)
+
+
+async def rename_workspace(
+    user_id: int, workspace_id: str, name: str, session: AsyncSession
+) -> dict[str, Any]:
+    """重命名工作区；默认工作区也允许改名。"""
+    row = await require_owned_workspace(session, workspace_id, user_id)
+    cleaned = _clean_name(name)
+    if await _name_exists(user_id, cleaned, session, exclude_id=row.id):
+        raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}")
+    row.name = cleaned
+    row.updated_at = dt.datetime.now(dt.UTC)
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        if await _name_exists(user_id, cleaned, session, exclude_id=workspace_id):
+            raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}") from None
+        raise
+    return workspace_dict(row)
+
+
+async def _delete_threads(
+    saver: Any | None,
+    session_factory: Any,
+    thread_ids: Iterable[str],
+) -> None:
+    """删除 LangGraph thread；优先 saver API，否则按 thread_id 删 checkpoint 表。"""
+    for thread_id in thread_ids:
+        if not thread_id:
+            continue
+        deleted = False
+        if saver is not None and hasattr(saver, "adelete_thread"):
+            try:
+                await saver.adelete_thread(thread_id)
+                deleted = True
+            except Exception as exc:  # noqa: BLE001 - best-effort，保留清理兜底
+                logger.warning(
+                    "删除 LangGraph thread 失败 thread_id=%s (%s)", thread_id, type(exc).__name__
+                )
+        if deleted:
+            continue
+        try:
+            async with session_factory() as db:
+                for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+                    await db.execute(
+                        text(f"DELETE FROM {table} WHERE thread_id = :thread_id"),
+                        {"thread_id": thread_id},
+                    )
+                await db.commit()
+        except Exception as exc:  # noqa: BLE001 - 表缺失/清理失败都不影响删除结果
+            logger.warning(
+                "按 thread_id 清理 checkpoint 失败 thread_id=%s (%s)",
+                thread_id,
+                type(exc).__name__,
+            )
+
+
+async def delete_workspace(
+    user_id: int,
+    workspace_id: str,
+    confirm_name: str | None,
+    session: AsyncSession,
+    *,
+    root: str | Path,
+    saver: Any | None = None,
+    session_factory: Any | None = None,
+) -> dict[str, int]:
+    """永久删除工作区，返回 ``{"sessions": n, "files": m}``。
+
+    顺序：校验 -> 统计 -> 事务内删行（CASCADE）-> 删目录 -> 删 LangGraph thread。
+    目录/thread 删除失败只记录日志，留下可被清理脚本回收的孤儿。
+    """
+    row = await require_owned_workspace(session, workspace_id, user_id)
+    if row.is_default:
+        raise DefaultWorkspaceUndeletable("默认工作区不可删除")
+    expected = (confirm_name or "").strip()
+    if expected != row.name:
+        raise WorkspaceConfirmMismatch("确认名称与工作区名称不一致")
+
+    session_count = int(
+        await session.scalar(
+            select(func.count())
+            .select_from(ChatSession)
+            .where(ChatSession.workspace_id == workspace_id)
+        )
+        or 0
+    )
+    thread_ids = [
+        thread_id
+        for thread_id in (
+            await session.scalars(
+                select(ChatSession.langgraph_thread_id).where(
+                    ChatSession.workspace_id == workspace_id,
+                    ChatSession.langgraph_thread_id.is_not(None),
+                )
+            )
+        ).all()
+        if thread_id
+    ]
+    base = workspace_path(root, user_id, workspace_id)
+    _bytes_used, file_count = await run_in_threadpool(usage, base)
+
+    await session.delete(row)
+    await session.commit()
+
+    try:
+        await run_in_threadpool(remove_workspace_dir, root, user_id, workspace_id)
+    except Exception as exc:  # noqa: BLE001 - 目录删除失败不改变数据库结果
+        logger.warning("删除工作区目录失败 workspace_id=%s (%s)", workspace_id, type(exc).__name__)
+
+    if session_factory is not None:
+        await _delete_threads(saver, session_factory, thread_ids)
+
+    return {"sessions": session_count, "files": file_count}

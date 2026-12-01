@@ -1,5 +1,5 @@
 <script setup>
-// 通用 agent 对话面板：按 agent 名称使用独立的 localStorage 会话 key。
+// 通用 agent 对话面板：会话通过 ?workspace=&session= 恢复。
 // 由 AgentView 以 :key="agent" 渲染，切换 agent 时整体重建，避免串会话。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "./MessageBubble.vue";
@@ -10,6 +10,7 @@ import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
 import { useConversation } from "../composables/useConversation";
+import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendAgentMessage,
@@ -18,6 +19,7 @@ import {
 } from "../api/agent";
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
+import { useWorkspaceStore } from "../stores/workspace";
 
 const props = defineProps({
   agent: { type: String, required: true },
@@ -25,6 +27,7 @@ const props = defineProps({
   capabilities: { type: Object, default: () => ({}) },
 });
 
+const workspaceStore = useWorkspaceStore();
 const draft = ref("");
 const listEl = ref(null);
 const skills = ref([]);
@@ -35,6 +38,18 @@ const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
 const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
+
+const conversation = useConversation({
+  agent: props.agent,
+  send: (sid, message) =>
+    sendAgentMessage(props.agent, sid, message, {
+      skill_ids: selectedSkillIds.value,
+      kb_ids: selectedKbIds.value,
+      // 新会话首次发送必须带 workspace_id（design.md D3）
+      workspace_id: workspaceStore.selectedWorkspaceId,
+    }),
+  fetchMessages: (sid) => getAgentMessages(props.agent, sid),
+});
 
 const {
   messages,
@@ -52,24 +67,22 @@ const {
   context,
   contextLoading,
   compacting,
-  restore,
   sendUserMessage,
-  startNew,
   sendApprovalDecision,
   loadCheckpoints,
   createCheckpoint,
   restoreCheckpoint,
   compactContext,
-} = useConversation({
-  agent: props.agent,
-  storageKey: `agent_runtime_agent_session_${props.agent}`,
-  send: (sid, message) =>
-    sendAgentMessage(props.agent, sid, message, {
-      skill_ids: selectedSkillIds.value,
-      kb_ids: selectedKbIds.value,
-    }),
-  fetchMessages: (sid) => getAgentMessages(props.agent, sid),
-});
+} = conversation;
+
+// 工作区壳层：会话列表与 ?workspace=&session= 恢复（不做旧 localStorage 兼容）
+const shell = useWorkspaceShell({ agent: props.agent, conversation });
+const {
+  sessionError,
+  initialize: initializeWorkspace,
+  newSession: startWorkspaceSession,
+  refreshSessions,
+} = shell;
 
 const showCheckpoints = ref(false);
 
@@ -117,7 +130,8 @@ async function loadKnowledgeBases() {
 }
 
 onMounted(() => {
-  restore();
+  // 工作区壳层负责按 ?workspace=&session= 恢复会话
+  initializeWorkspace();
   if (skillsEnabled.value) loadSkills();
   if (knowledgeEnabled.value) loadKnowledgeBases();
 });
@@ -155,11 +169,19 @@ function onKeydown(event) {
   }
 }
 
-function submit() {
+async function submit() {
   const text = draft.value;
   if (!text.trim() || busy.value) return;
+  // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
+  // （已有会话由后端按会话所属工作区校验，侧栏故障时仍可继续对话）
+  if (!sessionId.value && !workspaceStore.selectedWorkspaceId) {
+    sessionError.value = "工作区尚未加载完成，请稍后重试。";
+    return;
+  }
+  sessionError.value = "";
   draft.value = "";
-  sendUserMessage(text);
+  await sendUserMessage(text);
+  refreshSessions();
 }
 </script>
 
@@ -196,16 +218,10 @@ function submit() {
         >
           检查点
         </button>
-        <button
-          type="button"
-          class="btn btn-secondary btn-new"
-          :disabled="busy"
-          @click="startNew"
-        >
-          新建会话
-        </button>
       </div>
     </header>
+
+    <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
 
     <ContextPanel
       :context="context"

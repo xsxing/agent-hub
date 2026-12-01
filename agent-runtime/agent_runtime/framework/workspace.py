@@ -1,7 +1,8 @@
 """会话工作区：目录隔离、路径安全、配额，以及本地/sandbox 工作区工具源。
 
-安全边界（对应 design D7 与 specs/agent-workspace/spec.md）：
-- 每个会话独占 ``<root>/<user_id>/<session_id>``，按需创建并 chmod 0700；
+安全边界（对应 design D1 与 specs/agent-workspace/spec.md）：
+- 工作区是唯一隔离单元：``<root>/<user_id>/workspaces/<workspace_id>``；同一
+  工作区的所有会话共享目录，按需创建并 chmod 0700；
 - 所有相对路径在 ``Path.resolve()`` 后必须位于会话根内，绝对路径、``..``
   与指向根外的符号链接一律拒绝；
 - 单文件、单会话总字节数与文件数都有上限，超限写入在落盘前失败；
@@ -93,20 +94,20 @@ class WorkspaceConfigError(WorkspaceError):
 # ---------------------------------------------------------------------------
 
 
-def _validate_session_id(session_id: str) -> None:
-    """会话标识只能是单段文件名，避免在路径拼接阶段就产生逃逸。"""
-    if not isinstance(session_id, str) or not session_id:
-        raise ValueError("session_id 必须是非空字符串")
-    if session_id in (".", ".."):
-        raise ValueError("session_id 不能是 . 或 ..")
-    if "\x00" in session_id:
-        raise ValueError("session_id 不能包含 NUL 字符")
-    if "/" in session_id or "\\" in session_id or os.sep in session_id:
-        raise ValueError("session_id 不能包含路径分隔符")
-    if os.altsep and os.altsep in session_id:
-        raise ValueError("session_id 不能包含路径分隔符")
-    if PurePath(session_id).is_absolute():
-        raise ValueError("session_id 不能是绝对路径")
+def _validate_workspace_id(workspace_id: str) -> None:
+    """工作区标识只能是单段文件名，避免在路径拼接阶段就产生逃逸。"""
+    if not isinstance(workspace_id, str) or not workspace_id:
+        raise ValueError("workspace_id 必须是非空字符串")
+    if workspace_id in (".", ".."):
+        raise ValueError("workspace_id 不能是 . 或 ..")
+    if "\x00" in workspace_id:
+        raise ValueError("workspace_id 不能包含 NUL 字符")
+    if "/" in workspace_id or "\\" in workspace_id or os.sep in workspace_id:
+        raise ValueError("workspace_id 不能包含路径分隔符")
+    if os.altsep and os.altsep in workspace_id:
+        raise ValueError("workspace_id 不能包含路径分隔符")
+    if PurePath(workspace_id).is_absolute():
+        raise ValueError("workspace_id 不能是绝对路径")
 
 
 def _validate_relative(relative: str | Path) -> Path:
@@ -236,109 +237,107 @@ def _apply_terminal_limits(settings: Settings) -> list[str]:
 
 
 class Workspace:
-    """单个会话的工作区。
+    """一个用户工作区的目录：``<root>/<user_id>/workspaces/<workspace_id>``。
 
-    构造不会创建目录；首次使用工具时调用 :meth:`ensure` 按需创建。
-    ``path`` 是会话根名义路径，所有文件操作都必须先经过 :meth:`resolve`。
+    同一工作区的所有会话共享该目录。构造不会创建目录；首次使用工具时调用
+    :meth:`ensure` 按需创建。所有文件操作都必须先经过 :meth:`resolve`。
     """
 
     def __init__(
         self,
         root: str | Path,
         user_id: int,
-        session_id: str,
+        workspace_id: str,
         settings: Settings,
     ) -> None:
         if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 0:
             raise ValueError("user_id 必须是非负整数")
-        _validate_session_id(session_id)
+        _validate_workspace_id(workspace_id)
         if not isinstance(settings, Settings):
             raise TypeError("settings 必须是 Settings 实例")
         # abspath 不解析符号链接，保留调用方传入的根路径形态
         self.root = Path(os.path.abspath(os.path.expanduser(str(root))))
         self.user_id = user_id
-        self.session_id = session_id
+        self.workspace_id = workspace_id
         self.settings = settings
-        self._session_path = self.root / str(user_id) / session_id
+        self._base_path = self.root / str(user_id) / "workspaces" / workspace_id
 
     # -- 基本属性 ---------------------------------------------------------
 
     @property
     def path(self) -> Path:
-        """会话目录名义路径：``<root>/<user_id>/<session_id>``。"""
-        return self._session_path
+        """工作区目录名义路径。"""
+        return self._base_path
+
+    def _layout_parts(self) -> tuple[str, ...]:
+        """相对根目录的路径分段。"""
+        return (str(self.user_id), "workspaces", self.workspace_id)
 
     def ensure(self) -> Path:
-        """按需创建会话目录，并确保目录权限为 0700。"""
+        """按需创建工作区目录，并确保各级目录权限为 0700。"""
         root = self.root
         try:
             root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise WorkspaceError(f"无法创建工作区根目录 {root}: {exc}") from exc
 
-        user_dir = root / str(self.user_id)
-        try:
-            if user_dir.is_symlink():
-                raise WorkspacePathError(f"用户工作区目录不能是符号链接: {user_dir}")
-            user_dir.mkdir(mode=0o700, exist_ok=True)
-            if user_dir.is_symlink():
-                raise WorkspacePathError(f"用户工作区目录不能是符号链接: {user_dir}")
-            root_real = root.resolve(strict=False)
-            if not user_dir.resolve(strict=False).is_relative_to(root_real):
-                raise WorkspacePathError("用户工作区目录解析到工作区根之外")
-        except WorkspaceError:
-            raise
-        except OSError as exc:
-            raise WorkspaceError(f"无法创建用户工作区目录 {user_dir}: {exc}") from exc
-
-        session_path = self._session_path
-        try:
-            if session_path.is_symlink():
-                raise WorkspacePathError(f"会话工作区目录不能是符号链接: {session_path}")
-            if session_path.exists() and not session_path.is_dir():
-                raise WorkspaceError(f"会话工作区路径已存在且不是目录: {session_path}")
-            session_path.mkdir(mode=0o700, exist_ok=True)
-            if session_path.is_symlink():
-                raise WorkspacePathError(f"会话工作区目录不能是符号链接: {session_path}")
-            session_real = session_path.resolve(strict=False)
-            if session_real == root_real or not session_real.is_relative_to(root_real):
-                raise WorkspacePathError("会话工作区解析到工作区根之外")
-        except WorkspaceError:
-            raise
-        except OSError as exc:
-            raise WorkspaceError(f"无法创建会话工作区目录 {session_path}: {exc}") from exc
+        root_real = root.resolve(strict=False)
+        current = root
+        created: list[Path] = []
+        for part in self._layout_parts():
+            current = current / part
+            try:
+                if current.is_symlink():
+                    raise WorkspacePathError(f"工作区路径不能是符号链接: {current}")
+                if current.exists() and not current.is_dir():
+                    raise WorkspaceError(f"工作区路径已存在且不是目录: {current}")
+                current.mkdir(mode=0o700, exist_ok=True)
+                if current.is_symlink():
+                    raise WorkspacePathError(f"工作区路径不能是符号链接: {current}")
+            except WorkspaceError:
+                raise
+            except OSError as exc:
+                raise WorkspaceError(f"无法创建工作区目录 {current}: {exc}") from exc
+            created.append(current)
 
         try:
-            os.chmod(user_dir, 0o700)
-            os.chmod(session_path, 0o700)
+            resolved = current.resolve(strict=False)
+        except OSError as exc:
+            raise WorkspaceError(f"无法解析工作区路径: {exc}") from exc
+        if resolved == root_real or not resolved.is_relative_to(root_real):
+            raise WorkspacePathError("工作区解析到工作区根之外")
+
+        try:
+            for directory in created:
+                os.chmod(directory, 0o700)
         except OSError as exc:
             raise WorkspaceError(f"无法设置工作区权限: {exc}") from exc
-        return session_path
+        return current
 
     # -- 路径解析 ---------------------------------------------------------
 
     def _session_base(self) -> Path:
-        """返回经校验的会话真实根目录。
+        """返回经校验的工作区真实根目录。
 
-        用户目录与会话目录两层都不允许是符号链接；解析结果必须精确等于
-        ``root_real/user_id/session_id``，防止根内重定向造成跨会话访问。
+        布局中的每一层都不允许是符号链接；解析结果必须精确等于
+        ``root_real/<layout_parts>``，防止根内重定向造成跨工作区访问。
         """
         root_real = self.root.resolve(strict=False)
         current = self.root
-        for part in (str(self.user_id), self.session_id):
+        for part in self._layout_parts():
             current = current / part
             try:
                 if current.is_symlink():
                     raise WorkspacePathError(f"工作区路径包含符号链接: {current}")
             except OSError as exc:  # 无法判断时按失败处理
                 raise WorkspacePathError(f"无法检查工作区路径: {exc}") from exc
-        expected = root_real / str(self.user_id) / self.session_id
+        expected = root_real.joinpath(*self._layout_parts())
         try:
-            base = self._session_path.resolve(strict=False)
+            base = self._base_path.resolve(strict=False)
         except OSError as exc:
             raise WorkspacePathError(f"无法解析工作区路径: {exc}") from exc
         if base != expected or base == root_real:
-            raise WorkspacePathError("会话工作区解析到预期目录之外")
+            raise WorkspacePathError("工作区解析到预期目录之外")
         return base
 
     def resolve(self, relative: str | Path) -> Path:
@@ -494,6 +493,14 @@ class Workspace:
 # ---------------------------------------------------------------------------
 
 
+def _scope_matches(workspace: Any, ctx: ToolContext) -> bool:
+    """校验工作区对象属于当前请求：所有者与 workspace_id 都必须一致。"""
+    return (
+        getattr(workspace, "user_id", None) == ctx.user_id
+        and getattr(workspace, "workspace_id", None) == ctx.workspace_id
+    )
+
+
 class WorkspaceToolSource:
     """内置工作区工具源：terminal / file_editor / glob / grep。
 
@@ -637,11 +644,8 @@ class WorkspaceToolSource:
             return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
         if not isinstance(arguments, dict):
             return Observation(ok=False, text="工具参数必须是 JSON 对象")
-        # 防止把 A 会话的工作区对象误用于 B 会话
-        if (
-            getattr(workspace, "user_id", None) != ctx.user_id
-            or getattr(workspace, "session_id", None) != ctx.session_id
-        ):
+        # 防止把 A 工作区/会话的工作区对象误用于 B 工作区/会话
+        if not _scope_matches(workspace, ctx):
             return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
 
         handlers = {
@@ -1075,11 +1079,8 @@ class SandboxToolSource:
         workspace = getattr(ctx, "workspace", None)
         if workspace is None:
             return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
-        # 防止把 A 会话的工作区对象误用于 B 会话
-        if (
-            getattr(workspace, "user_id", None) != ctx.user_id
-            or getattr(workspace, "session_id", None) != ctx.session_id
-        ):
+        # 防止把 A 工作区/会话的工作区对象误用于 B 工作区/会话
+        if not _scope_matches(workspace, ctx):
             return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
 
         try:
@@ -1093,6 +1094,8 @@ class SandboxToolSource:
         payload = {
             "user_id": ctx.user_id,
             "session_id": ctx.session_id,
+            # sandbox 按 (user_id, workspace_id) 复用容器并只挂载该工作区目录。
+            "workspace_id": ctx.workspace_id,
             "arguments": arguments,
         }
         try:

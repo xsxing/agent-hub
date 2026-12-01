@@ -26,6 +26,38 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .extensions import Base
 
 
+class Workspace(Base):
+    """用户可见的一级工作区；每个用户恰好有一个不可删除的默认工作区。
+
+    ``(user_id, name)`` 唯一；部分唯一索引 ``uq_workspaces_default_per_user``
+    保证每个用户最多一个 ``is_default`` 行。名称不是身份，默认工作区可重命名。
+    """
+
+    __tablename__ = "workspaces"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_workspaces_user_name"),
+        # 部分唯一索引：每用户最多一个默认工作区（并发创建靠 ON CONFLICT 兜底）
+        Index(
+            "uq_workspaces_default_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("is_default"),
+        ),
+    )
+
+
 class ChatSession(Base):
     """一次对话会话（聊天或简历），按 session_id（uuid4）标识。"""
 
@@ -34,6 +66,12 @@ class ChatSession(Base):
     session_id: Mapped[str] = mapped_column(Text, primary_key=True)
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)  # "chat" / "resume"
+    # 会话强制归属工作区；删除工作区时级联删除会话
+    workspace_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     # 当前活动的 LangGraph thread；回退 fork 后更新
     langgraph_thread_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 会话级模型覆盖（None = 用全局配置）；只覆盖 model 与思考等级
@@ -42,6 +80,12 @@ class ChatSession(Base):
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # 由消息写入时刷新，供工作区会话列表按最近活动排序
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (Index("ix_sessions_workspace_updated", "workspace_id", "updated_at"),)
 
     def as_dict(self) -> dict:
         """转为普通 dict，供接口/LLM 序列化。"""
@@ -49,9 +93,11 @@ class ChatSession(Base):
             "session_id": self.session_id,
             "user_id": self.user_id,
             "kind": self.kind,
+            "workspace_id": self.workspace_id,
             "model_override": self.model_override,
             "effort_override": self.effort_override,
             "created_at": self.created_at,
+            "updated_at": self.updated_at,
         }
 
 

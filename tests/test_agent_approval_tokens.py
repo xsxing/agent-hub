@@ -26,7 +26,17 @@ def test_token_wrong_key_is_rejected(monkeypatch):
 
 async def test_approval_clears_token_on_decision(agent_db, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "unit-test-secret-0123456789abcdef")
-    agent_db.add(ChatSession(session_id="s-token", user_id=1, kind="chat"))
+    from agent_runtime.workspaces.service import ensure_default_workspace
+
+    workspace = await ensure_default_workspace(1, agent_db)
+    agent_db.add(
+        ChatSession(
+            session_id="s-token",
+            user_id=1,
+            kind="chat",
+            workspace_id=workspace.id,
+        )
+    )
     await agent_db.commit()
     store = ApprovalStore(agent_db)
 
@@ -47,7 +57,17 @@ async def test_approval_clears_token_on_decision(agent_db, monkeypatch):
 
 async def test_claim_expired_keeps_token_for_sweeper(agent_db, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "unit-test-secret-0123456789abcdef")
-    agent_db.add(ChatSession(session_id="s-token-2", user_id=1, kind="chat"))
+    from agent_runtime.workspaces.service import ensure_default_workspace
+
+    workspace = await ensure_default_workspace(1, agent_db)
+    agent_db.add(
+        ChatSession(
+            session_id="s-token-2",
+            user_id=1,
+            kind="chat",
+            workspace_id=workspace.id,
+        )
+    )
     await agent_db.commit()
     store = ApprovalStore(agent_db)
     created = await store.create(

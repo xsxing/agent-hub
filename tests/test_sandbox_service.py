@@ -233,10 +233,16 @@ async def _post(client, tool: str, *, token: str | None = TOKEN, **payload):
     return await client.post(f"/v1/tools/{tool}", json=payload, headers=headers)
 
 
-def _payload(user_id=7, session_id="session-a", arguments=None):
+WORKSPACE_A = "11111111-1111-1111-1111-111111111111"
+WORKSPACE_B = "22222222-2222-2222-2222-222222222222"
+WORKSPACE_C = "33333333-3333-3333-3333-333333333333"
+
+
+def _payload(user_id=7, session_id="session-a", arguments=None, workspace_id=WORKSPACE_A):
     return {
         "user_id": user_id,
         "session_id": session_id,
+        "workspace_id": workspace_id,
         "arguments": arguments if arguments is not None else {"command": "echo hi"},
     }
 
@@ -278,9 +284,9 @@ async def test_missing_or_bad_token_returns_401(client, fake_client, token):
     [
         {},
         {"user_id": 7},
-        {"user_id": "7", "session_id": "s", "arguments": {}},
-        {"user_id": True, "session_id": "s", "arguments": {}},
-        {"user_id": 7, "session_id": "s", "arguments": []},
+        {"user_id": "7", "session_id": "s", "workspace_id": WORKSPACE_A, "arguments": {}},
+        {"user_id": True, "session_id": "s", "workspace_id": WORKSPACE_A, "arguments": {}},
+        {"user_id": 7, "session_id": "s", "workspace_id": WORKSPACE_A, "arguments": []},
     ],
 )
 async def test_invalid_payload_returns_default_422(client, fake_client, body):
@@ -294,9 +300,9 @@ async def test_invalid_payload_returns_default_422(client, fake_client, body):
 @pytest.mark.parametrize(
     "body",
     [
-        {"user_id": -1, "session_id": "s", "arguments": {}},
-        {"user_id": 7, "session_id": "..", "arguments": {}},
-        {"user_id": 7, "session_id": "a/b", "arguments": {}},
+        {"user_id": -1, "session_id": "s", "workspace_id": WORKSPACE_A, "arguments": {}},
+        {"user_id": 7, "session_id": "..", "workspace_id": WORKSPACE_A, "arguments": {}},
+        {"user_id": 7, "session_id": "a/b", "workspace_id": WORKSPACE_A, "arguments": {}},
     ],
 )
 async def test_semantic_payload_errors_use_detail_envelope(client, fake_client, body):
@@ -306,6 +312,50 @@ async def test_semantic_payload_errors_use_detail_envelope(client, fake_client, 
     assert set(payload) == {"detail"}
     assert payload["detail"]["code"] == "invalid_request"
     assert payload["detail"]["message"]
+    assert fake_client.created == []
+
+
+@pytest.mark.parametrize(
+    "workspace_id",
+    ["", ".", "..", "a/b", "a\\b", "a\x00b", "x" * 256],
+)
+async def test_invalid_workspace_id_returns_400(client, fake_client, workspace_id):
+    body = {
+        "user_id": 7,
+        "session_id": "s",
+        "workspace_id": workspace_id,
+        "arguments": {},
+    }
+    response = await client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
+    assert response.status_code == 400
+    payload = response.json()
+    assert set(payload) == {"detail"}
+    assert payload["detail"]["code"] == "invalid_request"
+    assert "workspace_id" in payload["detail"]["message"]
+    assert fake_client.created == []
+
+
+@pytest.mark.parametrize("workspace_id", [7, True, [], {}])
+async def test_workspace_id_wrong_type_returns_422(client, fake_client, workspace_id):
+    body = {
+        "user_id": 7,
+        "session_id": "s",
+        "workspace_id": workspace_id,
+        "arguments": {},
+    }
+    response = await client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+    assert fake_client.created == []
+
+
+async def test_missing_workspace_id_returns_422(client, fake_client):
+    body = {"user_id": 7, "session_id": "s", "arguments": {}}
+    response = await client.post("/v1/tools/terminal", json=body, headers={TOKEN_HEADER: TOKEN})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert any(item.get("loc", [])[-1:] == ["workspace_id"] for item in detail)
     assert fake_client.created == []
 
 
@@ -347,10 +397,17 @@ async def test_terminal_missing_command_is_tool_failure_without_container(client
 # ---------------------------------------------------------------------------
 
 
-async def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_path):
+async def test_workspace_scope_container_spec_mount_and_labels(client, fake_client, tmp_path):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"ok\n", b""))
     response = await _post(
-        client, "terminal", **_payload(user_id=7, session_id="sess-a", arguments={"command": "x"})
+        client,
+        "terminal",
+        **_payload(
+            user_id=7,
+            session_id="sess-a",
+            workspace_id=WORKSPACE_A,
+            arguments={"command": "x"},
+        ),
     )
     assert response.status_code == 200
     assert response.json()["ok"] is True
@@ -362,11 +419,20 @@ async def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_
 
     assert container.image == "agent-hub-sandbox:local"
     assert container.command == ["sleep", "infinity"]
+    # labels 带 workspace_id；session_id 仅用于审计
     assert container.labels == {
         ds.LABEL_KEY: ds.LABEL_VALUE,
         "session_id": "sess-a",
         "user_id": "7",
+        "workspace_id": WORKSPACE_A,
     }
+    # 只挂工作区子目录：<volume>/<user>/workspaces/<workspace_id>
+    expected_source = str(tmp_path / "7" / "workspaces" / WORKSPACE_A)
+    assert kwargs["volumes"] == {expected_source: {"bind": "/workspace", "mode": "rw"}}
+    assert "agent-hub_agent-runtime-workspaces" not in kwargs["volumes"]
+    assert all("docker.sock" not in source for source in kwargs["volumes"])
+
+    # 资源限制与安全参数保持不变
     assert kwargs["network_mode"] == "none"
     assert kwargs["read_only"] is True
     assert kwargs["tmpfs"] == {"/tmp": "rw,noexec,nosuid,size=64m"}
@@ -380,12 +446,6 @@ async def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_
     assert kwargs["privileged"] is False
     assert "ports" not in kwargs
 
-    expected_source = str(tmp_path / "7" / "sess-a")
-    assert kwargs["volumes"] == {expected_source: {"bind": "/workspace", "mode": "rw"}}
-    # 绝不挂整个卷或 Docker socket
-    assert "agent-hub_agent-runtime-workspaces" not in kwargs["volumes"]
-    assert all("docker.sock" not in source for source in kwargs["volumes"])
-
     # helper 容器：短期存在、只临时挂整个卷用于 mkdir，用完即删
     helpers = fake_client.helper_containers()
     assert len(helpers) == 1
@@ -396,11 +456,20 @@ async def test_container_spec_and_session_subdir_mount(client, fake_client, tmp_
     assert helper.create_kwargs["network_mode"] == "none"
     assert helper.create_kwargs["user"] == "0:0"
     assert helper.removed is True
+    assert f"/volume/7/workspaces/{WORKSPACE_A}" in helper.command
     assert fake_client.inspect_volume_calls == ["agent-hub_agent-runtime-workspaces"]
 
-    # 会话目录只按需创建一次，后续复用容器不再跑 helper
+    # 容器名由完整作用域派生，且带 workspace 命名空间
+    assert container.name.startswith("agent-hub-sb-7-workspace-")
+    assert container.name != DockerSandboxManager._container_name((7, WORKSPACE_B))
+
+    # 同工作区再次调用复用容器，且不再跑目录 helper
     await _post(
-        client, "terminal", **_payload(user_id=7, session_id="sess-a", arguments={"command": "y"})
+        client,
+        "terminal",
+        **_payload(
+            user_id=7, session_id="sess-a", workspace_id=WORKSPACE_A, arguments={"command": "y"}
+        ),
     )
     assert len(fake_client.main_containers()) == 1
     assert len(fake_client.helper_containers()) == 1
@@ -569,7 +638,7 @@ async def test_health_stays_responsive_while_slow_tool_runs(config):
     release = threading.Event()
 
     class SlowManager:
-        def execute(self, user_id, session_id, tool, arguments):  # noqa: ARG002
+        def execute(self, user_id, session_id, tool, arguments, workspace_id=None):  # noqa: ARG002
             started.set()
             if not release.wait(timeout=5):
                 raise RuntimeError("slow tool did not finish")
@@ -606,21 +675,79 @@ async def test_health_stays_responsive_while_slow_tool_runs(config):
 # ---------------------------------------------------------------------------
 
 
-async def test_container_reuse_per_session_and_isolation_between_sessions(client, fake_client):
+async def test_workspace_container_reused_across_sessions(client, fake_client):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    await _post(client, "terminal", **_payload(user_id=1, session_id="a"))
-    await _post(client, "terminal", **_payload(user_id=1, session_id="a"))
-    assert len(fake_client.main_containers()) == 1
+    # 同一工作区的两个会话必须复用同一个容器与同一份挂载
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-a", workspace_id=WORKSPACE_A),
+    )
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-b", workspace_id=WORKSPACE_A),
+    )
+    containers = fake_client.main_containers()
+    assert len(containers) == 1
+    assert containers[0].labels["workspace_id"] == WORKSPACE_A
+    assert len(fake_client.helper_containers()) == 1  # 目录只创建一次
 
-    await _post(client, "terminal", **_payload(user_id=1, session_id="b"))
-    await _post(client, "terminal", **_payload(user_id=2, session_id="a"))
+
+async def test_different_workspaces_are_isolated(client, fake_client, tmp_path):
+    fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-a", workspace_id=WORKSPACE_A),
+    )
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-b", workspace_id=WORKSPACE_B),
+    )
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=2, session_id="sess-c", workspace_id=WORKSPACE_A),
+    )
+
     containers = fake_client.main_containers()
     assert len(containers) == 3
+    assert {c.labels["workspace_id"] for c in containers} == {WORKSPACE_A, WORKSPACE_B}
     sources = [next(iter(c.create_kwargs["volumes"])) for c in containers]
     assert len(set(sources)) == 3
-    assert all(
-        next(iter(c.create_kwargs["volumes"].values()))["bind"] == "/workspace" for c in containers
+    assert str(tmp_path / "1" / "workspaces" / WORKSPACE_A) in sources
+    assert str(tmp_path / "1" / "workspaces" / WORKSPACE_B) in sources
+    assert str(tmp_path / "2" / "workspaces" / WORKSPACE_A) in sources
+    assert len({c.name for c in containers}) == 3
+
+
+async def test_remove_workspace_only_removes_that_workspace(client, fake_client, manager):
+    fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-a", workspace_id=WORKSPACE_A),
     )
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-b", workspace_id=WORKSPACE_B),
+    )
+    assert len(fake_client.main_containers()) == 2
+
+    removed = manager.remove_workspace(1, WORKSPACE_A)
+    assert removed == 1
+    remaining = {c.labels["workspace_id"] for c in fake_client.main_containers()}
+    assert remaining == {WORKSPACE_B}
+    # 移除后再次使用同一工作区会重建容器
+    await _post(
+        client,
+        "terminal",
+        **_payload(user_id=1, session_id="sess-c", workspace_id=WORKSPACE_A),
+    )
+    assert len(fake_client.main_containers()) == 2
 
 
 async def test_idle_reap_removes_container_and_recreates(config, fake_client):
@@ -650,14 +777,26 @@ async def test_max_containers_lru_eviction(config, fake_client):
 
     async with async_client(application) as local_client:
         now[0] = 1
-        await _post(local_client, "terminal", **_payload(session_id="s1"))
+        await _post(
+            local_client,
+            "terminal",
+            **_payload(session_id="s1", workspace_id=WORKSPACE_A),
+        )
         now[0] = 2
-        await _post(local_client, "terminal", **_payload(session_id="s2"))
+        await _post(
+            local_client,
+            "terminal",
+            **_payload(session_id="s2", workspace_id=WORKSPACE_B),
+        )
         now[0] = 3
-        await _post(local_client, "terminal", **_payload(session_id="s3"))
+        await _post(
+            local_client,
+            "terminal",
+            **_payload(session_id="s3", workspace_id=WORKSPACE_C),
+        )
 
-    remaining = {c.labels["session_id"] for c in fake_client.main_containers()}
-    assert remaining == {"s2", "s3"}
+    remaining = {c.labels["workspace_id"] for c in fake_client.main_containers()}
+    assert remaining == {WORKSPACE_B, WORKSPACE_C}
     assert len(fake_client.main_containers()) == 2
 
 
@@ -665,31 +804,18 @@ def test_capacity_error_when_all_containers_active(config, fake_client):
     config = dataclasses.replace(config, max_containers=1)
     manager = DockerSandboxManager(config, client=fake_client)
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    manager._acquire((1, "s1"))  # 标记 active
+    manager._acquire((1, WORKSPACE_A), "s1")  # 标记 active
     try:
         with pytest.raises(ds.SandboxCapacityError):
-            manager._acquire((1, "s2"))
+            manager._acquire((1, WORKSPACE_B), "s2")
     finally:
         manager._active.clear()
 
 
-async def test_label_based_cleanup_only_removes_matching_session(client, fake_client, manager):
-    fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    await _post(client, "terminal", **_payload(user_id=1, session_id="s1"))
-    await _post(client, "terminal", **_payload(user_id=1, session_id="s2"))
-    assert len(fake_client.main_containers()) == 2
-
-    removed = manager.remove_session(1, "s1")
-    assert removed >= 1
-    remaining = {c.labels["session_id"] for c in fake_client.main_containers()}
-    assert remaining == {"s2"}
-    assert len(fake_client.helper_containers()) == 2  # helper 不受影响（已自行删除）
-
-
 async def test_remove_all_cleans_labeled_containers(client, fake_client, manager):
     fake_client.exec_handler = lambda cmd, kwargs: (0, (b"", b""))
-    await _post(client, "terminal", **_payload(session_id="s1"))
-    await _post(client, "terminal", **_payload(session_id="s2"))
+    await _post(client, "terminal", **_payload(session_id="s1", workspace_id=WORKSPACE_A))
+    await _post(client, "terminal", **_payload(session_id="s2", workspace_id=WORKSPACE_B))
     assert manager.remove_all() >= 2
     assert fake_client.main_containers() == []
 
@@ -743,6 +869,7 @@ async def test_request_cannot_override_container_parameters(client, fake_client)
     payload = {
         "user_id": 7,
         "session_id": "s",
+        "workspace_id": WORKSPACE_A,
         "arguments": {"command": "echo x"},
         # 以下字段必须被忽略
         "image": "evil:latest",
@@ -761,7 +888,9 @@ async def test_request_cannot_override_container_parameters(client, fake_client)
     assert kwargs["user"] == "1000:1000"
     assert kwargs["privileged"] is False
     assert "cap_add" not in kwargs
-    assert list(kwargs["volumes"]) == [str(fake_client.mountpoint / "7" / "s")]
+    assert list(kwargs["volumes"]) == [
+        str(fake_client.mountpoint / "7" / "workspaces" / WORKSPACE_A)
+    ]
 
 
 # ---------------------------------------------------------------------------

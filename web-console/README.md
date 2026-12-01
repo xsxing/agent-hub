@@ -78,6 +78,30 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
   发送；只有 `/skill-name` 而没有正文时提示“请在技能后输入问题”且不发送。多个技能请用「技能」
   多选面板（`/` 一次只添加一个）。
 
+## 工作区侧栏与会话 / 文件
+
+`/chat`、`/resume` 与 `/agents` 共用左侧工作区壳层（`components/WorkspaceSidebar.vue`），
+状态集中在 Pinia `stores/workspace.js`，接口封装在 `api/workspaces.js`：
+
+- **工作区切换**：下拉列出当前用户的工作区，默认工作区带“（默认）”标识；切换后只展示该工作区的
+  会话与文件。可新建、重命名；当前选择写入 `localStorage`（`agent_runtime_workspace_id`）并同步到
+  URL query。
+- **会话列表 / 新建 / 移动**：按 `updated_at` 倒序列出当前工作区的 chat / resume / 通用 agent
+  会话（agent 标识、标题、更新时间）；「新建会话」只清空当前对话，首次发送时携带 `workspace_id`；
+  「移动」通过 `MoveSessionDialog.vue` 选择目标工作区，成功后从原列表消失并出现在目标工作区。
+- **工作区文件抽屉**（`WorkspaceFilesDrawer.vue`）：面包屑与目录列表（目录在前）、多文件上传
+  （按钮/拖拽）、下载、删除；删除文件或非空目录需要二次确认；显示配额用量与可读的
+  `workspace_quota_exceeded` / 路径错误。文件浏览不依赖工作区工具开关。
+- **删除工作区**（`WorkspaceDeleteDialog.vue`）：非默认工作区才提供删除入口；弹窗展示将删除的
+  会话数与文件数，并**要求输入工作区名称**才能启用删除；名称不一致时按钮保持禁用。默认工作区
+  不提供可用删除入口并说明原因；删除成功后从侧栏移除并切换到默认工作区。
+- **URL 状态**：`?workspace=<id>&session=<id>` 为可分享/可刷新恢复的状态；无 query 时依次回退
+  `localStorage` 中的工作区、默认工作区。**不再读写旧 localStorage 会话键**
+  （`agent_runtime_chat_session` / `agent_runtime_resume_session`），会话只通过 URL query 与
+  workspace store 恢复；打开属于其他工作区的会话时自动切换工作区。
+- **降级**：工作区或会话列表加载失败时侧栏显示错误与重试；主聊天区保留已加载内容；
+  选中的工作区不存在时回退默认工作区。
+
 ## 认证与令牌管理
 
 - 登录态（access token / refresh token / 用户信息）持久化在 `localStorage`，key 为 `hub_server_auth`。
@@ -85,7 +109,8 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
   `Authorization: Bearer <accessToken>`；遇 401 时用 refresh token 刷新一次并重放原请求。
 - refresh token 一次一换，并发的多个 401 共享同一次刷新（单飞 promise）。
 - 刷新失败或重放仍 401：清空登录态并跳转 `/login`（不会循环）。
-- 登出时会同时清除会话 key（`agent_runtime_chat_session`、`agent_runtime_resume_session`），避免换账号后串用历史会话。升级到本次命名统一后需要重新登录，未结束的会话不会恢复。
+- 登出会清除登录态；会话不存 localStorage，工作区与会话只来自 URL query + workspace store，
+  换账号后不会恢复上一个用户的会话。
 
 ## 管理员页面与会话模型切换
 
@@ -172,12 +197,15 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
 
 **[开发] / [部署]**
 
-- [ ] 用户 A 登录，在聊天页发一两条消息，在简历工作台保存一份标题独特的简历（如含 A 的名字）。
-- [ ] 点击登出。预期：回到 `/login`；DevTools → Local Storage 中
-      `agent_runtime_chat_session`、`agent_runtime_resume_session` 两个 key 已被清除。
-- [ ] 同一浏览器登录用户 B。预期：B 的聊天页无 A 的历史会话（空白会话），
-      简历工作台左栏列表**看不到 A 的简历**（空列表）；DevTools → Network 确认
+- [ ] 用户 A 登录，在聊天页发一两条消息，在简历工作台保存一份标题独特的简历（如含 A 的名字），
+      并记下地址栏的 `?workspace=&session=`。
+- [ ] 点击登出。预期：回到 `/login`；DevTools → Local Storage 中不再有旧会话键
+      `agent_runtime_chat_session` / `agent_runtime_resume_session`（新版不写这些键）。
+- [ ] 同一浏览器登录用户 B。预期：B 的侧栏只列出 B 自己的工作区（默认工作区始终存在），
+      会话列表为空；简历工作台左栏列表**看不到 A 的简历**（空列表）；DevTools → Network 确认
       `/api/resume/list` 返回的 `data` 为空。
+- [ ] 把 A 的 `?workspace=&session=` 地址粘贴给 B 打开。预期：B 无法访问 A 的工作区/会话
+      （接口 404），页面回退到 B 的默认工作区，不恢复 A 的历史。
 - [ ] B 刷新页面后再看一遍：仍无 A 的任何会话与简历。
 
 ### 4. 简历 agent 工具调用生效（保存后左栏即时出现）

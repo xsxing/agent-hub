@@ -40,6 +40,7 @@ from .docker_sandbox import (
     SandboxConfig,
     validate_session_id,
     validate_user_id,
+    validate_workspace_id,
 )
 
 logger = logging.getLogger("sandbox")
@@ -60,12 +61,16 @@ class ToolRequest(BaseModel):
 
     结构/类型错误由 FastAPI 返回默认 422；不接受字符串形式的 ``user_id``
     （``strict=True``），也不接受额外的容器参数（默认忽略，不能覆盖服务端配置）。
+
+    ``session_id`` 必填，仅用于审计；``workspace_id`` 必填，sandbox 按工作区
+    复用容器并只挂载该工作区目录。
     """
 
     model_config = ConfigDict(strict=True)
 
     user_id: int
     session_id: str
+    workspace_id: str
     arguments: dict[str, Any]
 
 
@@ -163,6 +168,7 @@ def create_app(
         try:
             user_id = validate_user_id(payload.user_id)
             session_id = validate_session_id(payload.session_id)
+            workspace_id = validate_workspace_id(payload.workspace_id)
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
@@ -178,7 +184,12 @@ def create_app(
         try:
             # Docker SDK 是同步的：必须离开事件循环执行，保证慢工具不阻塞 /health。
             result = await run_in_threadpool(
-                sandbox_manager.execute, user_id, session_id, tool, payload.arguments
+                sandbox_manager.execute,
+                user_id,
+                session_id,
+                tool,
+                payload.arguments,
+                workspace_id=workspace_id,
             )
         except ValueError as exc:  # 正常已在上方校验；防御性兜底
             raise HTTPException(

@@ -38,9 +38,9 @@ def make_workspace(
     settings: Settings | None = None,
     *,
     user_id: int = 1,
-    session_id: str = "s1",
+    workspace_id: str = "w1",
 ) -> Workspace:
-    workspace = Workspace(tmp_path / "wsroot", user_id, session_id, settings or Settings())
+    workspace = Workspace(tmp_path / "wsroot", user_id, workspace_id, settings or Settings())
     workspace.ensure()
     return workspace
 
@@ -51,16 +51,23 @@ def make_source(settings: Settings | None = None) -> WorkspaceToolSource:
 
 
 def make_ctx(
-    workspace: Workspace | None, *, user_id: int | None = None, session_id: str | None = None
+    workspace: Workspace | None,
+    *,
+    user_id: int | None = None,
+    workspace_id: str | None = None,
+    session_id: str = "s1",
 ) -> ToolContext:
     return ToolContext(
         token="tok",
         tool_bridge_url="http://client",
         user_id=workspace.user_id if user_id is None and workspace else (user_id or 1),
-        session_id=(
-            workspace.session_id if session_id is None and workspace else (session_id or "s1")
-        ),
+        session_id=session_id,
         agent_name="test",
+        workspace_id=(
+            workspace.workspace_id
+            if workspace_id is None and workspace is not None
+            else workspace_id
+        ),
         workspace=workspace,
     )
 
@@ -86,8 +93,8 @@ async def run_tool(
 
 
 async def test_workspace_layout_and_permissions(tmp_path):
-    workspace = Workspace(tmp_path / "wsroot", 7, "session-a", make_settings())
-    expected = tmp_path / "wsroot" / "7" / "session-a"
+    workspace = Workspace(tmp_path / "wsroot", 7, "workspace-a", make_settings())
+    expected = tmp_path / "wsroot" / "7" / "workspaces" / "workspace-a"
     assert workspace.path == expected
     # 按需创建：构造本身不落盘
     assert not expected.exists()
@@ -96,34 +103,36 @@ async def test_workspace_layout_and_permissions(tmp_path):
     assert created == expected
     assert expected.is_dir()
     assert stat.S_IMODE(expected.stat().st_mode) == 0o700
-    # 用户目录也限制为仅服务进程可访问
+    # 用户目录与 workspaces 中间层也限制为仅服务进程可访问
     assert stat.S_IMODE(expected.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(expected.parent.parent.stat().st_mode) == 0o700
     # 幂等
     assert workspace.ensure() == expected
 
 
-async def test_workspace_session_isolation(tmp_path):
-    ws1 = make_workspace(tmp_path, session_id="s1", user_id=1)
-    ws2 = make_workspace(tmp_path, session_id="s2", user_id=1)
-    ws_other_user = make_workspace(tmp_path, session_id="s1", user_id=2)
+async def test_workspace_shared_across_sessions_and_isolated_between_workspaces(tmp_path):
+    # 同一工作区：不同会话对象解析到同一目录并共享文件
+    ws_a = make_workspace(tmp_path, workspace_id="shared", user_id=1)
+    ws_b = make_workspace(tmp_path, workspace_id="shared", user_id=1)
+    assert ws_a.path == ws_b.path
+    ws_a.write_text("a.txt", "one")
+    assert ws_b.read_text("a.txt") == "one"
 
-    ws1.write_text("a.txt", "one")
-    assert ws1.read_text("a.txt") == "one"
-
-    # 同用户不同会话看不到对方文件
-    assert not (ws2.path / "a.txt").exists()
+    # 不同工作区完全隔离
+    ws_other = make_workspace(tmp_path, workspace_id="other", user_id=1)
+    assert ws_a.path != ws_other.path
+    assert not (ws_other.path / "a.txt").exists()
     with pytest.raises(WorkspaceError):
-        ws2.read_text("a.txt")
-    # 不同用户同名会话也完全隔离
+        ws_other.read_text("a.txt")
+
+    # 不同用户即使 workspace_id 相同也完全隔离
+    ws_other_user = make_workspace(tmp_path, workspace_id="shared", user_id=2)
+    assert ws_other_user.path != ws_a.path
     with pytest.raises(WorkspaceError):
         ws_other_user.read_text("a.txt")
 
-    ws2.write_text("a.txt", "two")
-    assert ws1.read_text("a.txt") == "one"
-    assert ws2.read_text("a.txt") == "two"
 
-
-async def test_workspace_rejects_unsafe_session_id(tmp_path):
+async def test_workspace_rejects_unsafe_workspace_id(tmp_path):
     for bad in ("", ".", "..", "a/b", "a\\b", "/abs"):
         with pytest.raises(ValueError):
             Workspace(tmp_path / "root", 1, bad, make_settings())
@@ -600,7 +609,7 @@ async def test_build_workspace_source_default_off(tmp_path):
     assert set(names) == {"terminal", "file_editor", "glob", "grep"}
 
 
-async def test_execute_requires_workspace_and_matching_session(tmp_path):
+async def test_execute_requires_workspace_and_matching_scope(tmp_path):
     source = make_source()
     spec = await get_spec(source, "terminal")
 
@@ -609,8 +618,21 @@ async def test_execute_requires_workspace_and_matching_session(tmp_path):
     assert obs.ok is False
     assert "工作区" in obs.text
 
-    workspace = make_workspace(tmp_path, session_id="s1")
-    ctx = make_ctx(workspace, session_id="other")
+    workspace = make_workspace(tmp_path, workspace_id="w1")
+    # ctx.workspace_id 与工作区对象不一致（跨工作区）
+    ctx = make_ctx(workspace, workspace_id="w2")
     obs = await source.execute(spec, {"command": "echo hi"}, ctx)
     assert obs.ok is False
     assert "不匹配" in obs.text
+
+    # ctx.user_id 与目录所有者不一致（跨用户）
+    ctx = make_ctx(workspace, user_id=2)
+    obs = await source.execute(spec, {"command": "echo hi"}, ctx)
+    assert obs.ok is False
+    assert "不匹配" in obs.text
+
+    # 作用域一致时正常执行
+    ctx = make_ctx(workspace)
+    obs = await source.execute(spec, {"command": "echo hi"}, ctx)
+    assert obs.ok is True
+    assert "exit code: 0" in obs.text

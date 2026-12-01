@@ -11,6 +11,11 @@ function buildChatBody(sessionId, message, extra = {}) {
   body.message = message;
   if (extra && Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (extra && Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  // 工作区归属（design.md D3）：新会话首次发送时带 workspace_id；
+  // 已有会话由后端校验必须与所属工作区一致。
+  if (extra && typeof extra.workspace_id === "string" && extra.workspace_id) {
+    body.workspace_id = extra.workspace_id;
+  }
   return body;
 }
 
@@ -71,6 +76,10 @@ export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   const body = sessionId ? { session_id: sessionId, message } : { message };
   if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  // 工作区归属：新会话首次发送时带 workspace_id（design.md D3）
+  if (typeof extra.workspace_id === "string" && extra.workspace_id) {
+    body.workspace_id = extra.workspace_id;
+  }
   return request(`/api/agents/${encodeURIComponent(agent)}/chat`, {
     method: "POST",
     body,

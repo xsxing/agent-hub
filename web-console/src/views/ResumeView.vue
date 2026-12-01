@@ -1,13 +1,13 @@
 <script setup>
-// 简历工作台：三栏 grid（左 260px 简历列表 / 中 flexible 对话 / 右 40% 预览）。
+// 简历工作台：工作区侧栏 + 三栏 grid（左 230px 简历列表 / 中 flexible 对话 / 右 36% 预览）。
 // - 左栏：GET /api/resume/list；点击 → GET /api/resume/<id> → 新建会话并以
 //   "这是我的简历《title》，以下是内容，请基于它继续优化：\n\n<content>" 作为首条消息发送
 //   （走同一条发送代码路径）；每项带删除按钮（confirm → DELETE → 刷新列表）。
-// - 中栏：与 ChatView 相同的对话逻辑（session key：agent_runtime_resume_session）。
+// - 中栏：与 ChatView 相同的对话逻辑；会话通过 ?workspace=&session= 恢复。
 // - 右栏：ResumePreview；Markdown 从最新 assistant 消息提取（extractResumeMarkdown），
 //   注入的简历内容是 user 消息，所以在收到带简历的 assistant 消息之前，
 //   预览用已打开简历的 content 做种子。
-// 低于 960px 时纵向堆叠：列表（横向条）→ 对话 → 预览。
+// 低于 960px 时纵向堆叠：列表（横向条）→ 对话 → 预览；侧栏在窄屏折叠为抽屉。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
@@ -18,7 +18,13 @@ import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
+import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
+import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
+import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
+import MoveSessionDialog from "../components/MoveSessionDialog.vue";
 import { useConversation } from "../composables/useConversation";
+import { useWorkspaceShell } from "../composables/useWorkspaceShell";
+import { useWorkspacePanels } from "../composables/useWorkspacePanels";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -32,8 +38,9 @@ import {
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
 import { extractResumeMarkdown } from "../resume_markdown";
+import { useWorkspaceStore } from "../stores/workspace";
 
-const STORAGE_KEY = "agent_runtime_resume_session";
+const workspaceStore = useWorkspaceStore();
 
 // —— 中栏对话 ——
 const draft = ref("");
@@ -47,6 +54,18 @@ const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
 const skillHint = ref("");
+
+const conversation = useConversation({
+  agent: "resume",
+  // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定。
+  // 新会话首次发送时带 workspace_id（design.md D3）。
+  send: (sid, message) =>
+    sendResumeChatMessage(sid, message, {
+      ...buildResourceExtra(),
+      workspace_id: workspaceStore.selectedWorkspaceId,
+    }),
+  fetchMessages: getResumeChatMessages,
+});
 
 const {
   messages,
@@ -65,7 +84,6 @@ const {
   context,
   contextLoading,
   compacting,
-  restore,
   sendUserMessage,
   startNew,
   sendApprovalDecision,
@@ -73,13 +91,67 @@ const {
   createCheckpoint,
   restoreCheckpoint,
   compactContext,
-} = useConversation({
+} = conversation;
+
+// —— 工作区壳层：侧栏、会话列表、query/本地存储恢复（tasks 5.1/5.2/5.5） ——
+const shell = useWorkspaceShell({
   agent: "resume",
-  storageKey: STORAGE_KEY,
-  // 始终提交资源数组；空数组表示清除，避免取消选择后后端沿用旧绑定
-  send: (sid, message) => sendResumeChatMessage(sid, message, buildResourceExtra()),
-  fetchMessages: getResumeChatMessages,
+  conversation,
 });
+const {
+  workspaces,
+  sessions,
+  selectedWorkspaceId,
+  selectedWorkspace,
+  loadingWorkspaces,
+  loadingSessions,
+  workspacesError,
+  sessionsError,
+  actionError: shellActionError,
+  sessionError,
+  initialize: initializeWorkspace,
+  selectWorkspace: selectWorkspaceById,
+  openSession: openWorkspaceSession,
+  newSession: startWorkspaceSession,
+  refreshSessions,
+  retryWorkspaces,
+  retrySessions,
+} = shell;
+
+// —— 工作区弹窗（删除确认 / 移动会话 / 文件抽屉） ——
+const panels = useWorkspacePanels({
+  agent: "resume",
+  currentSessionId: () => conversation.sessionId.value,
+});
+const {
+  actionError: panelsActionError,
+  deleteTarget,
+  deleteBusy,
+  deleteError,
+  deleteSessions,
+  moveTarget,
+  moveBusy,
+  moveError,
+  filesOpen,
+  createWorkspace: createWorkspaceAction,
+  renameWorkspace: renameWorkspaceAction,
+  requestDelete,
+  closeDelete,
+  confirmDelete: confirmWorkspaceDelete,
+  requestMove,
+  closeMove,
+  confirmMove,
+  openFiles,
+  closeFiles,
+} = panels;
+
+const sidebarError = computed(
+  () => shellActionError.value || panelsActionError.value
+);
+
+function onRenameWorkspace({ id, name }) {
+  renameWorkspaceAction(id, name);
+}
 
 const showCheckpoints = ref(false);
 
@@ -212,6 +284,13 @@ async function onKeydown(event) {
 function submit() {
   const text = draft.value;
   if (!text.trim() || busy.value) return;
+  // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
+  // （已有会话由后端按会话所属工作区校验，侧栏故障时仍可继续对话）
+  if (!sessionId.value && !workspaceStore.selectedWorkspaceId) {
+    sessionError.value = "工作区尚未加载完成，请稍后重试。";
+    return;
+  }
+  sessionError.value = "";
   const result = consume();
   if (result.needsText) {
     // 只有 `/技能名`、没有正文：提示且不发送
@@ -236,6 +315,8 @@ function onSuggested(action) {
 async function sendResumeMessage(text) {
   await sendUserMessage(text);
   refreshResumes();
+  // 首次发送后侧栏出现新会话；已有会话则刷新更新时间排序
+  refreshSessions();
 }
 
 /**
@@ -248,6 +329,12 @@ async function sendResumeMessage(text) {
  */
 async function openResumeItem(item) {
   if (openingId.value || busy.value) return;
+  // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
+  if (!workspaceStore.selectedWorkspaceId) {
+    openError.value = "工作区尚未加载完成，请稍后重试。";
+    return;
+  }
+  sessionError.value = "";
   openError.value = "";
   errorMessage.value = "";
   skillHint.value = "";
@@ -320,7 +407,8 @@ function fmtDate(value) {
 }
 
 onMounted(() => {
-  restore();
+  // 工作区壳层负责从 ?workspace=&session= 恢复会话（含 workspace_id 校验）
+  initializeWorkspace();
   refreshResumes();
   loadSkills();
   loadKnowledgeBases();
@@ -328,19 +416,35 @@ onMounted(() => {
 </script>
 
 <template>
-  <main class="resume-page">
+  <div class="workspace-layout">
+    <WorkspaceSidebar
+      :workspaces="workspaces"
+      :selected-id="selectedWorkspaceId"
+      :sessions="sessions"
+      :active-session-id="sessionId"
+      :loading-workspaces="loadingWorkspaces"
+      :loading-sessions="loadingSessions"
+      :workspaces-error="workspacesError"
+      :sessions-error="sessionsError"
+      :action-error="sidebarError"
+      :busy="busy"
+      @select-workspace="selectWorkspaceById"
+      @create-workspace="createWorkspaceAction"
+      @rename-workspace="onRenameWorkspace"
+      @delete-workspace="requestDelete"
+      @open-session="openWorkspaceSession"
+      @new-session="startWorkspaceSession"
+      @move-session="requestMove"
+      @open-files="openFiles"
+      @retry-workspaces="retryWorkspaces"
+      @retry-sessions="retrySessions"
+    />
+
+    <main class="resume-page">
     <!-- 左栏：简历列表 -->
     <aside class="col-list">
       <header class="col-head">
         <h2>我的简历</h2>
-        <button
-          type="button"
-          class="btn btn-secondary btn-new"
-          :disabled="busy"
-          @click="startNew"
-        >
-          新建会话
-        </button>
       </header>
 
       <div v-if="listLoading" class="hint">加载中…</div>
@@ -407,6 +511,8 @@ onMounted(() => {
           </button>
         </div>
       </header>
+
+      <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
 
       <ContextPanel
         :context="context"
@@ -491,14 +597,49 @@ onMounted(() => {
     <section class="col-preview">
       <ResumePreview :markdown="previewMarkdown" />
     </section>
-  </main>
+    </main>
+  </div>
+
+  <WorkspaceFilesDrawer
+    :open="filesOpen"
+    :workspace-id="selectedWorkspaceId"
+    :workspace-name="selectedWorkspace ? selectedWorkspace.name : ''"
+    @close="closeFiles"
+  />
+  <WorkspaceDeleteDialog
+    :open="Boolean(deleteTarget)"
+    :workspace="deleteTarget"
+    :sessions="deleteSessions"
+    :busy="deleteBusy"
+    :error="deleteError"
+    @close="closeDelete"
+    @confirm="confirmWorkspaceDelete"
+    @move-session="requestMove"
+  />
+  <MoveSessionDialog
+    :open="Boolean(moveTarget)"
+    :session="moveTarget"
+    :workspaces="workspaces"
+    :current-workspace-id="selectedWorkspaceId"
+    :busy="moveBusy"
+    :error="moveError"
+    @close="closeMove"
+    @confirm="confirmMove"
+  />
 </template>
 
 <style scoped>
+.workspace-layout {
+  height: calc(100vh - var(--topbar-h)); /* 顶栏 48px + 1px 边框 */
+  display: flex;
+  min-width: 0;
+}
+
 .resume-page {
-  height: calc(100vh - 49px); /* 顶栏 48px + 1px 边框 */
+  flex: 1;
+  height: 100%;
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 40%;
+  grid-template-columns: 230px minmax(0, 1fr) 36%;
   min-width: 0;
 }
 
@@ -732,13 +873,21 @@ onMounted(() => {
   min-width: 76px;
 }
 
+/* 窄屏：工作区侧栏改为抽屉，主区占满宽度 */
+@media (max-width: 900px) {
+  .workspace-layout {
+    display: block;
+    height: auto;
+  }
+}
+
 /* 低于 960px：纵向堆叠（列表横条 → 对话 → 预览） */
 @media (max-width: 960px) {
   .resume-page {
     display: flex;
     flex-direction: column;
     height: auto;
-    min-height: calc(100vh - 49px);
+    min-height: calc(100vh - var(--topbar-h));
   }
 
   .col-list {

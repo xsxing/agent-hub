@@ -8,6 +8,7 @@ from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
 from agent_runtime.history import create_session
+from agent_runtime.workspaces.service import ensure_default_workspace_id
 from asgi_lifespan import LifespanManager
 
 from tests.asgi_utils import async_client
@@ -269,7 +270,8 @@ async def test_events_are_owner_only_and_paginated(agent_client, agent_gateway, 
 
 
 async def test_cancel_endpoint_idempotent_and_running(agent_client, agent_db, token):
-    sid = await create_session(1, "chat", session=agent_db)
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    sid = await create_session(1, "chat", workspace_id, session=agent_db)
     run_id = await RunStore(agent_db).start(sid, "chat")
     assert run_id
 

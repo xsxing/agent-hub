@@ -30,6 +30,15 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect, select
 
+
+async def _create_session(db, user_id, kind="chat"):
+    """测试辅助：先确保默认工作区，再创建归属它的会话。"""
+    from agent_runtime.workspaces.service import ensure_default_workspace_id
+
+    workspace_id = await ensure_default_workspace_id(user_id, db)
+    return await create_session(user_id, kind, workspace_id, session=db)
+
+
 AGENT_INI = "agent-runtime/agent_runtime/alembic.ini"
 NEW_TABLES = {"agent_runs", "agent_events", "agent_files"}
 
@@ -104,7 +113,7 @@ async def test_migration_upgrade_and_downgrade_roundtrip(empty_database_url):
 
 
 async def test_run_store_lifecycle_and_recreate(agent_db):
-    sid = await create_session(1, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 1, "chat")
     store = RunStore(agent_db)
 
     run_id = await store.start(sid, "chat")
@@ -152,7 +161,7 @@ async def test_run_store_lifecycle_and_recreate(agent_db):
 
 
 async def test_run_store_finish_accepts_dict_and_rejects_running(agent_db):
-    sid = await create_session(2, "resume", session=agent_db)
+    sid = await _create_session(agent_db, 2, "resume")
     store = RunStore(agent_db)
     run_id = await store.start(sid, "resume")
 
@@ -165,7 +174,7 @@ async def test_run_store_finish_accepts_dict_and_rejects_running(agent_db):
 
 
 async def test_run_store_cancel_flag_is_idempotent(agent_db):
-    sid = await create_session(3, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 3, "chat")
     store = RunStore(agent_db)
     run_id = await store.start(sid, "chat")
 
@@ -183,7 +192,7 @@ async def test_concurrent_start_only_one_wins(agent_database_url):
     engine, factory = build_engine(agent_database_url)
     try:
         async with factory() as setup:
-            sid = await create_session(4, "chat", session=setup)
+            sid = await _create_session(setup, 4, "chat")
 
         barrier = asyncio.Barrier(2)
         outcomes: list[str] = []
@@ -237,7 +246,7 @@ def _sample_events(sid: str, run_id: str) -> list:
 
 
 async def test_event_store_append_ordered_and_deserializes(agent_db):
-    sid = await create_session(5, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 5, "chat")
     run_id = await RunStore(agent_db).start(sid, "chat")
     store = EventStore(agent_db)
 
@@ -264,7 +273,7 @@ async def test_event_store_append_ordered_and_deserializes(agent_db):
 
 
 async def test_event_store_pagination_does_not_lose_events(agent_db):
-    sid = await create_session(6, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 6, "chat")
     run_id = await RunStore(agent_db).start(sid, "chat")
     store = EventStore(agent_db)
 
@@ -297,8 +306,8 @@ async def test_event_store_pagination_does_not_lose_events(agent_db):
 
 
 async def test_event_store_isolates_sessions(agent_db):
-    sid_a = await create_session(7, "chat", session=agent_db)
-    sid_b = await create_session(8, "chat", session=agent_db)
+    sid_a = await _create_session(agent_db, 7, "chat")
+    sid_b = await _create_session(agent_db, 8, "chat")
     run_a = await RunStore(agent_db).start(sid_a, "chat")
     run_b = await RunStore(agent_db).start(sid_b, "chat")
     store = EventStore(agent_db)
@@ -313,7 +322,7 @@ async def test_event_store_isolates_sessions(agent_db):
 
 
 async def test_event_payload_contains_no_credentials(agent_db):
-    sid = await create_session(9, "chat", session=agent_db)
+    sid = await _create_session(agent_db, 9, "chat")
     run_id = await RunStore(agent_db).start(sid, "chat")
     store = EventStore(agent_db)
 
@@ -350,8 +359,8 @@ async def test_event_payload_contains_no_credentials(agent_db):
 
 
 async def test_db_file_store_isolation_upsert_and_missing(agent_db):
-    sid_a = await create_session(10, "chat", session=agent_db)
-    sid_b = await create_session(11, "chat", session=agent_db)
+    sid_a = await _create_session(agent_db, 10, "chat")
+    sid_b = await _create_session(agent_db, 11, "chat")
     store = DbFileStore(agent_db)
     assert isinstance(store, FileStore)
 

@@ -2,8 +2,8 @@ import { defineStore } from "pinia";
 import { loginRequest, registerRequest, logoutRequest } from "../api";
 
 const STORAGE_KEY = "hub_server_auth";
-// 会话 key 由 Task 9 的页面写入；登出时一并清除，避免换账号后串用历史会话
-const SESSION_KEYS = ["agent_runtime_chat_session", "agent_runtime_resume_session"];
+// 工作区选择 key 由页面写入；登出时清除，避免换账号后串用工作区
+const SESSION_KEYS = ["agent_runtime_workspace_id"];
 
 function clearSessionKeys() {
   try {
@@ -118,7 +118,7 @@ export function restoreAuth() {
   useAuthStore().restore();
 }
 
-/** 清除两个会话 key（main.js 的 api.js wipe 钩子复用，单一来源） */
+/** 清除工作区选择 key（main.js 的 api.js wipe 钩子复用，单一来源） */
 export function clearConversationKeys() {
   clearSessionKeys();
 }

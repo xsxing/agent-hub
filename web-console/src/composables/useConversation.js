@@ -5,12 +5,12 @@
 // - `status=requires_approval`→ 保留用户消息、展示审批卡片、不写 assistant 消息；
 // - 审批决策返回同一结构，可完成或继续进入下一次审批。
 //
-// - session_id 持久化在 localStorage（聊天页 `agent_runtime_chat_session`，简历页
-//   `agent_runtime_resume_session`，通用 agent 页按 agent 隔离）。
-// - 存储里的 id 可能已失效：拉历史 404 → 清 key、保持空会话；发送 404 → 清 key、
-//   清界面，把同一条消息不带 session_id 重发一次（仅一次）。
-// - 代次（generation）防竞态：clear()/startNew() 会 +1。restore/send/审批/回退的
-//   每个 await 之后如果代次已变，说明用户在此期间清空/重开了会话——迟到响应一律丢弃。
+// - session_id 由页面通过 ?session= 恢复（工作区壳层负责），组件内不再读写
+//   localStorage 里的旧会话 id。
+// - 存储里的 id 可能已失效：拉历史 404 → 清空会话；发送 404 → 清界面，把同一条
+//   消息不带 session_id 重发一次（仅一次）。
+// - 代次（generation）防竞态：clear()/startNew() 会 +1。loadSession/send/审批/回退的
+//   每个 await 之后如果代次已变，说明用户在此期间清空/切换了会话——迟到响应一律丢弃。
 // - 页面刷新后通过 GET .../approvals?status=pending 恢复待审批卡片。
 import { computed, ref } from "vue";
 import { ApiError } from "../api";
@@ -27,12 +27,11 @@ import {
 /**
  * @param {object} options
  * @param {string} options.agent agent 名称（"chat" / "resume" / 自定义 agent）
- * @param {string} options.storageKey localStorage 里的会话 key
  * @param {(sessionId: string, message: string) => Promise<object>} options.send
  *   返回统一 run 结果（completed / requires_approval）
  * @param {(sessionId: string) => Promise<Array<{role: string, content: string}>>} options.fetchMessages
  */
-export function useConversation({ agent, storageKey, send, fetchMessages }) {
+export function useConversation({ agent, send, fetchMessages }) {
   const messages = ref([]); // [{role, content, created_at?}]
   const sessionId = ref("");
   const loading = ref(false); // 恢复历史中
@@ -62,23 +61,6 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
   // 会话代次：每次清空 +1；异步操作在 await 后核对，代次变了就丢弃结果
   let generation = 0;
 
-  function readStoredId() {
-    try {
-      return window.localStorage.getItem(storageKey) || "";
-    } catch {
-      return "";
-    }
-  }
-
-  function storeId(id) {
-    try {
-      if (id) window.localStorage.setItem(storageKey, id);
-      else window.localStorage.removeItem(storageKey);
-    } catch {
-      // localStorage 不可用时只保留内存态
-    }
-  }
-
   function clearSideState() {
     pendingApproval.value = null;
     checkpoints.value = [];
@@ -97,7 +79,6 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
     errorMessage.value = "";
     suggestedActions.value = [];
     clearSideState();
-    storeId("");
   }
 
   /** 建议动作形状防御：不是非空数组或元素缺 label/message → [] */
@@ -153,7 +134,6 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
     }
     if (typeof data.session_id === "string" && data.session_id) {
       sessionId.value = data.session_id;
-      storeId(data.session_id);
     }
     const status = data.status;
     if (status === "requires_approval") {
@@ -320,24 +300,26 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
   }
 
   /**
-   * 挂载时恢复历史。成功设置会话后顺带恢复待审批卡片、checkpoint 与上下文状态。
+   * 加载指定会话（侧栏点击会话 / 从 ?session= 恢复）。
+   * 会话 id 完全由调用方 / URL 提供；成功设置会话后顺带恢复待审批卡片、
+   * checkpoint 与上下文状态。404 表示会话已失效：清空会话，回到空状态。
    */
-  async function restore() {
+  async function loadSession(id) {
+    const sid = typeof id === "string" ? id : "";
+    if (!sid) return;
+    // 让进行中的发送 / 审批结果作废
+    generation += 1;
     const gen = generation;
-    const stored = readStoredId();
-    if (!stored) return;
     loading.value = true;
+    errorMessage.value = "";
+    suggestedActions.value = [];
+    messages.value = [];
+    sessionId.value = sid;
+    clearSideState();
     try {
-      const history = await fetchMessages(stored);
-      if (gen !== generation) return; // 期间被清空/重开：丢弃迟到结果
-      if (Array.isArray(history) && history.length > 0) {
-        sessionId.value = stored;
-        messages.value = mapHistory(history);
-      } else {
-        // 空历史：也视为有效会话，后续发送带上该 id
-        sessionId.value = stored;
-      }
-      storeId(stored);
+      const history = await fetchMessages(sid);
+      if (gen !== generation) return; // 期间被清空/切换：丢弃迟到结果
+      if (Array.isArray(history)) messages.value = mapHistory(history);
       // 页面刷新后恢复待审批卡片，并加载 checkpoint / 上下文
       await Promise.all([
         loadPendingApprovals(true),
@@ -345,21 +327,25 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
         loadContext(),
       ]);
     } catch (error) {
-      if (gen !== generation) return; // 同上
-      // 历史恢复失败不阻塞页面：清掉可能失效的 key，从空会话开始
+      if (gen !== generation) return;
       if (isNotFound(error)) {
-        storeId("");
+        // 会话不存在：从空会话开始
+        sessionId.value = "";
+        messages.value = [];
+        clearSideState();
+      } else {
+        // 网络等错误：保留会话 id，展示可读错误，用户可重试
+        errorMessage.value = errorText(error, "历史会话加载失败");
       }
-      // 其他错误（网络等）保留 key，但同样空会话可用
     } finally {
       // loading 必须复位（clear() 不动 loading，不复位会永久显示"加载中"）；
       // 界面内容由上面的代次检查负责不被污染
-      loading.value = false;
+      if (gen === generation) loading.value = false;
     }
   }
 
   /**
-   * 发送一条消息。stale id（404）时清 key 清历史，不带 session_id 重试一次。
+   * 发送一条消息。stale id（404）时清历史，不带 session_id 重试一次。
    * `requires_approval` 时保留乐观插入的用户消息，只设置 pendingApproval。
    */
   async function sendUserMessage(text) {
@@ -532,7 +518,7 @@ export function useConversation({ agent, storageKey, send, fetchMessages }) {
     context,
     contextLoading,
     compacting,
-    restore,
+    loadSession,
     sendUserMessage,
     startNew,
     sendApprovalDecision,

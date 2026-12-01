@@ -9,7 +9,17 @@ from agent_runtime.models import ChatSession
 
 
 async def test_save_summary_versions(agent_db):
-    agent_db.add(ChatSession(session_id="s-sum", user_id=1, kind="chat"))
+    from agent_runtime.workspaces.service import ensure_default_workspace
+
+    workspace = await ensure_default_workspace(1, agent_db)
+    agent_db.add(
+        ChatSession(
+            session_id="s-sum",
+            user_id=1,
+            kind="chat",
+            workspace_id=workspace.id,
+        )
+    )
     await agent_db.commit()
 
     assert await get_active_summary(agent_db, "s-sum") is None

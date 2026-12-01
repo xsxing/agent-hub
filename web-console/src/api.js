@@ -266,6 +266,65 @@ export async function requestForm(path, formData, { method = "POST", auth = true
   return parseBody(replay);
 }
 
+/**
+ * 从 Content-Disposition 解析下载文件名（优先 RFC 5987 的 filename*）。
+ */
+function filenameFromDisposition(header) {
+  if (!header) return "";
+  const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8) {
+    try {
+      return decodeURIComponent(utf8[1].trim());
+    } catch {
+      return utf8[1].trim();
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plain ? plain[1].trim() : "";
+}
+
+/**
+ * 下载二进制内容（工作区文件）。鉴权 / 401 刷新重放与 request 一致，
+ * 但成功时返回 `{blob, filename}` 而不是解析 JSON。
+ */
+export async function requestBlob(path, { auth = true } = {}) {
+  const send = () => fetch(path, { method: "GET", headers: buildHeaders(auth) });
+
+  let response;
+  try {
+    response = await send();
+  } catch {
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+
+  if (response.status === 401 && auth) {
+    try {
+      await refreshShared();
+    } catch (error) {
+      forceLogout();
+      throw error instanceof ApiError
+        ? error
+        : new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+    }
+    try {
+      response = await send();
+    } catch {
+      forceLogout();
+      throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+    }
+    if (response.status === 401) {
+      forceLogout();
+      throw new ApiError("登录已过期，请重新登录", 401, "unauthorized");
+    }
+  }
+
+  if (!response.ok) throw await toApiError(response);
+  return {
+    blob: await response.blob(),
+    filename: filenameFromDisposition(response.headers.get("Content-Disposition")),
+  };
+}
+
 // —— 认证接口（auth store 静态 import 这些函数，无循环依赖） ——
 
 /** POST /api/auth/register → 201 {id, username, role} */

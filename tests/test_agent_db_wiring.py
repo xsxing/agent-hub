@@ -21,9 +21,11 @@ async def test_agent_app_wires_migrated_database(agent_app, agent_database_url):
     assert options["connect_args"]["options"] == "-c timezone=utc"
 
     from agent_runtime import history
+    from agent_runtime.workspaces.service import ensure_default_workspace_id
 
     async with agent_app.state.sessionmaker() as session:
-        sid = await history.create_session(42, "chat", session=session)
+        workspace_id = await ensure_default_workspace_id(42, session)
+        sid = await history.create_session(42, "chat", workspace_id, session=session)
         await history.append_message(sid, "user", "来自应用上下文的写入", session=session)
         rows = await history.list_messages(sid, session=session)
     assert [r["content"] for r in rows] == ["来自应用上下文的写入"]

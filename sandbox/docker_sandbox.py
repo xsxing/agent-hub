@@ -1,13 +1,14 @@
-"""Docker 容器编排：按 ``(user_id, session_id)`` 创建/复用/回收 sandbox 容器。
+"""Docker 容器编排：按 ``(user_id, workspace_id)`` 创建/复用/回收 sandbox 容器。
 
 安全设计（对应 design D3/D4/D5）：
 - 容器参数完全由服务端配置决定，请求不能传入镜像、网络、挂载、capabilities；
 - 固定 ``--network none``、只读根、非 root、cap-drop ALL、no-new-privileges、
   pids/内存/CPU 限制；
-- 只绑定当前会话的 workspace 子目录 ``<volume Mountpoint>/<user_id>/<session_id>``
-  到 ``/workspace``；绝不把整个命名卷或 Docker socket 挂进会话容器；
+- 只绑定工作区目录 ``<volume Mountpoint>/<user_id>/workspaces/<workspace_id>``
+  到 ``/workspace``；绝不把整个命名卷或 Docker socket 挂进容器；
 - 子目录由一次性的 helper 容器在卷内创建，helper 不长期运行；
-- labels ``agent-hub.sandbox=1`` / ``session_id`` / ``user_id`` 用于复用、审计和清理。
+- labels ``agent-hub.sandbox=1`` / ``session_id`` / ``user_id`` / ``workspace_id``；
+  容器复用、隔离与清理以 ``(user_id, workspace_id)`` 为准，``session_id`` 仅用于审计。
 """
 
 from __future__ import annotations
@@ -55,6 +56,10 @@ TERMINAL_ENV: dict[str, str] = {
 }
 TOOLS = frozenset({"terminal", "file_editor", "glob", "grep"})
 
+# 容器作用域：(user_id, workspace_id)。同一工作区的所有会话复用同一容器，
+# 不同工作区/用户互不复用。
+Scope = tuple[int, str]
+
 
 class SandboxError(Exception):
     """sandbox 业务错误；文本可直接返回给调用方（不含宿主内部细节）。"""
@@ -84,6 +89,27 @@ def validate_session_id(value: Any) -> str:
         raise ValueError("session_id 不能包含路径分隔符")
     if len(value) > 255:
         raise ValueError("session_id 过长")
+    return value
+
+
+def validate_workspace_id(value: Any) -> str:
+    """工作区标识（uuid 形态）只能是单段安全路径名。
+
+    与 ``validate_session_id`` 同一套约束：非空、不是 ``.``/``..``、不含 NUL 与
+    路径分隔符、长度受限。工作区 ID 会直接拼进卷内路径，必须先在此拒绝逃逸。
+    """
+    if not isinstance(value, str) or not value:
+        raise ValueError("workspace_id 必须是非空字符串")
+    if value in (".", ".."):
+        raise ValueError("workspace_id 不能是 . 或 ..")
+    if "\x00" in value:
+        raise ValueError("workspace_id 不能包含 NUL 字符")
+    if "/" in value or "\\" in value or os.sep in value:
+        raise ValueError("workspace_id 不能包含路径分隔符")
+    if os.altsep and os.altsep in value:
+        raise ValueError("workspace_id 不能包含路径分隔符")
+    if len(value) > 255:
+        raise ValueError("workspace_id 过长")
     return value
 
 
@@ -270,7 +296,7 @@ def _read_demux_frames(sock: Any) -> tuple[bytes, bytes]:
 
 
 class DockerSandboxManager:
-    """维护 ``(user_id, session_id) -> container`` 映射并执行四类工作区工具。"""
+    """维护 ``(user_id, workspace_id) -> container`` 映射并执行四类工作区工具。"""
 
     def __init__(
         self,
@@ -282,8 +308,8 @@ class DockerSandboxManager:
         self._client = client
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
-        self._states: dict[tuple[int, str], _ContainerState] = {}
-        self._active: dict[tuple[int, str], int] = {}
+        self._states: dict[Scope, _ContainerState] = {}
+        self._active: dict[Scope, int] = {}
 
     # -- 客户端 -------------------------------------------------------
 
@@ -301,10 +327,16 @@ class DockerSandboxManager:
     # -- 对外执行入口 -------------------------------------------------
 
     def execute(
-        self, user_id: int, session_id: str, tool: str, arguments: dict[str, Any]
+        self,
+        user_id: int,
+        session_id: str,
+        tool: str,
+        arguments: dict[str, Any],
+        workspace_id: str,
     ) -> dict[str, Any]:
         validate_user_id(user_id)
         validate_session_id(session_id)
+        validate_workspace_id(workspace_id)
         if tool not in TOOLS:
             raise ValueError(f"未知的工具: {tool}")
         if not isinstance(arguments, dict):
@@ -315,13 +347,13 @@ class DockerSandboxManager:
             if not isinstance(command, str) or not command.strip():
                 return _observation(False, "terminal 需要非空 command 参数")
 
-        key = (user_id, session_id)
+        key: Scope = (user_id, workspace_id)
         started = time.monotonic()
         ok = False
         try:
-            container = self._acquire(key)
+            container = self._acquire(key, session_id)
             try:
-                result = self._dispatch_with_retry(key, container, tool, arguments)
+                result = self._dispatch_with_retry(key, session_id, container, tool, arguments)
             finally:
                 with self._lock:
                     remaining = self._active.get(key, 1) - 1
@@ -372,7 +404,12 @@ class DockerSandboxManager:
             )
 
     def _dispatch_with_retry(
-        self, key: tuple[int, str], container: Any, tool: str, arguments: dict[str, Any]
+        self,
+        key: Scope,
+        session_id: str,
+        container: Any,
+        tool: str,
+        arguments: dict[str, Any],
     ) -> dict[str, Any]:
         try:
             return self._dispatch(container, tool, arguments)
@@ -381,7 +418,7 @@ class DockerSandboxManager:
             # 这里不再走 _acquire（避免重复计数），直接在同一把锁内重建。
             with self._lock:
                 self._states.pop(key, None)
-                container = self._get_or_create_locked(key)
+                container = self._get_or_create_locked(key, session_id)
             return self._dispatch(container, tool, arguments)
 
     def _dispatch(self, container: Any, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -572,16 +609,16 @@ class DockerSandboxManager:
 
     # -- 容器生命周期 -------------------------------------------------
 
-    def _acquire(self, key: tuple[int, str]) -> Any:
+    def _acquire(self, key: Scope, session_id: str) -> Any:
         with self._lock:
             self._reap_idle_locked()
             try:
-                container = self._get_or_create_locked(key)
+                container = self._get_or_create_locked(key, session_id)
             except SandboxError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "sandbox container acquire failed user=%s session=%s error=%s",
+                    "sandbox container acquire failed user=%s workspace=%s error=%s",
                     key[0],
                     key[1],
                     type(exc).__name__,
@@ -591,8 +628,7 @@ class DockerSandboxManager:
             self._active[key] = self._active.get(key, 0) + 1
             return container
 
-    def _get_or_create_locked(self, key: tuple[int, str]) -> Any:
-        user_id, session_id = key
+    def _get_or_create_locked(self, key: Scope, session_id: str) -> Any:
         state = self._states.get(key)
         if state is not None:
             try:
@@ -607,7 +643,7 @@ class DockerSandboxManager:
                 self._states.pop(key, None)
                 self._remove_container(state.container)
 
-        existing = self._find_labeled_locked(user_id, session_id)
+        existing = self._find_labeled_locked(key)
         if existing is not None:
             try:
                 existing.reload()
@@ -622,18 +658,19 @@ class DockerSandboxManager:
                 return existing
 
         self._ensure_capacity_locked()
-        host_dir = self._ensure_session_dir(user_id, session_id)
-        container = self._create_container(user_id, session_id, host_dir)
+        host_dir = self._ensure_scope_dir(key)
+        container = self._create_container(key, session_id, host_dir)
         self._states[key] = _ContainerState(container, self._clock())
         return container
 
-    def _find_labeled_locked(self, user_id: int, session_id: str) -> Any | None:
+    def _find_labeled_locked(self, key: Scope) -> Any | None:
+        user_id, workspace_id = key
         containers = self.client.containers.list(
             all=True,
             filters={
                 "label": [
                     f"{LABEL_KEY}={LABEL_VALUE}",
-                    f"session_id={session_id}",
+                    f"workspace_id={workspace_id}",
                     f"user_id={user_id}",
                 ]
             },
@@ -660,7 +697,7 @@ class DockerSandboxManager:
             self._forget_container_locked(victim)
 
     def _pick_victim_locked(self, containers: list[Any]) -> Any | None:
-        by_id: dict[str, tuple[tuple[int, str], _ContainerState]] = {}
+        by_id: dict[str, tuple[Scope, _ContainerState]] = {}
         for key, state in self._states.items():
             by_id[str(getattr(state.container, "id", ""))] = (key, state)
         candidates: list[tuple[int, float | str, Any]] = []
@@ -718,20 +755,25 @@ class DockerSandboxManager:
             return inspector(name)
         return self.client.api.inspect_volume(name)
 
-    def _ensure_session_dir(self, user_id: int, session_id: str) -> str:
-        """在命名卷内创建会话目录，返回宿主机 bind 源（只挂该子目录）。"""
+    def _ensure_scope_dir(self, key: Scope) -> str:
+        """在命名卷内创建工作区目录，返回宿主机 bind 源（只挂该子目录）。
+
+        路径：``<user_id>/workspaces/<workspace_id>``。
+        """
+        user_id, workspace_id = key
         try:
             volume = self._inspect_volume(self.config.volume)
         except NotFound as exc:
-            raise SandboxError("工作区卷不存在，无法创建会话目录") from exc
+            raise SandboxError("工作区卷不存在，无法创建工作目录") from exc
         except DockerException as exc:
             raise SandboxError("无法读取工作区卷信息") from exc
         mountpoint = volume.get("Mountpoint") if isinstance(volume, dict) else None
         if not isinstance(mountpoint, str) or not mountpoint:
             raise SandboxError("无法定位工作区卷挂载点")
-        volume_path = f"{HELPER_VOLUME_DIR}/{user_id}/{session_id}"
+        volume_path = f"{HELPER_VOLUME_DIR}/{user_id}/workspaces/{workspace_id}"
+        host_path = Path(mountpoint) / str(user_id) / "workspaces" / workspace_id
         self._run_directory_helper(volume_path)
-        return str(Path(mountpoint) / str(user_id) / session_id)
+        return str(host_path)
 
     def _run_directory_helper(self, volume_path: str) -> None:
         script = 'mkdir -p -- "$1" && chown 1000:1000 -- "$1" && chmod 700 -- "$1"'
@@ -767,17 +809,19 @@ class DockerSandboxManager:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _create_container(self, user_id: int, session_id: str, host_dir: str) -> Any:
+    def _create_container(self, key: Scope, session_id: str, host_dir: str) -> Any:
+        user_id, workspace_id = key
         labels = {
             LABEL_KEY: LABEL_VALUE,
             "session_id": session_id,
             "user_id": str(user_id),
+            "workspace_id": workspace_id,
         }
         try:
             container = self.client.containers.create(
                 self.config.image,
                 command=["sleep", "infinity"],
-                name=self._container_name(user_id, session_id),
+                name=self._container_name(key),
                 labels=labels,
                 working_dir=WORKSPACE_DIR,
                 network_mode="none",
@@ -803,9 +847,15 @@ class DockerSandboxManager:
         return container
 
     @staticmethod
-    def _container_name(user_id: int, session_id: str) -> str:
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-        return f"agent-hub-sb-{user_id}-{digest}"
+    def _container_name(key: Scope) -> str:
+        """容器名由完整作用域 ``(user_id, workspace_id)`` 派生。
+
+        使用 ``workspace`` 命名空间前缀对 workspace_id 取哈希，避免与历史容器
+        名称撞名。
+        """
+        user_id, workspace_id = key
+        digest = hashlib.sha256(f"workspace:{workspace_id}".encode()).hexdigest()[:16]
+        return f"agent-hub-sb-{user_id}-workspace-{digest}"
 
     # -- 清理 ---------------------------------------------------------
 
@@ -834,11 +884,11 @@ class DockerSandboxManager:
                     removed += 1
         return removed
 
-    def remove_session(self, user_id: int, session_id: str) -> int:
-        """按 labels 移除某个会话的所有容器（会话删除/保留期清理）。"""
+    def remove_workspace(self, user_id: int, workspace_id: str) -> int:
+        """按 labels 移除某个工作区的容器（工作区删除/保留期清理）。"""
         validate_user_id(user_id)
-        validate_session_id(session_id)
-        key = (user_id, session_id)
+        validate_workspace_id(workspace_id)
+        key: Scope = (user_id, workspace_id)
         removed = 0
         with self._lock:
             state = self._states.pop(key, None)
@@ -851,13 +901,14 @@ class DockerSandboxManager:
                 filters={
                     "label": [
                         f"{LABEL_KEY}={LABEL_VALUE}",
-                        f"session_id={session_id}",
+                        f"workspace_id={workspace_id}",
                         f"user_id={user_id}",
                     ]
                 },
             )
             for container in containers:
                 self._remove_container(container)
+                self._forget_container_locked(container)
                 removed += 1
         return removed
 
@@ -895,4 +946,5 @@ __all__ = [
     "TERMINAL_ENV",
     "validate_session_id",
     "validate_user_id",
+    "validate_workspace_id",
 ]

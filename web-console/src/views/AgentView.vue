@@ -1,13 +1,90 @@
 <script setup>
 // 通用 agent 页：从 GET /api/agents 加载可用 agent，切换后按 agent 隔离会话。
 // 选择持久化在 localStorage（agent_runtime_agent_name）；路由 /agents/:name? 可直达。
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AgentChat from "../components/AgentChat.vue";
+import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
+import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
+import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
+import MoveSessionDialog from "../components/MoveSessionDialog.vue";
 import { listAgents } from "../api/agent";
+import { useWorkspaceStore } from "../stores/workspace";
+import { useWorkspacePanels } from "../composables/useWorkspacePanels";
+import { sessionRoute } from "../composables/useWorkspaceShell";
 
 const route = useRoute();
 const router = useRouter();
+const store = useWorkspaceStore();
+
+const {
+  actionError,
+  deleteTarget,
+  deleteBusy,
+  deleteError,
+  deleteSessions,
+  moveTarget,
+  moveBusy,
+  moveError,
+  filesOpen,
+  createWorkspace,
+  renameWorkspace,
+  requestDelete,
+  closeDelete,
+  confirmDelete,
+  requestMove,
+  closeMove,
+  confirmMove,
+  openFiles,
+  closeFiles,
+} = useWorkspacePanels({
+  agent: () => selected.value || selectedAgentName(),
+  currentSessionId: () =>
+    typeof route.query.session === "string" ? route.query.session : "",
+});
+
+// 侧栏高亮：直接来自可分享的 URL 状态
+const activeSessionId = computed(() =>
+  typeof route.query.session === "string" ? route.query.session : ""
+);
+
+function selectedAgentName() {
+  return typeof route.params.name === "string" ? route.params.name : "";
+}
+
+function onRenameWorkspace({ id, name }) {
+  renameWorkspace(id, name);
+}
+
+async function onSelectWorkspace(id) {
+  // store 会持久化选择并同步 ?workspace=（并移除 ?session=）
+  await store.selectWorkspace(id);
+}
+
+function onNewSession() {
+  store.syncUrl("");
+}
+
+function onOpenSession(session) {
+  if (!session) return;
+  const targetAgent = session.agent || selected.value;
+  if (!targetAgent) return;
+  router.push(
+    sessionRoute(
+      targetAgent,
+      session.workspaceId || store.selectedWorkspaceId,
+      session.sessionId
+    )
+  );
+}
+
+async function retryWorkspaces() {
+  await store.loadWorkspaces();
+}
+
+async function retrySessions() {
+  await store.loadSessions();
+}
 
 const agents = ref([]);
 const selected = ref("");
@@ -65,14 +142,78 @@ async function load() {
 function selectAgent(event) {
   selected.value = event.target.value;
   storeAgent(selected.value);
-  if (selected.value) router.replace(`/agents/${selected.value}`);
+  if (!selected.value) return;
+  // 切 agent 时保留当前工作区上下文；不带 session（新会话）
+  const query = store.selectedWorkspaceId
+    ? { workspace: store.selectedWorkspaceId }
+    : {};
+  router.replace({
+    path: `/agents/${encodeURIComponent(selected.value)}`,
+    query,
+  });
 }
 
-onMounted(load);
+/** 初始化侧栏工作区：query 优先，否则默认工作区 */
+async function initializeWorkspaceUi() {
+  await store.loadWorkspaces();
+  const wsQuery =
+    typeof route.query.workspace === "string" ? route.query.workspace : "";
+  const initial = store.resolveInitialWorkspace(wsQuery);
+  if (initial && initial !== store.selectedWorkspaceId) {
+    await store.selectWorkspace(initial, { syncUrl: false });
+  } else if (initial) {
+    await store.loadSessions({ silent: true });
+  }
+}
+
+// /agents/:name 在同一组件实例内切换：同步下拉选择
+watch(
+  () => route.params.name,
+  (name) => {
+    if (
+      typeof name === "string" &&
+      name &&
+      selected.value !== name &&
+      agents.value.some((item) => item.name === name)
+    ) {
+      selected.value = name;
+      storeAgent(name);
+    }
+  }
+);
+
+onMounted(() => {
+  initializeWorkspaceUi();
+  load();
+});
 </script>
 
 <template>
-  <main class="agent-page">
+  <div class="workspace-layout">
+    <WorkspaceSidebar
+      :workspaces="store.workspaces"
+      :selected-id="store.selectedWorkspaceId"
+      :sessions="store.sessions"
+      :active-session-id="activeSessionId"
+      :loading-workspaces="store.loadingWorkspaces"
+      :loading-sessions="store.loadingSessions"
+      :workspaces-error="store.workspacesError"
+      :sessions-error="store.sessionsError"
+      :action-error="actionError"
+      :busy="false"
+      @select-workspace="onSelectWorkspace"
+      @create-workspace="createWorkspace"
+      @rename-workspace="onRenameWorkspace"
+      @delete-workspace="requestDelete"
+      @open-session="onOpenSession"
+      @new-session="onNewSession"
+      @move-session="requestMove"
+      @open-files="openFiles"
+      @retry-workspaces="retryWorkspaces"
+      @retry-sessions="retrySessions"
+    />
+
+    <main class="agent-page">
     <header class="agent-head">
       <h1>助手</h1>
       <label class="agent-picker">
@@ -95,12 +236,47 @@ onMounted(load);
       :title="currentTitle()"
       :capabilities="currentCapabilities()"
     />
-  </main>
+    </main>
+  </div>
+
+  <WorkspaceFilesDrawer
+    :open="filesOpen"
+    :workspace-id="store.selectedWorkspaceId"
+    :workspace-name="store.selectedWorkspace ? store.selectedWorkspace.name : ''"
+    @close="closeFiles"
+  />
+  <WorkspaceDeleteDialog
+    :open="Boolean(deleteTarget)"
+    :workspace="deleteTarget"
+    :sessions="deleteSessions"
+    :busy="deleteBusy"
+    :error="deleteError"
+    @close="closeDelete"
+    @confirm="confirmDelete"
+    @move-session="requestMove"
+  />
+  <MoveSessionDialog
+    :open="Boolean(moveTarget)"
+    :session="moveTarget"
+    :workspaces="store.workspaces"
+    :current-workspace-id="store.selectedWorkspaceId"
+    :busy="moveBusy"
+    :error="moveError"
+    @close="closeMove"
+    @confirm="confirmMove"
+  />
 </template>
 
 <style scoped>
+.workspace-layout {
+  height: calc(100vh - var(--topbar-h));
+  display: flex;
+  min-width: 0;
+}
+
 .agent-page {
-  height: calc(100vh - 49px);
+  flex: 1;
+  height: 100%;
   max-width: 860px;
   margin: 0 auto;
   padding: 0 16px;
@@ -155,6 +331,19 @@ onMounted(load);
   background: #fdf0f1;
   color: #b42318;
   font-size: 13px;
+}
+
+/* 窄屏：工作区侧栏改为抽屉，主区占满宽度 */
+@media (max-width: 900px) {
+  .workspace-layout {
+    display: block;
+    height: auto;
+  }
+
+  .agent-page {
+    height: auto;
+    min-height: calc(100vh - var(--topbar-h));
+  }
 }
 
 @media (max-width: 640px) {
