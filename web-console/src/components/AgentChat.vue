@@ -66,13 +66,11 @@ const {
   restoringCheckpointId,
   context,
   contextLoading,
-  compacting,
   sendUserMessage,
   sendApprovalDecision,
   loadCheckpoints,
   createCheckpoint,
   restoreCheckpoint,
-  compactContext,
 } = conversation;
 
 // 工作区壳层：会话列表与 ?workspace=&session= 恢复（不做旧 localStorage 兼容）
@@ -223,12 +221,7 @@ async function submit() {
 
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
 
-    <ContextPanel
-      :context="context"
-      :loading="contextLoading"
-      :compacting="compacting"
-      @compact="compactContext"
-    />
+    <ContextPanel :context="context" :loading="contextLoading" />
     <CheckpointPanel
       v-if="showCheckpoints"
       :checkpoints="checkpoints"

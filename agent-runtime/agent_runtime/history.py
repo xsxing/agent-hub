@@ -84,7 +84,7 @@ async def get_session_row(session_id: str, session: AsyncSession | None = None) 
     """按 session_id 查会话；不存在返回 None。
 
     返回 dict 的键：session_id, user_id, kind, workspace_id, model_override,
-    effort_override, created_at, updated_at。
+    effort_override, title, created_at, updated_at。
     """
     stmt = select(ChatSession).where(ChatSession.session_id == session_id)
     async with _session_scope(session) as db:

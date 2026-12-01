@@ -215,7 +215,13 @@ export function getAgentContext(agent, sessionId) {
   return request(`${chatSessionPath(agent, sessionId)}/context`);
 }
 
-/** POST .../compact → 手动压缩一次，返回新的摘要与占用 */
-export function compactAgentContext(agent, sessionId) {
-  return request(`${chatSessionPath(agent, sessionId)}/compact`, { method: "POST" });
+/**
+ * PATCH .../title body `{title}` → 更新后的会话元数据。
+ * 标题 trim 后必须为 1..80 字符（design.md D4）。
+ */
+export function renameSession(agent, sessionId, title) {
+  return request(`${chatSessionPath(agent, sessionId)}/title`, {
+    method: "PATCH",
+    body: { title },
+  });
 }

@@ -1,15 +1,13 @@
 <script setup>
-// 上下文占用条 + 可折叠结构化摘要 + 手动压缩（design.md D5/D7）。
+// 上下文占用条 + 可折叠结构化摘要 + 自动压缩状态（design.md D1/D6）。
+// 压缩由服务端在达到阈值后自动执行，这里只展示状态，不提供手动入口。
 import { computed, ref } from "vue";
 
 const props = defineProps({
   // useConversation.normalizeContext 的输出；null 表示尚未获取
   context: { type: Object, default: null },
   loading: { type: Boolean, default: false },
-  compacting: { type: Boolean, default: false },
 });
-
-const emit = defineEmits(["compact"]);
 
 const showSummary = ref(false);
 
@@ -121,6 +119,12 @@ const usageText = computed(() => {
   <section v-if="context || loading" class="ctx-panel">
     <div class="ctx-top">
       <span class="ctx-title">上下文</span>
+      <span
+        class="ctx-auto"
+        title="达到阈值后在下一次模型调用前自动压缩，无需手动操作"
+      >
+        自动压缩
+      </span>
       <span v-if="loading" class="ctx-muted">加载中…</span>
       <span v-else class="ctx-usage">
         {{ usageText }}
@@ -133,14 +137,6 @@ const usageText = computed(() => {
         @click="showSummary = !showSummary"
       >
         {{ showSummary ? "收起摘要" : "查看摘要" }}
-      </button>
-      <button
-        type="button"
-        class="btn btn-secondary btn-sm"
-        :disabled="compacting || loading || (context && context.canCompact === false)"
-        @click="emit('compact')"
-      >
-        {{ compacting ? "压缩中…" : "立即压缩" }}
       </button>
     </div>
 
@@ -168,9 +164,10 @@ const usageText = computed(() => {
 .ctx-panel {
   margin-bottom: 8px;
   padding: 8px 12px;
-  border: 1px solid #e5e7eb;
-  border-radius: 10px;
-  background: #fff;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: var(--radius, 12px);
+  background: var(--surface, #fff);
+  box-shadow: var(--shadow-xs, none);
 }
 
 .ctx-top {
@@ -184,6 +181,29 @@ const usageText = computed(() => {
   font-size: 13px;
   font-weight: 600;
   color: #374151;
+}
+
+.ctx-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid var(--brand-100, #dbe8ff);
+  border-radius: 999px;
+  background: var(--brand-50, #eef4ff);
+  color: var(--brand-700, #1f4fc4);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ctx-auto::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--success, #059669);
 }
 
 .ctx-muted {
@@ -213,15 +233,9 @@ const usageText = computed(() => {
 .link-btn {
   border: none;
   background: none;
-  color: #3370ff;
+  color: var(--brand-600, #3370ff);
   font-size: 12px;
   padding: 0;
-}
-
-.btn-sm {
-  padding: 4px 10px;
-  font-size: 12px;
-  flex-shrink: 0;
 }
 
 .ctx-bar {

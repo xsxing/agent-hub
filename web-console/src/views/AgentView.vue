@@ -8,6 +8,7 @@ import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
 import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
 import MoveSessionDialog from "../components/MoveSessionDialog.vue";
+import SessionRenameDialog from "../components/SessionRenameDialog.vue";
 import { listAgents } from "../api/agent";
 import { useWorkspaceStore } from "../stores/workspace";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
@@ -26,6 +27,9 @@ const {
   moveTarget,
   moveBusy,
   moveError,
+  renameTarget,
+  renameBusy,
+  renameError,
   filesOpen,
   createWorkspace,
   renameWorkspace,
@@ -35,6 +39,9 @@ const {
   requestMove,
   closeMove,
   confirmMove,
+  requestRename,
+  closeRename,
+  confirmRename,
   openFiles,
   closeFiles,
 } = useWorkspacePanels({
@@ -208,6 +215,7 @@ onMounted(() => {
       @open-session="onOpenSession"
       @new-session="onNewSession"
       @move-session="requestMove"
+      @rename-session="requestRename"
       @open-files="openFiles"
       @retry-workspaces="retryWorkspaces"
       @retry-sessions="retrySessions"
@@ -264,6 +272,14 @@ onMounted(() => {
     :error="moveError"
     @close="closeMove"
     @confirm="confirmMove"
+  />
+  <SessionRenameDialog
+    :open="Boolean(renameTarget)"
+    :session="renameTarget"
+    :busy="renameBusy"
+    :error="renameError"
+    @close="closeRename"
+    @confirm="confirmRename"
   />
 </template>
 

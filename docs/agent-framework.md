@@ -180,6 +180,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 `sessions.workspace_id` 是 NOT NULL 外键；同一工作区的会话共享工作区文件与 sandbox 容器。
 `agent_files` 仍是数据库版 FileStore（按会话），与磁盘上的工作区文件是两套存储。
 
+`sessions.title` 是可空列，保存会话级 AI 标题或用户手动改名结果。读取时优先返回该列；为空时回退首条
+user 消息的空白归一化截断（无消息为“新会话”），因此旧会话无需回填即可继续使用。标题不参与会话排序，
+也不随 checkpoint 回退。
+
 ### 3.5 技能加载
 
 用户通过 `/skills` 页面上传 `SKILL.md` 或 zip 技能包；技能按用户隔离，管理员可以
@@ -380,6 +384,9 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 | `AGENT_MAX_DELEGATE_DEPTH` | `2` | delegate 最大深度 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | `32` | 单次编排总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | `3` | 单次编排 handoff 上限 |
+| `AGENT_SESSION_TITLE_ENABLED` | `true` | 首轮成功运行后是否用当前模型自动生成会话标题；关闭时不调用标题模型，回退与手动改名仍可用 |
+| `AGENT_SESSION_TITLE_MAX_CHARS` | `30` | 自动生成标题的最大字符数（≥1）；手动改名固定允许 trim 后 1..80 字符 |
+| `AGENT_SESSION_TITLE_TIMEOUT` | `10` | 标题生成调用的超时秒数（≥1）；超时/失败保留首条消息回退，不返回 5xx |
 | `AGENT_MAX_SESSION_SKILLS` | `10` | 单会话最多绑定技能数 |
 | `AGENT_SKILL_INLINE_BYTES` | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
 | `AGENT_SKILL_BODY_BYTES` | `65536` | 单个 SKILL.md 正文上限 |
@@ -416,8 +423,9 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 |---|---|---|
 | GET | `/api/agents` | 列出启用 agent、工具名与 `capabilities`（如 `skills`） |
 | POST | `/api/agents/<name>/chat` | `{message, session_id?, workspace_id?, skill_ids?, kb_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致 |
-| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}` |
+| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400 `invalid_title`，跨用户/不存在 404 |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
@@ -456,7 +464,7 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 | POST | `/api/workspaces` | 创建 `{name}`，名称在用户内大小写不敏感唯一 |
 | PATCH | `/api/workspaces/<id>` | 重命名 `{name}`；默认工作区也可改名 |
 | DELETE | `/api/workspaces/<id>` | 永久删除；`confirm_name`（体或 query）必须匹配名称，默认工作区 409 |
-| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 会话列表，按 `updated_at desc`，含标题与消息数 |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 会话列表，按 `updated_at desc`，含标题与消息数；标题优先为 `sessions.title`，缺失时回退首条用户消息 |
 | GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项 |
 | POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
 | GET | `/api/workspaces/<id>/files/content?path=` | 下载文件，`Content-Disposition: attachment` + `nosniff` |
@@ -467,7 +475,9 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 `default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、
 `workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。
 
-- 会话列表标题取首条 user 消息截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序。
+- 会话列表与元数据标题优先取 `sessions.title`（AI 生成或手动改名），为空时回退首条 user 消息的
+  空白归一化截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序，标题不参与排序。
+  移动会话不改变标题；自动生成使用 `WHERE title IS NULL` 条件写入，不覆盖已有/手动标题。
 - 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
 - 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，
   DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。
@@ -482,7 +492,12 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 - Checkpoint：成功 run 自动创建，支持手动创建与回退；回退截断后续消息/事件，
   并从目标 LangGraph checkpoint 复制完整图状态到新 thread 继续。
 - Memory：用户级 LangGraph Store，成功 run 后后台提炼，`/api/memories` 管理，注入受 token 预算限制。
-- 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；`/context` 查看、`/compact` 手动压缩。
+- 会话标题：首轮成功运行后（初始完成或审批完成路径）使用当前生效模型，根据首条用户消息与助手回复
+  生成短标题，默认 ≤30 字符；仅当标题为空且 user 消息恰好一条时尝试一次，失败/超时只记日志并保留首条
+  消息回退，不阻塞或改变聊天响应。标题持久化在 `sessions.title`，可经
+  `PATCH /api/agents/<name>/chat/<sid>/title` 手动改名（trim 后 1..80 字符，非法 400）。
+- 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；在下一次模型调用前按阈值
+  自动执行，无需用户操作。`GET .../context` 继续返回占用、阈值与 active 摘要；系统不提供手动压缩接口或按钮。
 - 模型配置新增 `context_window` 字段；未配置时按供应商预设/保守默认值计算。
 
 ## 9. 运维与部署

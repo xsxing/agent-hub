@@ -6,7 +6,9 @@
 1. 同一工作区的两个会话共享同一份工作区文件；
 2. 不同工作区的会话互不可见对方文件；
 3. 删除工作区级联删除其会话与文件；
-4. 聊天不传 ``workspace_id`` 时落到用户的默认工作区。
+4. 聊天不传 ``workspace_id`` 时落到用户的默认工作区；
+5. 首轮生成会话标题、手动改名、条件更新不覆盖手动标题、旧会话回退；
+6. 自动上下文压缩在无需手动 ``/compact`` 的情况下触发，且手动接口不可用。
 
 应用 fixture 与 API 辅助函数沿用 ``tests/test_workspace_management.py`` 的模式：
 工作区根目录用 ``tmp_path`` 隔离，LangGraph 使用内存实现。
@@ -14,10 +16,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from agent_runtime.framework.llm import FakeGateway
+from agent_runtime.framework.presets import resume as resume_preset
+from agent_runtime.history import create_session
+from agent_runtime.models import ChatSession, Message
 
 from tests.conftest import login, register
 from tests.test_workspace_management import _chat, _create, _default, _workspaces, auth
@@ -232,3 +238,269 @@ async def test_chat_without_workspace_id_uses_default_workspace(agent_client, ag
     downloaded = await _download(agent_client, token, default["id"], "default.txt")
     assert downloaded.status_code == 200, downloaded.text
     assert downloaded.content == b"in-default"
+
+
+# ---------------------------------------------------------------------------
+# 5. 会话标题：首轮生成、手动改名、条件更新与旧会话回退
+# ---------------------------------------------------------------------------
+
+
+async def _chat_with_title(
+    client,
+    gateway: FakeGateway,
+    token: str,
+    message: str,
+    title: str,
+    **extra,
+) -> dict:
+    """按“主回复 -> 标题回复”的顺序脚本化网关，并发送首轮聊天。"""
+    gateway.add(f"回复：{message}")
+    gateway.add(title)
+    response = await client.post(
+        "/api/agents/chat/chat",
+        json={"message": message, **extra},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed", body
+    return body
+
+
+async def _session_metadata(client, token: str, session_id: str, agent: str = "chat") -> dict:
+    response = await client.get(f"/api/agents/{agent}/chat/{session_id}", headers=auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _workspace_sessions(client, token: str, workspace_id: str) -> list[dict]:
+    response = await client.get(f"/api/workspaces/{workspace_id}/sessions", headers=auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+class TestSessionTitlesEndToEnd:
+    """标题生成、改名与条件更新走真实 HTTP 与真实数据库。"""
+
+    @pytest.fixture
+    def session_titles_enabled(self):
+        """共享 fixture 默认关闭标题生成；本类用例显式打开。"""
+        return True
+
+    async def test_first_chat_title_in_session_list_and_metadata(
+        self, agent_client, agent_gateway, token
+    ):
+        workspace = await _create(agent_client, token, "标题工作区")
+        body = await _chat_with_title(
+            agent_client,
+            agent_gateway,
+            token,
+            "帮我规划一次三天的旅行",
+            "三天旅行规划",
+            workspace_id=workspace["id"],
+        )
+        session_id = body["session_id"]
+
+        # 首轮主回复之后多了一次标题调用：无工具、低温度。
+        assert len(agent_gateway.seen) == 2
+        assert agent_gateway.seen[1]["tools"] is None
+        assert agent_gateway.seen[1]["config"].temperature == 0.2
+
+        metadata = await _session_metadata(agent_client, token, session_id)
+        assert metadata["title"] == "三天旅行规划"
+
+        sessions = await _workspace_sessions(agent_client, token, workspace["id"])
+        [row] = [item for item in sessions if item["session_id"] == session_id]
+        assert row["title"] == "三天旅行规划"
+
+    async def test_manual_rename_updates_session_list_and_metadata(
+        self, agent_client, agent_gateway, token
+    ):
+        chat = await _chat_with_title(
+            agent_client, agent_gateway, token, "原始会话", "自动生成的标题"
+        )
+        session_id = chat["session_id"]
+
+        renamed = await agent_client.patch(
+            f"/api/agents/chat/chat/{session_id}/title",
+            json={"title": "  手动重命名标题  "},
+            headers=auth(token),
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["title"] == "手动重命名标题"
+
+        metadata = await _session_metadata(agent_client, token, session_id)
+        assert metadata["title"] == "手动重命名标题"
+
+        default = await _default(agent_client, token)
+        sessions = await _workspace_sessions(agent_client, token, default["id"])
+        assert any(
+            item["session_id"] == session_id and item["title"] == "手动重命名标题"
+            for item in sessions
+        )
+
+    async def test_auto_title_does_not_overwrite_manual_title(
+        self, agent_client, agent_gateway, agent_db, token, monkeypatch
+    ):
+        async def saved(name, arguments, tok, url):
+            return True, {"id": 1}
+
+        monkeypatch.setattr(resume_preset, "call_mcp_tool", saved)
+        agent_gateway.add(
+            "",
+            [
+                {
+                    "name": "save_resume",
+                    "arguments": {"title": "张三", "content": "简历正文"},
+                    "id": "call-1",
+                }
+            ],
+        )
+
+        pending = await agent_client.post(
+            "/api/agents/resume/chat",
+            json={"message": "保存简历"},
+            headers=auth(token),
+        )
+        assert pending.status_code == 200, pending.text
+        pending_body = pending.json()
+        assert pending_body["status"] == "requires_approval"
+        session_id = pending_body["session_id"]
+
+        # 首轮暂停在审批，自动标题尚未生成；此时用户手动改名。
+        renamed = await agent_client.patch(
+            f"/api/agents/resume/chat/{session_id}/title",
+            json={"title": "手动标题优先"},
+            headers=auth(token),
+        )
+        assert renamed.status_code == 200, renamed.text
+
+        # 审批完成路径会尝试自动生成标题，但已有标题必须保持不变。
+        agent_gateway.add("已保存。")
+        completed = await agent_client.post(
+            f"/api/agents/resume/chat/{session_id}/approvals/{pending_body['approval']['id']}",
+            json={"decision": "approve"},
+            headers=auth(token),
+        )
+        assert completed.status_code == 200, completed.text
+        assert completed.json()["status"] == "completed"
+
+        # 会话已有标题：只有工具调用与最终回复两次模型调用，没有标题调用。
+        assert len(agent_gateway.seen) == 2
+
+        row = await agent_db.get(ChatSession, session_id)
+        assert row is not None and row.title == "手动标题优先"
+
+        metadata = await _session_metadata(agent_client, token, session_id, agent="resume")
+        assert metadata["title"] == "手动标题优先"
+
+        default = await _default(agent_client, token)
+        sessions = await _workspace_sessions(agent_client, token, default["id"])
+        assert any(
+            item["session_id"] == session_id and item["title"] == "手动标题优先"
+            for item in sessions
+        )
+
+    async def test_old_session_without_title_falls_back_to_first_user_message(
+        self, agent_client, agent_db, token
+    ):
+        workspace = await _create(agent_client, token, "旧会话工作区")
+        # 模拟升级前创建的会话：直接写入会话与首条消息，title 保持 NULL。
+        session_id = await create_session(
+            workspace["user_id"], "chat", workspace["id"], session=agent_db
+        )
+        agent_db.add(
+            Message(
+                session_id=session_id,
+                role="user",
+                content="  旧会话的\n第一条   用户消息  ",
+            )
+        )
+        await agent_db.commit()
+
+        row = await agent_db.get(ChatSession, session_id)
+        assert row is not None and row.title is None
+
+        metadata = await _session_metadata(agent_client, token, session_id)
+        assert metadata["title"] == "旧会话的 第一条 用户消息"
+
+        sessions = await _workspace_sessions(agent_client, token, workspace["id"])
+        [listed] = [item for item in sessions if item["session_id"] == session_id]
+        assert listed["title"] == "旧会话的 第一条 用户消息"
+
+
+# ---------------------------------------------------------------------------
+# 6. 自动上下文压缩：无需手动 /compact，手动接口不可用
+# ---------------------------------------------------------------------------
+
+COMPRESSION_SUMMARY = json.dumps(
+    {
+        "goal": "完成长任务",
+        "constraints": ["中文"],
+        "decisions": [],
+        "completed_actions": ["读取任务"],
+        "artifacts": [],
+        "open_questions": [],
+        "next_steps": ["继续"],
+    },
+    ensure_ascii=False,
+)
+
+
+async def test_automatic_compression_without_manual_compact(
+    agent_client, agent_db, agent_gateway, token
+):
+    # ``_chat`` 自带脚本：主回复 "re:开始"。
+    first = await _chat(agent_client, agent_gateway, token, "开始")
+    session_id = first["session_id"]
+
+    context = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/context", headers=auth(token)
+    )
+    assert context.status_code == 200, context.text
+    assert context.json()["threshold_tokens"] > 0
+
+    # 手动压缩接口已移除，用户无需也不能调用。
+    compacted = await agent_client.post(
+        f"/api/agents/chat/chat/{session_id}/compact", headers=auth(token)
+    )
+    assert compacted.status_code in (404, 405)
+
+    # 注入长历史并清掉 LangGraph thread，让下一次运行重建输入并触发自动压缩。
+    chunk = "x" * 60_000
+    agent_db.add_all(
+        [Message(session_id=session_id, role="user", content=f"任务{i} {chunk}") for i in range(12)]
+        + [
+            Message(session_id=session_id, role="assistant", content=f"结果{i} {chunk}")
+            for i in range(12)
+        ]
+    )
+    await agent_db.commit()
+
+    session_row = await agent_db.get(ChatSession, session_id)
+    assert session_row is not None
+    session_row.langgraph_thread_id = None
+    await agent_db.commit()
+
+    agent_gateway.add(COMPRESSION_SUMMARY)
+    agent_gateway.add("自动压缩后继续")
+
+    second = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "继续", "session_id": session_id},
+        headers=auth(token),
+    )
+    assert second.status_code == 200, second.text
+    body = second.json()
+    assert body["status"] == "completed"
+    assert body["reply"] == "自动压缩后继续"
+
+    events = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/events", headers=auth(token)
+    )
+    assert "context_compressed" in [event["kind"] for event in events.json()]
+
+    from agent_runtime.context.store import get_active_summary
+
+    summary = await get_active_summary(agent_db, session_id)
+    assert summary is not None

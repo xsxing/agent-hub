@@ -429,7 +429,43 @@ async def test_memory_injection_and_delete(agent_client, agent_gateway, token):
     assert "深色模式" not in system_prompt["content"]
 
 
-async def test_context_query_and_manual_compact(agent_client, agent_db, agent_gateway, token):
+SUMMARY_JSON = json.dumps(
+    {
+        "goal": "完成长任务",
+        "constraints": ["中文"],
+        "decisions": [],
+        "completed_actions": ["读取任务"],
+        "artifacts": [],
+        "open_questions": [],
+        "next_steps": ["继续"],
+    },
+    ensure_ascii=False,
+)
+
+
+async def _force_next_run_to_rebuild_from_history(agent_db, session_id: str) -> None:
+    """清掉 LangGraph thread，让 prepare_context 看到刚注入的长历史。"""
+    session_row = await agent_db.get(ChatSession, session_id)
+    assert session_row is not None
+    session_row.langgraph_thread_id = None
+    await agent_db.commit()
+
+
+async def _append_long_history(agent_db, session_id: str) -> None:
+    chunk = "x" * 60_000
+    agent_db.add_all(
+        [Message(session_id=session_id, role="user", content=f"任务{i} {chunk}") for i in range(12)]
+        + [
+            Message(session_id=session_id, role="assistant", content=f"结果{i} {chunk}")
+            for i in range(12)
+        ]
+    )
+    await agent_db.commit()
+
+
+async def test_context_query_and_automatic_compression(
+    agent_client, agent_db, agent_gateway, token
+):
     agent_gateway.add("好的。")
     body = await _chat(agent_client, token, "开始")
     session_id = body["session_id"]
@@ -444,46 +480,64 @@ async def test_context_query_and_manual_compact(agent_client, agent_db, agent_ga
     assert payload["estimated_tokens"] >= 0
     assert 0 <= payload["ratio"] <= 1
 
-    # 直接写入长历史，触发压缩阈值（默认 deepseek 预设窗口 128k）。
-    chunk = "x" * 60_000
-    agent_db.add_all(
-        [Message(session_id=session_id, role="user", content=f"任务{i} {chunk}") for i in range(12)]
-        + [
-            Message(session_id=session_id, role="assistant", content=f"结果{i} {chunk}")
-            for i in range(12)
-        ]
-    )
-    await agent_db.commit()
-
-    agent_gateway.add(
-        json.dumps(
-            {
-                "goal": "完成长任务",
-                "constraints": ["中文"],
-                "decisions": [],
-                "completed_actions": ["读取任务"],
-                "artifacts": [],
-                "open_questions": [],
-                "next_steps": ["继续"],
-            },
-            ensure_ascii=False,
-        )
-    )
+    # 手动压缩入口已移除：请求 /compact 不再是可用路由。
     compacted = await agent_client.post(
         f"/api/agents/chat/chat/{session_id}/compact", headers=auth(token)
     )
-    assert compacted.status_code == 200, compacted.text
-    compact_body = compacted.json()
-    assert compact_body["compressed"] is True
-    assert compact_body["summary"] is not None
-    assert compact_body["summary_version"] >= 1
-    assert compact_body["estimated_tokens"] < compact_body["estimated_before"]
+    assert compacted.status_code in (404, 405)
+
+    # 直接写入长历史，下一次模型调用前自动压缩。
+    await _append_long_history(agent_db, session_id)
+    await _force_next_run_to_rebuild_from_history(agent_db, session_id)
+
+    agent_gateway.add(SUMMARY_JSON)
+    agent_gateway.add("压缩后回复")
+
+    second = await _chat(agent_client, token, "继续", session_id)
+    assert second["status"] == "completed"
+    assert second["reply"] == "压缩后回复"
+
+    events = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}/events", headers=auth(token))
+    ).json()
+    assert "context_compressed" in [event["kind"] for event in events]
 
     after = await agent_client.get(
         f"/api/agents/chat/chat/{session_id}/context", headers=auth(token)
     )
     assert after.json()["summary"] is not None
     assert after.json()["summary_version"] >= 1
+
+
+async def test_automatic_compression_triggers_without_model_usage(
+    agent_client, agent_db, agent_gateway, token
+):
+    # FakeGateway 的文本响应不带 usage（LLMResponse.usage 默认 None），
+    # 因此上一轮不会提供 last_prompt_tokens，压缩必须依赖消息估算触发。
+    agent_gateway.add("开始")
+    assert agent_gateway.script[-1].usage is None
+    first = await _chat(agent_client, token, "开始")
+    session_id = first["session_id"]
+
+    await _append_long_history(agent_db, session_id)
+    await _force_next_run_to_rebuild_from_history(agent_db, session_id)
+
+    agent_gateway.add(SUMMARY_JSON)
+    assert agent_gateway.script[-1].usage is None
+    agent_gateway.add("无 usage 也完成", [])
+    second = await _chat(agent_client, token, "继续", session_id)
+    assert second["status"] == "completed"
+    assert second["reply"] == "无 usage 也完成"
+
+    events = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}/events", headers=auth(token))
+    ).json()
+    assert "context_compressed" in [event["kind"] for event in events]
+
+    from agent_runtime.context.store import get_active_summary
+
+    summary = await get_active_summary(agent_db, session_id)
+    assert summary is not None
 
 
 async def test_approval_timeout_auto_reject_resumes(

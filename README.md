@@ -349,6 +349,12 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
   取消、事件回放、用量、checkpoint/回退、审批、上下文与 memory。
 - 运行时由 LangGraph StateGraph + Postgres checkpointer 驱动；写/破坏性工具默认需要用户审批。
 - 每次运行写 `agent_runs` / `agent_events`；`messages` 仍只存最终问答；成功运行后自动创建 checkpoint。
+- **会话标题**：首轮成功运行后使用当前生效模型，根据首条用户消息与助手回复生成短标题（默认 ≤30 字符）；
+  生成失败/超时会保留首条消息回退且不影响聊天响应。用户可手动改名（trim 后 1..80 字符），自动生成只在标题为空时写入，
+  不会覆盖已有或手动标题。标题持久化在 `sessions.title`，旧会话无标题时继续使用首条消息回退；
+  手动改名走 `PATCH /api/agents/<name>/chat/<sid>/title`（`{title}`，trim 后 1..80 字符）。
+- **自动压缩**：上下文压缩只在下一次模型调用前按阈值自动执行，不提供手动压缩接口或按钮；
+  上下文面板仅展示占用比例、摘要与「自动压缩」状态（`GET .../context` 仍可读取）。
 - 工作区与 Terminal/FileEditor 工具默认关闭，详见 `docs/agent-framework.md`。
 - **技能（Skill）**：用户在 `/skills` 上传 `SKILL.md` 或 zip，聊天、简历与 `/agents` 会话里可多选绑定；
   运行时把技能目录/正文注入 prompt，并提供 `load_skill` / `read_skill_file` 只读工具；
@@ -623,8 +629,9 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
 | POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, approval?}` |
-| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}` |
+| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
@@ -634,8 +641,7 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
 | POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve|reject, reason?}`，恢复图并返回统一 run 结果 |
-| GET | `/api/agents/<name>/chat/<sid>/context` | 上下文占用、阈值与 active 摘要 |
-| POST | `/api/agents/<name>/chat/<sid>/compact` | 手动压缩一次 |
+| GET | `/api/agents/<name>/chat/<sid>/context` | 上下文占用、阈值与 active 摘要；压缩在下一次模型调用前自动执行，无手动压缩接口 |
 | GET / POST | `/api/memories` | 当前用户 memory 列表 / 手动新增 |
 | PATCH / DELETE | `/api/memories/<id>` | 编辑/启停 / 删除 |
 | GET / PATCH | `/api/memories/settings` | 记忆总开关 |
@@ -653,7 +659,7 @@ Agent Runtime（agent-runtime，所有接口除 `/health` 外都要求 `Authoriz
 | POST | `/api/workspaces` | 创建 `{name}`；名称在用户内大小写不敏感唯一 |
 | PATCH | `/api/workspaces/<id>` | 重命名 `{name}`（默认工作区也可改名） |
 | DELETE | `/api/workspaces/<id>` | 永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
-| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count` |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count`；`title` 优先为已存 AI 标题，缺失时回退首条用户消息 |
 | GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，默认根目录 |
 | POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
 | GET | `/api/workspaces/<id>/files/content?path=` | 下载文件（附件 + `nosniff`） |
@@ -728,6 +734,9 @@ def remark_order(order_id: int, note: str) -> dict: ...
 | `AGENT_MEMORY_ENABLED` | Agent Runtime | `true` | 是否允许 memory 注入与提炼的总开关（用户可在页面关闭） |
 | `AGENT_MEMORY_EXTRACTION_ENABLED` | Agent Runtime | `true` | 是否在成功 run 后后台提炼 memory |
 | `AGENT_CONTEXT_WINDOW` | Agent Runtime | 空 | 覆盖模型上下文窗口（token）；为空时用模型配置/供应商预设/保守默认值 |
+| `AGENT_SESSION_TITLE_ENABLED` | Agent Runtime | `true` | 首轮成功后是否自动生成会话标题；关闭时不调用标题模型，回退与手动改名仍可用 |
+| `AGENT_SESSION_TITLE_MAX_CHARS` | Agent Runtime | `30` | 自动生成标题的最大字符数（≥1）；手动改名固定允许 1..80 字符 |
+| `AGENT_SESSION_TITLE_TIMEOUT` | Agent Runtime | `10` | 标题生成调用超时（秒，≥1）；超时保留回退标题，不影响聊天响应 |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/过期会话数据的保留天数；不删除仍存在的用户工作区 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |

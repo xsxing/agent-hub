@@ -29,6 +29,7 @@ const emit = defineEmits([
   "open-session",
   "new-session",
   "move-session",
+  "rename-session",
   "open-files",
   "retry-workspaces",
   "retry-sessions",
@@ -145,6 +146,11 @@ function onNewSession() {
 function onMove(session, event) {
   if (event) event.stopPropagation();
   emit("move-session", session);
+}
+
+function onRename(session, event) {
+  if (event) event.stopPropagation();
+  emit("rename-session", session);
 }
 </script>
 
@@ -400,15 +406,26 @@ function onMove(session, event) {
             </span>
             <span class="ws-session-title">{{ session.title }}</span>
           </button>
-          <button
-            type="button"
-            class="ws-session-move"
-            :disabled="busy"
-            title="移动到其他工作区"
-            @click="onMove(session, $event)"
-          >
-            移动
-          </button>
+          <div class="ws-session-actions">
+            <button
+              type="button"
+              class="ws-session-action"
+              :disabled="busy"
+              title="重命名会话标题"
+              @click="onRename(session, $event)"
+            >
+              改名
+            </button>
+            <button
+              type="button"
+              class="ws-session-action"
+              :disabled="busy"
+              title="移动到其他工作区"
+              @click="onMove(session, $event)"
+            >
+              移动
+            </button>
+          </div>
         </li>
       </ul>
     </template>
@@ -702,7 +719,13 @@ function onMove(session, event) {
   white-space: nowrap;
 }
 
-.ws-session-move {
+.ws-session-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ws-session-action {
   flex-shrink: 0;
   align-self: center;
   padding: 4px 6px;
@@ -713,12 +736,12 @@ function onMove(session, event) {
   font-size: 11px;
 }
 
-.ws-session-move:hover:not(:disabled) {
+.ws-session-action:hover:not(:disabled) {
   border-color: #3370ff;
   color: #3370ff;
 }
 
-.ws-session-move:disabled {
+.ws-session-action:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -938,7 +961,7 @@ function onMove(session, event) {
 
 .ws-session-open {
   width: 100%;
-  padding: 10px 46px 10px 11px;
+  padding: 10px 100px 10px 11px;
   border: 1px solid transparent;
   border-radius: 11px;
   transition:
@@ -979,30 +1002,38 @@ function onMove(session, event) {
   font-weight: 500;
 }
 
-.ws-session-move {
+.ws-session-actions {
   position: absolute;
   top: 50%;
   right: 8px;
   transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.ws-session:hover .ws-session-actions,
+.ws-session.active .ws-session-actions,
+.ws-session:focus-within .ws-session-actions {
+  opacity: 1;
+}
+
+.ws-session-action {
+  flex-shrink: 0;
   padding: 3px 7px;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--text-muted);
   font-size: 11px;
-  opacity: 0;
   transition:
-    opacity 0.15s ease,
     background-color 0.15s ease,
     color 0.15s ease;
 }
 
-.ws-session:hover .ws-session-move,
-.ws-session.active .ws-session-move {
-  opacity: 1;
-}
-
-.ws-session-move:hover:not(:disabled) {
+.ws-session-action:hover:not(:disabled) {
   background: var(--brand-50);
   color: var(--brand-600);
 }
@@ -1070,7 +1101,7 @@ function onMove(session, event) {
 }
 
 @media (hover: none) {
-  .ws-session-move {
+  .ws-session-actions {
     opacity: 1;
   }
 }

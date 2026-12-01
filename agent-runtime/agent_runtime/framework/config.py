@@ -112,6 +112,11 @@ class Settings:
     kb_worker_poll_seconds: int = 2
     kb_job_stale_seconds: int = 1800
 
+    # 会话标题：首轮成功后用当前模型生成短标题；失败/关闭时回退首条消息
+    session_title_enabled: bool = True
+    session_title_max_chars: int = 30
+    session_title_timeout: int = 10
+
     # 可选 embedding 服务；为空时知识库接口返回 503，平台启动不受影响
     embedding_base_url: str = ""
     embedding_api_key: str = ""
@@ -186,6 +191,15 @@ class Settings:
                 "AGENT_KB_WORKER_POLL_SECONDS", cls.kb_worker_poll_seconds
             ),
             kb_job_stale_seconds=_env_int("AGENT_KB_JOB_STALE_SECONDS", cls.kb_job_stale_seconds),
+            session_title_enabled=_env_bool(
+                "AGENT_SESSION_TITLE_ENABLED", cls.session_title_enabled
+            ),
+            session_title_max_chars=_env_int(
+                "AGENT_SESSION_TITLE_MAX_CHARS", cls.session_title_max_chars, minimum=1
+            ),
+            session_title_timeout=_env_int(
+                "AGENT_SESSION_TITLE_TIMEOUT", cls.session_title_timeout, minimum=1
+            ),
             embedding_base_url=_env_str("AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url),
             embedding_api_key=_env_str("AGENT_EMBEDDING_API_KEY", cls.embedding_api_key),
             embedding_model=_env_str("AGENT_EMBEDDING_MODEL", cls.embedding_model),

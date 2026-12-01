@@ -1,6 +1,7 @@
-"""上下文占用/摘要查询与手动压缩 REST API。
+"""上下文占用/摘要查询 REST API。
 
-实际计算由 ``app.state.get_context_state`` / ``app.state.compact_context`` 注入。
+压缩只在下一次模型调用前自动执行，不提供用户可见的手动压缩接口。
+实际计算由 ``app.state.get_context_state`` 注入。
 """
 
 from __future__ import annotations
@@ -41,20 +42,6 @@ async def get_context(
 ):
     user = await _require_session(session, session_id, agent, request)
     handler = getattr(request.app.state, "get_context_state", None)
-    if handler is None:
-        _error(503, "context_unavailable", "上下文服务尚未配置")
-    return await handler(agent=agent, session_id=session_id, user=user, token=request.state.token)
-
-
-@router.post("/compact")
-async def compact_context(
-    agent: str,
-    session_id: str,
-    request: Request,
-    session: AsyncSession = Depends(get_session),
-):
-    user = await _require_session(session, session_id, agent, request)
-    handler = getattr(request.app.state, "compact_context", None)
     if handler is None:
         _error(503, "context_unavailable", "上下文服务尚未配置")
     return await handler(agent=agent, session_id=session_id, user=user, token=request.state.token)

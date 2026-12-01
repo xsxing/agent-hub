@@ -22,6 +22,7 @@ import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
 import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
 import MoveSessionDialog from "../components/MoveSessionDialog.vue";
+import SessionRenameDialog from "../components/SessionRenameDialog.vue";
 import { useConversation } from "../composables/useConversation";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
@@ -83,14 +84,12 @@ const {
   restoringCheckpointId,
   context,
   contextLoading,
-  compacting,
   sendUserMessage,
   startNew,
   sendApprovalDecision,
   loadCheckpoints,
   createCheckpoint,
   restoreCheckpoint,
-  compactContext,
 } = conversation;
 
 // —— 工作区壳层：侧栏、会话列表、query/本地存储恢复（tasks 5.1/5.2/5.5） ——
@@ -132,6 +131,9 @@ const {
   moveTarget,
   moveBusy,
   moveError,
+  renameTarget,
+  renameBusy,
+  renameError,
   filesOpen,
   createWorkspace: createWorkspaceAction,
   renameWorkspace: renameWorkspaceAction,
@@ -141,6 +143,9 @@ const {
   requestMove,
   closeMove,
   confirmMove,
+  requestRename,
+  closeRename,
+  confirmRename,
   openFiles,
   closeFiles,
 } = panels;
@@ -435,6 +440,7 @@ onMounted(() => {
       @open-session="openWorkspaceSession"
       @new-session="startWorkspaceSession"
       @move-session="requestMove"
+      @rename-session="requestRename"
       @open-files="openFiles"
       @retry-workspaces="retryWorkspaces"
       @retry-sessions="retrySessions"
@@ -514,12 +520,7 @@ onMounted(() => {
 
       <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
 
-      <ContextPanel
-        :context="context"
-        :loading="contextLoading"
-        :compacting="compacting"
-        @compact="compactContext"
-      />
+      <ContextPanel :context="context" :loading="contextLoading" />
       <CheckpointPanel
         v-if="showCheckpoints"
         :checkpoints="checkpoints"
@@ -625,6 +626,14 @@ onMounted(() => {
     :error="moveError"
     @close="closeMove"
     @confirm="confirmMove"
+  />
+  <SessionRenameDialog
+    :open="Boolean(renameTarget)"
+    :session="renameTarget"
+    :busy="renameBusy"
+    :error="renameError"
+    @close="closeRename"
+    @confirm="confirmRename"
   />
 </template>
 

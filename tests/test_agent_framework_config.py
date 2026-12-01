@@ -29,6 +29,9 @@ def _clear(monkeypatch):
         "AGENT_KB_BATCH_MAX_BYTES",
         "AGENT_KB_WORKER_POLL_SECONDS",
         "AGENT_KB_JOB_STALE_SECONDS",
+        "AGENT_SESSION_TITLE_ENABLED",
+        "AGENT_SESSION_TITLE_MAX_CHARS",
+        "AGENT_SESSION_TITLE_TIMEOUT",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -59,6 +62,9 @@ def test_defaults(monkeypatch):
     assert settings.kb_batch_max_bytes == 20 * 1024 * 1024
     assert settings.kb_worker_poll_seconds == 2
     assert settings.kb_job_stale_seconds == 1800
+    assert settings.session_title_enabled is True
+    assert settings.session_title_max_chars == 30
+    assert settings.session_title_timeout == 10
 
 
 @pytest.mark.parametrize(
@@ -146,6 +152,32 @@ def test_invalid_kb_format_limit(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_KB_PDF_MAX_PAGES", "0")
     with pytest.raises(ConfigError, match="AGENT_KB_PDF_MAX_PAGES"):
+        Settings.from_env()
+
+
+def test_session_title_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SESSION_TITLE_ENABLED", "false")
+    monkeypatch.setenv("AGENT_SESSION_TITLE_MAX_CHARS", "42")
+    monkeypatch.setenv("AGENT_SESSION_TITLE_TIMEOUT", "3")
+    settings = Settings.from_env()
+    assert settings.session_title_enabled is False
+    assert settings.session_title_max_chars == 42
+    assert settings.session_title_timeout == 3
+
+
+@pytest.mark.parametrize("name", ["AGENT_SESSION_TITLE_MAX_CHARS", "AGENT_SESSION_TITLE_TIMEOUT"])
+def test_session_title_limits_must_be_positive(monkeypatch, name):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
+
+
+def test_invalid_session_title_boolean(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SESSION_TITLE_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_SESSION_TITLE_ENABLED"):
         Settings.from_env()
 
 

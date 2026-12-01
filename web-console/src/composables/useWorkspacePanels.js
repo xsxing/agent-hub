@@ -23,6 +23,10 @@ export function useWorkspacePanels({ agent, currentSessionId }) {
   const moveBusy = ref(false);
   const moveError = ref("");
 
+  const renameTarget = ref(null);
+  const renameBusy = ref(false);
+  const renameError = ref("");
+
   const filesOpen = ref(false);
 
   // 删除弹窗里展示待删除工作区的会话（仅当它就是当前选中的工作区时可用）
@@ -126,6 +130,41 @@ export function useWorkspacePanels({ agent, currentSessionId }) {
     }
   }
 
+  // —— 重命名会话 ——
+
+  function requestRename(session) {
+    if (!session) return;
+    renameError.value = "";
+    renameTarget.value = session;
+  }
+
+  function closeRename() {
+    if (renameBusy.value) return;
+    renameTarget.value = null;
+    renameError.value = "";
+  }
+
+  async function confirmRename(title) {
+    const session = renameTarget.value;
+    if (!session || renameBusy.value) return;
+    const sid = session.sessionId || session.session_id;
+    const trimmed = String(title || "").trim();
+    if (!sid || !trimmed || trimmed.length > 80) {
+      renameError.value = "标题需为 1..80 个字符";
+      return;
+    }
+    renameBusy.value = true;
+    renameError.value = "";
+    try {
+      await store.renameSession(session.agent || resolveAgent(), sid, trimmed);
+      renameTarget.value = null;
+    } catch (error) {
+      renameError.value = errorText(error, "重命名会话失败");
+    } finally {
+      renameBusy.value = false;
+    }
+  }
+
   // —— 文件抽屉 ——
 
   function openFiles() {
@@ -147,6 +186,9 @@ export function useWorkspacePanels({ agent, currentSessionId }) {
     moveTarget,
     moveBusy,
     moveError,
+    renameTarget,
+    renameBusy,
+    renameError,
     filesOpen,
     createWorkspace,
     renameWorkspace,
@@ -156,6 +198,9 @@ export function useWorkspacePanels({ agent, currentSessionId }) {
     requestMove,
     closeMove,
     confirmMove,
+    requestRename,
+    closeRename,
+    confirmRename,
     openFiles,
     closeFiles,
   };

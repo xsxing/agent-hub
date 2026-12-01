@@ -15,7 +15,6 @@
 import { computed, ref } from "vue";
 import { ApiError } from "../api";
 import {
-  compactAgentContext,
   createCheckpoint as createAgentCheckpoint,
   decideApproval,
   getAgentContext,
@@ -50,10 +49,9 @@ export function useConversation({ agent, send, fetchMessages }) {
   const checkpointCreating = ref(false);
   const restoringCheckpointId = ref("");
 
-  // 上下文占用 / 摘要
+  // 上下文占用 / 摘要（压缩由服务端自动执行，前端只读取状态）
   const context = ref(null);
   const contextLoading = ref(false);
-  const compacting = ref(false);
 
   // 输入区整体忙碌：发送中或审批处理中都不应再发消息
   const busy = computed(() => sending.value || deciding.value);
@@ -69,7 +67,6 @@ export function useConversation({ agent, send, fetchMessages }) {
     restoringCheckpointId.value = "";
     context.value = null;
     contextLoading.value = false;
-    compacting.value = false;
   }
 
   function clear() {
@@ -216,7 +213,6 @@ export function useConversation({ agent, send, fetchMessages }) {
       summaryVersion: data.summary_version ?? null,
       coveredUntil: data.covered_until ?? data.summary_covers_until ?? null,
       lastPromptTokens: num(data.last_prompt_tokens),
-      canCompact: data.can_compact !== false,
     };
   }
 
@@ -470,32 +466,6 @@ export function useConversation({ agent, send, fetchMessages }) {
     }
   }
 
-  /** 手动压缩上下文；返回新的摘要与占用 */
-  async function compactContext() {
-    const sid = sessionId.value;
-    if (!sid || !agent || compacting.value) return;
-    const gen = generation;
-    compacting.value = true;
-    errorMessage.value = "";
-    try {
-      const data = await compactAgentContext(agent, sid);
-      if (gen !== generation) return;
-      // 兼容 `{...context}` 与 `{context:{...}}` 两种返回包裹
-      const normalized = normalizeContext(
-        data && data.context && typeof data.context === "object"
-          ? data.context
-          : data
-      );
-      if (normalized) context.value = normalized;
-      else await loadContext();
-    } catch (error) {
-      if (gen !== generation) return;
-      errorMessage.value = errorText(error, "上下文压缩失败");
-    } finally {
-      if (gen === generation) compacting.value = false;
-    }
-  }
-
   /** "新建会话"：清存储与界面（并使进行中的发送/恢复结果作废） */
   function startNew() {
     clear();
@@ -517,7 +487,6 @@ export function useConversation({ agent, send, fetchMessages }) {
     restoringCheckpointId,
     context,
     contextLoading,
-    compacting,
     loadSession,
     sendUserMessage,
     startNew,
@@ -526,6 +495,5 @@ export function useConversation({ agent, send, fetchMessages }) {
     loadContext,
     createCheckpoint,
     restoreCheckpoint,
-    compactContext,
   };
 }

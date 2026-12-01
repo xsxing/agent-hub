@@ -105,6 +105,7 @@ from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .models import Workspace as WorkspaceRow
+from .session_titles import generate_session_title
 from .skills.api import router as skills_router
 from .skills.package import SkillParseError
 from .skills.runtime import apply_skills
@@ -364,6 +365,12 @@ class MoveSessionBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     workspace_id: str
+
+
+class SessionTitleBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title: str
 
 
 class ResourcesBody(BaseModel):
@@ -1014,6 +1021,55 @@ def create_app(
         )
         return agent.model_copy(update={"tools": binding}), workspace
 
+    async def _first_user_content(session: AsyncSession, session_id: str) -> str | None:
+        """返回会话首条 user 消息正文；没有时返回 None。"""
+        return await session.scalar(
+            select(Message.content)
+            .where(Message.session_id == session_id, Message.role == "user")
+            .order_by(Message.id)
+            .limit(1)
+        )
+
+    async def _maybe_generate_session_title(
+        *,
+        session: AsyncSession,
+        session_id: str,
+        session_row: ChatSession | None,
+        user_message: str | None,
+        assistant_reply: str | None,
+        gateway,
+        config: LLMConfig,
+    ) -> None:
+        """首轮完成后尝试生成标题；仅当标题为空且 user 消息恰好一条时执行。
+
+        标题生成失败只记录日志，不改变 run 结果或响应内容。
+        """
+        if not settings.session_title_enabled:
+            return
+        try:
+            if session_row is not None and session_row.title:
+                return
+            user_count = await session.scalar(
+                select(func.count())
+                .select_from(Message)
+                .where(Message.session_id == session_id, Message.role == "user")
+            )
+            if int(user_count or 0) != 1:
+                return
+            if user_message is None:
+                user_message = await _first_user_content(session, session_id)
+            await generate_session_title(
+                session=session,
+                session_id=session_id,
+                user_message=user_message,
+                assistant_reply=assistant_reply,
+                gateway=gateway,
+                config=config,
+                settings=settings,
+            )
+        except Exception as exc:  # noqa: BLE001 - 标题不阻塞主回复
+            logger.warning("跳过会话标题生成 session_id=%s (%s)", session_id, type(exc).__name__)
+
     def _make_prepare_hook(
         *,
         session: AsyncSession,
@@ -1369,6 +1425,16 @@ def create_app(
 
         await run_store.finish(run_id, result.stop_reason, result.metrics)
         await append_message(session_id, "assistant", result.reply, session=session)
+        if result.stop_reason not in ("error", "cancelled"):
+            await _maybe_generate_session_title(
+                session=session,
+                session_id=session_id,
+                session_row=session_row,
+                user_message=body.message,
+                assistant_reply=result.reply,
+                gateway=gateway,
+                config=config,
+            )
 
         payload: dict[str, Any] = {
             "run_id": run_id,
@@ -1582,6 +1648,16 @@ def create_app(
         await run_store.finish(run_id, result.stop_reason, result.metrics)
         if result.reply:
             await append_message(session_id, "assistant", result.reply, session=session)
+            if result.stop_reason not in ("error", "cancelled"):
+                await _maybe_generate_session_title(
+                    session=session,
+                    session_id=session_id,
+                    session_row=session_row,
+                    user_message=None,
+                    assistant_reply=result.reply,
+                    gateway=gateway,
+                    config=config,
+                )
         payload: dict[str, Any] = {
             "run_id": run_id,
             "session_id": session_id,
@@ -2035,7 +2111,6 @@ def create_app(
             summary_row["covered_until_message_id"] if summary_row is not None else None
         )
         payload["last_prompt_tokens"] = None
-        payload["can_compact"] = True
         return payload
 
     async def _get_context_state(
@@ -2052,84 +2127,11 @@ def create_app(
             _, config, backend = await _context_agent_model(agent, session_row, token)
             return await _context_payload_for(session, session_id, config, backend)
 
-    async def _compact_context(
-        *, agent: str, session_id: str, user: dict, token: str
-    ) -> dict[str, Any]:
-        async with app.state.sessionmaker() as session:
-            session_row = await session.get(ChatSession, session_id)
-            if (
-                session_row is None
-                or session_row.user_id != user["id"]
-                or session_row.kind != agent
-            ):
-                _http_error(404, "not_found", "会话不存在")
-            gateway, config, backend = await _context_agent_model(agent, session_row, token)
-            rows = await list_messages(session_id, session=session)
-            summary_row = await get_active_summary(session, session_id)
-            summary = (summary_row.get("sections") if summary_row else None) or None
-
-            async def llm_call(prompt: list[dict[str, Any]]) -> Any:
-                response = await gateway.chat(prompt, None, config)
-                return response.content
-
-            result = await compress_context(
-                messages=rows,
-                summary=summary,
-                model_config=_budget_config(config, backend),
-                llm_call=llm_call,
-            )
-            payload = await _context_payload_for(session, session_id, config, backend)
-            payload["compressed"] = result.stats.compressed
-            payload["degraded"] = result.stats.degraded
-            payload["estimated_before"] = result.stats.estimated_before
-            payload["estimated_tokens"] = result.stats.estimated_after
-            payload["summary_version"] = result.stats.summary_version or payload.get(
-                "summary_version"
-            )
-            if result.stats.compressed and not result.stats.degraded and result.summary:
-                try:
-                    latest_message_id = await session.scalar(
-                        select(func.max(Message.id)).where(Message.session_id == session_id)
-                    )
-                    saved = await save_summary(
-                        session,
-                        session_id,
-                        normalize_summary(result.summary),
-                        covered_until_message_id=(
-                            int(latest_message_id) if latest_message_id else None
-                        ),
-                    )
-                    payload["summary"] = {
-                        "id": saved["id"],
-                        "version": saved["version"],
-                        "summary": saved["summary"],
-                        "sections": saved["sections"],
-                        "covered_until_message_id": saved["covered_until_message_id"],
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("保存上下文摘要失败 (%s)", type(exc).__name__)
-            if result.stats.compressed:
-                await EventStore(session).append(
-                    ContextCompressedEvent(
-                        session_id=session_id,
-                        run_id="",
-                        agent=agent,
-                        summary_version=result.stats.summary_version,
-                        estimated_before=result.stats.estimated_before,
-                        estimated_after=result.stats.estimated_after,
-                        degraded=result.stats.degraded,
-                        pruned_tool_results=result.stats.pruned_tool_results,
-                        summarized_messages=result.stats.summarized_messages,
-                    )
-                )
-            return payload
-
     app.state.decide_approval = _decide_approval
     app.state.expire_approval = _expire_approval
     app.state.create_manual_checkpoint = _create_manual_checkpoint
     app.state.restore_checkpoint = _restore_checkpoint
     app.state.get_context_state = _get_context_state
-    app.state.compact_context = _compact_context
 
     # —— 工作区 CRUD、文件与会话归属 API ——
 
@@ -2194,7 +2196,8 @@ def create_app(
             {
                 "session_id": row.session_id,
                 "agent": row.kind,
-                "title": _session_title(first_user.get(row.session_id)),
+                # 优先返回已存标题（AI 生成或手动改名）；为空时回退首条消息。
+                "title": row.title or _session_title(first_user.get(row.session_id)),
                 "created_at": row.created_at,
                 "updated_at": row.updated_at,
                 "message_count": counts.get(row.session_id, 0),
@@ -2418,7 +2421,39 @@ def create_app(
             "session_id": session_id,
             "agent": row["kind"],
             "workspace_id": row["workspace_id"],
-            "title": _session_title(first),
+            "title": row.get("title") or _session_title(first),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @app.patch("/api/agents/{agent_name}/chat/{session_id}/title")
+    async def agent_session_rename_title(
+        agent_name: str,
+        session_id: str,
+        body: SessionTitleBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        row = await _owned_session(session, session_id, agent.name, user)
+        if row is None:
+            _http_error(404, "not_found", "会话不存在")
+        title = body.title.strip()
+        if not 1 <= len(title) <= 80 or "\n" in title or "\r" in title:
+            _http_error(400, "invalid_title", "标题长度必须为 1..80 个字符且不能包含换行")
+        chat_row = await session.get(ChatSession, session_id)
+        if chat_row is None:
+            _http_error(404, "not_found", "会话不存在")
+        # 只改标题，不刷新 updated_at，避免仅改名就改变会话排序。
+        chat_row.title = title
+        await session.commit()
+        return {
+            "session_id": session_id,
+            "agent": chat_row.kind,
+            "workspace_id": chat_row.workspace_id,
+            "title": title,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

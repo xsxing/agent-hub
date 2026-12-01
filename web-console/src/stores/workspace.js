@@ -18,6 +18,7 @@ import {
   renameWorkspace as renameWorkspaceApi,
   uploadWorkspaceFiles,
 } from "../api/workspaces";
+import { renameSession as renameSessionApi } from "../api/agent";
 
 export const WORKSPACE_STORAGE_KEY = "agent_runtime_workspace_id";
 
@@ -450,6 +451,29 @@ export const useWorkspaceStore = defineStore("workspace", {
       if (workspaceId === this.selectedWorkspaceId) {
         await this.loadSessions();
       }
+      return data;
+    },
+
+    /**
+     * 重命名会话标题（PATCH .../title）：成功后就地更新本地会话列表标题。
+     * 标题 trim 后 1..80 字符；标题不参与排序，因此不调整会话顺序。
+     */
+    async renameSession(agent, sessionId, title) {
+      const trimmed = String(title || "").trim();
+      if (!trimmed) throw new Error("会话标题不能为空");
+      if (trimmed.length > 80) throw new Error("会话标题不能超过 80 个字符");
+      const data = await renameSessionApi(agent, sessionId, trimmed);
+      const payload =
+        data && data.session && typeof data.session === "object"
+          ? data.session
+          : data;
+      const savedTitle =
+        payload && typeof payload.title === "string" && payload.title
+          ? payload.title
+          : trimmed;
+      this.sessions = this.sessions.map((item) =>
+        item.sessionId === sessionId ? { ...item, title: savedTitle } : item
+      );
       return data;
     },
 

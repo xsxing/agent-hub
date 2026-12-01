@@ -205,3 +205,25 @@ def test_chat_session_workspace_definition_and_as_dict():
     data = row.as_dict()
     assert data["workspace_id"] == "w-1"
     assert "updated_at" in data
+
+
+def test_chat_session_title_is_nullable_and_serialized():
+    from agent_runtime.models import ChatSession
+    from sqlalchemy import Text
+
+    table = ChatSession.__table__
+    assert "title" in table.c
+    assert table.c.title.nullable is True
+    assert isinstance(table.c.title.type, Text)
+
+    without_title = ChatSession(session_id="s-1", user_id=7, kind="chat", workspace_id="w-1")
+    assert without_title.as_dict()["title"] is None
+
+    titled = ChatSession(
+        session_id="s-2",
+        user_id=7,
+        kind="chat",
+        workspace_id="w-1",
+        title="AI 标题",
+    )
+    assert titled.as_dict()["title"] == "AI 标题"

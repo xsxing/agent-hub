@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from agent_runtime.extensions import build_engine
 from agent_runtime.framework.llm import FakeGateway
+from agent_runtime.models import ChatSession
 from agent_runtime.workspaces.service import ensure_default_workspace
 from asgi_lifespan import LifespanManager
 
@@ -317,6 +318,102 @@ async def test_session_list_titles_move_and_metadata(agent_client, agent_gateway
     )
     assert missing.status_code == 404
     assert other["id"]
+
+
+async def test_stored_title_is_preferred_and_survives_move(
+    agent_client, agent_gateway, agent_db, token
+):
+    project = await _create(agent_client, token, "标题项目")
+    chat = await _chat(
+        agent_client, agent_gateway, token, "首条用户消息", workspace_id=project["id"]
+    )
+    session_id = chat["session_id"]
+
+    row = await agent_db.get(ChatSession, session_id)
+    assert row is not None
+    row.title = "AI 会话标题"
+    await agent_db.commit()
+
+    sessions = await agent_client.get(
+        f"/api/workspaces/{project['id']}/sessions", headers=auth(token)
+    )
+    assert sessions.json()[0]["title"] == "AI 会话标题"
+
+    metadata = await agent_client.get(f"/api/agents/chat/chat/{session_id}", headers=auth(token))
+    assert metadata.json()["title"] == "AI 会话标题"
+
+    default = await _default(agent_client, token)
+    moved = await agent_client.patch(
+        f"/api/agents/chat/chat/{session_id}/workspace",
+        json={"workspace_id": default["id"]},
+        headers=auth(token),
+    )
+    assert moved.status_code == 200, moved.text
+
+    default_sessions = await agent_client.get(
+        f"/api/workspaces/{default['id']}/sessions", headers=auth(token)
+    )
+    assert default_sessions.json()[0]["title"] == "AI 会话标题"
+    moved_metadata = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}", headers=auth(token)
+    )
+    assert moved_metadata.json()["title"] == "AI 会话标题"
+    assert moved_metadata.json()["workspace_id"] == default["id"]
+
+
+async def test_rename_session_title_validation_and_ownership(
+    agent_client, agent_gateway, token, token_b
+):
+    chat = await _chat(agent_client, agent_gateway, token, "原始消息")
+    session_id = chat["session_id"]
+    endpoint = f"/api/agents/chat/chat/{session_id}/title"
+
+    before = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}", headers=auth(token))
+    ).json()
+
+    renamed = await agent_client.patch(endpoint, json={"title": "  新标题  "}, headers=auth(token))
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["title"] == "新标题"
+    # 只改标题，不改变 updated_at（避免仅改名就改变会话排序）。
+    assert renamed.json()["updated_at"] == before["updated_at"]
+
+    metadata = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}", headers=auth(token))
+    ).json()
+    assert metadata["title"] == "新标题"
+    assert metadata["updated_at"] == before["updated_at"]
+
+    default = await _default(agent_client, token)
+    sessions = await agent_client.get(
+        f"/api/workspaces/{default['id']}/sessions", headers=auth(token)
+    )
+    assert any(
+        row["session_id"] == session_id and row["title"] == "新标题" for row in sessions.json()
+    )
+
+    for bad_title in ("", "   ", "x" * 81, "第一行\n第二行"):
+        response = await agent_client.patch(
+            endpoint, json={"title": bad_title}, headers=auth(token)
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"]["code"] == "invalid_title"
+
+    # 非法请求不改变原标题。
+    metadata = (
+        await agent_client.get(f"/api/agents/chat/chat/{session_id}", headers=auth(token))
+    ).json()
+    assert metadata["title"] == "新标题"
+
+    foreign = await agent_client.patch(endpoint, json={"title": "越权"}, headers=auth(token_b))
+    assert foreign.status_code == 404
+
+    missing = await agent_client.patch(
+        "/api/agents/chat/chat/no-such-session/title",
+        json={"title": "x"},
+        headers=auth(token),
+    )
+    assert missing.status_code == 404
 
 
 # ---------------------------------------------------------------------------
