@@ -73,6 +73,40 @@ PROVIDER_PRESETS: dict[str, dict] = {
 }
 
 
+# 已知模型的上下文窗口（token）；供应商 /models 未提供时兜底。
+MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+    "deepseek-chat": 131_072,
+    "deepseek-reasoner": 131_072,
+    "deepseek-flash": 131_072,
+    "deepseek-v4-pro": 131_072,
+    "glm-4.6": 200_000,
+    "glm-4.5": 131_072,
+    "glm-4.5-air": 131_072,
+}
+
+
+def model_context_window(model_id: str | None, item: dict | None = None) -> int | None:
+    """从供应商 /models 条目解析上下文窗口；缺失时按已知模型兜底。
+
+    兼容 ``context_window`` / ``context_length`` / ``max_context_length`` /
+    ``max_input_tokens`` 等常见 OpenAI 兼容扩展字段；只接受正整数。
+    """
+    payload = item if isinstance(item, dict) else {}
+    for key in ("context_window", "context_length", "max_context_length", "max_input_tokens"):
+        value = payload.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, (int, float)):
+            parsed = int(value)
+        elif isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            parsed = int(value.strip())
+        else:
+            continue
+        if parsed > 0:
+            return parsed
+    return MODEL_CONTEXT_WINDOWS.get(str(model_id or "").strip())
+
+
 def _apply_preset_overrides() -> None:
     """测试/代理用：用 PROVIDER_PRESET_BASE_URLS（JSON）覆盖预设 base_url。"""
     raw = os.environ.get("PROVIDER_PRESET_BASE_URLS")
@@ -140,7 +174,12 @@ def preset_models(provider_id: str) -> list[dict]:
     preset = get_preset(provider_id)
     levels = preset["fallback_efforts"]
     return [
-        {"id": model_id, "name": model_id, "effort_levels": list(levels) if levels else None}
+        {
+            "id": model_id,
+            "name": model_id,
+            "effort_levels": list(levels) if levels else None,
+            "context_window": model_context_window(model_id),
+        }
         for model_id in preset["fallback_models"]
     ]
 

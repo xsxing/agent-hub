@@ -20,6 +20,7 @@ from .model_config import (
     derive_provider,
     get_config,
     get_preset,
+    model_context_window,
     normalize_provider,
     parse_context_window,
     preset_models,
@@ -217,6 +218,8 @@ async def test_model_config(
                     "effort_levels": (
                         effort.get("supported_levels") if isinstance(effort, dict) else None
                     ),
+                    # 供应商 /models 的 context_window 优先，缺失时按已知模型兜底
+                    "context_window": model_context_window(item["id"], item),
                 }
             )
         # 200 但空列表：同样等于拿不到模型，有内置清单就兜底

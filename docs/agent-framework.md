@@ -264,7 +264,7 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 | `agent_memory_settings` | 每用户 memory 总开关（memory 条目本身在 LangGraph Store） |
 | `agent_files` | 数据库版 FileStore（按会话隔离） |
 | LangGraph 自有表 | `checkpoints` / `store` 等由 `agent_runtime.setup_langgraph` 初始化 |
-| `model_configs.context_window` | 模型上下文窗口，供压缩预算使用 |
+| `model_configs.context_window` | 模型上下文窗口（由供应商 `/models` 自动解析，取不到按已知模型/供应商预设兜底），供压缩预算使用 |
 | `skills` | 用户上传技能：元数据、正文、frontmatter、私有/共享 |
 | `skill_files` | 技能包附属资源（按技能隔离，二进制存储） |
 | `session_skills` | 会话-技能绑定与选择顺序（`position`） |
@@ -498,7 +498,7 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
   `PATCH /api/agents/<name>/chat/<sid>/title` 手动改名（trim 后 1..80 字符，非法 400）。
 - 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；在下一次模型调用前按阈值
   自动执行，无需用户操作。`GET .../context` 继续返回占用、阈值与 active 摘要；系统不提供手动压缩接口或按钮。
-- 模型配置新增 `context_window` 字段；未配置时按供应商预设/保守默认值计算。
+- 上下文窗口优先取供应商 `/models` 的 `context_window`（兼容 `context_length` 等扩展字段），其次已知模型/供应商预设，最后保守默认值；设置页不再要求手填，只读展示自动值。
 
 ## 9. 运维与部署
 

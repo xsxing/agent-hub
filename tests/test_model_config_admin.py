@@ -191,6 +191,7 @@ async def test_test_connection_success_with_effort(client, admin_and_user, monke
                         "id": "deepseek-flash",
                         "name": "DeepSeek-V4.1-Flash",
                         "effort": {"supported_levels": ["low", "high", "max"]},
+                        "context_window": 65536,
                     },
                     {"id": "plain-model"},  # 无 effort / name 字段
                 ]
@@ -218,10 +219,41 @@ async def test_test_connection_success_with_effort(client, admin_and_user, monke
         "id": "deepseek-flash",
         "name": "DeepSeek-V4.1-Flash",
         "effort_levels": ["low", "high", "max"],
+        "context_window": 65536,
     }
-    assert models[1] == {"id": "plain-model", "name": "plain-model", "effort_levels": None}
+    assert models[1] == {
+        "id": "plain-model",
+        "name": "plain-model",
+        "effort_levels": None,
+        "context_window": None,
+    }
     assert calls["url"] == "https://api.deepseek.com"
     assert calls["auth"] == "Bearer sk-good"
+
+
+async def test_test_connection_context_window_falls_back_for_known_model(
+    client, admin_and_user, monkeypatch
+):
+    """供应商未给 context_window 时，已知模型用内置窗口兜底。"""
+    admin_tokens, _ = admin_and_user
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "deepseek-flash"}]}
+
+    async def fake_fetch(*a, **k):
+        return FakeResponse()
+
+    monkeypatch.setattr("hub_server.model_config_admin._fetch_models", fake_fetch)
+    r = await client.post(
+        TEST_URL,
+        json={"base_url": "https://api.deepseek.com", "api_key": "sk-good"},
+        headers=bearer(admin_tokens),
+    )
+    assert r.status_code == 200, r.json()
+    assert r.json()["models"][0]["context_window"] == 131072
 
 
 async def test_test_connection_bad_key(client, admin_and_user, monkeypatch):
@@ -311,11 +343,13 @@ async def test_options_returns_pulled_model_list(client, admin_and_user, monkeyp
                         "id": "mock-fast",
                         "name": "Mock Fast",
                         "effort": {"supported_levels": ["low", "high"]},
+                        "context_window": 64000,
                     },
                     {
                         "id": "mock-pro",
                         "name": "Mock Pro",
                         "effort": {"supported_levels": ["low", "high", "max"]},
+                        "context_window": 200000,
                     },
                 ]
             }
@@ -347,6 +381,7 @@ async def test_options_returns_pulled_model_list(client, admin_and_user, monkeyp
     body = (await client.get(OPTIONS_URL, headers=bearer(user_tokens))).json()
     assert [m["id"] for m in body["models"]] == ["mock-fast", "mock-pro"]
     assert body["models"][1]["effort_levels"] == ["low", "high", "max"]
+    assert body["models"][1]["context_window"] == 200000
     # 当前全局模型必须单独给出：列表第一项不一定是配置选中的那个
     assert body["model"] == "mock-pro"
 

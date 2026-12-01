@@ -82,5 +82,12 @@ export const useModelStore = defineStore("model", {
       }
       return FALLBACK_EFFORTS;
     },
+
+    /** 某模型的上下文窗口；供应商未提供且非已知模型时返回 null */
+    contextWindowFor(modelId) {
+      const found = this.modelChoices.find((m) => m.id === modelId);
+      const value = found && Number(found.context_window);
+      return Number.isInteger(value) && value > 0 ? value : null;
+    },
   },
 });

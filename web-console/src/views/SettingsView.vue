@@ -24,7 +24,8 @@ const baseUrl = ref("");
 const apiKey = ref("");
 const model = ref("");
 const effort = ref("");
-const contextWindow = ref(""); // 正整数或空（空 = 供应商预设兜底）
+const savedContextWindow = ref(null); // 已保存配置里的自动上下文窗口
+const savedModel = ref(""); // 保存时对应的模型，避免把旧模型的窗口带到新模型
 const maskedKey = ref("");
 const provider = ref("custom"); // 当前下拉选择
 const savedProvider = ref("custom"); // 已保存的供应商，用于判断是否换了供应商
@@ -63,6 +64,23 @@ const modelOptions = computed(() => {
   return options;
 });
 
+/** 上下文窗口：优先用当前模型从 /models 自动解析的值，其次用同模型已保存值 */
+const selectedContextWindow = computed(() => {
+  const fromModel = modelStore.contextWindowFor(model.value);
+  if (fromModel) return fromModel;
+  if (savedModel.value && savedModel.value === model.value && savedContextWindow.value) {
+    return savedContextWindow.value;
+  }
+  return null;
+});
+
+const contextWindowLabel = computed(() => {
+  const value = selectedContextWindow.value;
+  return value
+    ? `${value.toLocaleString()} tokens（自动获取）`
+    : "自动获取（供应商未提供，使用预设/默认）";
+});
+
 /** 思考等级单选：模型声明的等级优先，缺省固定三档；当前值必须在选项中 */
 const effortChoices = computed(() => {
   const declared = modelStore.effortLevelsFor(model.value);
@@ -88,10 +106,11 @@ async function loadConfig() {
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
-    contextWindow.value =
-      cfg.context_window === null || cfg.context_window === undefined
-        ? ""
-        : String(cfg.context_window);
+    savedModel.value = cfg.model || "";
+    savedContextWindow.value =
+      Number.isInteger(cfg.context_window) && cfg.context_window > 0
+        ? cfg.context_window
+        : null;
     maskedKey.value = cfg.api_key_masked || "";
   } catch (error) {
     errorMessage.value = msg(error, "加载模型配置失败");
@@ -167,16 +186,6 @@ async function onSave() {
     errorMessage.value = "更换供应商后请重新填写 API Key";
     return;
   }
-  // 上下文窗口：正整数或留空（留空 = 按供应商预设兜底）
-  const rawContextWindow = String(contextWindow.value).trim();
-  let contextWindowValue = null;
-  if (rawContextWindow) {
-    if (!/^\d+$/.test(rawContextWindow) || Number(rawContextWindow) <= 0) {
-      errorMessage.value = "上下文窗口必须是正整数，或留空";
-      return;
-    }
-    contextWindowValue = Number(rawContextWindow);
-  }
   saving.value = true;
   try {
     const payload = {
@@ -184,7 +193,7 @@ async function onSave() {
       base_url: url,
       model: selected,
       reasoning_effort: supportsEffort.value ? effort.value || null : null,
-      context_window: contextWindowValue,
+      context_window: selectedContextWindow.value,
     };
     if (apiKey.value.trim()) payload.api_key = apiKey.value.trim();
     const cfg = await saveAdminModelConfig(payload);
@@ -194,10 +203,11 @@ async function onSave() {
     baseUrl.value = cfg.base_url || "";
     model.value = cfg.model || "";
     effort.value = cfg.reasoning_effort || "";
-    contextWindow.value =
-      cfg.context_window === null || cfg.context_window === undefined
-        ? ""
-        : String(cfg.context_window);
+    savedModel.value = cfg.model || model.value;
+    savedContextWindow.value =
+      Number.isInteger(cfg.context_window) && cfg.context_window > 0
+        ? cfg.context_window
+        : selectedContextWindow.value;
     maskedKey.value = cfg.api_key_masked || "";
     await loadOptions();
     successMessage.value = "已保存，配置即时生效";
@@ -281,21 +291,13 @@ onMounted(async () => {
         </select>
       </label>
 
-      <label class="field">
+      <div class="field">
         <span class="label">上下文窗口</span>
-        <input
-          v-model="contextWindow"
-          type="number"
-          min="1"
-          step="1"
-          inputmode="numeric"
-          placeholder="例如 131072"
-          autocomplete="off"
-        />
+        <div class="auto-value">{{ contextWindowLabel }}</div>
         <span class="help">
-          模型可用的最大上下文 token 数，用于上下文压缩预算；留空表示按供应商预设兜底。
+          由供应商 /models 自动获取；取不到时按模型/供应商预设兜底，无需手动填写。
         </span>
-      </label>
+      </div>
 
       <fieldset v-if="supportsEffort" class="field effort">
         <legend class="label">思考等级</legend>
@@ -390,6 +392,15 @@ onMounted(async () => {
 
 .help.warn {
   color: #b45309;
+}
+
+.auto-value {
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-size: 13px;
 }
 
 .help {
