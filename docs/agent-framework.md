@@ -285,7 +285,7 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 - 路径必须 resolve 后位于工作区根内；拒绝绝对路径、`..`、越界符号链接。
 - 单文件 / 单工作区总字节 / 单工作区文件数有配额（作用域从旧“每会话”改为“每工作区”）。
 - **默认关闭**：只有 `AGENT_WORKSPACE_TOOLS_ENABLED=true` 且 agent preset 的
-  `workspace_tools=true` 时才向模型暴露；chat/resume 永不启用。
+  `workspace_tools=true` 时才向模型暴露；chat/resume 也按配置启用（默认仍关闭，受 sandbox 隔离与审批约束）。
 - 工作区文件浏览 API 与工作区工具开关**解耦**：开关关闭时仍可列表/上传/下载/删除文件，
   只是模型看不到 Terminal/FileEditor/Glob/Grep。
 

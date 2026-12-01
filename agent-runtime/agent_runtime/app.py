@@ -1019,7 +1019,20 @@ def create_app(
             workspace_id,
             settings,
         )
-        return agent.model_copy(update={"tools": binding}), workspace
+        tool_hint = "terminal/file_editor/glob/grep" if "terminal" in names else "glob/grep"
+        workspace_note = (
+            "当前会话有独立工作区。你可以使用可用的工作区工具"
+            f"（{tool_hint}）创建、读取或修改文件、执行命令；"
+            "用户要求生成文件时，把内容写入工作区并告知文件路径。"
+            "工具调用可能触发审批。"
+        )
+        system_prompt = agent.system_prompt
+        if workspace_note not in system_prompt:
+            system_prompt = f"{system_prompt}\n\n{workspace_note}"
+        return (
+            agent.model_copy(update={"tools": binding, "system_prompt": system_prompt}),
+            workspace,
+        )
 
     async def _first_user_content(session: AsyncSession, session_id: str) -> str | None:
         """返回会话首条 user 消息正文；没有时返回 None。"""

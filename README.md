@@ -341,7 +341,7 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
 
 | preset | 说明 |
 |---|---|
-| `chat` / `resume` | 日常聊天与简历助手；可绑定知识库/技能，不选时行为不变 |
+| `chat` / `resume` | 日常聊天与简历助手；可绑定知识库/技能；开启全局工作区开关后可读写工作区文件 |
 | `general` | 动态发现Tool Bridge全部 MCP 工具，默认排除 `delete_resume` |
 | `planner` / `executor` / `planning` | 只读规划、执行、planner→executor 编排 |
 
@@ -1057,8 +1057,8 @@ uv run python scripts/cleanup_agent_data.py
   `MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**，由
-  `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制。开启后不再在
-  agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的
+  `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制；chat/resume 也可按配置启用。
+  开启后不再在 agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的
   隔离容器内执行：`--network none`（无网络）、只读根文件系统 + tmpfs、非 root、cap-drop、
   no-new-privileges，并限制 pids/内存/CPU/超时/输出；容器只挂当前工作区目录，不能访问其他
   工作区或宿主文件系统。仍需注意：`sandbox` 服务挂载 `/var/run/docker.sock`（高权限），且这是

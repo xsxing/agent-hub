@@ -63,6 +63,7 @@ def make_agent(executor=None) -> AgentSpec:
         max_loops=MAX_LOOPS,
         history_limit=40,
         temperature=0.3,
+        workspace_tools=True,
         suggest_actions=True,
         skills_enabled=True,
         knowledge_enabled=True,

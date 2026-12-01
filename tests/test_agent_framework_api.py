@@ -233,7 +233,17 @@ async def test_workspace_tools_gated_by_env_and_preset(
             chat_tools = [
                 item["function"]["name"] for item in agent_gateway.seen[-1]["tools"] or []
             ]
-            assert "terminal" not in chat_tools
+            assert {"terminal", "file_editor", "glob", "grep"} <= set(chat_tools)
+
+            agent_gateway.script.append(("ok", []))
+            response = await test_client.post(
+                "/api/agents/resume/chat", json={"message": "hi"}, headers=auth(token)
+            )
+            assert response.status_code == 200, response.text
+            resume_tools = [
+                item["function"]["name"] for item in agent_gateway.seen[-1]["tools"] or []
+            ]
+            assert {"terminal", "file_editor", "glob", "grep"} <= set(resume_tools)
 
 
 async def test_events_are_owner_only_and_paginated(agent_client, agent_gateway, token, token_b):
