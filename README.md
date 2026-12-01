@@ -303,7 +303,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 ### 首次配置（两种方式相同）
 
 1. 注册**第一个用户** → 自动成为管理员。
-2. 顶栏进 `/settings`：选供应商（DeepSeek / GLM / 自定义）→ 地址自动带出 →
+2. 点击右上角头像 → 「模型配置」进入 `/settings`：选供应商（DeepSeek / GLM / 自定义）→ 地址自动带出 →
    填 API Key → **测试连接并拉取模型** → 选模型 → 保存。
 3. GLM 不支持思考等级（页面自动隐藏）；供应商 `/models` 不可用时用内置清单兜底。
 4. 换供应商后保存必须重新填 Key（旧 Key 通常对新供应商无效）。
@@ -394,7 +394,7 @@ Agent Runtime 使用 LangGraph `StateGraph` 作为统一执行模型；agent 由
 
 ## 用户管理与模型配置（/users、/settings）
 
-顶栏在 `user.role === "admin"` 时显示"设置"和"用户"入口；非管理员访问由路由守卫送回 `/chat`。
+顶栏主航只保留聊天 / 简历工作台 / 助手 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「用户管理」「记忆」「退出登录」，普通用户看不到两个管理项，非管理员访问由路由守卫送回 `/chat`。
 
 **`/settings`（管理员）**——全局模型配置，单份存 PostgreSQL：
 

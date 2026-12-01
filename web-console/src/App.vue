@@ -4,7 +4,7 @@
 // 本地再清一次页面内存状态由各页面的 onUnmounted/守卫兜底——
 // 这里直接重置 conversation 相关 localStorage（与 store 同源的 clearConversationKeys），
 // 然后由路由守卫把人送去 /login。
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useAuthStore, clearConversationKeys } from "./stores/auth";
 
@@ -19,9 +19,45 @@ const userInitial = computed(() =>
   username.value ? username.value.slice(0, 1).toUpperCase() : "?"
 );
 const loggingOut = ref(false);
+const menuOpen = ref(false);
+const userMenuRef = ref(null);
+
+function toggleMenu() {
+  menuOpen.value = !menuOpen.value;
+}
+
+function closeMenu() {
+  menuOpen.value = false;
+}
+
+function onDocumentClick(event) {
+  if (!menuOpen.value) return;
+  if (userMenuRef.value && userMenuRef.value.contains(event.target)) return;
+  closeMenu();
+}
+
+function onDocumentKeydown(event) {
+  if (event.key === "Escape") closeMenu();
+}
+
+onMounted(() => {
+  document.addEventListener("click", onDocumentClick);
+  document.addEventListener("keydown", onDocumentKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("click", onDocumentClick);
+  document.removeEventListener("keydown", onDocumentKeydown);
+});
+
+watch(
+  () => route.path,
+  () => closeMenu()
+);
 
 async function onLogout() {
   if (loggingOut.value) return;
+  closeMenu();
   loggingOut.value = true;
   try {
     await auth.logout(); // 已清除 hub_server_auth + 两个会话 key
@@ -56,25 +92,78 @@ async function onLogout() {
         <router-link to="/knowledge" class="nav-link" :class="{ active: route.path.startsWith('/knowledge') }">
           知识库
         </router-link>
-        <router-link to="/memories" class="nav-link" :class="{ active: route.path === '/memories' }">
-          记忆
-        </router-link>
-        <router-link v-if="isAdmin" to="/settings" class="nav-link" :class="{ active: route.path === '/settings' }">
-          设置
-        </router-link>
-        <router-link v-if="isAdmin" to="/users" class="nav-link" :class="{ active: route.path === '/users' }">
-          用户
-        </router-link>
       </nav>
-      <div class="user-area">
-        <span v-if="username" class="avatar" aria-hidden="true">{{ userInitial }}</span>
-        <div v-if="username" class="user-meta">
-          <span class="username">{{ username }}</span>
-          <span v-if="isAdmin" class="role">管理员</span>
-        </div>
-        <button type="button" class="btn btn-ghost btn-logout" :disabled="loggingOut" @click="onLogout">
-          {{ loggingOut ? "退出中…" : "退出" }}
+      <div ref="userMenuRef" class="user-area">
+        <button
+          type="button"
+          class="user-button"
+          aria-haspopup="menu"
+          :aria-expanded="menuOpen"
+          @click="toggleMenu"
+        >
+          <span v-if="username" class="avatar" aria-hidden="true">{{ userInitial }}</span>
+          <span v-if="username" class="user-meta">
+            <span class="username">{{ username }}</span>
+            <span v-if="isAdmin" class="role">管理员</span>
+          </span>
+          <span class="chevron" :class="{ open: menuOpen }" aria-hidden="true">⌄</span>
         </button>
+
+        <transition name="menu-pop">
+          <div v-if="menuOpen" class="user-menu" role="menu" aria-label="用户菜单">
+            <div class="user-menu-head">
+              <span class="avatar avatar-lg" aria-hidden="true">{{ userInitial }}</span>
+              <div class="user-menu-identity">
+                <p class="user-menu-name">{{ username }}</p>
+                <p class="user-menu-role">{{ isAdmin ? "管理员" : "普通用户" }}</p>
+              </div>
+            </div>
+            <div class="user-menu-sep"></div>
+            <router-link
+              to="/memories"
+              class="user-menu-item"
+              :class="{ active: route.path === '/memories' }"
+              role="menuitem"
+              @click="closeMenu"
+            >
+              <span class="menu-icon" aria-hidden="true">◇</span>
+              <span>记忆</span>
+            </router-link>
+            <template v-if="isAdmin">
+              <router-link
+                to="/settings"
+                class="user-menu-item"
+                :class="{ active: route.path === '/settings' }"
+                role="menuitem"
+                @click="closeMenu"
+              >
+                <span class="menu-icon" aria-hidden="true">⚙</span>
+                <span>模型配置</span>
+              </router-link>
+              <router-link
+                to="/users"
+                class="user-menu-item"
+                :class="{ active: route.path === '/users' }"
+                role="menuitem"
+                @click="closeMenu"
+              >
+                <span class="menu-icon" aria-hidden="true">◎</span>
+                <span>用户管理</span>
+              </router-link>
+            </template>
+            <div class="user-menu-sep"></div>
+            <button
+              type="button"
+              class="user-menu-item danger"
+              role="menuitem"
+              :disabled="loggingOut"
+              @click="onLogout"
+            >
+              <span class="menu-icon" aria-hidden="true">↪</span>
+              <span>{{ loggingOut ? "退出中…" : "退出登录" }}</span>
+            </button>
+          </div>
+        </transition>
       </div>
     </header>
     <router-view />
@@ -174,6 +263,7 @@ async function onLogout() {
 }
 
 .user-area {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -216,11 +306,172 @@ async function onLogout() {
   font-size: 10.5px;
 }
 
-.btn-logout {
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: 9px;
-  font-size: 12.5px;
+.user-button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 4px 8px 4px 4px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.user-button:hover,
+.user-button[aria-expanded="true"] {
+  border-color: var(--border);
+  background: var(--surface-soft);
+  box-shadow: var(--shadow-xs);
+}
+
+.user-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.chevron {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  transition: transform 0.18s ease;
+}
+
+.chevron.open {
+  transform: rotate(180deg);
+}
+
+.avatar-lg {
+  width: 38px;
+  height: 38px;
+  font-size: 14px;
+}
+
+.user-menu-identity {
+  min-width: 0;
+}
+
+.user-menu-name {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-menu-role {
+  margin: 2px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.user-menu {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 70;
+  width: 248px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(14px);
+}
+
+.user-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px 10px;
+}
+
+.user-menu-sep {
+  height: 1px;
+  margin: 6px;
+  background: var(--border);
+}
+
+.user-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  text-decoration: none;
+  transition:
+    background-color 0.16s ease,
+    color 0.16s ease;
+}
+
+.user-menu-item:hover,
+.user-menu-item.active {
+  background: var(--brand-50);
+  color: var(--brand-600);
+}
+
+.user-menu-item.danger {
+  color: var(--danger);
+}
+
+.user-menu-item.danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.user-menu-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.menu-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.user-menu-item:hover .menu-icon,
+.user-menu-item.active .menu-icon {
+  background: var(--brand-100);
+  color: var(--brand-600);
+}
+
+.user-menu-item.danger .menu-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.menu-pop-enter-active,
+.menu-pop-leave-active {
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease;
+}
+
+.menu-pop-enter-from,
+.menu-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.98);
 }
 
 @media (max-width: 760px) {
