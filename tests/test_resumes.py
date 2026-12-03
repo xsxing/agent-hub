@@ -64,7 +64,15 @@ async def test_save_resume_idempotent_by_title(client):
         client, alice, "save_resume", {"title": "我的简历", "content": "# v1"}
     )
     assert not is_error, saved
-    assert set(saved) == {"id", "user_id", "title", "content", "created_at", "updated_at"}
+    assert set(saved) == {
+        "id",
+        "user_id",
+        "title",
+        "content",
+        "photo_asset_id",
+        "created_at",
+        "updated_at",
+    }
     assert (saved["title"], saved["content"]) == ("我的简历", "# v1")
     assert saved["user_id"] == alice["user"]["id"]
 

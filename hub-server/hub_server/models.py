@@ -66,6 +66,8 @@ class Resume(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(Text)
     content: Mapped[str] = mapped_column(Text)
+    # 简历照片在资产库中的 id；NULL 表示未设置（空字符串清空为 NULL）
+    photo_asset_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -80,6 +82,7 @@ class Resume(Base):
             "user_id": self.user_id,
             "title": self.title,
             "content": self.content,
+            "photo_asset_id": self.photo_asset_id,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
