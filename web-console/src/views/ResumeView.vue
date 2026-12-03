@@ -542,6 +542,7 @@ onMounted(() => {
           :key="i"
           :role="m.role"
           :content="m.content"
+          :workspace-id="workspaceStore.selectedWorkspaceId"
         />
         <ApprovalCard
           v-if="pendingApproval"
