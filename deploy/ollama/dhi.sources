@@ -1,0 +1,5 @@
+Types: deb deb-src
+URIs: http://dhi.io/deb/debian/main
+Suites: trixie
+Components: main
+Signed-By: /usr/share/keyrings/dhi-deb-main.gpg
