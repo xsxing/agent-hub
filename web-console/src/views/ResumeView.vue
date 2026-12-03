@@ -114,13 +114,19 @@ const hasPhoto = computed(
   () => Boolean(currentPhotoAssetId.value || pendingPhotoAssetId.value)
 );
 
+// 照片操作代次：resetPhotoState() 递增，使进行中的上传/清除结果作废，
+// 避免切换会话后把照片写到新会话的简历上或污染新会话的界面状态。
+let photoFlowGeneration = 0;
+
 /** 重置简历照片关联状态（新草稿 / 切换会话都必须清掉，避免跨会话串数据）。 */
 function resetPhotoState() {
+  photoFlowGeneration += 1;
   currentResumeId.value = "";
   currentPhotoAssetId.value = "";
   pendingPhotoAssetId.value = "";
   lastEventId.value = 0;
   photoError.value = "";
+  photoBusy.value = false;
 }
 
 /** 新建草稿：清空对话并重置简历/照片关联（工作区壳层也走这里）。 */
@@ -319,15 +325,20 @@ async function onPhotoSelected(event) {
   // 清空 input，允许重复选择同一文件
   if (input) input.value = "";
   if (!file || photoBusy.value) return;
+  // 在第一个 await 之前固定目标：期间切换会话（reset 递增代次）就整体丢弃
+  const generation = photoFlowGeneration;
+  const resumeId = currentResumeId.value;
   photoBusy.value = true;
   photoError.value = "";
   try {
     const asset = await uploadAsset(file);
+    if (generation !== photoFlowGeneration) return;
     const id = asset && asset.id;
     if (!id) throw new Error("上传失败：未返回资产 id");
-    if (currentResumeId.value) {
-      // 已保存简历：直接关联到服务端
-      await setResumePhoto(currentResumeId.value, id);
+    if (resumeId) {
+      // 已保存简历：直接关联到服务端（用开始时捕获的 id，绝不写新会话的简历）
+      await setResumePhoto(resumeId, id);
+      if (generation !== photoFlowGeneration) return;
       currentPhotoAssetId.value = id;
       pendingPhotoAssetId.value = "";
     } else {
@@ -335,28 +346,34 @@ async function onPhotoSelected(event) {
       pendingPhotoAssetId.value = id;
     }
   } catch (error) {
+    if (generation !== photoFlowGeneration) return;
     photoError.value = error && error.message ? error.message : "照片上传失败";
   } finally {
-    photoBusy.value = false;
+    // 只有本代次仍是当前代次时才解除忙碌，避免覆盖新会话的进行中操作
+    if (generation === photoFlowGeneration) photoBusy.value = false;
   }
 }
 
 async function clearPhoto() {
   if (photoBusy.value) return;
+  const generation = photoFlowGeneration;
+  const resumeId = currentResumeId.value;
   photoError.value = "";
-  if (!currentResumeId.value) {
+  if (!resumeId) {
     // 草稿：只是丢掉暂存照片
     pendingPhotoAssetId.value = "";
     return;
   }
   photoBusy.value = true;
   try {
-    await setResumePhoto(currentResumeId.value, "");
+    await setResumePhoto(resumeId, "");
+    if (generation !== photoFlowGeneration) return;
     currentPhotoAssetId.value = "";
   } catch (error) {
+    if (generation !== photoFlowGeneration) return;
     photoError.value = error && error.message ? error.message : "清除照片失败";
   } finally {
-    photoBusy.value = false;
+    if (generation === photoFlowGeneration) photoBusy.value = false;
   }
 }
 
