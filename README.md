@@ -1083,7 +1083,7 @@ uv run python scripts/cleanup_agent_data.py
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），
   由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型
   （替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
-- LLM 输出中的图片、表单、样式等标签会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。
+- 图片仅支持受信任引用：工作区图片用 `![说明](workspace:/相对路径)`、作品图用 `![说明](asset://<id>)`，由前端解析为短期签名 URL；外部图片 URL、data URI、表单、样式等标签仍会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。简历照片由工作台上传，不通过聊天正文设置。
 - 知识库检索是纯向量 top-k（pgvector 余弦相似度，`top_k` 1-10），没有 rerank、混合检索或 OCR；
   片段质量取决于切块和 BGE-M3，且只返回 `ready` 文档。embedding 不可用时直接检索返回 503，
   聊天/简历的 `search_knowledge` 会报错并降级为不检索。

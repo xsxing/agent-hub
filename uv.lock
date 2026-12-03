@@ -4228,6 +4228,7 @@ source = { editable = "sandbox" }
 dependencies = [
     { name = "docker" },
     { name = "fastapi" },
+    { name = "pillow" },
     { name = "uvicorn" },
 ]
 
@@ -4235,6 +4236,7 @@ dependencies = [
 requires-dist = [
     { name = "docker", specifier = "==7.2.0" },
     { name = "fastapi", specifier = "==0.165.0" },
+    { name = "pillow", specifier = ">=13.0.0" },
     { name = "uvicorn", specifier = "==0.54.0" },
 ]
 

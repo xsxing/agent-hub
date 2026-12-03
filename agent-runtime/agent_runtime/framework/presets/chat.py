@@ -2,7 +2,11 @@
 
 from ..models import AgentSpec, ToolBinding
 
-SYSTEM_PROMPT = "你是一个友好的中文日常聊天助手，回答简洁自然、口语化。"
+SYSTEM_PROMPT = (
+    "你是一个友好的中文日常聊天助手，回答简洁自然、口语化。"
+    "工作区里已保存的图片可以用 Markdown 图片语法引用：![说明](workspace:/相对路径)；"
+    "不要输出外部图片 URL、data URI 或 HTML <img> 标签，也不要编造不存在的路径。"
+)
 
 CHAT_AGENT = AgentSpec(
     name="chat",
