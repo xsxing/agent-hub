@@ -43,6 +43,7 @@ import { listKnowledgeBases } from "../api/knowledge";
 import { uploadAsset } from "../api/assets";
 import { extractResumeMarkdown } from "../resume_markdown";
 import { findSavedResume } from "../trustedImages";
+import { fetchAllEvents, insertAtSelection, maxEventId } from "../resumeEvents";
 import { useWorkspaceStore } from "../stores/workspace";
 
 const workspaceStore = useWorkspaceStore();
@@ -124,9 +125,6 @@ const hasPhoto = computed(
 // 避免切换会话后把照片写到新会话的简历上或污染新会话的界面状态。
 let photoFlowGeneration = 0;
 
-// 事件分页上限：后端 /events 的 limit 最大 500。
-const EVENTS_PAGE_LIMIT = 500;
-
 /** 重置简历照片关联状态（新草稿 / 切换会话都必须清掉，避免跨会话串数据）。 */
 function resetPhotoState() {
   photoFlowGeneration += 1;
@@ -139,48 +137,23 @@ function resetPhotoState() {
 }
 
 /**
- * 从 afterId 起分页拉取事件直到最后一页（某页不足 EVENTS_PAGE_LIMIT 即结束）。
- * 每次 await 后核对当前会话；期间切换会话返回 null，调用方丢弃整个结果。
- * 一页内 id 未推进时立即停止，防止服务端异常导致死循环。
- */
-async function fetchAllAgentEvents(sid, afterId) {
-  const all = [];
-  let cursor = afterId;
-  for (;;) {
-    const page = await getAgentEvents("resume", sid, {
-      afterId: cursor,
-      limit: EVENTS_PAGE_LIMIT,
-    });
-    if (sid !== sessionId.value) return null;
-    if (!Array.isArray(page) || page.length === 0) break;
-    all.push(...page);
-    const lastId = Number(page[page.length - 1] && page[page.length - 1].id);
-    if (!Number.isFinite(lastId) || lastId <= cursor) break;
-    cursor = lastId;
-    if (page.length < EVENTS_PAGE_LIMIT) break;
-  }
-  return all;
-}
-
-/**
  * 会话加载后把事件游标推进到当前最大 id：只取事件、不扫描 save_resume，
  * 保证历史里的旧保存不会被当成当前 run 的结果（也不会把 pending 照片写到旧简历）。
  */
 async function advanceLastEventId(sid) {
   let events;
   try {
-    events = await fetchAllAgentEvents(sid, lastEventId.value);
+    events = await fetchAllEvents({
+      fetchPage: (cursor, limit) =>
+        getAgentEvents("resume", sid, { afterId: cursor, limit }),
+      isStale: () => sid !== sessionId.value,
+      afterId: lastEventId.value,
+    });
   } catch {
     return; // 游标初始化失败不阻塞会话加载
   }
   if (events === null || sid !== sessionId.value) return;
-  let maxId = lastEventId.value;
-  for (const event of events) {
-    const id = Number(event && event.id);
-    if (Number.isFinite(id) && id > maxId) maxId = id;
-  }
-  if (sid !== sessionId.value) return;
-  lastEventId.value = maxId;
+  lastEventId.value = maxEventId(events, lastEventId.value);
 }
 
 /** 新建草稿：清空对话并重置简历/照片关联（工作区壳层也走这里）。 */
@@ -424,20 +397,17 @@ function triggerInsertPick() {
 function insertAssetRef(id) {
   const snippet = `![说明](asset://${id})`;
   const el = draftInput.value;
-  if (!el || typeof el.selectionStart !== "number") {
-    draft.value = draft.value ? `${draft.value}\n${snippet}` : snippet;
-    return;
+  const start =
+    el && typeof el.selectionStart === "number" ? el.selectionStart : null;
+  const end = el && typeof el.selectionEnd === "number" ? el.selectionEnd : null;
+  const result = insertAtSelection(draft.value, start, end, snippet);
+  draft.value = result.text;
+  if (el) {
+    nextTick(() => {
+      el.focus();
+      el.setSelectionRange(result.cursor, result.cursor);
+    });
   }
-  const start = el.selectionStart;
-  const end = el.selectionEnd;
-  const before = draft.value.slice(0, start);
-  const after = draft.value.slice(end);
-  draft.value = `${before}${snippet}${after}`;
-  nextTick(() => {
-    const pos = start + snippet.length;
-    el.focus();
-    el.setSelectionRange(pos, pos);
-  });
 }
 
 async function onInsertImageSelected(event) {
@@ -494,19 +464,18 @@ async function handleRunCompleted({ sessionId: sid } = {}) {
   try {
     // 分页拉全增量：一次只取一页时，长会话会把旧的 save_resume 当成当前结果，
     // 从而把 pending 照片写到错误简历。
-    events = await fetchAllAgentEvents(sid, lastEventId.value);
+    events = await fetchAllEvents({
+      fetchPage: (cursor, limit) =>
+        getAgentEvents("resume", sid, { afterId: cursor, limit }),
+      isStale: () => sid !== sessionId.value,
+      afterId: lastEventId.value,
+    });
   } catch {
     return; // 事件拉取失败不影响对话
   }
-  // fetchAllAgentEvents 在切换会话时返回 null
+  // fetchAllEvents 在切换会话时返回 null
   if (events === null || sid !== sessionId.value) return;
-
-  let maxId = lastEventId.value;
-  for (const event of events) {
-    const id = Number(event && event.id);
-    if (Number.isFinite(id) && id > maxId) maxId = id;
-  }
-  lastEventId.value = maxId;
+  lastEventId.value = maxEventId(events, lastEventId.value);
 
   const saved = findSavedResume(events);
   if (!saved) return;
