@@ -21,9 +21,19 @@ Agent Runtime 基于 LangGraph：agent 由"系统提示词 + 工具集 + 模型�
 
 ## 界面预览
 
-![Agent Hub 对话页：知识库与技能检索](docs/images/app-chat.png)
+### 对话
 
-> 截图来自远端真实运行环境：对话页绑定「退款政策」技能和「产品知识库」，回答带 `[1]` 引用。
+![Agent Hub 统一对话页：绑定退款政策技能与产品知识库](docs/images/app-chat.png)
+
+> 统一对话页 `/agents/chat`：左侧为工作区与会话侧栏，顶部可切换 agent、模型与思考等级；
+> 绑定「退款政策」技能和「产品知识库」后，回答按检索结果给出 `[1]`/`[2]` 引用。
+
+### 知识库
+
+![Agent Hub 知识库：文档入库与检索片段](docs/images/app-knowledge.png)
+
+> 知识库页 `/knowledge`：管理知识库与文档、查看入库状态，并用「检索片段」验证 BGE-M3 向量召回；
+> 右侧示例为「产品知识库」中 `refund-policy.md` 的检索结果。
 
 ```
 浏览器 / MCP 客户端
