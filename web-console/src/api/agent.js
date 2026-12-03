@@ -64,6 +64,17 @@ export function deleteResume(id) {
   return request(`/api/resume/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
+/**
+ * POST /api/resume/<id>/photo body `{asset_id}`
+ * 设置简历照片（传空字符串清除）→ {success, data:{photo_asset_id}}。
+ */
+export function setResumePhoto(resumeId, assetId) {
+  return request(`/api/resume/${encodeURIComponent(resumeId)}/photo`, {
+    method: "POST",
+    body: { asset_id: assetId },
+  });
+}
+
 // —— 通用 agent 接口（/api/agents/*）——
 
 /** GET /api/agents → [{name, title, description, tools}] */
