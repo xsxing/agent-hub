@@ -9,6 +9,14 @@
 // workspace 路径不含空白和右括号；asset id 仅允许 [A-Za-z0-9._-]。
 const IMAGE_REF_PATTERN = /!\[([^\]]*)\]\((workspace:[^\s)]+|asset:\/\/[A-Za-z0-9._-]+)\)/g;
 
+// 任意 Markdown 图片语法（含不可信 src）：渲染前统一处理，避免外部 URL /
+// data: / 相对路径落到 marked 后只剩一个被 DOMPurify 移除的空节点。
+// src 不含换行与右括号——与 extractImageRefs 支持的引用形态一致。
+const ANY_IMAGE_PATTERN = /!\[([^\]]*)\]\(([^)\n]*)\)/g;
+
+// 可信引用：workspace:<path> 或 asset://<id>（与 IMAGE_REF_PATTERN 的分支一致）。
+const TRUSTED_REF_PATTERN = /^(?:workspace:[^\s)]+|asset:\/\/[A-Za-z0-9._-]+)$/;
+
 // 后端签发的资源地址：/api/assets/<token>。
 const TRUSTED_SRC_PATTERN = /^\/api\/assets\/[A-Za-z0-9._-]+$/;
 
@@ -46,8 +54,9 @@ export function isTrustedImageSrc(src) {
 
 /**
  * 按 ref → url 映射重写图片语法：
- * - 映射到 URL 时替换 src；
- * - 缺失时整段图片语法降级为 alt 文本（alt 为空用 `图片不可用`）；
+ * - 可信引用映射到 URL 时替换 src；
+ * - 可信引用缺失 URL，或 src 是外部 http(s)/data:/相对路径时，整段图片语法
+ *   降级为 alt 文本（alt 为空用 `图片不可用`）；
  * - 其余文本原样保留。
  * @param {string} text
  * @param {Record<string, string>} urlByRef
@@ -56,10 +65,12 @@ export function isTrustedImageSrc(src) {
 export function rewriteImageRefs(text, urlByRef = {}) {
   if (typeof text !== "string" || !text) return typeof text === "string" ? text : "";
   const urls = urlByRef && typeof urlByRef === "object" ? urlByRef : {};
-  IMAGE_REF_PATTERN.lastIndex = 0;
-  return text.replace(IMAGE_REF_PATTERN, (whole, alt, ref) => {
-    const url = urls[ref];
-    if (typeof url === "string" && url) {
+  ANY_IMAGE_PATTERN.lastIndex = 0;
+  return text.replace(ANY_IMAGE_PATTERN, (whole, alt, src) => {
+    const url = urls[src];
+    // 只有可信引用且拿到签名 URL 才生成 <img>；其余一律降级为 alt 文本，
+    // 既保留可读说明，也不把外部 src 交给 marked/DOMPurify。
+    if (TRUSTED_REF_PATTERN.test(src) && typeof url === "string" && url) {
       return `![${alt}](${url})`;
     }
     return alt || UNAVAILABLE_IMAGE_TEXT;

@@ -18,6 +18,10 @@ const props = defineProps({
 // 缓存有效期余量：距离过期不足 30 秒即视为失效，重新签名。
 const EXPIRY_MARGIN_MS = 30 * 1000;
 
+// 后端单次签名上限 50 条（agent_runtime.assets.api.MAX_SIGN_REFS）。
+// 超出时按批签发并合并结果，避免 >50 张图整批失败后全部降级为 alt。
+const SIGN_BATCH_SIZE = 50;
+
 // 模块级缓存：`${workspaceId || ""}|${ref}` → {url, expiresAt(ms)}
 const urlCache = new Map();
 
@@ -58,9 +62,10 @@ async function update() {
     else missing.push(ref);
   }
 
-  if (missing.length) {
+  for (let offset = 0; offset < missing.length; offset += SIGN_BATCH_SIZE) {
+    const chunk = missing.slice(offset, offset + SIGN_BATCH_SIZE);
     try {
-      const response = await signAssetRefs(props.workspaceId || undefined, missing);
+      const response = await signAssetRefs(props.workspaceId || undefined, chunk);
       if (current !== generation) return; // 已有更新的请求，丢弃本次结果
       const items = response && Array.isArray(response.items) ? response.items : [];
       for (const item of items) {
@@ -73,7 +78,7 @@ async function update() {
       }
     } catch {
       if (current !== generation) return;
-      // 签名失败：缺失的引用保持无 URL，rewriteImageRefs 会降级为 alt 文本。
+      // 该批签名失败：继续处理后续批次；本批引用保持无 URL，降级为 alt 文本。
     }
   }
 

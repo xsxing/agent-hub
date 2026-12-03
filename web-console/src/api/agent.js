@@ -66,7 +66,8 @@ export function deleteResume(id) {
 
 /**
  * POST /api/resume/<id>/photo body `{asset_id}`
- * 设置简历照片（传空字符串清除）→ {success, data:{photo_asset_id}}。
+ * 设置简历照片（传空字符串清除）。响应直接是 Hub 的简历 dict（含
+ * `photo_asset_id`），不包 `{success, data}` 信封；调用方目前不使用返回值。
  */
 export function setResumePhoto(resumeId, assetId) {
   return request(`/api/resume/${encodeURIComponent(resumeId)}/photo`, {

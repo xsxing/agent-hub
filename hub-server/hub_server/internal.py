@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import get_current_user
@@ -38,5 +39,9 @@ async def set_resume_photo(
         raise not_found("简历不存在")
 
     resume.photo_asset_id = asset_id or None
+    # 照片也是简历的一次编辑：刷新 updated_at，让 list_resumes 的排序反映出来。
+    resume.updated_at = func.now()
     await session.commit()
+    # 属性由 SQL 表达式生成，提交后主动刷新以返回真实时间（expire_on_commit=False）。
+    await session.refresh(resume)
     return resume.as_dict()

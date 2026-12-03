@@ -33,7 +33,7 @@ def _env_bool(name: str, default: bool) -> bool:
     raise ConfigError(f"{name} 必须是布尔值（true/false/1/0），收到 {raw!r}")
 
 
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -43,6 +43,8 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         raise ConfigError(f"{name} 必须是整数，收到 {raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 必须 >= {minimum}，收到 {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 必须 <= {maximum}，收到 {value}")
     return value
 
 
@@ -163,10 +165,12 @@ class Settings:
                 "AGENT_MAX_WORKSPACE_FILES", cls.max_workspace_files, minimum=1
             ),
             asset_signing_key=asset_signing_key,
-            asset_url_ttl=_env_int("AGENT_ASSET_URL_TTL", cls.asset_url_ttl),
-            image_max_bytes=_env_int("AGENT_IMAGE_MAX_BYTES", cls.image_max_bytes),
-            asset_max_count=_env_int("AGENT_ASSET_MAX_COUNT", cls.asset_max_count),
-            asset_max_bytes=_env_int("AGENT_ASSET_MAX_BYTES", cls.asset_max_bytes),
+            asset_url_ttl=_env_int(
+                "AGENT_ASSET_URL_TTL", cls.asset_url_ttl, minimum=1, maximum=3600
+            ),
+            image_max_bytes=_env_int("AGENT_IMAGE_MAX_BYTES", cls.image_max_bytes, minimum=1),
+            asset_max_count=_env_int("AGENT_ASSET_MAX_COUNT", cls.asset_max_count, minimum=1),
+            asset_max_bytes=_env_int("AGENT_ASSET_MAX_BYTES", cls.asset_max_bytes, minimum=1),
             terminal_timeout=_env_int("AGENT_TERMINAL_TIMEOUT", cls.terminal_timeout),
             terminal_output_limit=_env_int(
                 "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit

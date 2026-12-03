@@ -8,6 +8,7 @@ Hub app 与 live_server 共用同一个用例库和 JWT secret，转发结果直
 
 from __future__ import annotations
 
+import httpx
 from hub_server.models import Resume
 
 from tests.conftest import bearer, login, register
@@ -96,6 +97,20 @@ async def test_nonexistent_resume_returns_404(app, client, agent_client):
     )
     assert response.status_code == 404, response.text
     assert response.json()["detail"]["code"] == "not_found"
+
+
+async def test_hub_transport_error_returns_502(app, client, agent_app, agent_client, monkeypatch):
+    tokens, _ = await _setup_user(app, client, "hubdownuser")
+    auth = bearer(tokens)
+
+    async def boom(*_args, **_kwargs):
+        raise httpx.ConnectError("hub down")
+
+    # 只替换发送 PATCH 的方法；登录校验仍走真实 Hub Server。
+    monkeypatch.setattr(agent_app.state.http_client, "patch", boom, raising=False)
+    response = await agent_client.post("/api/resume/1/photo", headers=auth, json={"asset_id": ""})
+    assert response.status_code == 502, response.text
+    assert response.json()["detail"]["code"] == "hub_unavailable"
 
 
 async def test_requires_bearer_token(app, client, agent_client):

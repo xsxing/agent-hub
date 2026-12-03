@@ -1,5 +1,7 @@
 """简历照片：内部 PATCH 路由设置/清空，save_resume 不覆盖已有照片。"""
 
+import asyncio
+
 from hub_server.auth import CurrentUser, reset_current_user, set_current_user
 from hub_server.extensions import reset_session_factory, set_session_factory
 from hub_server.models import Resume
@@ -38,6 +40,30 @@ async def test_set_clear_and_save_preserves_photo(app, client):
         f"/internal/resumes/{resume_id}/photo", headers=bearer(tokens), json={"asset_id": ""}
     )
     assert r.json()["photo_asset_id"] is None
+
+
+async def test_photo_patch_bumps_updated_at(app, client):
+    await register(client, "photoordered")
+    tokens = await login(client, "photoordered")
+    user_id = (await client.get("/api/auth/me", headers=bearer(tokens))).json()["id"]
+    async with app.state.sessionmaker() as session:
+        row = Resume(user_id=user_id, title="t", content="c")
+        session.add(row)
+        await session.commit()
+        resume_id = row.id
+        before = row.updated_at
+
+    # 保证 PATCH 的事务时间晚于插入事务
+    await asyncio.sleep(0.01)
+    r = await client.patch(
+        f"/internal/resumes/{resume_id}/photo", headers=bearer(tokens), json={"asset_id": "a-1"}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["updated_at"] > r.json()["created_at"]
+
+    async with app.state.sessionmaker() as session:
+        row = await session.get(Resume, resume_id)
+        assert row.updated_at > before
 
 
 async def test_other_user_cannot_set_photo_but_admin_can(app, client):

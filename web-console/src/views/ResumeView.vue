@@ -50,6 +50,7 @@ const workspaceStore = useWorkspaceStore();
 // —— 中栏对话 ——
 const draft = ref("");
 const listEl = ref(null);
+const draftInput = ref(null);
 
 // —— 会话级技能 / 知识库选择 ——
 const skills = ref([]);
@@ -110,6 +111,11 @@ const photoBusy = ref(false);
 const photoError = ref("");
 const photoInput = ref(null);
 
+// —— “插入图片”上传并插入 `![说明](asset://<id>)` ——
+const insertBusy = ref(false);
+const insertError = ref("");
+const insertInput = ref(null);
+
 const hasPhoto = computed(
   () => Boolean(currentPhotoAssetId.value || pendingPhotoAssetId.value)
 );
@@ -117,6 +123,9 @@ const hasPhoto = computed(
 // 照片操作代次：resetPhotoState() 递增，使进行中的上传/清除结果作废，
 // 避免切换会话后把照片写到新会话的简历上或污染新会话的界面状态。
 let photoFlowGeneration = 0;
+
+// 事件分页上限：后端 /events 的 limit 最大 500。
+const EVENTS_PAGE_LIMIT = 500;
 
 /** 重置简历照片关联状态（新草稿 / 切换会话都必须清掉，避免跨会话串数据）。 */
 function resetPhotoState() {
@@ -129,6 +138,51 @@ function resetPhotoState() {
   photoBusy.value = false;
 }
 
+/**
+ * 从 afterId 起分页拉取事件直到最后一页（某页不足 EVENTS_PAGE_LIMIT 即结束）。
+ * 每次 await 后核对当前会话；期间切换会话返回 null，调用方丢弃整个结果。
+ * 一页内 id 未推进时立即停止，防止服务端异常导致死循环。
+ */
+async function fetchAllAgentEvents(sid, afterId) {
+  const all = [];
+  let cursor = afterId;
+  for (;;) {
+    const page = await getAgentEvents("resume", sid, {
+      afterId: cursor,
+      limit: EVENTS_PAGE_LIMIT,
+    });
+    if (sid !== sessionId.value) return null;
+    if (!Array.isArray(page) || page.length === 0) break;
+    all.push(...page);
+    const lastId = Number(page[page.length - 1] && page[page.length - 1].id);
+    if (!Number.isFinite(lastId) || lastId <= cursor) break;
+    cursor = lastId;
+    if (page.length < EVENTS_PAGE_LIMIT) break;
+  }
+  return all;
+}
+
+/**
+ * 会话加载后把事件游标推进到当前最大 id：只取事件、不扫描 save_resume，
+ * 保证历史里的旧保存不会被当成当前 run 的结果（也不会把 pending 照片写到旧简历）。
+ */
+async function advanceLastEventId(sid) {
+  let events;
+  try {
+    events = await fetchAllAgentEvents(sid, lastEventId.value);
+  } catch {
+    return; // 游标初始化失败不阻塞会话加载
+  }
+  if (events === null || sid !== sessionId.value) return;
+  let maxId = lastEventId.value;
+  for (const event of events) {
+    const id = Number(event && event.id);
+    if (Number.isFinite(id) && id > maxId) maxId = id;
+  }
+  if (sid !== sessionId.value) return;
+  lastEventId.value = maxId;
+}
+
 /** 新建草稿：清空对话并重置简历/照片关联（工作区壳层也走这里）。 */
 function startNew() {
   clearConversation();
@@ -136,12 +190,14 @@ function startNew() {
 }
 
 /**
- * 加载已有会话前重置照片关联：事件 id 是数据库全局递增的，沿用上一个会话的
- * lastEventId 会漏掉 id 更小的 save_resume 事件；pending 照片也可能被写到错简历。
+ * 加载已有会话：先重置照片关联（pending 照片不能写到错简历），加载成功后把
+ * lastEventId 推进到该会话当前最大事件 id，后续 run 只消费增量事件。
  */
 async function loadSessionAndReset(id) {
   resetPhotoState();
-  return conversation.loadSession(id);
+  const result = await conversation.loadSession(id);
+  if (id && sessionId.value === id) await advanceLastEventId(id);
+  return result;
 }
 
 // —— 工作区壳层：侧栏、会话列表、query/本地存储恢复（tasks 5.1/5.2/5.5） ——
@@ -335,9 +391,12 @@ async function onPhotoSelected(event) {
     if (generation !== photoFlowGeneration) return;
     const id = asset && asset.id;
     if (!id) throw new Error("上传失败：未返回资产 id");
-    if (resumeId) {
-      // 已保存简历：直接关联到服务端（用开始时捕获的 id，绝不写新会话的简历）
-      await setResumePhoto(resumeId, id);
+    // 开始时没有简历、但上传期间 save_resume 已完成（currentResumeId 变已知）：
+    // 直接写入该简历，不再只在界面上暂存（否则刷新/后处理时机不对会丢照片）。
+    // 开始时已有简历则沿用捕获的 id，绝不写切换后的新会话简历。
+    const targetResumeId = resumeId || currentResumeId.value;
+    if (targetResumeId) {
+      await setResumePhoto(targetResumeId, id);
       if (generation !== photoFlowGeneration) return;
       currentPhotoAssetId.value = id;
       pendingPhotoAssetId.value = "";
@@ -351,6 +410,53 @@ async function onPhotoSelected(event) {
   } finally {
     // 只有本代次仍是当前代次时才解除忙碌，避免覆盖新会话的进行中操作
     if (generation === photoFlowGeneration) photoBusy.value = false;
+  }
+}
+
+// —— “插入图片”：上传作品图并把受控引用写进输入框 ——
+function triggerInsertPick() {
+  if (busy.value || insertBusy.value) return;
+  insertError.value = "";
+  if (insertInput.value) insertInput.value.click();
+}
+
+/** 在输入框光标处插入引用（有选区时替换选区）；没有输入框时追加到草稿。 */
+function insertAssetRef(id) {
+  const snippet = `![说明](asset://${id})`;
+  const el = draftInput.value;
+  if (!el || typeof el.selectionStart !== "number") {
+    draft.value = draft.value ? `${draft.value}\n${snippet}` : snippet;
+    return;
+  }
+  const start = el.selectionStart;
+  const end = el.selectionEnd;
+  const before = draft.value.slice(0, start);
+  const after = draft.value.slice(end);
+  draft.value = `${before}${snippet}${after}`;
+  nextTick(() => {
+    const pos = start + snippet.length;
+    el.focus();
+    el.setSelectionRange(pos, pos);
+  });
+}
+
+async function onInsertImageSelected(event) {
+  const input = event && event.target;
+  const file = input && input.files && input.files[0];
+  // 清空 input，允许重复选择同一文件
+  if (input) input.value = "";
+  if (!file || insertBusy.value) return;
+  insertBusy.value = true;
+  insertError.value = "";
+  try {
+    const asset = await uploadAsset(file);
+    const id = asset && asset.id;
+    if (!id) throw new Error("上传失败：未返回资产 id");
+    insertAssetRef(id);
+  } catch (error) {
+    insertError.value = error && error.message ? error.message : "图片插入失败";
+  } finally {
+    insertBusy.value = false;
   }
 }
 
@@ -386,12 +492,14 @@ async function handleRunCompleted({ sessionId: sid } = {}) {
   if (!sid || sid !== sessionId.value) return;
   let events;
   try {
-    events = await getAgentEvents("resume", sid, { afterId: lastEventId.value });
+    // 分页拉全增量：一次只取一页时，长会话会把旧的 save_resume 当成当前结果，
+    // 从而把 pending 照片写到错误简历。
+    events = await fetchAllAgentEvents(sid, lastEventId.value);
   } catch {
     return; // 事件拉取失败不影响对话
   }
-  if (sid !== sessionId.value) return;
-  if (!Array.isArray(events)) return;
+  // fetchAllAgentEvents 在切换会话时返回 null
+  if (events === null || sid !== sessionId.value) return;
 
   let maxId = lastEventId.value;
   for (const event of events) {
@@ -448,7 +556,8 @@ async function onKeydown(event) {
 
 function submit() {
   const text = draft.value;
-  if (!text.trim() || busy.value) return;
+  // 照片上传/写入未完成时不发送：避免 run 完成事件先落地、照片却还没关联。
+  if (!text.trim() || busy.value || photoBusy.value) return;
   // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
   // （已有会话由后端按会话所属工作区校验，侧栏故障时仍可继续对话）
   if (!sessionId.value && !workspaceStore.selectedWorkspaceId) {
@@ -742,6 +851,7 @@ onMounted(() => {
 
       <footer class="composer">
         <textarea
+          ref="draftInput"
           v-model="draft"
           rows="2"
           placeholder="输入消息，Enter 发送，Shift+Enter 换行"
@@ -751,7 +861,7 @@ onMounted(() => {
         <button
           type="button"
           class="btn btn-primary btn-send"
-          :disabled="busy || !draft.trim()"
+          :disabled="busy || photoBusy || !draft.trim()"
           @click="submit"
         >
           {{ sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
@@ -780,13 +890,29 @@ onMounted(() => {
         >
           清除
         </button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-photo"
+          :disabled="busy || insertBusy"
+          @click="triggerInsertPick"
+        >
+          {{ insertBusy ? "插入中…" : "插入图片" }}
+        </button>
         <span v-if="photoError" class="photo-bar-error" role="alert">{{ photoError }}</span>
+        <span v-if="insertError" class="photo-bar-error" role="alert">{{ insertError }}</span>
         <input
           ref="photoInput"
           type="file"
           class="photo-input"
           accept="image/png,image/jpeg,image/webp,image/gif"
           @change="onPhotoSelected"
+        />
+        <input
+          ref="insertInput"
+          type="file"
+          class="photo-input"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          @change="onInsertImageSelected"
         />
       </div>
       <div class="preview-host">

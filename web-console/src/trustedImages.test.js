@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractImageRefs, isTrustedImageSrc, rewriteImageRefs, findSavedResume } from "./trustedImages.js";
+import {
+  UNAVAILABLE_IMAGE_TEXT,
+  extractImageRefs,
+  isTrustedImageSrc,
+  rewriteImageRefs,
+  findSavedResume,
+} from "./trustedImages.js";
 
 test("extractImageRefs keeps workspace and asset refs", () => {
   const text = "a ![x](workspace:/a.png) b ![y](asset://abc) c ![z](https://e/x.png)";
@@ -13,6 +19,27 @@ test("rewriteImageRefs replaces trusted urls and degrades missing ones", () => {
       "workspace:/a.png": "/api/assets/t1",
     }),
     "![x](/api/assets/t1) y"
+  );
+});
+
+test("rewriteImageRefs degrades untrusted and unsigned images to alt text", () => {
+  const text = [
+    "![ext](https://evil/x.png)",
+    "![data](data:image/png;base64,xx)",
+    "![rel](charts/a.png)",
+    "![unsigned](workspace:/a.png)",
+    "![ph](asset://abc)",
+  ].join(" ");
+  assert.equal(
+    rewriteImageRefs(text, { "asset://abc": "/api/assets/t1" }),
+    "ext data rel unsigned ![ph](/api/assets/t1)"
+  );
+});
+
+test("rewriteImageRefs uses placeholder for untrusted images without alt", () => {
+  assert.equal(
+    rewriteImageRefs("![](https://evil/x.png)"),
+    UNAVAILABLE_IMAGE_TEXT
   );
 });
 

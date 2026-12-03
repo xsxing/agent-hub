@@ -2804,11 +2804,15 @@ def create_app(
         if body.asset_id and await get_asset(session, body.asset_id, user_id=user["id"]) is None:
             _http_error(404, "not_found", "资产不存在")
 
-        response = await request.app.state.http_client.patch(
-            f"{request.app.config['HUB_SERVER_URL']}/internal/resumes/{resume_id}/photo",
-            headers={"Authorization": f"Bearer {request.state.token}"},
-            json={"asset_id": body.asset_id},
-        )
+        try:
+            response = await request.app.state.http_client.patch(
+                f"{request.app.config['HUB_SERVER_URL']}/internal/resumes/{resume_id}/photo",
+                headers={"Authorization": f"Bearer {request.state.token}"},
+                json={"asset_id": body.asset_id},
+            )
+        except httpx.HTTPError:
+            # Hub 不可达/超时：与其它转发失败一致，映射为 502。
+            _http_error(502, "hub_unavailable", "保存简历照片失败")
         if response.status_code == 404:
             _http_error(404, "not_found", "简历不存在")
         if not response.is_success:
