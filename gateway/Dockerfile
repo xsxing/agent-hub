@@ -22,6 +22,7 @@ COPY web-console/package.json web-console/package-lock.json ./
 ARG NPM_REGISTRY=
 RUN if [ -n "$NPM_REGISTRY" ]; then \
       sed -i "s#https://registry.npmmirror.com#${NPM_REGISTRY%/}#g" package-lock.json; \
+      sed -i "s#https://cdn.npmmirror.com/packages#${NPM_REGISTRY%/}#g" package-lock.json; \
     fi \
     && npm ci
 
