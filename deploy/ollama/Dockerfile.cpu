@@ -1,0 +1,38 @@
+# 本机/无 GPU 环境用的 CPU 版 Ollama embedding 服务。
+# 远端 GPU 环境仍使用官方 ollama/ollama 镜像 + docker-compose.embedding.yml。
+#
+# 复用本机已有的 Debian trixie 应用镜像作为 base，避免从 Docker Hub 拉取
+# （本沙箱的 Docker Hub 匿名 token 接口不可用）。
+#
+# ollama 的来源二选一：
+#   1. 构建上下文里有 ollama.deb 时，直接 dpkg 安装（推荐，构建快）；
+#   2. 否则使用 DHI/Debian 源安装（dhi.sources + dhi-deb-main.gpg 已在上下文中）。
+#
+# 下载 .deb（在 deploy/ollama/ 下执行，勿入库）：
+#   curl -LO http://dhi.io/deb/debian/main/pool/trixie/main/o/ol/ollama_0.40.13-0/ollama_0.40.13-0_arm64.deb
+#   mv ollama_0.40.13-0_arm64.deb ollama.deb
+FROM agent-hub-agent-runtime:local
+
+USER root
+
+COPY . /tmp/build/
+
+RUN set -e; \
+    if [ -f /tmp/build/ollama.deb ]; then \
+      dpkg -i /tmp/build/ollama.deb; \
+    else \
+      cp /tmp/build/dhi.sources /etc/apt/sources.list.d/dhi.sources; \
+      cp /tmp/build/dhi-deb-main.gpg /usr/share/keyrings/dhi-deb-main.gpg; \
+      apt-get update \
+        && apt-get install -y --no-install-recommends ollama; \
+    fi; \
+    rm -rf /tmp/build /var/lib/apt/lists/*
+
+ENV OLLAMA_HOST=0.0.0.0:11434 \
+    OLLAMA_KEEP_ALIVE=-1 \
+    OLLAMA_NUM_PARALLEL=1 \
+    OLLAMA_MAX_LOADED_MODELS=1
+
+EXPOSE 11434
+
+ENTRYPOINT ["ollama", "serve"]

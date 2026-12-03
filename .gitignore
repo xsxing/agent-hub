@@ -14,6 +14,9 @@ web-console/dist/
 # 本地环境变量（含密钥，不入库）
 deploy/.env
 
+# CPU 版 ollama 的本地安装包（约 24MB，不入库）
+deploy/ollama/*.deb
+
 # IDE
 .idea/
 

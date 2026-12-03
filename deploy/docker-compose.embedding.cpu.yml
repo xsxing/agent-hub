@@ -1,0 +1,35 @@
+# 可选：本机/无 GPU 环境的 CPU 版 BGE-M3 embedding 服务。
+#
+# 与 docker-compose.embedding.yml 等价，只是去掉了 NVIDIA GPU 预留，
+# 用本地构建的 CPU Ollama 镜像（deploy/ollama/Dockerfile.cpu）代替官方镜像。
+# 远端有 GPU 时仍应使用 docker-compose.embedding.yml。
+#
+# 用法（在 deploy/ 下，与主 compose 叠加）：
+#   docker compose -f docker-compose.yml -f docker-compose.embedding.cpu.yml up -d
+#   docker compose exec ollama ollama pull bge-m3   # 或从 GGUF 导入
+#
+# 平台不依赖该服务：未启动/不可达时知识库接口返回 503，其他功能照常。
+
+services:
+  ollama:
+    image: agent-hub-ollama:cpu
+    build:
+      # 构建上下文只需 Dockerfile；ollama 二进制通过 Debian/DHI 源安装
+      context: ./ollama
+      dockerfile: Dockerfile.cpu
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      # 常驻显存/内存，避免空闲卸载
+      OLLAMA_KEEP_ALIVE: "-1"
+      # 2 核 CPU：同一时刻只跑一个推理、只加载一个模型
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ollama:/root/.ollama
+
+volumes:
+  ollama:
+    name: ollama
