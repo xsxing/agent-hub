@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from agent_runtime.assets.signing import derive_signing_key
+
 
 class ConfigError(ValueError):
     """环境变量配置非法。"""
@@ -31,7 +33,7 @@ def _env_bool(name: str, default: bool) -> bool:
     raise ConfigError(f"{name} 必须是布尔值（true/false/1/0），收到 {raw!r}")
 
 
-def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -41,6 +43,8 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         raise ConfigError(f"{name} 必须是整数，收到 {raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 必须 >= {minimum}，收到 {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 必须 <= {maximum}，收到 {value}")
     return value
 
 
@@ -75,6 +79,14 @@ class Settings:
     max_file_bytes: int = 1024 * 1024
     max_workspace_bytes: int = 20 * 1024 * 1024
     max_workspace_files: int = 1000
+
+    # 可信图片来源：签名密钥、URL 有效期与单图/附件总量限制
+    asset_signing_key: str = ""
+    asset_url_ttl: int = 600
+    image_max_bytes: int = 5 * 1024 * 1024
+    asset_max_count: int = 50
+    asset_max_bytes: int = 50 * 1024 * 1024
+
     terminal_timeout: int = 30
     terminal_output_limit: int = 64 * 1024
 
@@ -127,6 +139,9 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
+        asset_signing_key = _env_str("AGENT_ASSET_SIGNING_KEY", cls.asset_signing_key)
+        if not asset_signing_key:
+            asset_signing_key = derive_signing_key(os.environ.get("JWT_SECRET", ""))
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
             workspace_tools_enabled=_env_bool(
@@ -149,6 +164,13 @@ class Settings:
             max_workspace_files=_env_int(
                 "AGENT_MAX_WORKSPACE_FILES", cls.max_workspace_files, minimum=1
             ),
+            asset_signing_key=asset_signing_key,
+            asset_url_ttl=_env_int(
+                "AGENT_ASSET_URL_TTL", cls.asset_url_ttl, minimum=1, maximum=3600
+            ),
+            image_max_bytes=_env_int("AGENT_IMAGE_MAX_BYTES", cls.image_max_bytes, minimum=1),
+            asset_max_count=_env_int("AGENT_ASSET_MAX_COUNT", cls.asset_max_count, minimum=1),
+            asset_max_bytes=_env_int("AGENT_ASSET_MAX_BYTES", cls.asset_max_bytes, minimum=1),
             terminal_timeout=_env_int("AGENT_TERMINAL_TIMEOUT", cls.terminal_timeout),
             terminal_output_limit=_env_int(
                 "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit

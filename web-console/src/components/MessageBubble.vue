@@ -1,17 +1,17 @@
 <script setup>
 // 聊天气泡：user 右侧渐变蓝底、assistant 左侧白色卡片。
-// assistant 内容是 LLM 输出的 Markdown（不可信）——经 renderMarkdown（marked + DOMPurify）
-// 消毒后 v-html；user 内容按纯文本 pre-wrap 展示，绝不走 v-html。
+// assistant 内容是 LLM 输出的 Markdown（不可信）——交给 MarkdownView（签名可信图片 +
+// marked + DOMPurify → v-html）；user 内容按纯文本 pre-wrap 展示，绝不走 v-html。
 import { computed } from "vue";
-import { renderMarkdown } from "../markdown";
+import MarkdownView from "./MarkdownView.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
   content: { type: String, required: true },
+  workspaceId: { type: String, default: "" },
 });
 
 const isUser = computed(() => props.role === "user");
-const html = computed(() => (isUser.value ? "" : renderMarkdown(props.content)));
 </script>
 
 <template>
@@ -20,8 +20,8 @@ const html = computed(() => (isUser.value ? "" : renderMarkdown(props.content)))
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
       <!-- user：纯文本（插值，无注入风险） -->
       <p v-if="isUser" class="plain">{{ content }}</p>
-      <!-- assistant：Markdown 经 marked + DOMPurify 消毒 -->
-      <div v-else class="md" v-html="html"></div>
+      <!-- assistant：Markdown（可信图片签名 + marked + DOMPurify 消毒） -->
+      <MarkdownView v-else :text="content" :workspace-id="workspaceId" />
     </div>
     <div v-if="isUser" class="avatar avatar-me" aria-hidden="true">我</div>
   </div>
@@ -96,50 +96,7 @@ const html = computed(() => (isUser.value ? "" : renderMarkdown(props.content)))
   white-space: pre-wrap;
 }
 
-/* Markdown 内容的间距收敛（scoped 下用 :deep 穿透） */
-.md :deep(:first-child) {
-  margin-top: 0;
-}
-
-.md :deep(:last-child) {
-  margin-bottom: 0;
-}
-
-.md :deep(p) {
-  margin: 6px 0;
-}
-
-.md :deep(pre) {
-  margin: 8px 0;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-soft);
-  overflow-x: auto;
-  font-size: 13px;
-}
-
-.md :deep(code) {
-  font-family: var(--font-mono);
-  font-size: 0.92em;
-}
-
-.md :deep(:not(pre) > code) {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: var(--surface-soft);
-}
-
-.md :deep(table) {
-  border-collapse: collapse;
-  margin: 8px 0;
-}
-
-.md :deep(th),
-.md :deep(td) {
-  border: 1px solid var(--border);
-  padding: 4px 8px;
-}
+/* Markdown 内容样式由 MarkdownView 自己持有（其渲染 .md 容器） */
 
 @media (max-width: 640px) {
   .bubble {

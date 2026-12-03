@@ -41,6 +41,8 @@ from .approvals import router as approvals_router
 from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
 from .approvals.store import ApprovalStore
 from .approvals.tokens import decrypt_token, encrypt_token
+from .assets.api import build_assets_router
+from .assets.service import get_asset
 from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
@@ -378,6 +380,12 @@ class ResourcesBody(BaseModel):
 
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
+
+
+class AssetIdBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    asset_id: str
 
 
 class ModelConfigBody(BaseModel):
@@ -2784,6 +2792,33 @@ def create_app(
             request.app.state.http_client,
         )
 
+    @app.post("/api/resume/{resume_id}/photo")
+    async def resume_set_photo(
+        resume_id: int,
+        body: AssetIdBody,
+        request: Request,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        # 非空 asset_id 必须属于当前用户；空字符串表示清空，无需校验资产。
+        if body.asset_id and await get_asset(session, body.asset_id, user_id=user["id"]) is None:
+            _http_error(404, "not_found", "资产不存在")
+
+        try:
+            response = await request.app.state.http_client.patch(
+                f"{request.app.config['HUB_SERVER_URL']}/internal/resumes/{resume_id}/photo",
+                headers={"Authorization": f"Bearer {request.state.token}"},
+                json={"asset_id": body.asset_id},
+            )
+        except httpx.HTTPError:
+            # Hub 不可达/超时：与其它转发失败一致，映射为 502。
+            _http_error(502, "hub_unavailable", "保存简历照片失败")
+        if response.status_code == 404:
+            _http_error(404, "not_found", "简历不存在")
+        if not response.is_success:
+            _http_error(502, "hub_unavailable", "保存简历照片失败")
+        return response.json()
+
     app.include_router(
         skills_router,
         dependencies=[Depends(get_current_user)],
@@ -2808,6 +2843,9 @@ def create_app(
         memory_router,
         dependencies=[Depends(get_current_user)],
     )
+    # 资产路由：鉴权依赖只挂在写端点；签名读取（GET /api/assets/<token>）必须公开，
+    # 因此这里不能传全局 dependencies。
+    app.include_router(build_assets_router(get_current_user))
 
     return app
 

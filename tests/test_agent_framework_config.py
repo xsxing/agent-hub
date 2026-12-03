@@ -12,6 +12,11 @@ def _clear(monkeypatch):
         "AGENT_MAX_FILE_BYTES",
         "AGENT_MAX_WORKSPACE_BYTES",
         "AGENT_MAX_WORKSPACE_FILES",
+        "AGENT_ASSET_SIGNING_KEY",
+        "AGENT_ASSET_URL_TTL",
+        "AGENT_IMAGE_MAX_BYTES",
+        "AGENT_ASSET_MAX_COUNT",
+        "AGENT_ASSET_MAX_BYTES",
         "AGENT_TERMINAL_TIMEOUT",
         "AGENT_TERMINAL_OUTPUT_LIMIT",
         "AGENT_TOOL_CACHE_TTL",
@@ -45,6 +50,10 @@ def test_defaults(monkeypatch):
     assert settings.max_file_bytes == 1024 * 1024
     assert settings.max_workspace_bytes == 20 * 1024 * 1024
     assert settings.max_workspace_files == 1000
+    assert settings.asset_url_ttl == 600
+    assert settings.image_max_bytes == 5 * 1024 * 1024
+    assert settings.asset_max_count == 50
+    assert settings.asset_max_bytes == 50 * 1024 * 1024
     assert settings.terminal_timeout == 30
     assert settings.terminal_output_limit == 64 * 1024
     assert settings.tool_cache_ttl == 60
@@ -188,3 +197,29 @@ def test_blank_values_fall_back_to_defaults(monkeypatch):
     settings = Settings.from_env()
     assert settings.workspace_root == "/tmp/agent-hub-workspaces"
     assert settings.retention_days == 30
+
+
+def test_asset_url_ttl_upper_bound(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_ASSET_URL_TTL", "3601")
+    with pytest.raises(ConfigError, match="AGENT_ASSET_URL_TTL"):
+        Settings.from_env()
+
+    monkeypatch.setenv("AGENT_ASSET_URL_TTL", "3600")
+    assert Settings.from_env().asset_url_ttl == 3600
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AGENT_ASSET_URL_TTL",
+        "AGENT_IMAGE_MAX_BYTES",
+        "AGENT_ASSET_MAX_COUNT",
+        "AGENT_ASSET_MAX_BYTES",
+    ],
+)
+def test_asset_limits_must_be_positive(monkeypatch, name):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
