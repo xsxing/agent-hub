@@ -18,6 +18,7 @@ import os
 from logging.config import fileConfig
 
 from agent_runtime import models  # noqa: F401  注册会话/消息/运行/事件/文件表
+from agent_runtime.assets import models as asset_models  # noqa: F401  注册用户资产表
 from agent_runtime.extensions import DEFAULT_DATABASE_URL, Base
 from agent_runtime.knowledge import models as knowledge_models  # noqa: F401  注册知识库表
 from agent_runtime.skills import models as skill_models  # noqa: F401  注册技能表
