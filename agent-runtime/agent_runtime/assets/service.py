@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..framework.config import Settings
+from ..framework.workspace import Workspace, WorkspaceError, WorkspacePathError
+from ..workspaces.errors import WorkspaceServiceError
+from ..workspaces.service import require_owned_workspace
 from .models import UserAsset
 from .signing import sniff_image_mime
 
@@ -95,3 +99,65 @@ async def delete_asset(session: AsyncSession, asset_id: str, *, user_id: int) ->
         return False
     await session.delete(asset)
     return True
+
+
+def _reject_symlink_components(workspace: Workspace, relative: str) -> None:
+    """拒绝指向任意符号链接的引用（``Workspace.resolve`` 会静默跟随链接）。
+
+    调用前必须先执行 ``Workspace.resolve``，确保路径是合法的相对路径
+    （绝对路径与 ``..`` 已完成校验）。
+    """
+    current = workspace.path
+    for part in Path(relative).parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise AssetError("不支持符号链接引用", "invalid_path")
+        except OSError as exc:
+            raise AssetError(f"无法检查引用路径: {exc}", "invalid_path") from None
+
+
+async def resolve_workspace_ref(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    workspace_id: str,
+    path: str,
+    settings: Settings,
+) -> tuple[Path, str]:
+    """校验工作区图片引用，返回 ``(真实路径, mime)``；失败抛 :class:`AssetError`。
+
+    校验顺序：工作区归属 -> 路径越界/符号链接 -> 普通文件 -> 大小上限 ->
+    magic bytes 图片类型。返回的路径已解析，调用方可直接流式读取。
+    """
+    try:
+        await require_owned_workspace(session, workspace_id, user_id)
+    except WorkspaceServiceError as exc:
+        raise AssetError(str(exc), "workspace_not_found") from None
+
+    workspace = Workspace(settings.workspace_root, user_id, workspace_id, settings)
+    try:
+        target = workspace.resolve(path)
+    except (WorkspacePathError, WorkspaceError, ValueError) as exc:
+        raise AssetError(str(exc), "invalid_path") from None
+
+    _reject_symlink_components(workspace, path)
+
+    if not target.is_file():
+        raise AssetError("引用不是普通文件", "not_found")
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise AssetError(f"无法读取引用文件: {exc}", "not_found") from None
+    if size > settings.image_max_bytes:
+        raise AssetError(f"图片超过大小上限 {settings.image_max_bytes} 字节", "too_large")
+
+    try:
+        with target.open("rb") as handle:
+            head = handle.read(16)
+    except OSError as exc:
+        raise AssetError(f"无法读取引用文件: {exc}", "not_found") from None
+    mime = sniff_image_mime(head)
+    if mime is None:
+        raise AssetError("不支持的图片类型", "unsupported_type")
+    return target, mime

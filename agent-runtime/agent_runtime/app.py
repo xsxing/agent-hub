@@ -41,6 +41,7 @@ from .approvals import router as approvals_router
 from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
 from .approvals.store import ApprovalStore
 from .approvals.tokens import decrypt_token, encrypt_token
+from .assets.api import build_assets_router
 from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
@@ -2808,6 +2809,9 @@ def create_app(
         memory_router,
         dependencies=[Depends(get_current_user)],
     )
+    # 资产路由：鉴权依赖只挂在写端点；签名读取（GET /api/assets/<token>）必须公开，
+    # 因此这里不能传全局 dependencies。
+    app.include_router(build_assets_router(get_current_user))
 
     return app
 
