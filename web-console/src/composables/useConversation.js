@@ -29,8 +29,11 @@ import {
  * @param {(sessionId: string, message: string) => Promise<object>} options.send
  *   返回统一 run 结果（completed / requires_approval）
  * @param {(sessionId: string) => Promise<Array<{role: string, content: string}>>} options.fetchMessages
+ * @param {(payload: {sessionId: string, runId: string}) => Promise<void>|void} [options.onRunCompleted]
+ *   一次 run 以 completed 结束后调用（发送与审批两条路径都调用）；回调错误被吞掉，
+ *   不影响本次运行结果。
  */
-export function useConversation({ agent, send, fetchMessages }) {
+export function useConversation({ agent, send, fetchMessages, onRunCompleted }) {
   const messages = ref([]); // [{role, content, created_at?}]
   const sessionId = ref("");
   const loading = ref(false); // 恢复历史中
@@ -296,6 +299,22 @@ export function useConversation({ agent, send, fetchMessages }) {
   }
 
   /**
+   * completed 后通知调用方（简历页用它同步 save_resume 事件）。
+   * 回调自身抛错不影响 run 结果；是否已过期由代次检查在调用处保证。
+   */
+  async function notifyRunCompleted(data) {
+    if (typeof onRunCompleted !== "function") return;
+    try {
+      await onRunCompleted({
+        sessionId: sessionId.value,
+        runId: (data && data.run_id) || "",
+      });
+    } catch {
+      // 回调错误吞掉：对话结果已经成功，不应因此报错
+    }
+  }
+
+  /**
    * 加载指定会话（侧栏点击会话 / 从 ?session= 恢复）。
    * 会话 id 完全由调用方 / URL 提供；成功设置会话后顺带恢复待审批卡片、
    * checkpoint 与上下文状态。404 表示会话已失效：清空会话，回到空状态。
@@ -367,6 +386,7 @@ export function useConversation({ agent, send, fetchMessages }) {
       if (gen !== generation) return; // 迟到的响应：丢弃，不写界面与存储
       const status = applyRunResult(data);
       refreshAfterRun(status);
+      if (status === "completed") await notifyRunCompleted(data);
     } catch (error) {
       if (gen !== generation) return; // 期间被用户清空：错误也一并丢弃
       // 发送失败：把乐观插入的用户气泡撤掉，错误就地展示
@@ -404,6 +424,7 @@ export function useConversation({ agent, send, fetchMessages }) {
       if (gen !== generation) return;
       const status = applyRunResult(data);
       refreshAfterRun(status);
+      if (status === "completed") await notifyRunCompleted(data);
     } catch (error) {
       if (gen !== generation) return;
       errorMessage.value = errorText(error, "审批提交失败，请稍后重试");

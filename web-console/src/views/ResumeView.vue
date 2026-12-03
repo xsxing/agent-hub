@@ -32,13 +32,17 @@ import {
   sendResumeChatMessage,
   getResumeChatMessages,
   getAgentResources,
+  getAgentEvents,
   listResumes,
   getResume,
   deleteResume,
+  setResumePhoto,
 } from "../api/agent";
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
+import { uploadAsset } from "../api/assets";
 import { extractResumeMarkdown } from "../resume_markdown";
+import { findSavedResume } from "../trustedImages";
 import { useWorkspaceStore } from "../stores/workspace";
 
 const workspaceStore = useWorkspaceStore();
@@ -66,6 +70,9 @@ const conversation = useConversation({
       workspace_id: workspaceStore.selectedWorkspaceId,
     }),
   fetchMessages: getResumeChatMessages,
+  // 每次 run 完成（发送或审批恢复）后同步 save_resume 事件：
+  // 拿新简历 id / 应用暂存照片（见 handleRunCompleted）。
+  onRunCompleted: handleRunCompleted,
 });
 
 const {
@@ -85,17 +92,48 @@ const {
   context,
   contextLoading,
   sendUserMessage,
-  startNew,
+  startNew: clearConversation,
   sendApprovalDecision,
   loadCheckpoints,
   createCheckpoint,
   restoreCheckpoint,
 } = conversation;
 
+// —— 简历照片关联状态 ——
+// currentResumeId：当前已知的已保存简历 id（打开简历或 save_resume 事件得到）；
+// pendingPhotoAssetId：草稿阶段上传的照片，等简历保存后再落到服务端。
+const currentResumeId = ref("");
+const currentPhotoAssetId = ref("");
+const pendingPhotoAssetId = ref("");
+const lastEventId = ref(0); // 已消费的最大事件 id（增量拉取 save_resume）
+const photoBusy = ref(false);
+const photoError = ref("");
+const photoInput = ref(null);
+
+const hasPhoto = computed(
+  () => Boolean(currentPhotoAssetId.value || pendingPhotoAssetId.value)
+);
+
+function resetResumeState() {
+  currentResumeId.value = "";
+  currentPhotoAssetId.value = "";
+  pendingPhotoAssetId.value = "";
+  lastEventId.value = 0;
+  photoError.value = "";
+}
+
+/** 新建草稿：清空对话并重置简历/照片关联（工作区壳层也走这里）。 */
+function startNew() {
+  clearConversation();
+  resetResumeState();
+}
+
 // —— 工作区壳层：侧栏、会话列表、query/本地存储恢复（tasks 5.1/5.2/5.5） ——
 const shell = useWorkspaceShell({
   agent: "resume",
-  conversation,
+  // 用包装后的 startNew，保证壳层内部（切换工作区 / 新会话 / 无效会话回退）
+  // 清空对话时同步重置简历照片状态。
+  conversation: { ...conversation, startNew },
 });
 const {
   workspaces,
@@ -258,6 +296,101 @@ const previewMarkdown = computed(() => {
   return openResume.value ? openResume.value.content : "";
 });
 
+// —— 简历照片：上传 / 清除 ——
+function triggerPhotoPick() {
+  if (busy.value || photoBusy.value) return;
+  photoError.value = "";
+  if (photoInput.value) photoInput.value.click();
+}
+
+async function onPhotoSelected(event) {
+  const input = event && event.target;
+  const file = input && input.files && input.files[0];
+  // 清空 input，允许重复选择同一文件
+  if (input) input.value = "";
+  if (!file || photoBusy.value) return;
+  photoBusy.value = true;
+  photoError.value = "";
+  try {
+    const asset = await uploadAsset(file);
+    const id = asset && asset.id;
+    if (!id) throw new Error("上传失败：未返回资产 id");
+    if (currentResumeId.value) {
+      // 已保存简历：直接关联到服务端
+      await setResumePhoto(currentResumeId.value, id);
+      currentPhotoAssetId.value = id;
+      pendingPhotoAssetId.value = "";
+    } else {
+      // 草稿：先暂存，预览用本地签发 URL，等 save_resume 事件后再落地
+      pendingPhotoAssetId.value = id;
+    }
+  } catch (error) {
+    photoError.value = error && error.message ? error.message : "照片上传失败";
+  } finally {
+    photoBusy.value = false;
+  }
+}
+
+async function clearPhoto() {
+  if (photoBusy.value) return;
+  photoError.value = "";
+  if (!currentResumeId.value) {
+    // 草稿：只是丢掉暂存照片
+    pendingPhotoAssetId.value = "";
+    return;
+  }
+  photoBusy.value = true;
+  try {
+    await setResumePhoto(currentResumeId.value, "");
+    currentPhotoAssetId.value = "";
+  } catch (error) {
+    photoError.value = error && error.message ? error.message : "清除照片失败";
+  } finally {
+    photoBusy.value = false;
+  }
+}
+
+/**
+ * 一次 run 完成后增量拉取事件：发现成功的 save_resume 就更新 currentResumeId，
+ * 并把草稿阶段暂存的照片写到该简历上。
+ */
+async function handleRunCompleted({ sessionId: sid } = {}) {
+  // 只处理当前会话，避免切换会话后迟到回调污染状态
+  if (!sid || sid !== sessionId.value) return;
+  let events;
+  try {
+    events = await getAgentEvents("resume", sid, { afterId: lastEventId.value });
+  } catch {
+    return; // 事件拉取失败不影响对话
+  }
+  if (sid !== sessionId.value) return;
+  if (!Array.isArray(events)) return;
+
+  let maxId = lastEventId.value;
+  for (const event of events) {
+    const id = Number(event && event.id);
+    if (Number.isFinite(id) && id > maxId) maxId = id;
+  }
+  lastEventId.value = maxId;
+
+  const saved = findSavedResume(events);
+  if (!saved) return;
+  currentResumeId.value = saved.id;
+
+  const pending = pendingPhotoAssetId.value;
+  if (!pending) return;
+  try {
+    await setResumePhoto(saved.id, pending);
+    if (sid !== sessionId.value) return;
+    currentPhotoAssetId.value = pending;
+    pendingPhotoAssetId.value = "";
+    photoError.value = "";
+  } catch (error) {
+    if (sid !== sessionId.value) return;
+    photoError.value = error && error.message ? error.message : "照片保存失败";
+  }
+}
+
 watch(
   () => messages.value.length,
   async () => {
@@ -360,6 +493,10 @@ async function openResumeItem(item) {
     // busy 已保证进入这里时没有进行中的手动发送（sending=false）；
     // 取详情期间输入与发送都被禁用，clear() 不会与任何发送交错。
     startNew();
+    // 照片关联必须在 startNew()（会重置这些 refs）之后设置
+    currentResumeId.value = detail.id;
+    currentPhotoAssetId.value = detail.photo_asset_id || "";
+    pendingPhotoAssetId.value = "";
     // 首条消息与用户手动输入走完全相同的路径（乐观气泡 → 发送 → 回复）
     const first = `这是我的简历《${detail.title}》，以下是内容，请基于它继续优化：\n\n${detail.content}`;
     await sendUserMessage(first);
@@ -595,9 +732,42 @@ onMounted(() => {
       </footer>
     </section>
 
-    <!-- 右栏：Markdown 预览 -->
+    <!-- 右栏：Markdown 预览 + 照片关联 -->
     <section class="col-preview">
-      <ResumePreview :markdown="previewMarkdown" />
+      <div class="photo-bar">
+        <span class="photo-bar-label">照片</span>
+        <button
+          type="button"
+          class="btn btn-secondary btn-photo"
+          :disabled="busy || photoBusy"
+          @click="triggerPhotoPick"
+        >
+          {{ photoBusy ? "处理中…" : hasPhoto ? "更换照片" : "上传照片" }}
+        </button>
+        <button
+          v-if="hasPhoto"
+          type="button"
+          class="btn btn-secondary btn-photo"
+          :disabled="busy || photoBusy"
+          @click="clearPhoto"
+        >
+          清除
+        </button>
+        <span v-if="photoError" class="photo-bar-error" role="alert">{{ photoError }}</span>
+        <input
+          ref="photoInput"
+          type="file"
+          class="photo-input"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          @change="onPhotoSelected"
+        />
+      </div>
+      <div class="preview-host">
+        <ResumePreview
+          :markdown="previewMarkdown"
+          :photo-asset-id="currentPhotoAssetId || pendingPhotoAssetId"
+        />
+      </div>
     </section>
     </main>
   </div>
@@ -675,6 +845,45 @@ onMounted(() => {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 照片工具栏：与预览头部同底色，视觉上合并为一条 */
+.photo-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: #fafbfc;
+}
+
+.photo-bar-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1f2329;
+}
+
+.btn-photo {
+  padding: 4px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.photo-input {
+  display: none;
+}
+
+.photo-bar-error {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: #b42318;
+}
+
+.preview-host {
+  flex: 1;
+  min-height: 0;
 }
 
 .col-head {
