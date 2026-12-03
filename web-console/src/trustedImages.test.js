@@ -92,6 +92,8 @@ test("isTrustedImageSrc only allows signed asset paths", () => {
   assert.equal(isTrustedImageSrc("https://evil/x.png"), false);
   assert.equal(isTrustedImageSrc("data:image/png;base64,xx"), false);
   assert.equal(isTrustedImageSrc("/api/assets/../x"), false);
+  assert.equal(isTrustedImageSrc("/api/assets/.."), false);
+  assert.equal(isTrustedImageSrc("/api/assets/."), false);
 });
 
 test("findSavedResume returns latest save_resume id", () => {
