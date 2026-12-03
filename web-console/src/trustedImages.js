@@ -44,7 +44,7 @@ function splitCodeSegments(text) {
 }
 
 // 后端签发的资源地址：/api/assets/<token>。
-const TRUSTED_SRC_PATTERN = /^\/api\/assets\/[A-Za-z0-9._-]+$/;
+const TRUSTED_SRC_PATTERN = /^\/api\/assets\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
 
 /** alt 为空时的占位文案。 */
 export const UNAVAILABLE_IMAGE_TEXT = "图片不可用";

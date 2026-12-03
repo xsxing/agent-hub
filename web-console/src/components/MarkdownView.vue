@@ -77,7 +77,7 @@ async function update() {
         if (typeof item.url !== "string" || !item.url) continue; // 单条失败：不写入映射，降级 alt
         const parsed = Date.parse(item.expires_at);
         const expiresAt = Number.isFinite(parsed) ? parsed : 0; // 未知过期时间时不缓存
-        writeCache(item.ref, item.url, expiresAt);
+        if (expiresAt > 0) writeCache(item.ref, item.url, expiresAt);
         urlByRef[item.ref] = item.url;
       }
     } catch {

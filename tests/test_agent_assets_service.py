@@ -64,3 +64,22 @@ async def test_quota_and_ownership(agent_db):
     assert await delete_asset(agent_db, row.id, user_id=1) is True
     await agent_db.commit()
     assert await get_asset(agent_db, row.id, user_id=1) is None
+
+
+async def test_filename_is_sanitized(agent_db):
+    row = await create_asset(
+        agent_db,
+        user_id=1,
+        filename="bad\x00name\n" + "x" * 300,
+        data=PNG,
+        settings=Settings(),
+    )
+    await agent_db.commit()
+    await agent_db.refresh(row)
+    assert "\x00" not in row.filename and "\n" not in row.filename
+    assert len(row.filename) <= 255
+
+    empty = await create_asset(agent_db, user_id=2, filename="", data=PNG, settings=Settings())
+    await agent_db.commit()
+    await agent_db.refresh(empty)
+    assert empty.filename == "image"

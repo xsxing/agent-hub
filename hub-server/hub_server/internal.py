@@ -6,32 +6,35 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import get_current_user
-from .errors import invalid_request, not_found
+from .errors import not_found
 from .extensions import get_session
 from .models import Resume, User
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 
 
+class ResumePhotoBody(BaseModel):
+    """内部照片写入请求体；缺字段/非字符串由 FastAPI 返回 422。"""
+
+    model_config = ConfigDict(strict=True)
+
+    asset_id: str
+
+
 @router.patch("/resumes/{resume_id}/photo")
 async def set_resume_photo(
     resume_id: int,
-    request: Request,
+    body: ResumePhotoBody,
     me: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    try:
-        body = await request.json()
-    except ValueError:
-        body = {}
-    asset_id = body.get("asset_id") if isinstance(body, dict) else None
-    if not isinstance(asset_id, str):
-        raise invalid_request("需要字符串类型的 asset_id")
+    asset_id = body.asset_id
 
     resume = await session.get(Resume, resume_id)
     # 与 get_resume 一致：非本人且非管理员一律当作不存在，不泄露归属

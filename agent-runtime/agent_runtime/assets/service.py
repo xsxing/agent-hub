@@ -22,6 +22,16 @@ from .signing import sniff_image_mime
 ASSET_MAX_FILE_BYTES = 2 * 1024 * 1024
 # pg_advisory_xact_lock(int4, int4) 的命名空间；与 user_id 组合成每个用户的锁。
 ASSET_LOCK_NAMESPACE = 0x41535354  # "ASST"
+MAX_FILENAME_LENGTH = 255
+
+
+def _safe_filename(filename: str) -> str:
+    """把用户提供的文件名规整成可安全展示的短字符串（不用于文件路径）。"""
+    raw = (filename or "").strip()
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32)
+    if not cleaned:
+        return "image"
+    return cleaned[:MAX_FILENAME_LENGTH]
 
 
 class AssetError(ValueError):
@@ -85,7 +95,7 @@ async def create_asset(
     asset = UserAsset(
         id=str(uuid.uuid4()),
         user_id=user_id,
-        filename=filename,
+        filename=_safe_filename(filename),
         mime=mime,
         size=len(data),
         content=data,

@@ -95,3 +95,23 @@ async def test_other_user_cannot_set_photo_but_admin_can(app, client):
         json={"asset_id": "a-2"},
     )
     assert r.status_code == 200 and r.json()["photo_asset_id"] == "a-2"
+
+
+async def test_photo_body_validation(app, client):
+    await register(client, "photobody")
+    tokens = await login(client, "photobody")
+    user_id = (await client.get("/api/auth/me", headers=bearer(tokens))).json()["id"]
+    async with app.state.sessionmaker() as session:
+        row = Resume(user_id=user_id, title="body", content="c")
+        session.add(row)
+        await session.commit()
+        resume_id = row.id
+
+    missing = await client.patch(
+        f"/internal/resumes/{resume_id}/photo", headers=bearer(tokens), json={}
+    )
+    assert missing.status_code == 422
+    non_string = await client.patch(
+        f"/internal/resumes/{resume_id}/photo", headers=bearer(tokens), json={"asset_id": 1}
+    )
+    assert non_string.status_code == 422
