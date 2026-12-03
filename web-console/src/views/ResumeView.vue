@@ -114,7 +114,8 @@ const hasPhoto = computed(
   () => Boolean(currentPhotoAssetId.value || pendingPhotoAssetId.value)
 );
 
-function resetResumeState() {
+/** 重置简历照片关联状态（新草稿 / 切换会话都必须清掉，避免跨会话串数据）。 */
+function resetPhotoState() {
   currentResumeId.value = "";
   currentPhotoAssetId.value = "";
   pendingPhotoAssetId.value = "";
@@ -125,15 +126,24 @@ function resetResumeState() {
 /** 新建草稿：清空对话并重置简历/照片关联（工作区壳层也走这里）。 */
 function startNew() {
   clearConversation();
-  resetResumeState();
+  resetPhotoState();
+}
+
+/**
+ * 加载已有会话前重置照片关联：事件 id 是数据库全局递增的，沿用上一个会话的
+ * lastEventId 会漏掉 id 更小的 save_resume 事件；pending 照片也可能被写到错简历。
+ */
+async function loadSessionAndReset(id) {
+  resetPhotoState();
+  return conversation.loadSession(id);
 }
 
 // —— 工作区壳层：侧栏、会话列表、query/本地存储恢复（tasks 5.1/5.2/5.5） ——
 const shell = useWorkspaceShell({
   agent: "resume",
-  // 用包装后的 startNew，保证壳层内部（切换工作区 / 新会话 / 无效会话回退）
-  // 清空对话时同步重置简历照片状态。
-  conversation: { ...conversation, startNew },
+  // 包装 startNew / loadSession：壳层内部的切换工作区、新会话、无效会话回退、
+  // 以及侧栏/URL 加载已有会话，都同步重置简历照片状态。
+  conversation: { ...conversation, startNew, loadSession: loadSessionAndReset },
 });
 const {
   workspaces,
