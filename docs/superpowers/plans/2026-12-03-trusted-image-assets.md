@@ -818,12 +818,10 @@ Expected: 服务 healthy；两个迁移服务 exit 0。
 - 打开已保存简历 → 上传照片 → 预览显示；新草稿上传照片 → 保存后自动显示；清空后消失。
 - 外部图片 URL、`data:`、`<style>`、表单仍不渲染。
 
-- [ ] **Step 5: 提交收尾**
+- [ ] **Step 5: 确认工作区状态**
 
-```bash
-git add -A
-git commit -m "test: verify trusted image assets end to end"
-```
+Run: `git status --short`
+Expected: 只包含本计划任务的改动；不要把 Ollama 相关的未跟踪文件（`deploy/ollama/`、`deploy/docker-compose.embedding.cpu.yml`、`.gitignore` 改动）纳入提交。本任务无新文件，不单独提交。
 
 ---
 
