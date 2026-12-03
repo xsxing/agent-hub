@@ -17,6 +17,32 @@ const ANY_IMAGE_PATTERN = /!\[([^\]]*)\]\(([^)\n]*)\)/g;
 // 可信引用：workspace:<path> 或 asset://<id>（与 IMAGE_REF_PATTERN 的分支一致）。
 const TRUSTED_REF_PATTERN = /^(?:workspace:[^\s)]+|asset:\/\/[A-Za-z0-9._-]+)$/;
 
+// 代码段（围栏代码块 / 行内代码）：其中的图片语法是示例文本，不参与签名/改写。
+const CODE_SEGMENT_PATTERN =
+  /(^```[^\n]*\n[\s\S]*?^```[ \t]*$|^~~~[^\n]*\n[\s\S]*?^~~~[ \t]*$|`[^`\n]*`)/gm;
+
+/**
+ * 把文本切成代码段 / 非代码段；围栏未闭合时剩余部分按非代码处理。
+ * @param {string} text
+ * @returns {Array<{text: string, code: boolean}>}
+ */
+function splitCodeSegments(text) {
+  const segments = [];
+  let last = 0;
+  const pattern = new RegExp(CODE_SEGMENT_PATTERN.source, "gm");
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) {
+      segments.push({ text: text.slice(last, match.index), code: false });
+    }
+    segments.push({ text: match[0], code: true });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) segments.push({ text: text.slice(last), code: false });
+  if (!segments.length) segments.push({ text, code: false });
+  return segments;
+}
+
 // 后端签发的资源地址：/api/assets/<token>。
 const TRUSTED_SRC_PATTERN = /^\/api\/assets\/[A-Za-z0-9._-]+$/;
 
@@ -32,13 +58,16 @@ export function extractImageRefs(text) {
   if (typeof text !== "string" || !text) return [];
   const refs = [];
   const seen = new Set();
-  IMAGE_REF_PATTERN.lastIndex = 0;
-  let match;
-  while ((match = IMAGE_REF_PATTERN.exec(text)) !== null) {
-    const ref = match[2];
-    if (seen.has(ref)) continue;
-    seen.add(ref);
-    refs.push(ref);
+  for (const segment of splitCodeSegments(text)) {
+    if (segment.code) continue;
+    IMAGE_REF_PATTERN.lastIndex = 0;
+    let match;
+    while ((match = IMAGE_REF_PATTERN.exec(segment.text)) !== null) {
+      const ref = match[2];
+      if (seen.has(ref)) continue;
+      seen.add(ref);
+      refs.push(ref);
+    }
   }
   return refs;
 }
@@ -65,16 +94,35 @@ export function isTrustedImageSrc(src) {
 export function rewriteImageRefs(text, urlByRef = {}) {
   if (typeof text !== "string" || !text) return typeof text === "string" ? text : "";
   const urls = urlByRef && typeof urlByRef === "object" ? urlByRef : {};
-  ANY_IMAGE_PATTERN.lastIndex = 0;
-  return text.replace(ANY_IMAGE_PATTERN, (whole, alt, src) => {
-    const url = urls[src];
-    // 只有可信引用且拿到签名 URL 才生成 <img>；其余一律降级为 alt 文本，
-    // 既保留可读说明，也不把外部 src 交给 marked/DOMPurify。
-    if (TRUSTED_REF_PATTERN.test(src) && typeof url === "string" && url) {
-      return `![${alt}](${url})`;
-    }
-    return alt || UNAVAILABLE_IMAGE_TEXT;
-  });
+  const rewritePlain = (plain) => {
+    ANY_IMAGE_PATTERN.lastIndex = 0;
+    return plain.replace(ANY_IMAGE_PATTERN, (whole, alt, src) => {
+      const url = urls[src];
+      // 只有可信引用且拿到签名 URL 才生成 <img>；其余一律降级为 alt 文本，
+      // 既保留可读说明，也不把外部 src 交给 marked/DOMPurify。
+      if (TRUSTED_REF_PATTERN.test(src) && typeof url === "string" && url) {
+        return `![${alt}](${url})`;
+      }
+      return alt || UNAVAILABLE_IMAGE_TEXT;
+    });
+  };
+  return splitCodeSegments(text)
+    .map((segment) => (segment.code ? segment.text : rewritePlain(segment.text)))
+    .join("");
+}
+
+/**
+ * 只保留属于某次 run 的事件；runId 为空时原样返回（调用方决定是否使用）。
+ * 用于避免 cursor 初始化失败时把历史里的旧 save_resume 当成当前 run 的结果。
+ * @param {Array<object>} events
+ * @param {string} runId
+ * @returns {Array<object>}
+ */
+export function eventsForRun(events, runId) {
+  const list = Array.isArray(events) ? events : [];
+  if (!runId) return list;
+  const target = String(runId);
+  return list.filter((event) => event && String(event.run_id || "") === target);
 }
 
 /**

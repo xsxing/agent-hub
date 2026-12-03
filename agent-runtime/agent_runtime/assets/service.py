@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..framework.config import Settings
@@ -20,6 +20,8 @@ from .models import UserAsset
 from .signing import sniff_image_mime
 
 ASSET_MAX_FILE_BYTES = 2 * 1024 * 1024
+# pg_advisory_xact_lock(int4, int4) 的命名空间；与 user_id 组合成每个用户的锁。
+ASSET_LOCK_NAMESPACE = 0x41535354  # "ASST"
 
 
 class AssetError(ValueError):
@@ -68,6 +70,13 @@ async def create_asset(
         raise AssetError("不支持的图片类型", "unsupported_type")
     if len(data) > ASSET_MAX_FILE_BYTES:
         raise AssetTooLarge()
+
+    # 同一用户的配额检查与插入串行化：事务级 advisory lock 在 commit/rollback
+    # 时自动释放，避免两个并发上传同时通过 read-then-insert 的配额检查。
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, :uid)"),
+        {"ns": ASSET_LOCK_NAMESPACE, "uid": int(user_id)},
+    )
 
     count, total = await user_usage(session, user_id)
     if count + 1 > settings.asset_max_count or total + len(data) > settings.asset_max_bytes:

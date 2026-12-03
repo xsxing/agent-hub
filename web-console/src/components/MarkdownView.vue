@@ -8,12 +8,15 @@ import { onMounted, ref, watch } from "vue";
 import { renderMarkdown } from "../markdown";
 import { extractImageRefs, rewriteImageRefs } from "../trustedImages";
 import { signAssetRefs } from "../api/assets";
+import { useAuthStore } from "../stores/auth";
 
 const props = defineProps({
   text: { type: String, default: "" },
   workspaceId: { type: String, default: "" },
   assetsOnly: { type: Boolean, default: false },
 });
+
+const auth = useAuthStore();
 
 // 缓存有效期余量：距离过期不足 30 秒即视为失效，重新签名。
 const EXPIRY_MARGIN_MS = 30 * 1000;
@@ -30,7 +33,8 @@ const html = ref("");
 let generation = 0;
 
 function cacheKey(ref) {
-  return `${props.workspaceId || ""}|${ref}`;
+  // 加入当前用户 id：同标签页登出/换账号后，不会复用上一个用户的签名 URL。
+  return `${auth.user?.id || ""}|${props.workspaceId || ""}|${ref}`;
 }
 
 function readCache(ref) {

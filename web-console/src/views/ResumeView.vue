@@ -42,7 +42,7 @@ import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
 import { uploadAsset } from "../api/assets";
 import { extractResumeMarkdown } from "../resume_markdown";
-import { findSavedResume } from "../trustedImages";
+import { eventsForRun, findSavedResume } from "../trustedImages";
 import { fetchAllEvents, insertAtSelection, maxEventId } from "../resumeEvents";
 import { useWorkspaceStore } from "../stores/workspace";
 
@@ -457,7 +457,7 @@ async function clearPhoto() {
  * 一次 run 完成后增量拉取事件：发现成功的 save_resume 就更新 currentResumeId，
  * 并把草稿阶段暂存的照片写到该简历上。
  */
-async function handleRunCompleted({ sessionId: sid } = {}) {
+async function handleRunCompleted({ sessionId: sid, runId } = {}) {
   // 只处理当前会话，避免切换会话后迟到回调污染状态
   if (!sid || sid !== sessionId.value) return;
   let events;
@@ -477,7 +477,9 @@ async function handleRunCompleted({ sessionId: sid } = {}) {
   if (events === null || sid !== sessionId.value) return;
   lastEventId.value = maxEventId(events, lastEventId.value);
 
-  const saved = findSavedResume(events);
+  // 有 runId 时只看本次 run 的事件：即使游标初始化失败/从 0 拉取，
+  // 也不会把历史里的旧 save_resume 当成本次结果。
+  const saved = findSavedResume(runId ? eventsForRun(events, runId) : events);
   if (!saved) return;
   currentResumeId.value = saved.id;
 
