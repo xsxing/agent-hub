@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/trustedImages.test.js"
+    "test": "node --test src/trustedImages.test.js src/markdown.test.js"
   },
   "dependencies": {
     "dompurify": "^3.5.0",
