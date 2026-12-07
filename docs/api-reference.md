@@ -1,0 +1,216 @@
+# 接口参考
+
+本文汇总 Hub Server、Tool Bridge、Agent Runtime 的 REST 接口、MCP 能力与调用示例。所有需要鉴权的接口统一使用 `Authorization: Bearer <access_token>`；令牌的签发与校验设计见 [`architecture.md`](architecture.md#认证方案)，环境变量见 [`operations.md`](operations.md#环境变量)。
+
+## 使用方式
+
+### 1. 注册并登录（Hub Server）
+
+第一个注册的用户是管理员，之后都是普通用户。
+
+```bash
+curl -X POST localhost:8001/api/auth/register -H 'Content-Type: application/json' \
+     -d '{"username": "alice", "password": "password123"}'
+curl -X POST localhost:8001/api/auth/login -H 'Content-Type: application/json' \
+     -d '{"username": "alice", "password": "password123"}'
+# {"access_token": "eyJ...", "token_type": "Bearer", "expires_in": 1800, "refresh_token": "...", "user": {...}}
+```
+
+### 2. 命令行（Tool Bridge）
+
+`uv sync` 已把三个子项目以可编辑方式装进 `.venv`，命令行可直接执行：
+
+```bash
+uv run python -m tool_bridge.call register alice          # 注册
+uv run python -m tool_bridge.call login alice             # 登录，令牌存在 ~/.agent_hub_tool_bridge_credentials.json
+uv run python -m tool_bridge.call tools                   # 列出工具
+uv run python -m tool_bridge.call call create_order amount=99.5 status=paid
+uv run python -m tool_bridge.call call query_order order_id=1
+uv run python -m tool_bridge.call call list_orders --json '{"status": "paid"}'
+uv run python -m tool_bridge.call logout
+```
+
+access token 过期后会自动用 refresh token 续期。`--server` 指定 Hub Server 的 MCP 地址。
+
+### 3. REST 接口（Tool Bridge）
+
+请求方必须带用户的 access token：
+
+```bash
+TOKEN=<上一步拿到的 access_token>
+curl localhost:8002/api/tools -H "Authorization: Bearer $TOKEN"
+curl -X POST localhost:8002/api/tools/create_order/call -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' -d '{"amount": 99.5}'
+```
+
+Tool Bridge 的 `McpClient` 在进程内复用 MCP 会话：同步 `list_tools` / `call_tool` 按 `(MCP URL, sha256(token))` 复用已初始化的 `ClientSession`（每 token 默认一个、同一会话串行），空闲超时或认证/网络/协议错误时关闭并在下次调用重建；不会自动重试工具调用。异步 `alist_tools` / `acall_tool` 不走池，每次新建会话。
+
+每个 uvicorn worker 有独立的池，总连接数约为 `workers × MCP_POOL_MAX_SESSIONS`；池不跨 worker/进程共享。token 只以 SHA-256 哈希作为池键，不写入日志。池的容量与回收参数见 [`operations.md`](operations.md#环境变量) 中的 `MCP_POOL_*`。
+
+### 4. 直接调 MCP（任何 MCP 客户端）
+
+MCP 服务同时提供两种传输，所有请求都必须带 `Authorization: Bearer <access_token>`：
+
+| 传输 | 路径 | 说明 |
+|---|---|---|
+| Streamable HTTP | `POST /mcp` | 默认传输；Tool Bridge 使用它 |
+| SSE | `GET /sse` + `POST /messages/` | 长连接事件流；`/messages/` 发送 JSON-RPC 请求 |
+
+地址：
+
+- 经 gateway（推荐给外部客户端）：`http://<主机>:8080/mcp`、`http://<主机>:8080/sse` + `/messages/`
+- 直连 Hub Server（本地/排障）：`http://127.0.0.1:8001/mcp`、`/sse` + `/messages/`
+
+能力：`tools`（订单/简历工具，名称、参数 schema 与结果不变）、`resources`、`prompts`，以及 `progressToken` 进度通知（请求 `_meta.progressToken` 存在时至少发送开始/结束两条）。缺少或无效 Bearer 令牌返回 HTTP 401 + `WWW-Authenticate: Bearer`（JSON-RPC error `-32001`）。
+
+| 类型 | 名称 | 说明 |
+|---|---|---|
+| resource | `agent-hub://health` | 服务状态与工具数量 |
+| resource | `agent-hub://users/me` | 当前用户 id/username/role |
+| resource | `agent-hub://orders/{id}` | 当前用户订单；跨用户读取不泄漏内容 |
+| resource | `agent-hub://resumes/{id}` | 当前用户简历；跨用户读取不泄漏内容 |
+| prompt | `summarize-orders` | 参数 `status?`，生成订单总结提示 |
+| prompt | `improve-resume` | 参数 `resume_id?` / `content?`，生成简历优化提示 |
+
+用代码调时可以直接复用 Tool Bridge 里的 `tool_bridge.client.McpClient`（同步方法会复用进程内会话池）：
+
+```python
+from tool_bridge.client import McpClient
+
+client = McpClient("http://127.0.0.1:8001/mcp")
+print(client.list_tools(token=TOKEN))
+print(client.call_tool("list_orders", {"status": "paid"}, token=TOKEN))
+```
+
+## 接口清单
+
+### Hub Server
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/auth/register` | 注册，`{username, password}` |
+| POST | `/api/auth/login` | 登录，返回 access token 和 refresh token |
+| POST | `/api/auth/refresh` | 用 refresh token 换一对新令牌，旧的作废 |
+| POST | `/api/auth/logout` | 撤销 refresh token |
+| GET | `/api/auth/me` | 当前用户信息 |
+| POST | `/mcp` | MCP Streamable HTTP（JSON-RPC；Bearer 鉴权） |
+| GET | `/sse` | MCP SSE 事件流（Bearer 鉴权；长连接） |
+| POST | `/messages/` | MCP SSE 客户端消息入口（Bearer 鉴权） |
+| GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
+| PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
+| DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
+| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏，含 provider） |
+| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model；`api_key` 空 = 保持旧值，换供应商需重填） |
+| POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表；`/models` 不可用时按预设兜底 |
+| GET | `/api/model-config/providers` | 登录用户：供应商预设目录（DeepSeek/GLM/自定义，不含 Key） |
+| GET | `/api/model-config/options` | 登录用户：模型/思考等级选项 + provider/supports_effort（不含 Key） |
+| GET | `/api/model-config/current` | 内部：agent 经 Tool Bridge 读取生效配置（含明文 Key、provider/supports_effort，不从浏览器入口暴露） |
+| GET | `/health` | 健康检查 |
+
+### MCP 工具
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `create_order` | `amount`，`status`（可选） | 创建订单，归属当前用户 |
+| `list_orders` | `status`（可选），`limit`（可选） | 普通用户只看到自己的，管理员看到所有 |
+| `query_order` | `order_id` | 只能查自己的（管理员除外） |
+| `add` | `a`，`b` | 两数相加 |
+| `save_resume` | `title`，`content` | 保存简历（Markdown 正文），同标题即更新，按用户隔离 |
+| `list_resumes` | `limit`（可选） | 当前用户的简历列表（不含正文） |
+| `get_resume` | `resume_id` | 取简历全文，只能取自己的（管理员除外） |
+| `delete_resume` | `resume_id` | 删除简历，只能删自己的（管理员除外） |
+
+MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://orders/{id}`、`agent-hub://resumes/{id}`（后两者按用户归属校验）；MCP prompts：`summarize-orders`、`improve-resume`。详细能力与传输见上文「直接调 MCP」。
+
+### Tool Bridge
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tools` | 列出工具 |
+| POST | `/api/tools/<工具名>/call` | 请求体是工具参数；返回 `{"tool", "success", "data" \| "error"}` |
+| GET | `/health` | 健康检查 |
+
+### Agent Runtime 技能接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/api/skills` | 技能列表 / 上传（multipart `file` = `.md`/`.zip`，或 JSON `{filename, content}`） |
+| GET/PATCH/DELETE | `/api/skills/<id>` | 详情（含正文与文件清单）/ 元数据 / 删除 |
+| GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
+| POST | `/api/skills/<id>/publish` | 管理员：发布共享副本 |
+| POST | `/api/skills/<id>/fork` | 复制共享技能到当前用户私有库 |
+| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
+
+### Agent Runtime 知识库接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
+| GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
+| POST | `/api/knowledge/bases/<id>/documents/jobs` | 异步入库：multipart `files`（可多个），返回 202 `{jobs, skipped}`；批量数与总字节有上限 |
+| POST | `/api/knowledge/bases/<id>/documents` | 兼容同步上传：multipart `file`，立即切块+embedding |
+| DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
+| GET | `/api/knowledge/jobs` | 任务列表：`status` / `kb_id` / `q` / `limit` / `offset`，返回 `{items,total,limit,offset}` |
+| GET | `/api/knowledge/jobs/<job_id>` | 任务详情（进度、切块数、尝试次数、错误、取消标记） |
+| POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试；其他状态 409 |
+| POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 置取消标记，由 worker 清理切块；终态 409 |
+| POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
+| POST | `/api/knowledge/search` | 直接检索可读知识库：`{kb_ids, query, top_k?}`（`kb_ids` 非空，`top_k` 1-10，默认 `AGENT_KB_SEARCH_TOP_K`）；按相似度返回 `{chunks}`（含 `filename`、`heading_path`、`content`、`score` 等）；需 `can_read` 权限；embedding 未配置/不可用返回 503 |
+| GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
+
+出错时的约定：未带令牌或令牌失效返回 401；连不上 Hub Server 或 Hub Server 返回协议错误返回 502；工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
+
+### Agent Runtime
+
+所有接口除 `/health` 外都要求 `Authorization: Bearer <access_token>`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, approval?}` |
+| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
+| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史 |
+| GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
+| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
+| GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
+| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/成本/耗时聚合 |
+| GET / POST | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表 / 手动创建（`{label?}`） |
+| POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
+| GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
+| POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve\|reject, reason?}`，恢复图并返回统一 run 结果 |
+| GET | `/api/agents/<name>/chat/<sid>/context` | 上下文占用、阈值与 active 摘要；压缩在下一次模型调用前自动执行，无手动压缩接口 |
+| GET / POST | `/api/memories` | 当前用户 memory 列表 / 手动新增 |
+| PATCH / DELETE | `/api/memories/<id>` | 编辑/启停 / 删除 |
+| GET / PATCH | `/api/memories/settings` | 记忆总开关 |
+| GET | `/api/resume/list` | 当前用户简历列表，`?limit=<n>` 可选；返回 `{"success": true, "data": […]}` |
+| GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
+| DELETE | `/api/resume/<id>` | 删除简历 |
+| GET | `/health` | 健康检查（免鉴权） |
+
+### 工作区接口
+
+全部要求 Bearer 令牌，按所有者隔离；跨用户或管理员访问他人工作区一律 404，管理员不因角色获得隐式访问。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/workspaces` | 工作区列表，含 `is_default`、`session_count`、`bytes`、`file_count`；首次调用懒创建默认工作区 |
+| POST | `/api/workspaces` | 创建 `{name}`；名称在用户内大小写不敏感唯一 |
+| PATCH | `/api/workspaces/<id>` | 重命名 `{name}`（默认工作区也可改名） |
+| DELETE | `/api/workspaces/<id>` | 永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count`；`title` 优先为已存 AI 标题，缺失时回退首条用户消息 |
+| GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项，默认根目录 |
+| POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
+| GET | `/api/workspaces/<id>/files/content?path=` | 下载文件（附 `Content-Disposition: attachment` + `nosniff`） |
+| DELETE | `/api/workspaces/<id>/files?path=&recursive=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根 |
+
+工作区错误码：`workspace_not_found`（404）、`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
+
+补充约定：
+
+- 会话列表与元数据标题优先取 `sessions.title`（AI 生成或手动改名），为空时回退首条 user 消息的空白归一化截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序，标题不参与排序。移动会话不改变标题；自动生成使用 `WHERE title IS NULL` 条件写入，不覆盖已有/手动标题。
+- 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
+- 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。
+
+出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；访问他人的会话或工作区一律 404（不区分“不存在”与“非本人”）。

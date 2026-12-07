@@ -37,7 +37,7 @@ agent-runtime/agent_runtime/
 |---|---|---|
 | `chat` | 无（绑定知识库/技能后追加 `search_knowledge` / `load_skill`） | 日常聊天，多轮上下文；支持会话知识库与技能 |
 | `resume` | `save_resume` / `list_resumes`（静态 schema）；绑定后追加知识库/技能工具 | 简历助手，返回 `suggested_actions`；支持会话知识库与技能 |
-| `general` | Tool Bridge动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
+| `general` | Tool Bridge 动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
 | `executor` | Tool Bridge工具，默认 deny `delete_resume` | 按计划执行 |
 | `planning` | 只读工具 + `delegate` / `handoff` | 先规划再交给 executor |
@@ -129,13 +129,7 @@ Tool Bridge 的 `McpClient` 异步方法（`list_tools` / `call_tool`）在进�
 不再需要后台事件循环线程。每个 uvicorn worker 独立一个池，总连接数约为
 `workers × MCP_POOL_MAX_SESSIONS`。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `MCP_POOL_MAX_SESSIONS` | `100` | 单 worker 会话池上限；`0` = 关闭复用（每次新建） |
-| `MCP_POOL_IDLE_SECONDS` | `300` | 空闲会话回收秒数 |
-| `MCP_POOL_MAX_PER_TOKEN` | `1` | 每个 `(URL, token)` 的最大会话数 |
-
-token 只以 SHA-256 哈希作为池键，不写入日志。
+`MCP_POOL_MAX_SESSIONS`、`MCP_POOL_IDLE_SECONDS`、`MCP_POOL_MAX_PER_TOKEN` 的默认值与说明见 [`operations.md`](operations.md#环境变量)。token 只以 SHA-256 哈希作为池键，不写入日志。
 
 ### 3.3 编排流程
 
@@ -319,24 +313,7 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
   `ok=false` 观察，聊天 / 知识库 / 技能主流程继续可用；**不会静默回退到进程内执行**，
   也不允许在未配置 sandbox URL 时启用工作区工具（启动失败）。
 
-配置（compose 已注入）：
-
-| 变量 | 服务 | 默认 | 说明 |
-|---|---|---|---|
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | agent-runtime | `false` | 总开关；开启后走 sandbox |
-| `AGENT_WORKSPACE_SANDBOX_URL` | agent-runtime | 无（compose `http://sandbox:8000`） | sandbox 内部 API 地址 |
-| `AGENT_WORKSPACE_SANDBOX_TOKEN` | agent-runtime | 无 | 内部令牌，须与 `SANDBOX_TOKEN` 一致 |
-| `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | agent-runtime | `30` | 调用 sandbox 的 HTTP 超时（秒） |
-| `SANDBOX_TOKEN` | sandbox | `change-me-in-production` | 内部服务令牌；生产必须改随机值 |
-| `SANDBOX_IMAGE` | sandbox | `agent-hub-sandbox:local` | 工作区容器固定镜像 |
-| `WORKSPACE_VOLUME` | sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按 `(user_id, workspace_id)` 挂子目录） |
-| `SANDBOX_MAX_CONTAINERS` | sandbox | `20` | 工作区容器上限 |
-| `SANDBOX_IDLE_SECONDS` | sandbox | `900` | 空闲回收秒数 |
-| `SANDBOX_MEMORY_MB` | sandbox | `256` | 每容器内存上限 |
-| `SANDBOX_CPUS` | sandbox | `1` | 每容器 CPU 上限 |
-| `SANDBOX_PIDS_LIMIT` | sandbox | `128` | 每容器进程数上限 |
-| `SANDBOX_EXEC_TIMEOUT` | sandbox | `30` | 单次执行超时（秒） |
-| `SANDBOX_OUTPUT_LIMIT` | sandbox | `65536` | 输出截断字节数 |
+配置（compose 已注入）：工作区与 sandbox 相关变量的默认值和说明见 [`operations.md`](operations.md#环境变量)。
 
 > 仍非 VM/Firecracker 级多租户隔离；无网络的容器无法 `curl`/`wget`/访问外部服务，
 > 需要联网的操作应改用 Tool Bridge / MCP 工具。
@@ -367,120 +344,24 @@ facade：把 `user_id`、`workspace_id`（必填；`session_id` 仅用于审计�
 
 ## 7. 环境变量
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `AGENT_WORKSPACE_ROOT` | `/tmp/agent-hub-workspaces` | 工作区根目录，布局 `<user_id>/workspaces/<workspace_id>`；compose 挂卷 |
-| `AGENT_WORKSPACE_TOOLS_ENABLED` | `false` | 工作区工具总开关；开启后由 sandbox 工作区容器执行 |
-| `AGENT_WORKSPACE_SANDBOX_URL` | 无（compose `http://sandbox:8000`） | sandbox 内部工具 API 地址；启用工作区工具时必填 |
-| `AGENT_WORKSPACE_SANDBOX_TOKEN` | 无 | 内部服务令牌，须与 sandbox 的 `SANDBOX_TOKEN` 一致 |
-| `AGENT_WORKSPACE_SANDBOX_TIMEOUT` | `30` | 调用 sandbox 的 HTTP 超时（秒） |
-| `AGENT_RETENTION_DAYS` | `30` | 运行/事件/文件/过期会话数据保留天数；不删除仍存在的用户工作区 |
-| `AGENT_MAX_FILE_BYTES` | `1048576` | 单文件上限 |
-| `AGENT_MAX_WORKSPACE_BYTES` | `20971520` | 单工作区总量上限 |
-| `AGENT_MAX_WORKSPACE_FILES` | `1000` | 单工作区文件数上限 |
-| `AGENT_TERMINAL_TIMEOUT` | `30` | 终端命令超时秒数 |
-| `AGENT_TERMINAL_OUTPUT_LIMIT` | `65536` | 终端输出截断字节数 |
-| `AGENT_TOOL_CACHE_TTL` | `60` | 工具发现缓存秒数 |
-| `AGENT_MAX_DELEGATE_DEPTH` | `2` | delegate 最大深度 |
-| `AGENT_MAX_TOTAL_LLM_CALLS` | `32` | 单次编排总模型调用上限 |
-| `AGENT_MAX_HANDOFFS` | `3` | 单次编排 handoff 上限 |
-| `AGENT_SESSION_TITLE_ENABLED` | `true` | 首轮成功运行后是否用当前模型自动生成会话标题；关闭时不调用标题模型，回退与手动改名仍可用 |
-| `AGENT_SESSION_TITLE_MAX_CHARS` | `30` | 自动生成标题的最大字符数（≥1）；手动改名固定允许 trim 后 1..80 字符 |
-| `AGENT_SESSION_TITLE_TIMEOUT` | `10` | 标题生成调用的超时秒数（≥1）；超时/失败保留首条消息回退，不返回 5xx |
-| `AGENT_MAX_SESSION_SKILLS` | `10` | 单会话最多绑定技能数 |
-| `AGENT_SKILL_INLINE_BYTES` | `16384` | 技能正文内联 prompt 的字节预算；`0` = 全部按需 `load_skill` |
-| `AGENT_SKILL_BODY_BYTES` | `65536` | 单个 SKILL.md 正文上限 |
-| `AGENT_SKILL_MAX_PACKAGE_BYTES` | `5242880` | 技能包（zip）上限 |
-| `AGENT_SKILL_MAX_FILE_BYTES` | `1048576` | 技能包单文件上限 |
-| `AGENT_SKILL_MAX_FILES` | `50` | 技能包文件数上限 |
-| `AGENT_SKILL_MAX_UNCOMPRESSED_BYTES` | `10485760` | 技能包解压后总大小上限 |
-| `AGENT_EMBEDDING_BASE_URL` | 空 | 可选 embedding 服务地址（如 `http://ollama:11434/v1`）；空 = 知识库不可用，但启动不阻塞 |
-| `AGENT_EMBEDDING_API_KEY` | 空 | embedding API Key（Ollama 不需要） |
-| `AGENT_EMBEDDING_MODEL` | `bge-m3` | embedding 模型名 |
-| `AGENT_EMBEDDING_DIM` | `1024` | BGE-M3 向量维度 |
-| `AGENT_EMBEDDING_TIMEOUT` | `180` | 单次 embedding 超时（首次冷启动可能几十秒） |
-| `AGENT_EMBEDDING_BATCH_SIZE` | `32` | 入库时每批文本数 |
-| `AGENT_MAX_SESSION_KBS` | `5` | 单会话最多绑定知识库数 |
-| `AGENT_KB_CHUNK_CHARS` | `800` | 切块字符数 |
-| `AGENT_KB_CHUNK_OVERLAP` | `120` | 硬切重叠字符数 |
-| `AGENT_KB_SEARCH_TOP_K` | `5` | 默认检索片段数 |
-| `AGENT_KB_SEARCH_MIN_SCORE` | `0.2` | 余弦相似度阈值 |
-| `AGENT_KB_MAX_DOCUMENT_BYTES` | `20971520` | 单文档上限（20MB） |
-| `AGENT_KB_MAX_CHUNKS` | `5000` | 单文档切块上限 |
-| `AGENT_KB_PDF_MAX_PAGES` | `500` | PDF 页数上限 |
-| `AGENT_KB_SHEET_MAX_ROWS` | `2000` | 每 sheet / 表格行数上限 |
-| `AGENT_KB_SHEET_MAX_COLS` | `50` | 每行/列上限 |
-| `AGENT_KB_MAX_SHEETS` | `50` | 单工作簿 sheet 数上限 |
-| `AGENT_KB_DOCX_MAX_BLOCKS` | `20000` | Word 段落/表格块上限 |
-| `AGENT_KB_BATCH_MAX_FILES` | `10` | 单次异步入库最多文件数 |
-| `AGENT_KB_BATCH_MAX_BYTES` | `20971520` | 单次异步入库总字节上限（20MB） |
-| `AGENT_KB_WORKER_POLL_SECONDS` | `2` | worker 空队列轮询间隔 |
-| `AGENT_KB_JOB_STALE_SECONDS` | `1800` | running 任务超过该秒数视为超时并失败 |
+Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](operations.md#环境变量)，本文件不再保留重复表格。工作区、审批、memory、会话标题、上下文、技能、知识库与 embedding 相关变量都在该表中。
 
 ## 8. API
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/agents` | 列出启用 agent、工具名与 `capabilities`（如 `skills`） |
-| POST | `/api/agents/<name>/chat` | `{message, session_id?, workspace_id?, skill_ids?, kb_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致 |
-| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
-| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
-| PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400 `invalid_title`，跨用户/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 消息历史 |
-| GET/PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型覆盖 |
-| GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
-| POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行 |
-| GET | `/api/agents/<name>/chat/<sid>/events?after_id=&limit=` | 事件回放 |
-| GET | `/api/agents/<name>/chat/<sid>/usage` | 用量聚合 |
-| GET/POST | `/api/skills` | 技能列表 / 上传 `SKILL.md` 或 zip |
-| GET/PATCH/DELETE | `/api/skills/<id>` | 详情 / 元数据 / 删除 |
-| GET | `/api/skills/<id>/files/<path>` | 读取 UTF-8 附属资源 |
-| POST | `/api/skills/<id>/publish` | 管理员发布共享副本 |
-| POST | `/api/skills/<id>/fork` | 把共享技能复制为私有 |
-| GET/POST | `/api/knowledge/bases` | 知识库列表 / 创建（管理员可建共享） |
-| GET/PATCH/DELETE | `/api/knowledge/bases/<id>` | 详情（含文档）/ 改名与启停 / 删除 |
-| POST | `/api/knowledge/bases/<id>/documents/jobs` | 异步多文件上传（multipart `files`），返回 202 `{jobs, skipped}` |
-| POST | `/api/knowledge/bases/<id>/documents` | 兼容同步单文件上传，立即切块 + embedding |
-| DELETE | `/api/knowledge/bases/<id>/documents/<doc_id>` | 删除文档与切块 |
-| GET | `/api/knowledge/jobs` | 任务列表，支持 status/kb_id/q/limit/offset，返回总数 |
-| GET | `/api/knowledge/jobs/<job_id>` | 任务详情（进度、切块数、attempts、error、cancel_requested） |
-| POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试，其他状态 409 |
-| POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 请求取消；终态 409 |
-| POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
-| POST | `/api/knowledge/search` | 直接检索可读知识库 `{kb_ids, query, top_k?}`，返回 `{chunks}`；需 `can_read`，embedding 不可用返回 503 |
-| GET | `/api/knowledge/status` | embedding 是否配置（不发起网络请求） |
+完整的 Hub Server / Tool Bridge / Agent Runtime / 工作区接口与错误约定见 [`api-reference.md`](api-reference.md)。本节只保留与 agent 运行时设计直接相关的说明。
 
-`chat` / `resume` 现已开启知识库与技能：统一入口 `POST /api/agents/<name>/chat` 接受
-`kb_ids` / `skill_ids`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
+`chat` / `resume` 现已开启知识库与技能：统一入口 `POST /api/agents/<name>/chat` 接受 `kb_ids` / `skill_ids`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
+
+运行时补充说明：
+
+- **鉴权是透传的**：agent 自己不签发令牌，每个请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
+- **工具调用经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
+- **模型配置**：优先用 `/settings` 保存的全局配置（存 Hub Server 的库，单份）；未配置时回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按“全局配置 + 会话覆盖”解析（经 Tool Bridge 转发、5 秒内存缓存），保存后即时生效，无需重启。
+- **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，提示去 `/settings` 配置（这是“运行期可配”后的语义变化）。
 
 ### 工作区接口
 
-所有接口要求 Bearer 令牌，并按工作区所有者隔离；跨用户或不存在统一 404（不泄漏存在性）。
-**管理员不因管理员身份获得他人私有工作区或其文件的隐式访问**。
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/workspaces` | 工作区列表，含 `is_default`、`session_count`、`bytes`、`file_count`；首次调用懒创建默认工作区 |
-| POST | `/api/workspaces` | 创建 `{name}`，名称在用户内大小写不敏感唯一 |
-| PATCH | `/api/workspaces/<id>` | 重命名 `{name}`；默认工作区也可改名 |
-| DELETE | `/api/workspaces/<id>` | 永久删除；`confirm_name`（体或 query）必须匹配名称，默认工作区 409 |
-| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 会话列表，按 `updated_at desc`，含标题与消息数；标题优先为 `sessions.title`，缺失时回退首条用户消息 |
-| GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项 |
-| POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
-| GET | `/api/workspaces/<id>/files/content?path=` | 下载文件，`Content-Disposition: attachment` + `nosniff` |
-| DELETE | `/api/workspaces/<id>/files?path=&recursive=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根 |
-
-错误码（统一 `{"detail": {"code", "message"}}`）：`workspace_not_found`（404）、
-`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、
-`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、
-`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。
-
-- 会话列表与元数据标题优先取 `sessions.title`（AI 生成或手动改名），为空时回退首条 user 消息的
-  空白归一化截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序，标题不参与排序。
-  移动会话不改变标题；自动生成使用 `WHERE title IS NULL` 条件写入，不覆盖已有/手动标题。
-- 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
-- 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，
-  DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。
+工作区接口、错误码、标题回退、配额与删除级联的完整说明见 [`api-reference.md`](api-reference.md#工作区接口)。
 
 ### LangGraph 运行时与新增能力
 
@@ -534,7 +415,7 @@ docker compose logs -f agent-runtime
 - 重启后保留数据：`db-data`（数据库）与 `agent-runtime-workspaces`（工作区）都是命名卷。
 - 受限网络（代理/自签名 CA/私有 npm 源）构建 gateway 时，给 `docker build` 传
   `NODE_USE_ENV_PROXY=1`、`PROXY_CA_CERT_B64`、`NPM_REGISTRY`；普通环境不用。
-  具体命令见根 README「Docker Compose 部署」。
+  具体命令见 [`operations.md`](operations.md#docker-compose-部署)。
 
 ### 9.2 本地开发
 
