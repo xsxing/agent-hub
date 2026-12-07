@@ -69,6 +69,7 @@ def make_agent(executor=None) -> AgentSpec:
         suggest_actions=True,
         skills_enabled=True,
         knowledge_enabled=True,
+        web_search_enabled=True,
     )
 
 

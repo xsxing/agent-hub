@@ -35,8 +35,8 @@ agent-runtime/agent_runtime/
 
 | name | 工具 | 说明 |
 |---|---|---|
-| `chat` | 无（绑定知识库/技能后追加 `search_knowledge` / `load_skill`） | 日常聊天，多轮上下文；支持会话知识库与技能 |
-| `resume` | `save_resume` / `list_resumes`（静态 schema）；绑定后追加知识库/技能工具 | 简历助手，返回 `suggested_actions`；支持会话知识库与技能 |
+| `chat` | 无（绑定知识库/技能后追加 `search_knowledge` / `load_skill`；开启联网搜索后追加 `web_search` / `read_url`） | 日常聊天，多轮上下文；支持会话知识库、技能与联网搜索 |
+| `resume` | `save_resume` / `list_resumes`（静态 schema）；绑定后追加知识库/技能工具；开启联网搜索后追加 `web_search` / `read_url` | 简历助手，返回 `suggested_actions`；支持会话知识库、技能与联网搜索 |
 | `general` | Tool Bridge 动态发现的全部 MCP 工具，默认 deny `delete_resume`；支持会话技能与知识库 | 通用助手 |
 | `planner` | 只读：`list_resumes` / `get_resume` | 产出计划 |
 | `executor` | Tool Bridge工具，默认 deny `delete_resume` | 按计划执行 |
@@ -178,6 +178,10 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 user 消息的空白归一化截断（无消息为“新会话”），因此旧会话无需回填即可继续使用。标题不参与会话排序，
 也不随 checkpoint 回退。
 
+`sessions.web_search_enabled` 是 NOT NULL 布尔列（默认 `false`），保存会话级联网搜索开关。
+历史会话迁移后自动为关闭；provider 是否可用在每次运行时按模型配置与环境变量重新解析，
+不把“开关为 true”当成“本次一定会联网”。
+
 ### 3.5 技能加载
 
 用户通过 `/skills` 页面上传 `SKILL.md` 或 zip 技能包；技能按用户隔离，管理员可以
@@ -244,6 +248,47 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 - 任务中心：`/knowledge/tasks` 支持状态/知识库/文件名筛选、limit/offset 分页、进度/错误/尝试次数、
   3s 轮询（页面隐藏暂停）、单条/批量重试/取消和跳转知识库。
 - 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。
+
+### 3.7 联网搜索（web_search / read_url）
+
+联网搜索是 `chat` 与 `resume` 的会话级能力，默认关闭；开启后由运行时追加两个只读工具。
+搜索 provider 与对话模型解耦，按以下顺序选择（`AGENT_WEB_SEARCH_PROVIDER`，默认 `auto`）：
+
+1. `auto`：对话模型是 DeepSeek（`provider=deepseek`，或 `custom` 且 base URL 为
+   `https://api.deepseek.com`）且有 DeepSeek Key → **DeepSeek Search/Fetch**；
+2. 否则配置了 Tavily Key → **Tavily Search/Extract**；
+3. 都没有 → 不显示入口、不注入工具。
+
+`AGENT_WEB_SEARCH_PROVIDER=deepseek|tavily` 可强制指定；`AGENT_WEB_SEARCH_ENABLED=false`
+关闭全部联网搜索。DeepSeek Key 解析顺序：`AGENT_WEB_SEARCH_DEEPSEEK_API_KEY` →
+当前 DeepSeek 模型 Key（仅 DeepSeek 对话）→ `DEEPSEEK_API_KEY`；Tavily 只使用
+`AGENT_WEB_SEARCH_TAVILY_API_KEY` / `TAVILY_API_KEY`，不会复用对话模型 Key。
+
+工具：
+
+- `web_search(query, count?)`：调用当前 provider 的搜索接口，返回带编号的标题、URL、摘要，
+  以及提供方返回的日期/站点/相关度/权威度。`count` 限制在 1–10。
+- `read_url(url)`：只接受 http/https、无用户名密码、≤8192 字符的 URL；返回截断后的
+  Markdown 正文，超出 `AGENT_WEB_FETCH_MAX_CHARS` 时注明已截断。
+
+DeepSeek 对应 `POST /v1/tools/search` 与 `/v1/tools/fetch`；Tavily 对应
+`POST /search`（`search_depth=basic`、不取 `raw_content`）与 `/extract`
+（`extract_depth=basic`、`format=markdown`）。Tavily 不返回标题时，从正文首个
+Markdown 标题提取，取不到用 URL。
+
+会话开关：
+
+- `POST /api/agents/{chat|resume}/chat` 可带 `web_search: true|false`；新会话据此初始化，
+  已有会话显式提供则更新。
+- `GET/PATCH /api/agents/<name>/chat/<sid>/resources` 返回/接受 `web_search`；
+  只提交 `web_search` 也合法。
+- `GET /api/agents` 的 `capabilities.web_search` 表示“agent 支持且当前 provider 可用”；
+  `general` / `planning` 等其他 agent 不支持，PATCH 返回 400 `web_search_not_supported`。
+
+安全与降级：搜索/抓取失败只返回可读工具错误，会话继续；事件与 `Observation.meta`
+不落 API Key、Authorization 头、摘要全文或网页正文。未开启或 provider 不可用时运行
+不发起任何搜索/抓取请求。费用方面，DeepSeek 约 $0.75/千次成功请求，Tavily 每月
+1000 免费 credits、之后约 $0.008/credit；会话默认关闭以控制成本。
 
 ## 4. 数据表（Alembic）
 
@@ -350,7 +395,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 
 完整的 Hub Server / Tool Bridge / Agent Runtime / 工作区接口与错误约定见 [`api-reference.md`](api-reference.md)。本节只保留与 agent 运行时设计直接相关的说明。
 
-`chat` / `resume` 现已开启知识库与技能：统一入口 `POST /api/agents/<name>/chat` 接受 `kb_ids` / `skill_ids`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
+`chat` / `resume` 现已开启知识库、技能与联网搜索：统一入口 `POST /api/agents/<name>/chat` 接受 `kb_ids` / `skill_ids` / `web_search`；旧的 `/api/chat`、`/api/resume/chat` 已移除。
 
 运行时补充说明：
 

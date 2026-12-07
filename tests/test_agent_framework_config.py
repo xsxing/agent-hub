@@ -37,6 +37,17 @@ def _clear(monkeypatch):
         "AGENT_SESSION_TITLE_ENABLED",
         "AGENT_SESSION_TITLE_MAX_CHARS",
         "AGENT_SESSION_TITLE_TIMEOUT",
+        "AGENT_WEB_SEARCH_ENABLED",
+        "AGENT_WEB_SEARCH_PROVIDER",
+        "AGENT_WEB_SEARCH_DEEPSEEK_API_KEY",
+        "AGENT_WEB_SEARCH_DEEPSEEK_BASE_URL",
+        "AGENT_WEB_SEARCH_TAVILY_API_KEY",
+        "AGENT_WEB_SEARCH_TAVILY_BASE_URL",
+        "TAVILY_API_KEY",
+        "AGENT_WEB_SEARCH_TIMEOUT",
+        "AGENT_WEB_SEARCH_COUNT",
+        "AGENT_WEB_SEARCH_MAX_COUNT",
+        "AGENT_WEB_FETCH_MAX_CHARS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -74,6 +85,16 @@ def test_defaults(monkeypatch):
     assert settings.session_title_enabled is True
     assert settings.session_title_max_chars == 30
     assert settings.session_title_timeout == 10
+    assert settings.web_search_enabled is True
+    assert settings.web_search_provider == "auto"
+    assert settings.web_search_deepseek_api_key == ""
+    assert settings.web_search_deepseek_base_url == "https://api.deepseek.com"
+    assert settings.web_search_tavily_api_key == ""
+    assert settings.web_search_tavily_base_url == "https://api.tavily.com"
+    assert settings.web_search_timeout == 15
+    assert settings.web_search_count == 5
+    assert settings.web_search_max_count == 10
+    assert settings.web_fetch_max_chars == 12000
 
 
 @pytest.mark.parametrize(
@@ -223,3 +244,79 @@ def test_asset_limits_must_be_positive(monkeypatch, name):
     monkeypatch.setenv(name, "0")
     with pytest.raises(ConfigError, match=name):
         Settings.from_env()
+
+
+def test_web_search_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_WEB_SEARCH_ENABLED", "false")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_PROVIDER", "Tavily")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_DEEPSEEK_API_KEY", "ds-key")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_DEEPSEEK_BASE_URL", "https://ds.example/")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_TAVILY_API_KEY", "tvly-key")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_TAVILY_BASE_URL", "https://tvly.example/")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_TIMEOUT", "9")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_COUNT", "3")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_MAX_COUNT", "7")
+    monkeypatch.setenv("AGENT_WEB_FETCH_MAX_CHARS", "2048")
+    settings = Settings.from_env()
+    assert settings.web_search_enabled is False
+    assert settings.web_search_provider == "tavily"
+    assert settings.web_search_deepseek_api_key == "ds-key"
+    assert settings.web_search_deepseek_base_url == "https://ds.example"
+    assert settings.web_search_tavily_api_key == "tvly-key"
+    assert settings.web_search_tavily_base_url == "https://tvly.example"
+    assert settings.web_search_timeout == 9
+    assert settings.web_search_count == 3
+    assert settings.web_search_max_count == 7
+    assert settings.web_fetch_max_chars == 2048
+
+
+def test_web_search_tavily_key_falls_back_to_generic_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("TAVILY_API_KEY", "generic-tvly")
+    assert Settings.from_env().web_search_tavily_api_key == "generic-tvly"
+
+    monkeypatch.setenv("AGENT_WEB_SEARCH_TAVILY_API_KEY", "prefixed-tvly")
+    assert Settings.from_env().web_search_tavily_api_key == "prefixed-tvly"
+
+
+def test_invalid_web_search_provider(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_WEB_SEARCH_PROVIDER", "bing")
+    with pytest.raises(ConfigError, match="AGENT_WEB_SEARCH_PROVIDER"):
+        Settings.from_env()
+
+
+def test_web_search_count_cannot_exceed_max(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_WEB_SEARCH_COUNT", "11")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_MAX_COUNT", "10")
+    with pytest.raises(ConfigError, match="AGENT_WEB_SEARCH_COUNT"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AGENT_WEB_SEARCH_TIMEOUT",
+        "AGENT_WEB_SEARCH_COUNT",
+        "AGENT_WEB_SEARCH_MAX_COUNT",
+        "AGENT_WEB_FETCH_MAX_CHARS",
+    ],
+)
+def test_web_search_limits_must_be_positive(monkeypatch, name):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
+
+
+def test_web_search_count_upper_bounds(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_WEB_SEARCH_COUNT", "11")
+    monkeypatch.setenv("AGENT_WEB_SEARCH_MAX_COUNT", "10")
+    with pytest.raises(ConfigError, match="AGENT_WEB_SEARCH_COUNT"):
+        Settings.from_env()
+
+    monkeypatch.setenv("AGENT_WEB_SEARCH_COUNT", "10")
+    assert Settings.from_env().web_search_count == 10

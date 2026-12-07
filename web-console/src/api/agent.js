@@ -2,15 +2,19 @@
 import { request } from "../api";
 
 /**
- * 构造聊天请求体：仅在传入了数组时才附加 skill_ids / kb_ids。
- * 未选择资源时保持与原行为一致——请求体不含这两个字段。
+ * 构造聊天请求体：仅在传入了数组时才附加 skill_ids / kb_ids，
+ * 仅在显式传入布尔值时才附加 web_search。
+ * 未选择资源时保持与原行为一致——请求体不含这些字段。
  */
-function buildChatBody(sessionId, message, extra = {}) {
+export function buildChatBody(sessionId, message, extra = {}) {
   const body = {};
   if (sessionId) body.session_id = sessionId;
   body.message = message;
   if (extra && Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (extra && Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  if (extra && typeof extra.web_search === "boolean") {
+    body.web_search = extra.web_search;
+  }
   // 工作区归属（design.md D3）：新会话首次发送时带 workspace_id；
   // 已有会话由后端校验必须与所属工作区一致。
   if (extra && typeof extra.workspace_id === "string" && extra.workspace_id) {
@@ -88,6 +92,7 @@ export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   const body = sessionId ? { session_id: sessionId, message } : { message };
   if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  if (typeof extra.web_search === "boolean") body.web_search = extra.web_search;
   // 工作区归属：新会话首次发送时带 workspace_id（design.md D3）
   if (typeof extra.workspace_id === "string" && extra.workspace_id) {
     body.workspace_id = extra.workspace_id;
@@ -98,7 +103,7 @@ export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   });
 }
 
-/** GET /api/agents/<name>/chat/<sid>/resources → {skill_ids, skills} */
+/** GET /api/agents/<name>/chat/<sid>/resources → {skill_ids, skills, kb_ids, knowledge_bases, web_search} */
 export function getAgentResources(agent, sessionId) {
   return request(
     `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`
@@ -109,7 +114,7 @@ export function getAgentResources(agent, sessionId) {
  * PATCH /api/agents/<name>/chat/<sid>/resources（会话级资源绑定）
  *
  * resources 支持两种形式：
- * - `{ skillIds, kbIds }`：只提交实际提供的数组（可只提交其中一个）；
+ * - `{ skillIds, kbIds, webSearch }`：只提交实际提供的字段；
  * - 技能 id 数组（旧调用形式）：等价于 `{ skillIds: resources }`。
  * 未提供的字段不会进入请求体。
  */
@@ -124,8 +129,13 @@ export function updateAgentResources(agent, sessionId, resources) {
     const kbIds = Array.isArray(resources.kbIds)
       ? resources.kbIds
       : resources.kb_ids;
+    const webSearch =
+      typeof resources.webSearch === "boolean"
+        ? resources.webSearch
+        : resources.web_search;
     if (Array.isArray(skillIds)) body.skill_ids = skillIds;
     if (Array.isArray(kbIds)) body.kb_ids = kbIds;
+    if (typeof webSearch === "boolean") body.web_search = webSearch;
   }
   return request(
     `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`,

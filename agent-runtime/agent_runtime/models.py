@@ -77,6 +77,10 @@ class ChatSession(Base):
     # 会话级模型覆盖（None = 用全局配置）；只覆盖 model 与思考等级
     model_override: Mapped[str | None] = mapped_column(Text, nullable=True)
     effort_override: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 会话级联网搜索开关；默认关闭，provider 可用性在运行时判断
+    web_search_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
     # AI 生成或用户手动设置的会话标题；None 时读取侧回退到首条用户消息
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
@@ -98,6 +102,7 @@ class ChatSession(Base):
             "workspace_id": self.workspace_id,
             "model_override": self.model_override,
             "effort_override": self.effort_override,
+            "web_search_enabled": self.web_search_enabled,
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,

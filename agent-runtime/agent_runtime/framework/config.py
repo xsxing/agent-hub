@@ -137,11 +137,53 @@ class Settings:
     embedding_timeout: int = 180
     embedding_batch_size: int = 32
 
+    # 联网搜索：provider 与对话模型解耦。DeepSeek 模型默认 DeepSeek Search/Fetch；
+    # 其他模型在配置 Tavily 后使用 Tavily Search/Extract。
+    web_search_enabled: bool = True
+    web_search_provider: str = "auto"
+    web_search_deepseek_api_key: str = ""
+    web_search_deepseek_base_url: str = "https://api.deepseek.com"
+    web_search_tavily_api_key: str = ""
+    web_search_tavily_base_url: str = "https://api.tavily.com"
+    web_search_timeout: int = 15
+    web_search_count: int = 5
+    web_search_max_count: int = 10
+    web_fetch_max_chars: int = 12000
+
     @classmethod
     def from_env(cls) -> Settings:
         asset_signing_key = _env_str("AGENT_ASSET_SIGNING_KEY", cls.asset_signing_key)
         if not asset_signing_key:
             asset_signing_key = derive_signing_key(os.environ.get("JWT_SECRET", ""))
+
+        web_search_provider = (
+            _env_str("AGENT_WEB_SEARCH_PROVIDER", cls.web_search_provider).strip().lower()
+        )
+        if web_search_provider not in ("auto", "deepseek", "tavily"):
+            raise ConfigError(
+                "AGENT_WEB_SEARCH_PROVIDER 只能是 auto/deepseek/tavily，"
+                f"收到 {web_search_provider!r}"
+            )
+        web_search_count = _env_int(
+            "AGENT_WEB_SEARCH_COUNT",
+            cls.web_search_count,
+            minimum=1,
+            maximum=10,
+        )
+        web_search_max_count = _env_int(
+            "AGENT_WEB_SEARCH_MAX_COUNT",
+            cls.web_search_max_count,
+            minimum=1,
+            maximum=10,
+        )
+        if web_search_count > web_search_max_count:
+            raise ConfigError("AGENT_WEB_SEARCH_COUNT 不能大于 AGENT_WEB_SEARCH_MAX_COUNT")
+        # Tavily 的 Key 允许使用通用变量名；显式 AGENT_ 前缀优先。
+        tavily_api_key = _env_str(
+            "AGENT_WEB_SEARCH_TAVILY_API_KEY",
+            _env_str("TAVILY_API_KEY", cls.web_search_tavily_api_key),
+        )
+
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
             workspace_tools_enabled=_env_bool(
@@ -228,4 +270,25 @@ class Settings:
             embedding_dim=_env_int("AGENT_EMBEDDING_DIM", cls.embedding_dim),
             embedding_timeout=_env_int("AGENT_EMBEDDING_TIMEOUT", cls.embedding_timeout),
             embedding_batch_size=_env_int("AGENT_EMBEDDING_BATCH_SIZE", cls.embedding_batch_size),
+            web_search_enabled=_env_bool("AGENT_WEB_SEARCH_ENABLED", cls.web_search_enabled),
+            web_search_provider=web_search_provider,
+            web_search_deepseek_api_key=_env_str(
+                "AGENT_WEB_SEARCH_DEEPSEEK_API_KEY", cls.web_search_deepseek_api_key
+            ),
+            web_search_deepseek_base_url=_env_str(
+                "AGENT_WEB_SEARCH_DEEPSEEK_BASE_URL",
+                cls.web_search_deepseek_base_url,
+            ).rstrip("/"),
+            web_search_tavily_api_key=tavily_api_key,
+            web_search_tavily_base_url=_env_str(
+                "AGENT_WEB_SEARCH_TAVILY_BASE_URL", cls.web_search_tavily_base_url
+            ).rstrip("/"),
+            web_search_timeout=_env_int(
+                "AGENT_WEB_SEARCH_TIMEOUT", cls.web_search_timeout, minimum=1
+            ),
+            web_search_count=web_search_count,
+            web_search_max_count=web_search_max_count,
+            web_fetch_max_chars=_env_int(
+                "AGENT_WEB_FETCH_MAX_CHARS", cls.web_fetch_max_chars, minimum=1
+            ),
         )

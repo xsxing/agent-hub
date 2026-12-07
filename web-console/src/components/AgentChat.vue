@@ -6,6 +6,7 @@ import MessageBubble from "./MessageBubble.vue";
 import SessionModelControls from "./SessionModelControls.vue";
 import SkillPicker from "./SkillPicker.vue";
 import KnowledgePicker from "./KnowledgePicker.vue";
+import WebSearchToggle from "./WebSearchToggle.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
@@ -18,6 +19,7 @@ import {
   sendAgentMessage,
   getAgentMessages,
   getAgentResources,
+  updateAgentResources,
 } from "../api/agent";
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
@@ -41,6 +43,10 @@ const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
 const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
+const webSearchEnabled = computed(() => Boolean(props.capabilities?.web_search));
+const webSearch = ref(false);
+const webSearchSaving = ref(false);
+const webSearchError = ref("");
 const skillHint = ref("");
 
 // `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
@@ -59,6 +65,11 @@ const conversation = useConversation({
     sendAgentMessage(props.agent, sid, message, {
       skill_ids: selectedSkillIds.value,
       kb_ids: selectedKbIds.value,
+      // 新会话随首条消息提交；已有会话的切换已经 PATCH 到资源接口，
+      // 不再重复携带，避免资源尚未读回时把服务端状态覆盖成 false。
+      // 能力不可用时也不提交，由后端保持默认关闭。
+      web_search:
+        sid || !webSearchEnabled.value ? undefined : webSearch.value,
       // 新会话首次发送必须带 workspace_id（design.md D3）
       workspace_id: workspaceStore.selectedWorkspaceId,
     }),
@@ -148,11 +159,15 @@ onMounted(() => {
   if (knowledgeEnabled.value) loadKnowledgeBases();
 });
 
-// 恢复/切换会话后同步该会话已绑定的技能与知识库
-watch(sessionId, async (sid) => {
-  if (!sid || (!skillsEnabled.value && !knowledgeEnabled.value)) return;
+// 恢复/切换会话后同步该会话已绑定的技能、知识库与联网搜索
+async function syncSessionResources(sid) {
+  if (!sid) return;
+  if (!skillsEnabled.value && !knowledgeEnabled.value && !webSearchEnabled.value) {
+    return;
+  }
   try {
     const data = await getAgentResources(props.agent, sid);
+    if (sid !== sessionId.value) return; // 期间切换了会话：丢弃迟到结果
     if (skillsEnabled.value) {
       selectedSkillIds.value = Array.isArray(data.skill_ids)
         ? data.skill_ids
@@ -161,10 +176,52 @@ watch(sessionId, async (sid) => {
     if (knowledgeEnabled.value) {
       selectedKbIds.value = Array.isArray(data.kb_ids) ? data.kb_ids : [];
     }
+    if (webSearchEnabled.value) {
+      webSearch.value = Boolean(data && data.web_search);
+    }
+    webSearchError.value = "";
   } catch {
     // 资源读取失败不阻塞对话
   }
+}
+
+watch(sessionId, (sid) => {
+  if (sid) syncSessionResources(sid);
 });
+
+watch([skillsEnabled, knowledgeEnabled, webSearchEnabled], () => {
+  if (sessionId.value) syncSessionResources(sessionId.value);
+});
+
+// 能力不可用时清掉本地的开启状态，避免新会话误提交 web_search=true
+watch(webSearchEnabled, (enabled) => {
+  if (!enabled) webSearch.value = false;
+});
+
+/** 切换联网搜索：已有会话立即 PATCH；新会话随首条消息提交。 */
+async function onWebSearchToggle(value) {
+  if (!webSearchEnabled.value || webSearchSaving.value) return;
+  const sid = sessionId.value;
+  const previous = webSearch.value;
+  webSearch.value = Boolean(value);
+  webSearchError.value = "";
+  if (!sid) return;
+  webSearchSaving.value = true;
+  try {
+    const data = await updateAgentResources(props.agent, sid, {
+      web_search: webSearch.value,
+    });
+    if (sid !== sessionId.value) return;
+    webSearch.value = Boolean(data && data.web_search);
+  } catch (error) {
+    if (sid !== sessionId.value) return;
+    webSearch.value = previous;
+    webSearchError.value =
+      error && error.message ? error.message : "保存联网搜索失败";
+  } finally {
+    webSearchSaving.value = false;
+  }
+}
 
 watch(
   () => messages.value.length,
@@ -232,6 +289,14 @@ async function submit() {
           :disabled="busy"
           :error="kbError"
         />
+        <WebSearchToggle
+          v-if="webSearchEnabled"
+          :model-value="webSearch"
+          :disabled="busy"
+          :saving="webSearchSaving"
+          :hint="webSearchError"
+          @update:model-value="onWebSearchToggle"
+        />
         <button
           type="button"
           class="btn btn-secondary btn-new"
@@ -244,6 +309,7 @@ async function submit() {
     </header>
 
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
+    <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
 
     <ContextPanel :context="context" :loading="contextLoading" />
     <CheckpointPanel

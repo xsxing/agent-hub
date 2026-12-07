@@ -156,10 +156,22 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 
 ### 主要页面
 
-- `/agents/chat`：统一对话（工作区、会话、模型/思考等级、技能与知识库绑定）。
+- `/agents/chat`：统一对话（工作区、会话、模型/思考等级、技能/知识库绑定与联网搜索开关）。
 - `/resume`：简历工作台。
 - `/skills`、`/knowledge`、`/knowledge/tasks`：技能、知识库与入库任务中心。
 - `/settings`、`/users`：管理员模型配置与用户管理。
+
+### 聊天 / 简历的联网搜索
+
+- 对话页与简历页顶部提供「联网搜索」开关，**默认关闭**，状态随会话保存；关闭时行为与原来完全一致。
+- `AGENT_WEB_SEARCH_PROVIDER=auto`（默认）：DeepSeek 对话模型使用 DeepSeek Search/Fetch；
+  GLM/custom 等模型在配置 Tavily Key 后使用 Tavily Search/Extract。也可显式设为 `deepseek` / `tavily`。
+- 开启后模型可调用 `web_search` / `read_url`，回答应带 Markdown 来源链接；搜索或抓取失败只返回
+  工具错误并继续回答，不阻塞会话。
+- 配置见 `deploy/.env.example` 的 `AGENT_WEB_SEARCH_*` 与 `TAVILY_API_KEY`。DeepSeek 模型可直接
+  复用模型 Key；GLM/custom 需要单独的 Tavily Key。
+- 计费：DeepSeek 约 $0.75/千次成功请求，Tavily 每月 1000 免费 credits、之后约 $0.008/credit；
+  会话默认关闭，只有用户主动开启才会产生调用。
 
 ## 文档索引
 
@@ -169,7 +181,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 | [`docs/api-reference.md`](docs/api-reference.md) | 各服务 REST 接口、MCP 工具/资源/提示、工作区接口、错误约定 |
 | [`docs/operations.md`](docs/operations.md) | Docker Compose 部署、管理员配置、数据库、环境变量、清理、BGE-M3、已知限制 |
 | [`docs/development.md`](docs/development.md) | 依赖与 requirements.txt、pre-commit、测试、新增工具、目录结构 |
-| [`docs/agent-framework.md`](docs/agent-framework.md) | Agent Runtime 内部设计：LangGraph 图、工具、审批、checkpoint、memory、技能与知识库 |
+| [`docs/agent-framework.md`](docs/agent-framework.md) | Agent Runtime 内部设计：LangGraph 图、工具、审批、checkpoint、memory、技能、知识库与联网搜索 |
 | [`docs/async-service-migration.md`](docs/async-service-migration.md) | FastAPI/ASGI 实现约定（错误体、异步会话、线程池边界、测试写法） |
 | [`web-console/README.md`](web-console/README.md) | 前端安装、联调、页面行为与手动验收清单 |
 

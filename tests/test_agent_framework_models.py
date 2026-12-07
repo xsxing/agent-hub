@@ -227,3 +227,50 @@ def test_chat_session_title_is_nullable_and_serialized():
         title="AI 标题",
     )
     assert titled.as_dict()["title"] == "AI 标题"
+
+
+def test_chat_session_web_search_flag_defaults_false_and_serialized():
+    from agent_runtime.models import ChatSession
+    from sqlalchemy import Boolean
+
+    table = ChatSession.__table__
+    assert "web_search_enabled" in table.c
+    assert table.c.web_search_enabled.nullable is False
+    assert isinstance(table.c.web_search_enabled.type, Boolean)
+    assert table.c.web_search_enabled.server_default is not None
+
+    row = ChatSession(
+        session_id="s-1",
+        user_id=7,
+        kind="chat",
+        workspace_id="w-1",
+        web_search_enabled=False,
+    )
+    assert row.as_dict()["web_search_enabled"] is False
+
+    enabled = ChatSession(
+        session_id="s-2",
+        user_id=7,
+        kind="chat",
+        workspace_id="w-1",
+        web_search_enabled=True,
+    )
+    assert enabled.as_dict()["web_search_enabled"] is True
+
+
+def test_web_search_capability_only_on_chat_and_resume_presets():
+    from agent_runtime.framework.presets.chat import CHAT_AGENT
+    from agent_runtime.framework.presets.general import GENERAL_AGENT
+    from agent_runtime.framework.presets.planning import (
+        EXECUTOR_AGENT,
+        PLANNER_AGENT,
+        PLANNING_AGENT,
+    )
+    from agent_runtime.framework.presets.resume import RESUME_AGENT
+
+    assert CHAT_AGENT.web_search_enabled is True
+    assert RESUME_AGENT.web_search_enabled is True
+    assert GENERAL_AGENT.web_search_enabled is False
+    assert PLANNER_AGENT.web_search_enabled is False
+    assert EXECUTOR_AGENT.web_search_enabled is False
+    assert PLANNING_AGENT.web_search_enabled is False

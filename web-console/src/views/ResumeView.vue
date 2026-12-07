@@ -14,6 +14,7 @@ import ResumePreview from "../components/ResumePreview.vue";
 import SessionModelControls from "../components/SessionModelControls.vue";
 import SkillPicker from "../components/SkillPicker.vue";
 import KnowledgePicker from "../components/KnowledgePicker.vue";
+import WebSearchToggle from "../components/WebSearchToggle.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
@@ -33,6 +34,8 @@ import {
   getResumeChatMessages,
   getAgentResources,
   getAgentEvents,
+  listAgents,
+  updateAgentResources,
   listResumes,
   getResume,
   deleteResume,
@@ -60,6 +63,10 @@ const skillError = ref("");
 const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
+const webSearchEnabled = ref(false);
+const webSearch = ref(false);
+const webSearchSaving = ref(false);
+const webSearchError = ref("");
 const skillHint = ref("");
 
 const conversation = useConversation({
@@ -68,7 +75,7 @@ const conversation = useConversation({
   // 新会话首次发送时带 workspace_id（design.md D3）。
   send: (sid, message) =>
     sendResumeChatMessage(sid, message, {
-      ...buildResourceExtra(),
+      ...buildResourceExtra(sid),
       workspace_id: workspaceStore.selectedWorkspaceId,
     }),
   fetchMessages: getResumeChatMessages,
@@ -252,10 +259,14 @@ function toggleCheckpoints() {
   if (showCheckpoints.value) loadCheckpoints();
 }
 
-function buildResourceExtra() {
+function buildResourceExtra(sid) {
   return {
     skill_ids: selectedSkillIds.value,
     kb_ids: selectedKbIds.value,
+    // 新会话随首条消息提交；已有会话的切换已经 PATCH 到资源接口。
+    // 能力不可用时也不提交，由后端保持默认关闭。
+    web_search:
+      sid || !webSearchEnabled.value ? undefined : webSearch.value,
   };
 }
 
@@ -298,7 +309,7 @@ async function loadKnowledgeBases() {
   }
 }
 
-// 恢复/切换会话后同步该会话已绑定的技能与知识库（以服务端绑定为准）
+// 恢复/切换会话后同步该会话已绑定的技能、知识库与联网搜索（以服务端为准）
 watch(sessionId, async (sid) => {
   if (!sid) return;
   try {
@@ -308,10 +319,67 @@ watch(sessionId, async (sid) => {
       ? data.skill_ids
       : [];
     selectedKbIds.value = Array.isArray(data && data.kb_ids) ? data.kb_ids : [];
+    webSearch.value = Boolean(data && data.web_search);
+    webSearchError.value = "";
   } catch {
     // 资源读取失败不阻塞对话
   }
 });
+
+watch(webSearchEnabled, async (enabled) => {
+  if (!enabled) {
+    webSearch.value = false;
+    return;
+  }
+  if (!sessionId.value) return;
+  try {
+    const sid = sessionId.value;
+    const data = await getAgentResources("resume", sid);
+    if (sid !== sessionId.value) return;
+    webSearch.value = Boolean(data && data.web_search);
+  } catch {
+    // 能力刚可用时读取失败不阻塞对话
+  }
+});
+
+async function loadWebSearchCapability() {
+  try {
+    const agents = await listAgents();
+    const resume = Array.isArray(agents)
+      ? agents.find((item) => item && item.name === "resume")
+      : null;
+    webSearchEnabled.value = Boolean(
+      resume && resume.capabilities && resume.capabilities.web_search
+    );
+  } catch {
+    webSearchEnabled.value = false;
+  }
+}
+
+/** 切换联网搜索：已有会话立即 PATCH；新会话随首条消息提交。 */
+async function onWebSearchToggle(value) {
+  if (!webSearchEnabled.value || webSearchSaving.value) return;
+  const sid = sessionId.value;
+  const previous = webSearch.value;
+  webSearch.value = Boolean(value);
+  webSearchError.value = "";
+  if (!sid) return;
+  webSearchSaving.value = true;
+  try {
+    const data = await updateAgentResources("resume", sid, {
+      web_search: webSearch.value,
+    });
+    if (sid !== sessionId.value) return;
+    webSearch.value = Boolean(data && data.web_search);
+  } catch (error) {
+    if (sid !== sessionId.value) return;
+    webSearch.value = previous;
+    webSearchError.value =
+      error && error.message ? error.message : "保存联网搜索失败";
+  } finally {
+    webSearchSaving.value = false;
+  }
+}
 
 // 用户继续输入时清掉"/技能后需要正文"的提示
 watch(draft, () => {
@@ -661,6 +729,7 @@ onMounted(() => {
   refreshResumes();
   loadSkills();
   loadKnowledgeBases();
+  loadWebSearchCapability();
 });
 </script>
 
@@ -751,6 +820,14 @@ onMounted(() => {
             :disabled="busy"
             :error="kbError"
           />
+          <WebSearchToggle
+            v-if="webSearchEnabled"
+            :model-value="webSearch"
+            :disabled="busy"
+            :saving="webSearchSaving"
+            :hint="webSearchError"
+            @update:model-value="onWebSearchToggle"
+          />
           <button
             type="button"
             class="btn btn-secondary btn-new"
@@ -763,6 +840,7 @@ onMounted(() => {
       </header>
 
       <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
+      <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
 
       <ContextPanel :context="context" :loading="contextLoading" />
       <CheckpointPanel

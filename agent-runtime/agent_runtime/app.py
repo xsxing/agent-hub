@@ -47,7 +47,7 @@ from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
 from .checkpoints.resume_snapshot import collect_resumes, restore_resumes
-from .config_forward_proxy import ConfigFetchError
+from .config_forward_proxy import ConfigFetchError, fetch_backend_config
 from .context import (
     compress_context,
     compute_budget,
@@ -119,6 +119,8 @@ from .skills.service import (
     skill_payload,
 )
 from .suggest_actions import suggest_actions
+from .web_search.prompt import apply_web_search
+from .web_search.resolver import ResolvedProvider, resolve_provider
 from .workspaces import files as workspace_files
 from .workspaces.errors import (
     WorkspaceNotFound,
@@ -342,6 +344,8 @@ class ChatBody(BaseModel):
     workspace_id: str | None = None
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
+    # 会话级联网搜索开关；新会话用它初始化，已有会话显式提供则更新
+    web_search: bool | None = None
 
     @field_validator("message")
     @classmethod
@@ -380,6 +384,7 @@ class ResourcesBody(BaseModel):
 
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
+    web_search: bool | None = None
 
 
 class AssetIdBody(BaseModel):
@@ -982,6 +987,51 @@ def create_app(
             tasks.add(task)
             task.add_done_callback(tasks.discard)
 
+    async def _resolve_web_search(token: str) -> ResolvedProvider | None:
+        """解析当前可用的联网搜索 provider；能力判断与会话 API 共用。"""
+        if not settings.web_search_enabled:
+            return None
+        # Tavily 只用独立 Key，不需要读取模型配置
+        if (settings.web_search_provider or "auto").strip().lower() == "tavily":
+            return resolve_provider(settings)
+        try:
+            backend = await fetch_backend_config(app.config["TOOL_BRIDGE_URL"], token)
+            fetch_failed = False
+        except ConfigFetchError:
+            # 读取失败时无法判断对话模型：auto 只认 Tavily Key；显式 deepseek
+            # 仍可凭专用 Key / DEEPSEEK_API_KEY 判断。
+            backend = {}
+            fetch_failed = True
+        if fetch_failed:
+            return resolve_provider(settings)
+        # 与 _gateway_for / merge() 的回退保持一致：没有库配置时按
+        # DEEPSEEK_API_KEY + 官方 base URL 推断为 DeepSeek。
+        llm_provider = backend.get("provider") or "custom"
+        llm_base_url = backend.get("base_url") or "https://api.deepseek.com"
+        llm_api_key = backend.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
+        return resolve_provider(
+            settings,
+            llm_provider=llm_provider if isinstance(llm_provider, str) else "custom",
+            llm_base_url=llm_base_url if isinstance(llm_base_url, str) else None,
+            llm_api_key=llm_api_key if isinstance(llm_api_key, str) else None,
+        )
+
+    def _apply_web_search(agent, session_row, config):
+        """会话开关开启且 provider 可用时，追加联网搜索工具与提示词。"""
+        resolved = resolve_provider(
+            settings,
+            llm_provider=config.provider,
+            llm_base_url=config.base_url,
+            llm_api_key=config.api_key,
+        )
+        if (
+            resolved is None
+            or not bool(session_row.web_search_enabled)
+            or not agent.web_search_enabled
+        ):
+            return agent, None
+        return apply_web_search(agent, resolved.name), resolved
+
     async def _agent_tool_names(agent, token: str, user: dict) -> list[str]:
         """列出 agent 的工具名；动态来源失败时降级为空列表。"""
         try:
@@ -1218,6 +1268,16 @@ def create_app(
 
         token = request.state.token
 
+        if body.web_search:
+            if not agent_spec.web_search_enabled:
+                _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
+            if await _resolve_web_search(token) is None:
+                _http_error(
+                    400,
+                    "web_search_not_supported",
+                    "联网搜索当前不可用（未配置搜索服务或已关闭）",
+                )
+
         async def _resolve_skills(skill_ids: list[str]):
             if skill_ids and not agent_spec.skills_enabled:
                 _http_error(400, "skills_not_supported", "该 agent 不支持技能")
@@ -1244,7 +1304,13 @@ def create_app(
             else:
                 default = await ensure_default_workspace(user["id"], session)
                 workspace_id = default.id
-            session_id = await create_session(user["id"], agent.name, workspace_id, session=session)
+            session_id = await create_session(
+                user["id"],
+                agent.name,
+                workspace_id,
+                session=session,
+                web_search_enabled=bool(body.web_search),
+            )
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
@@ -1263,6 +1329,11 @@ def create_app(
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
                 await set_session_kbs(session, session_id, requested_kbs)
+            if body.web_search is not None:
+                row = await session.get(ChatSession, session_id)
+                if row is not None and row.web_search_enabled != bool(body.web_search):
+                    row.web_search_enabled = bool(body.web_search)
+                    await session.commit()
 
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
@@ -1288,6 +1359,11 @@ def create_app(
         agent = apply_skills(agent, bound_skills, settings)
         bound_skill_ids = [skill.id for skill in bound_skills]
         bound_kb_ids = [kb.id for kb in bound_kbs]
+
+        # 联网搜索依赖生效模型 provider 与搜索 Key；必须在构建 messages 之前
+        # 决定是否追加工具与 system prompt。
+        gateway, config, backend = await _gateway_for(agent, override, token)
+        agent, resolved_web_search = _apply_web_search(agent, session_row, config)
 
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾
         history_rows = await list_messages(session_id, session=session)
@@ -1350,7 +1426,6 @@ def create_app(
             return await RunStore(session).is_cancelled(run_id)
 
         try:
-            gateway, config, backend = await _gateway_for(agent, override, token)
             prepare_hook = _make_prepare_hook(
                 session=session,
                 session_id=session_id,
@@ -1379,6 +1454,8 @@ def create_app(
                     "event_extension_sink": extension_sink,
                 },
             )
+            if resolved_web_search is not None:
+                ctx.extra["web_search"] = resolved_web_search
             if agent.name == "planning":
                 result = await run_orchestrated(
                     agent,
@@ -1577,6 +1654,7 @@ def create_app(
         run_store = RunStore(session)
         try:
             gateway, config, backend = await _gateway_for(agent, override, token)
+            agent, resolved_web_search = _apply_web_search(agent, session_row, config)
             prepare_hook = _make_prepare_hook(
                 session=session,
                 session_id=session_id,
@@ -1605,6 +1683,8 @@ def create_app(
                     "event_extension_sink": extension_sink,
                 },
             )
+            if resolved_web_search is not None:
+                ctx.extra["web_search"] = resolved_web_search
             if agent.name == "planning":
                 result = await resume_orchestrated(
                     agent,
@@ -2514,6 +2594,7 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         token = request.state.token
+        web_search_available = (await _resolve_web_search(token)) is not None
         return [
             {
                 "name": agent.name,
@@ -2523,6 +2604,7 @@ def create_app(
                 "capabilities": {
                     "skills": agent.skills_enabled,
                     "knowledge": agent.knowledge_enabled,
+                    "web_search": bool(agent.web_search_enabled and web_search_available),
                 },
             }
             for agent in list_agents()
@@ -2575,19 +2657,34 @@ def create_app(
     async def _resources_payload(session: AsyncSession, session_id: str, user: dict) -> dict:
         skills = await get_bound_skills(session, session_id, user, settings)
         kbs = await get_bound_kbs(session, session_id, user, settings)
+        row = await session.get(ChatSession, session_id)
         return {
             "skill_ids": [skill.id for skill in skills],
             "skills": [skill_payload(skill, user) for skill in skills],
             "kb_ids": [kb.id for kb in kbs],
             "knowledge_bases": [kb_payload(kb, user) for kb in kbs],
+            "web_search": bool(row.web_search_enabled) if row is not None else False,
         }
 
-    async def _require_resources_agent(agent_name: str, session_id: str, user: dict, session):
+    async def _require_resources_agent(
+        agent_name: str,
+        session_id: str,
+        user: dict,
+        session,
+        *,
+        web_search_requested: bool = False,
+    ):
         agent = get_agent(agent_name)
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
-        if not (agent.skills_enabled or agent.knowledge_enabled):
-            _http_error(400, "resources_not_supported", "该 agent 不支持技能或知识库")
+        if not (agent.skills_enabled or agent.knowledge_enabled or agent.web_search_enabled):
+            if web_search_requested:
+                _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
+            _http_error(
+                400,
+                "resources_not_supported",
+                "该 agent 不支持技能、知识库或联网搜索",
+            )
         if await _owned_session(session, session_id, agent.name, user) is None:
             _http_error(404, "not_found", "会话不存在")
         return agent
@@ -2607,12 +2704,28 @@ def create_app(
         agent_name: str,
         session_id: str,
         body: ResourcesBody,
+        request: Request,
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
-        agent = await _require_resources_agent(agent_name, session_id, user, session)
-        if body.skill_ids is None and body.kb_ids is None:
-            _http_error(400, "invalid_request", "至少提供 skill_ids 或 kb_ids")
+        agent = await _require_resources_agent(
+            agent_name,
+            session_id,
+            user,
+            session,
+            web_search_requested=body.web_search is not None,
+        )
+        if body.skill_ids is None and body.kb_ids is None and body.web_search is None:
+            _http_error(400, "invalid_request", "至少提供 skill_ids、kb_ids 或 web_search")
+        if body.web_search:
+            if not agent.web_search_enabled:
+                _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
+            if await _resolve_web_search(request.state.token) is None:
+                _http_error(
+                    400,
+                    "web_search_not_supported",
+                    "联网搜索当前不可用（未配置搜索服务或已关闭）",
+                )
         if body.skill_ids is not None:
             if body.skill_ids and not agent.skills_enabled:
                 _http_error(400, "skills_not_supported", "该 agent 不支持技能")
@@ -2623,6 +2736,12 @@ def create_app(
                 _http_error(400, "knowledge_not_supported", "该 agent 不支持知识库")
             kbs = await resolve_kb_ids(session, body.kb_ids, user, settings)
             await set_session_kbs(session, session_id, kbs)
+        if body.web_search is not None:
+            row = await session.get(ChatSession, session_id)
+            if row is None:
+                _http_error(404, "not_found", "会话不存在")
+            row.web_search_enabled = bool(body.web_search)
+            await session.commit()
         return await _resources_payload(session, session_id, user)
 
     @app.get("/api/agents/{agent_name}/chat/{session_id}/model-config")

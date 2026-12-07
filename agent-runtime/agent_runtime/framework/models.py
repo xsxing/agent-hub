@@ -206,6 +206,7 @@ class AgentSpec(BaseModel):
     workspace_tools: bool = False
     skills_enabled: bool = False
     knowledge_enabled: bool = False
+    web_search_enabled: bool = False
     enabled: bool = True
 
     @field_validator("name")

@@ -206,6 +206,16 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_KB_BATCH_MAX_BYTES` | Agent Runtime | `20971520` | 单次异步入库总字节上限（20MB） |
 | `AGENT_KB_WORKER_POLL_SECONDS` | Agent Runtime | `2` | worker 空队列轮询间隔 |
 | `AGENT_KB_JOB_STALE_SECONDS` | Agent Runtime | `1800` | running 任务超过该秒数视为超时并失败 |
+| `AGENT_WEB_SEARCH_ENABLED` | Agent Runtime | `true` | 联网搜索总开关；为 `false` 时所有 provider 都不可用 |
+| `AGENT_WEB_SEARCH_PROVIDER` | Agent Runtime | `auto` | `auto` / `deepseek` / `tavily`。`auto`：DeepSeek 对话模型用 DeepSeek Search/Fetch，其他模型在配置 Tavily Key 时用 Tavily |
+| `AGENT_WEB_SEARCH_DEEPSEEK_API_KEY` | Agent Runtime | 空 | DeepSeek 专用搜索 Key；空则回退 DeepSeek 模型 Key（仅 DeepSeek 对话）或 `DEEPSEEK_API_KEY` |
+| `AGENT_WEB_SEARCH_DEEPSEEK_BASE_URL` | Agent Runtime | `https://api.deepseek.com` | DeepSeek Search/Fetch 基地址 |
+| `AGENT_WEB_SEARCH_TAVILY_API_KEY` | Agent Runtime | 空（回退 `TAVILY_API_KEY`） | Tavily Key；GLM/custom 等非 DeepSeek 模型联网需要 |
+| `AGENT_WEB_SEARCH_TAVILY_BASE_URL` | Agent Runtime | `https://api.tavily.com` | Tavily 基地址 |
+| `AGENT_WEB_SEARCH_TIMEOUT` | Agent Runtime | `15` | 单次搜索/抓取超时（秒） |
+| `AGENT_WEB_SEARCH_COUNT` | Agent Runtime | `5` | 模型未指定 `count` 时的默认结果数 |
+| `AGENT_WEB_SEARCH_MAX_COUNT` | Agent Runtime | `10` | 模型可请求的最大结果数（≤10） |
+| `AGENT_WEB_FETCH_MAX_CHARS` | Agent Runtime | `12000` | 单次抓取返回给模型的正文上限（字符） |
 | `SANDBOX_TOKEN` | Sandbox | `change-me-in-production`（compose） | sandbox 内部服务令牌；生产必须改成随机值 |
 | `SANDBOX_IMAGE` | Sandbox | `agent-hub-sandbox:local` | 工作区容器固定镜像 |
 | `WORKSPACE_VOLUME` | Sandbox | `agent-hub_agent-runtime-workspaces` | 工作区命名卷名（按 `(user_id, workspace_id)` 挂子目录） |

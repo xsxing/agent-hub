@@ -78,6 +78,17 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
   发送；只有 `/skill-name` 而没有正文时提示“请在技能后输入问题”且不发送。多个技能请用「技能」
   多选面板（`/` 一次只添加一个）。
 
+## 聊天 / 简历会话的联网搜索
+
+- 对话页与简历页标题旁提供「联网搜索」开关（`components/WebSearchToggle.vue`），**默认关闭**；
+  状态随会话保存，重新打开会话时从同一资源接口的 `web_search` 字段恢复。
+- 发送时携带 `web_search: true|false`；已有会话切换开关会立即 PATCH
+  `/api/agents/<chat|resume>/chat/<sid>/resources`，失败时回滚并显示可读错误。
+- 入口只在 `GET /api/agents` 返回的 `capabilities.web_search` 为 `true` 时渲染：
+  DeepSeek 对话模型默认可用；GLM/custom 需要后端配置 Tavily Key。
+- 开启后模型可调用 `web_search` / `read_url`，回答应带 Markdown 来源链接；搜索失败只显示工具错误，
+  不阻塞普通对话。
+
 ## 工作区侧栏与会话 / 文件
 
 `/agents/chat`（统一对话页）与 `/resume` 共用左侧工作区壳层（`components/WorkspaceSidebar.vue`），

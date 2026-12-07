@@ -20,4 +20,5 @@ CHAT_AGENT = AgentSpec(
     workspace_tools=True,
     skills_enabled=True,
     knowledge_enabled=True,
+    web_search_enabled=True,
 )
