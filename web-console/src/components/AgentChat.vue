@@ -7,6 +7,7 @@ import SessionModelControls from "./SessionModelControls.vue";
 import SkillPicker from "./SkillPicker.vue";
 import KnowledgePicker from "./KnowledgePicker.vue";
 import WebSearchToggle from "./WebSearchToggle.vue";
+import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
@@ -44,9 +45,20 @@ const selectedKbIds = ref([]);
 const kbError = ref("");
 const knowledgeEnabled = computed(() => Boolean(props.capabilities?.knowledge));
 const webSearchEnabled = computed(() => Boolean(props.capabilities?.web_search));
+const webSearchProviders = computed(() =>
+  Array.isArray(props.capabilities?.web_search_providers)
+    ? props.capabilities.web_search_providers
+    : []
+);
+const webSearchDefaultProvider = computed(
+  () => props.capabilities?.web_search_default_provider || ""
+);
 const webSearch = ref(false);
+const webSearchProvider = ref("");
 const webSearchSaving = ref(false);
+const webSearchProviderSaving = ref(false);
 const webSearchError = ref("");
+const webSearchProviderError = ref("");
 const skillHint = ref("");
 
 // `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
@@ -70,6 +82,8 @@ const conversation = useConversation({
       // 能力不可用时也不提交，由后端保持默认关闭。
       web_search:
         sid || !webSearchEnabled.value ? undefined : webSearch.value,
+      web_search_provider:
+        sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
       // 新会话首次发送必须带 workspace_id（design.md D3）
       workspace_id: workspaceStore.selectedWorkspaceId,
     }),
@@ -178,8 +192,10 @@ async function syncSessionResources(sid) {
     }
     if (webSearchEnabled.value) {
       webSearch.value = Boolean(data && data.web_search);
+      webSearchProvider.value = (data && data.web_search_provider) || "";
     }
     webSearchError.value = "";
+    webSearchProviderError.value = "";
   } catch {
     // 资源读取失败不阻塞对话
   }
@@ -195,7 +211,10 @@ watch([skillsEnabled, knowledgeEnabled, webSearchEnabled], () => {
 
 // 能力不可用时清掉本地的开启状态，避免新会话误提交 web_search=true
 watch(webSearchEnabled, (enabled) => {
-  if (!enabled) webSearch.value = false;
+  if (!enabled) {
+    webSearch.value = false;
+    webSearchProvider.value = "";
+  }
 });
 
 /** 切换联网搜索：已有会话立即 PATCH；新会话随首条消息提交。 */
@@ -220,6 +239,31 @@ async function onWebSearchToggle(value) {
       error && error.message ? error.message : "保存联网搜索失败";
   } finally {
     webSearchSaving.value = false;
+  }
+}
+
+/** 切换搜索源：已有会话立即 PATCH；新会话随首条消息提交。 */
+async function onWebSearchProviderChange(value) {
+  if (!webSearchEnabled.value || webSearchProviderSaving.value) return;
+  const sid = sessionId.value;
+  const previous = webSearchProvider.value;
+  webSearchProvider.value = value || "";
+  webSearchProviderError.value = "";
+  if (!sid) return;
+  webSearchProviderSaving.value = true;
+  try {
+    const data = await updateAgentResources(props.agent, sid, {
+      web_search_provider: webSearchProvider.value || null,
+    });
+    if (sid !== sessionId.value) return;
+    webSearchProvider.value = (data && data.web_search_provider) || "";
+  } catch (error) {
+    if (sid !== sessionId.value) return;
+    webSearchProvider.value = previous;
+    webSearchProviderError.value =
+      error && error.message ? error.message : "保存搜索源失败";
+  } finally {
+    webSearchProviderSaving.value = false;
   }
 }
 
@@ -297,6 +341,16 @@ async function submit() {
           :hint="webSearchError"
           @update:model-value="onWebSearchToggle"
         />
+        <WebSearchProviderSelect
+          v-if="webSearchEnabled && webSearchProviders.length > 1"
+          :model-value="webSearchProvider"
+          :providers="webSearchProviders"
+          :default-provider="webSearchDefaultProvider"
+          :disabled="busy"
+          :saving="webSearchProviderSaving"
+          :hint="webSearchProviderError"
+          @update:model-value="onWebSearchProviderChange"
+        />
         <button
           type="button"
           class="btn btn-secondary btn-new"
@@ -310,6 +364,7 @@ async function submit() {
 
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
     <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
+    <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
     <ContextPanel :context="context" :loading="contextLoading" />
     <CheckpointPanel

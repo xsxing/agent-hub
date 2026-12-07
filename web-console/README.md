@@ -82,6 +82,9 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
 
 - 对话页与简历页标题旁提供「联网搜索」开关（`components/WebSearchToggle.vue`），**默认关闭**；
   状态随会话保存，重新打开会话时从同一资源接口的 `web_search` 字段恢复。
+- 当 `capabilities.web_search_providers` 有两个可选 provider 时，旁边显示「搜索源」下拉
+  （`components/WebSearchProviderSelect.vue`）：自动 / DeepSeek / Tavily。DeepSeek 模型默认仍用
+  DeepSeek，但可以在单个会话里切到 Tavily；选择写入 `web_search_provider` 并随会话保存。
 - 发送时携带 `web_search: true|false`；已有会话切换开关会立即 PATCH
   `/api/agents/<chat|resume>/chat/<sid>/resources`，失败时回滚并显示可读错误。
 - 入口只在 `GET /api/agents` 返回的 `capabilities.web_search` 为 `true` 时渲染：

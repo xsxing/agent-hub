@@ -16,6 +16,15 @@ describe("buildChatBody", () => {
     });
   });
 
+  it("includes web_search_provider only when non-empty", () => {
+    expect(
+      buildChatBody("", "你好", { web_search_provider: "tavily" })
+    ).toEqual({ message: "你好", web_search_provider: "tavily" });
+    expect(
+      buildChatBody("", "你好", { web_search_provider: "" })
+    ).toEqual({ message: "你好" });
+  });
+
   it("keeps existing session and resource fields", () => {
     expect(
       buildChatBody("s-1", "你好", {

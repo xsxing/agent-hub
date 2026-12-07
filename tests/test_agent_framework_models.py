@@ -274,3 +274,25 @@ def test_web_search_capability_only_on_chat_and_resume_presets():
     assert PLANNER_AGENT.web_search_enabled is False
     assert EXECUTOR_AGENT.web_search_enabled is False
     assert PLANNING_AGENT.web_search_enabled is False
+
+
+def test_chat_session_web_search_provider_is_nullable_and_serialized():
+    from agent_runtime.models import ChatSession
+    from sqlalchemy import Text
+
+    table = ChatSession.__table__
+    assert "web_search_provider" in table.c
+    assert table.c.web_search_provider.nullable is True
+    assert isinstance(table.c.web_search_provider.type, Text)
+
+    row = ChatSession(
+        session_id="s-1",
+        user_id=7,
+        kind="chat",
+        workspace_id="w-1",
+        web_search_provider="tavily",
+    )
+    assert row.as_dict()["web_search_provider"] == "tavily"
+
+    auto = ChatSession(session_id="s-2", user_id=7, kind="chat", workspace_id="w-1")
+    assert auto.as_dict()["web_search_provider"] is None

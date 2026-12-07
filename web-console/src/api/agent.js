@@ -15,6 +15,9 @@ export function buildChatBody(sessionId, message, extra = {}) {
   if (extra && typeof extra.web_search === "boolean") {
     body.web_search = extra.web_search;
   }
+  if (extra && typeof extra.web_search_provider === "string" && extra.web_search_provider) {
+    body.web_search_provider = extra.web_search_provider;
+  }
   // 工作区归属（design.md D3）：新会话首次发送时带 workspace_id；
   // 已有会话由后端校验必须与所属工作区一致。
   if (extra && typeof extra.workspace_id === "string" && extra.workspace_id) {
@@ -93,6 +96,9 @@ export function sendAgentMessage(agent, sessionId, message, extra = {}) {
   if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
   if (typeof extra.web_search === "boolean") body.web_search = extra.web_search;
+  if (typeof extra.web_search_provider === "string" && extra.web_search_provider) {
+    body.web_search_provider = extra.web_search_provider;
+  }
   // 工作区归属：新会话首次发送时带 workspace_id（design.md D3）
   if (typeof extra.workspace_id === "string" && extra.workspace_id) {
     body.workspace_id = extra.workspace_id;
@@ -136,6 +142,19 @@ export function updateAgentResources(agent, sessionId, resources) {
     if (Array.isArray(skillIds)) body.skill_ids = skillIds;
     if (Array.isArray(kbIds)) body.kb_ids = kbIds;
     if (typeof webSearch === "boolean") body.web_search = webSearch;
+    const providerKey = Object.prototype.hasOwnProperty.call(
+      resources,
+      "webSearchProvider"
+    )
+      ? "webSearchProvider"
+      : Object.prototype.hasOwnProperty.call(resources, "web_search_provider")
+        ? "web_search_provider"
+        : "";
+    if (providerKey) {
+      const provider = resources[providerKey];
+      body.web_search_provider =
+        typeof provider === "string" && provider ? provider : null;
+    }
   }
   return request(
     `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/resources`,

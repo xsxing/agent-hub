@@ -15,6 +15,7 @@ import SessionModelControls from "../components/SessionModelControls.vue";
 import SkillPicker from "../components/SkillPicker.vue";
 import KnowledgePicker from "../components/KnowledgePicker.vue";
 import WebSearchToggle from "../components/WebSearchToggle.vue";
+import WebSearchProviderSelect from "../components/WebSearchProviderSelect.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
@@ -64,9 +65,14 @@ const knowledgeBases = ref([]);
 const selectedKbIds = ref([]);
 const kbError = ref("");
 const webSearchEnabled = ref(false);
+const webSearchProviders = ref([]);
+const webSearchDefaultProvider = ref("");
 const webSearch = ref(false);
+const webSearchProvider = ref("");
 const webSearchSaving = ref(false);
+const webSearchProviderSaving = ref(false);
 const webSearchError = ref("");
+const webSearchProviderError = ref("");
 const skillHint = ref("");
 
 const conversation = useConversation({
@@ -267,6 +273,8 @@ function buildResourceExtra(sid) {
     // 能力不可用时也不提交，由后端保持默认关闭。
     web_search:
       sid || !webSearchEnabled.value ? undefined : webSearch.value,
+    web_search_provider:
+      sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
   };
 }
 
@@ -320,7 +328,9 @@ watch(sessionId, async (sid) => {
       : [];
     selectedKbIds.value = Array.isArray(data && data.kb_ids) ? data.kb_ids : [];
     webSearch.value = Boolean(data && data.web_search);
+    webSearchProvider.value = (data && data.web_search_provider) || "";
     webSearchError.value = "";
+    webSearchProviderError.value = "";
   } catch {
     // 资源读取失败不阻塞对话
   }
@@ -329,6 +339,7 @@ watch(sessionId, async (sid) => {
 watch(webSearchEnabled, async (enabled) => {
   if (!enabled) {
     webSearch.value = false;
+    webSearchProvider.value = "";
     return;
   }
   if (!sessionId.value) return;
@@ -337,6 +348,7 @@ watch(webSearchEnabled, async (enabled) => {
     const data = await getAgentResources("resume", sid);
     if (sid !== sessionId.value) return;
     webSearch.value = Boolean(data && data.web_search);
+    webSearchProvider.value = (data && data.web_search_provider) || "";
   } catch {
     // 能力刚可用时读取失败不阻塞对话
   }
@@ -351,8 +363,21 @@ async function loadWebSearchCapability() {
     webSearchEnabled.value = Boolean(
       resume && resume.capabilities && resume.capabilities.web_search
     );
+    webSearchProviders.value =
+      resume &&
+      resume.capabilities &&
+      Array.isArray(resume.capabilities.web_search_providers)
+        ? resume.capabilities.web_search_providers
+        : [];
+    webSearchDefaultProvider.value =
+      (resume &&
+        resume.capabilities &&
+        resume.capabilities.web_search_default_provider) ||
+      "";
   } catch {
     webSearchEnabled.value = false;
+    webSearchProviders.value = [];
+    webSearchDefaultProvider.value = "";
   }
 }
 
@@ -378,6 +403,31 @@ async function onWebSearchToggle(value) {
       error && error.message ? error.message : "保存联网搜索失败";
   } finally {
     webSearchSaving.value = false;
+  }
+}
+
+/** 切换搜索源：已有会话立即 PATCH；新会话随首条消息提交。 */
+async function onWebSearchProviderChange(value) {
+  if (!webSearchEnabled.value || webSearchProviderSaving.value) return;
+  const sid = sessionId.value;
+  const previous = webSearchProvider.value;
+  webSearchProvider.value = value || "";
+  webSearchProviderError.value = "";
+  if (!sid) return;
+  webSearchProviderSaving.value = true;
+  try {
+    const data = await updateAgentResources("resume", sid, {
+      web_search_provider: webSearchProvider.value || null,
+    });
+    if (sid !== sessionId.value) return;
+    webSearchProvider.value = (data && data.web_search_provider) || "";
+  } catch (error) {
+    if (sid !== sessionId.value) return;
+    webSearchProvider.value = previous;
+    webSearchProviderError.value =
+      error && error.message ? error.message : "保存搜索源失败";
+  } finally {
+    webSearchProviderSaving.value = false;
   }
 }
 
@@ -828,6 +878,16 @@ onMounted(() => {
             :hint="webSearchError"
             @update:model-value="onWebSearchToggle"
           />
+          <WebSearchProviderSelect
+            v-if="webSearchEnabled && webSearchProviders.length > 1"
+            :model-value="webSearchProvider"
+            :providers="webSearchProviders"
+            :default-provider="webSearchDefaultProvider"
+            :disabled="busy"
+            :saving="webSearchProviderSaving"
+            :hint="webSearchProviderError"
+            @update:model-value="onWebSearchProviderChange"
+          />
           <button
             type="button"
             class="btn btn-secondary btn-new"
@@ -841,6 +901,7 @@ onMounted(() => {
 
       <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
       <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
+      <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
       <ContextPanel :context="context" :loading="contextLoading" />
       <CheckpointPanel

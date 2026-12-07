@@ -402,3 +402,125 @@ async def test_auto_with_empty_backend_uses_deepseek_env_fallback(ws_client, cli
     by_name = {item["name"]: item for item in agents.json()}
     assert by_name["chat"]["capabilities"]["web_search"] is True
     assert by_name["resume"]["capabilities"]["web_search"] is True
+
+
+@pytest.mark.parametrize(
+    "ws_env",
+    [
+        {
+            "AGENT_WEB_SEARCH_PROVIDER": "auto",
+            "AGENT_WEB_SEARCH_TAVILY_API_KEY": "tvly-test",
+        }
+    ],
+    indirect=True,
+)
+async def test_session_provider_override_persists_and_injects_tavily(
+    ws_client, client, agent_gateway
+):
+    token = await _token(client, f"ws-{secrets.token_hex(4)}")
+    session_id = await _new_chat(
+        ws_client,
+        token,
+        web_search=True,
+        web_search_provider="tavily",
+    )
+    resources = await ws_client.get(
+        f"/api/agents/chat/chat/{session_id}/resources", headers=_headers(token)
+    )
+    assert resources.status_code == 200
+    assert resources.json()["web_search_provider"] == "tavily"
+    assert "Tavily" in agent_gateway.seen[-1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    "ws_env",
+    [
+        {
+            "AGENT_WEB_SEARCH_PROVIDER": "auto",
+            "AGENT_WEB_SEARCH_TAVILY_API_KEY": "tvly-test",
+        }
+    ],
+    indirect=True,
+)
+async def test_patch_web_search_provider_and_clear(ws_client, client):
+    token = await _token(client, f"ws-{secrets.token_hex(4)}")
+    session_id = await _new_chat(ws_client, token, web_search=True)
+
+    patched = await ws_client.patch(
+        f"/api/agents/chat/chat/{session_id}/resources",
+        json={"web_search_provider": "tavily"},
+        headers=_headers(token),
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["web_search_provider"] == "tavily"
+
+    cleared = await ws_client.patch(
+        f"/api/agents/chat/chat/{session_id}/resources",
+        json={"web_search_provider": None},
+        headers=_headers(token),
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["web_search_provider"] is None
+
+
+async def test_invalid_web_search_provider_is_rejected(ws_client, client):
+    token = await _token(client, f"ws-{secrets.token_hex(4)}")
+    response = await ws_client.post(
+        "/api/agents/chat/chat",
+        json={
+            "message": "你好",
+            "web_search": True,
+            "web_search_provider": "bing",
+        },
+        headers=_headers(token),
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "ws_env",
+    [{"AGENT_WEB_SEARCH_PROVIDER": "auto"}],
+    indirect=True,
+)
+async def test_unavailable_web_search_provider_is_rejected(ws_client, client):
+    token = await _token(client, f"ws-{secrets.token_hex(4)}")
+    response = await ws_client.post(
+        "/api/agents/chat/chat",
+        json={
+            "message": "你好",
+            "web_search": True,
+            "web_search_provider": "tavily",
+        },
+        headers=_headers(token),
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "web_search_not_supported"
+
+
+@pytest.mark.parametrize(
+    "ws_env",
+    [
+        {
+            "AGENT_WEB_SEARCH_PROVIDER": "auto",
+            "AGENT_WEB_SEARCH_TAVILY_API_KEY": "tvly-test",
+        }
+    ],
+    indirect=True,
+)
+async def test_capabilities_expose_providers(ws_client, client, monkeypatch):
+    async def fake_backend(tool_bridge_url, token, timeout=5.0, *, client=None):
+        return {
+            "provider": "deepseek",
+            "base_url": "https://api.deepseek.com",
+            "api_key": "fake",
+        }
+
+    monkeypatch.setattr(app_module, "fetch_backend_config", fake_backend)
+    token = await _token(client, f"ws-{secrets.token_hex(4)}")
+    agents = await ws_client.get("/api/agents", headers=_headers(token))
+    by_name = {item["name"]: item for item in agents.json()}
+    capabilities = by_name["chat"]["capabilities"]
+    assert capabilities["web_search_providers"] == ["deepseek", "tavily"]
+    assert capabilities["web_search_default_provider"] == "deepseek"
+    assert by_name["general"]["capabilities"]["web_search_providers"] == []

@@ -57,6 +57,7 @@ async def create_session(
     session: AsyncSession | None = None,
     *,
     web_search_enabled: bool = False,
+    web_search_provider: str | None = None,
 ) -> str:
     """新建一个归属工作区的会话，返回 uuid4 生成的 session_id。
 
@@ -77,6 +78,7 @@ async def create_session(
                 kind=kind,
                 workspace_id=workspace_id,
                 web_search_enabled=bool(web_search_enabled),
+                web_search_provider=web_search_provider,
             )
         )
         await db.commit()

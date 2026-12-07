@@ -212,3 +212,74 @@ def test_resolved_provider_includes_limits_and_base_urls():
     assert resolved.default_count == 3
     assert resolved.max_count == 9
     assert resolved.fetch_max_chars == 2048
+
+
+def test_session_provider_overrides_deepseek_default_to_tavily():
+    resolved = resolve_provider(
+        _settings(web_search_tavily_api_key="tvly"),
+        llm_provider="deepseek",
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="model-key",
+        env={},
+        session_provider="tavily",
+    )
+    assert resolved is not None
+    assert resolved.name == "tavily"
+    assert resolved.api_key == "tvly"
+
+
+def test_session_provider_allows_deepseek_with_glm_and_dedicated_key():
+    resolved = resolve_provider(
+        _settings(web_search_deepseek_api_key="dedicated"),
+        llm_provider="glm",
+        llm_api_key="glm-key",
+        env={},
+        session_provider="deepseek",
+    )
+    assert resolved is not None
+    assert resolved.name == "deepseek"
+
+
+def test_unavailable_session_provider_falls_back_to_default():
+    resolved = resolve_provider(
+        _settings(web_search_tavily_api_key=""),
+        llm_provider="deepseek",
+        llm_api_key="model-key",
+        env={},
+        session_provider="tavily",
+    )
+    assert resolved is not None
+    assert resolved.name == "deepseek"
+
+
+def test_available_providers_lists_both_keys():
+    from agent_runtime.web_search.resolver import available_providers
+
+    providers = available_providers(
+        _settings(web_search_tavily_api_key="tvly"),
+        llm_provider="deepseek",
+        llm_base_url="https://api.deepseek.com",
+        llm_api_key="model-key",
+        env={},
+    )
+    assert providers == ["deepseek", "tavily"]
+
+
+def test_available_providers_requires_keys():
+    from agent_runtime.web_search.resolver import available_providers
+
+    assert (
+        available_providers(
+            _settings(),
+            llm_provider="glm",
+            llm_api_key="glm-key",
+            env={},
+        )
+        == []
+    )
+    assert available_providers(
+        _settings(web_search_tavily_api_key="tvly"),
+        llm_provider="glm",
+        llm_api_key="glm-key",
+        env={},
+    ) == ["tavily"]

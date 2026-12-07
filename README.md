@@ -166,6 +166,8 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 - 对话页与简历页顶部提供「联网搜索」开关，**默认关闭**，状态随会话保存；关闭时行为与原来完全一致。
 - `AGENT_WEB_SEARCH_PROVIDER=auto`（默认）：DeepSeek 对话模型使用 DeepSeek Search/Fetch；
   GLM/custom 等模型在配置 Tavily Key 后使用 Tavily Search/Extract。也可显式设为 `deepseek` / `tavily`。
+- 会话级「搜索源」可在自动 / DeepSeek / Tavily 之间切换：DeepSeek 模型默认仍走 DeepSeek，
+  但单个会话可以切到 Tavily 做对比测试；选择随会话保存。
 - 开启后模型可调用 `web_search` / `read_url`，回答应带 Markdown 来源链接；搜索或抓取失败只返回
   工具错误并继续回答，不阻塞会话。
 - 配置见 `deploy/.env.example` 的 `AGENT_WEB_SEARCH_*` 与 `TAVILY_API_KEY`。DeepSeek 模型可直接

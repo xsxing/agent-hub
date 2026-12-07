@@ -264,6 +264,11 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 当前 DeepSeek 模型 Key（仅 DeepSeek 对话）→ `DEEPSEEK_API_KEY`；Tavily 只使用
 `AGENT_WEB_SEARCH_TAVILY_API_KEY` / `TAVILY_API_KEY`，不会复用对话模型 Key。
 
+会话级覆盖：`sessions.web_search_provider`（`deepseek` / `tavily` / `null`）。`null` 跟随全局
+默认；页面在有两个可用 provider 时显示「搜索源」选择器。`GET /api/agents` 的
+`capabilities.web_search_providers` 与 `web_search_default_provider` 提供可选项与「自动」的
+实际含义。DeepSeek 模型默认仍用 DeepSeek，但可以在单个会话里切到 Tavily。
+
 工具：
 
 - `web_search(query, count?)`：调用当前 provider 的搜索接口，返回带编号的标题、URL、摘要，
@@ -280,8 +285,9 @@ Markdown 标题提取，取不到用 URL。
 
 - `POST /api/agents/{chat|resume}/chat` 可带 `web_search: true|false`；新会话据此初始化，
   已有会话显式提供则更新。
-- `GET/PATCH /api/agents/<name>/chat/<sid>/resources` 返回/接受 `web_search`；
-  只提交 `web_search` 也合法。
+- `GET/PATCH /api/agents/<name>/chat/<sid>/resources` 返回/接受 `web_search` 与
+  `web_search_provider`；只提交其中任意一个也合法。`web_search_provider` 传 `null`
+  表示清除覆盖、回到自动。
 - `GET /api/agents` 的 `capabilities.web_search` 表示“agent 支持且当前 provider 可用”；
   `general` / `planning` 等其他 agent 不支持，PATCH 返回 400 `web_search_not_supported`。
 

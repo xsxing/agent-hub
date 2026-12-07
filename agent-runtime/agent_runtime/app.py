@@ -120,7 +120,12 @@ from .skills.service import (
 )
 from .suggest_actions import suggest_actions
 from .web_search.prompt import apply_web_search
-from .web_search.resolver import ResolvedProvider, resolve_provider
+from .web_search.resolver import (
+    PROVIDER_NAMES,
+    ResolvedProvider,
+    available_providers,
+    resolve_provider,
+)
 from .workspaces import files as workspace_files
 from .workspaces.errors import (
     WorkspaceNotFound,
@@ -346,6 +351,8 @@ class ChatBody(BaseModel):
     kb_ids: list[str] | None = None
     # 会话级联网搜索开关；新会话用它初始化，已有会话显式提供则更新
     web_search: bool | None = None
+    # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
+    web_search_provider: str | None = None
 
     @field_validator("message")
     @classmethod
@@ -385,6 +392,7 @@ class ResourcesBody(BaseModel):
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
     web_search: bool | None = None
+    web_search_provider: str | None = None
 
 
 class AssetIdBody(BaseModel):
@@ -987,13 +995,12 @@ def create_app(
             tasks.add(task)
             task.add_done_callback(tasks.discard)
 
-    async def _resolve_web_search(token: str) -> ResolvedProvider | None:
-        """解析当前可用的联网搜索 provider；能力判断与会话 API 共用。"""
+    async def _web_search_context(
+        token: str,
+    ) -> tuple[list[str], ResolvedProvider | None]:
+        """解析可选的 provider 列表与默认 provider；能力判断与会话 API 共用。"""
         if not settings.web_search_enabled:
-            return None
-        # Tavily 只用独立 Key，不需要读取模型配置
-        if (settings.web_search_provider or "auto").strip().lower() == "tavily":
-            return resolve_provider(settings)
+            return [], None
         try:
             backend = await fetch_backend_config(app.config["TOOL_BRIDGE_URL"], token)
             fetch_failed = False
@@ -1003,17 +1010,28 @@ def create_app(
             backend = {}
             fetch_failed = True
         if fetch_failed:
-            return resolve_provider(settings)
+            return available_providers(settings), resolve_provider(settings)
         # 与 _gateway_for / merge() 的回退保持一致：没有库配置时按
         # DEEPSEEK_API_KEY + 官方 base URL 推断为 DeepSeek。
         llm_provider = backend.get("provider") or "custom"
         llm_base_url = backend.get("base_url") or "https://api.deepseek.com"
         llm_api_key = backend.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
-        return resolve_provider(
-            settings,
-            llm_provider=llm_provider if isinstance(llm_provider, str) else "custom",
-            llm_base_url=llm_base_url if isinstance(llm_base_url, str) else None,
-            llm_api_key=llm_api_key if isinstance(llm_api_key, str) else None,
+        provider_value = llm_provider if isinstance(llm_provider, str) else "custom"
+        base_url_value = llm_base_url if isinstance(llm_base_url, str) else None
+        api_key_value = llm_api_key if isinstance(llm_api_key, str) else None
+        return (
+            available_providers(
+                settings,
+                llm_provider=provider_value,
+                llm_base_url=base_url_value,
+                llm_api_key=api_key_value,
+            ),
+            resolve_provider(
+                settings,
+                llm_provider=provider_value,
+                llm_base_url=base_url_value,
+                llm_api_key=api_key_value,
+            ),
         )
 
     def _apply_web_search(agent, session_row, config):
@@ -1023,6 +1041,7 @@ def create_app(
             llm_provider=config.provider,
             llm_base_url=config.base_url,
             llm_api_key=config.api_key,
+            session_provider=session_row.web_search_provider,
         )
         if (
             resolved is None
@@ -1268,10 +1287,20 @@ def create_app(
 
         token = request.state.token
 
+        providers, default_provider = await _web_search_context(token)
+        requested_provider = (body.web_search_provider or "").strip().lower() or None
+        if requested_provider is not None and requested_provider not in PROVIDER_NAMES:
+            _http_error(
+                400,
+                "invalid_request",
+                "web_search_provider 只能是 deepseek 或 tavily",
+            )
+        if requested_provider is not None and requested_provider not in providers:
+            _http_error(400, "web_search_not_supported", "该搜索源当前不可用")
         if body.web_search:
             if not agent_spec.web_search_enabled:
                 _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
-            if await _resolve_web_search(token) is None:
+            if not providers or (requested_provider is None and default_provider is None):
                 _http_error(
                     400,
                     "web_search_not_supported",
@@ -1310,6 +1339,7 @@ def create_app(
                 workspace_id,
                 session=session,
                 web_search_enabled=bool(body.web_search),
+                web_search_provider=requested_provider,
             )
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
@@ -1329,11 +1359,23 @@ def create_app(
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
                 await set_session_kbs(session, session_id, requested_kbs)
-            if body.web_search is not None:
+            if body.web_search is not None or body.web_search_provider is not None:
                 row = await session.get(ChatSession, session_id)
-                if row is not None and row.web_search_enabled != bool(body.web_search):
-                    row.web_search_enabled = bool(body.web_search)
-                    await session.commit()
+                if row is not None:
+                    changed = False
+                    if body.web_search is not None and row.web_search_enabled != bool(
+                        body.web_search
+                    ):
+                        row.web_search_enabled = bool(body.web_search)
+                        changed = True
+                    if (
+                        body.web_search_provider is not None
+                        and row.web_search_provider != requested_provider
+                    ):
+                        row.web_search_provider = requested_provider
+                        changed = True
+                    if changed:
+                        await session.commit()
 
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
@@ -2594,7 +2636,7 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         token = request.state.token
-        web_search_available = (await _resolve_web_search(token)) is not None
+        providers, default_provider = await _web_search_context(token)
         return [
             {
                 "name": agent.name,
@@ -2604,7 +2646,13 @@ def create_app(
                 "capabilities": {
                     "skills": agent.skills_enabled,
                     "knowledge": agent.knowledge_enabled,
-                    "web_search": bool(agent.web_search_enabled and web_search_available),
+                    "web_search": bool(agent.web_search_enabled and default_provider is not None),
+                    "web_search_providers": (providers if agent.web_search_enabled else []),
+                    "web_search_default_provider": (
+                        default_provider.name
+                        if agent.web_search_enabled and default_provider is not None
+                        else None
+                    ),
                 },
             }
             for agent in list_agents()
@@ -2664,6 +2712,7 @@ def create_app(
             "kb_ids": [kb.id for kb in kbs],
             "knowledge_bases": [kb_payload(kb, user) for kb in kbs],
             "web_search": bool(row.web_search_enabled) if row is not None else False,
+            "web_search_provider": row.web_search_provider if row is not None else None,
         }
 
     async def _require_resources_agent(
@@ -2708,19 +2757,46 @@ def create_app(
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
+        provider_provided = "web_search_provider" in body.model_fields_set
         agent = await _require_resources_agent(
             agent_name,
             session_id,
             user,
             session,
-            web_search_requested=body.web_search is not None,
+            web_search_requested=body.web_search is not None or provider_provided,
         )
-        if body.skill_ids is None and body.kb_ids is None and body.web_search is None:
-            _http_error(400, "invalid_request", "至少提供 skill_ids、kb_ids 或 web_search")
+        if (
+            body.skill_ids is None
+            and body.kb_ids is None
+            and body.web_search is None
+            and not provider_provided
+        ):
+            _http_error(
+                400,
+                "invalid_request",
+                "至少提供 skill_ids、kb_ids、web_search 或 web_search_provider",
+            )
+        requested_provider = (body.web_search_provider or "").strip().lower() or None
+        if (
+            provider_provided
+            and requested_provider is not None
+            and requested_provider not in PROVIDER_NAMES
+        ):
+            _http_error(
+                400,
+                "invalid_request",
+                "web_search_provider 只能是 deepseek 或 tavily",
+            )
+        providers, default_provider = await _web_search_context(request.state.token)
+        if provider_provided and requested_provider is not None:
+            if not agent.web_search_enabled:
+                _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
+            if requested_provider not in providers:
+                _http_error(400, "web_search_not_supported", "该搜索源当前不可用")
         if body.web_search:
             if not agent.web_search_enabled:
                 _http_error(400, "web_search_not_supported", "该 agent 不支持联网搜索")
-            if await _resolve_web_search(request.state.token) is None:
+            if not providers or (requested_provider is None and default_provider is None):
                 _http_error(
                     400,
                     "web_search_not_supported",
@@ -2736,11 +2812,14 @@ def create_app(
                 _http_error(400, "knowledge_not_supported", "该 agent 不支持知识库")
             kbs = await resolve_kb_ids(session, body.kb_ids, user, settings)
             await set_session_kbs(session, session_id, kbs)
-        if body.web_search is not None:
+        if body.web_search is not None or provider_provided:
             row = await session.get(ChatSession, session_id)
             if row is None:
                 _http_error(404, "not_found", "会话不存在")
-            row.web_search_enabled = bool(body.web_search)
+            if body.web_search is not None:
+                row.web_search_enabled = bool(body.web_search)
+            if provider_provided:
+                row.web_search_provider = requested_provider
             await session.commit()
         return await _resources_payload(session, session_id, user)
 

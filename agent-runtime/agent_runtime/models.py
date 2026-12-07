@@ -81,6 +81,8 @@ class ChatSession(Base):
     web_search_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
+    # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
+    web_search_provider: Mapped[str | None] = mapped_column(Text, nullable=True)
     # AI 生成或用户手动设置的会话标题；None 时读取侧回退到首条用户消息
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
@@ -103,6 +105,7 @@ class ChatSession(Base):
             "model_override": self.model_override,
             "effort_override": self.effort_override,
             "web_search_enabled": self.web_search_enabled,
+            "web_search_provider": self.web_search_provider,
             "title": self.title,
             "created_at": self.created_at,
             "updated_at": self.updated_at,

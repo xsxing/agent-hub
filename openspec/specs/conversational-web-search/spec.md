@@ -36,7 +36,7 @@
 
 ### Requirement: 搜索服务选择与凭据
 
-系统 SHALL 通过 `AGENT_WEB_SEARCH_PROVIDER`（`auto` / `deepseek` / `tavily`，默认 `auto`）选择搜索服务，并把搜索凭据与对话模型凭据解耦。`auto` 下 DeepSeek 对话模型 MUST 优先使用 DeepSeek；其他模型 MUST 在 Tavily Key 可用时使用 Tavily；显式 provider MUST 强制使用对应服务。无法解析到可用 provider 或总开关关闭时，联网搜索 MUST 不可用。
+系统 SHALL 通过 `AGENT_WEB_SEARCH_PROVIDER`（`auto` / `deepseek` / `tavily`，默认 `auto`）选择搜索服务，并把搜索凭据与对话模型凭据解耦。`auto` 下 DeepSeek 对话模型 MUST 优先使用 DeepSeek；其他模型 MUST 在 Tavily Key 可用时使用 Tavily；显式 provider MUST 强制使用对应服务。会话级 `web_search_provider` 在可用 provider 中 MUST 优先于全局选择。无法解析到可用 provider 或总开关关闭时，联网搜索 MUST 不可用。
 
 #### Scenario: DeepSeek 模型默认使用 DeepSeek
 - **WHEN** provider 为 `auto`、对话模型为 DeepSeek 且 DeepSeek Key 可用
@@ -68,6 +68,34 @@
 
 #### Scenario: 非 chat/resume agent
 - **WHEN** 客户端对 general/planning 等其他 agent 设置 `web_search`
+- **THEN** 接口返回 400 `web_search_not_supported`，其他 agent 行为不变
+
+### Requirement: 会话级搜索源覆盖
+
+`chat` 与 `resume` 会话 SHALL 支持 `web_search_provider`（`deepseek` / `tavily` / `null`）；`null` 表示跟随全局配置与模型默认。会话选择 MUST 随会话持久化，并在可用 provider 中优先于全局选择；不可用的 provider MUST 返回 400 `web_search_not_supported`。`GET /api/agents` MUST 返回 `capabilities.web_search_providers` 与 `web_search_default_provider`，供页面展示可选搜索源与“自动”的实际含义。
+
+#### Scenario: DeepSeek 模型会话选择 Tavily
+- **WHEN** 全局为 `auto`、对话模型为 DeepSeek，且 DeepSeek 与 Tavily Key 都可用
+- **THEN** 会话 `web_search_provider=tavily` 时使用 Tavily；不设置时仍默认使用 DeepSeek
+
+#### Scenario: 会话选择持久化
+- **WHEN** 用户在已有会话中把搜索源切换为 Tavily
+- **THEN** 资源接口返回 `web_search_provider: "tavily"`，后续运行使用 Tavily
+
+#### Scenario: 清除会话选择
+- **WHEN** 用户把搜索源切回“自动”并提交 `web_search_provider: null`
+- **THEN** 会话保存 `null`，运行恢复跟随全局配置与模型默认
+
+#### Scenario: 选择不可用的搜索源
+- **WHEN** 会话请求的 provider 没有可用 Key
+- **THEN** 接口返回 400 `web_search_not_supported`，不保存该选择
+
+#### Scenario: 能力暴露可选搜索源
+- **WHEN** 客户端请求 `GET /api/agents`
+- **THEN** `capabilities.web_search_providers` 按可用 Key 返回 `deepseek` / `tavily`，`web_search_default_provider` 返回当前默认 provider
+
+#### Scenario: 非 chat/resume agent
+- **WHEN** 客户端对 general/planning 等其他 agent 设置 `web_search_provider`
 - **THEN** 接口返回 400 `web_search_not_supported`，其他 agent 行为不变
 
 ### Requirement: DeepSeek 搜索 Key 解析

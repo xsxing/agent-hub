@@ -168,13 +168,15 @@ class WebSearchToolSource:
     ) -> Observation:
         if spec.name not in TOOL_NAMES:
             return Observation(ok=False, text=f"未知工具: {spec.name}")
+        provider = None
         try:
             provider = self._provider(ctx)
             if spec.name == "web_search":
                 return await self._execute_search(provider, arguments, ctx)
             return await self._execute_fetch(provider, arguments, ctx)
         except ProviderError as exc:
-            return Observation(ok=False, text=str(exc))
+            meta = {"provider": provider.name} if provider is not None else {}
+            return Observation(ok=False, text=str(exc), meta=meta)
         except Exception as exc:  # noqa: BLE001 - 工具失败不能拖垮会话
             logger.exception("联网搜索工具执行失败: %s", spec.name)
             return Observation(ok=False, text=f"联网搜索失败: {exc.__class__.__name__}")

@@ -153,6 +153,7 @@ async def test_search_empty_results_and_provider_error_are_tool_errors():
     failed = await source.execute(spec, {"query": "q"}, _ctx(provider=failing))
     assert failed.ok is False
     assert "请求太频繁" in failed.text
+    assert failed.meta["provider"] == "deepseek"
 
 
 @pytest.mark.parametrize("name", ["deepseek", "tavily"])
