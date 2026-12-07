@@ -29,7 +29,7 @@ npm run build      # 产物输出到 dist/
   Dockerfile/nginx；Vite dev proxy 只用于本地开发。含明文 Key 的
   `/api/model-config/current` 只在后端内部链路使用，不从浏览器入口暴露。
 
-后端服务在同仓库的三个子项目里，启动命令见仓库根 README 的快速开始一节（8001 / 8002 / 8003）；
+后端服务在同仓库的三个子项目里，启动命令见仓库根 [README 的快速开始](../README.md#快速开始)（8001 / 8002 / 8003）；
 8003 的模型 Key 可在 `/settings` 页面配置，也可用 `DEEPSEEK_API_KEY` 回退。
 三个后端服务全部就绪后，`npm run dev` 即可完整联调。
 
