@@ -105,6 +105,13 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
             return None
         return (x or 0) + (y or 0)
 
+    if a.cost_basis == "upper_bound" or b.cost_basis == "upper_bound":
+        cost_basis = "upper_bound"
+    elif a.cost_basis == "cache_aware" or b.cost_basis == "cache_aware":
+        cost_basis = "cache_aware"
+    else:
+        cost_basis = None
+
     return Usage(
         prompt_tokens=add(a.prompt_tokens, b.prompt_tokens),
         completion_tokens=add(a.completion_tokens, b.completion_tokens),
@@ -112,7 +119,32 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
         cost=add(a.cost, b.cost),
         latency_ms=add(a.latency_ms, b.latency_ms),
         llm_calls=a.llm_calls + b.llm_calls,
+        cache_hit_tokens=add(a.cache_hit_tokens, b.cache_hit_tokens),
+        cache_miss_tokens=add(a.cache_miss_tokens, b.cache_miss_tokens),
+        cache_write_tokens=add(a.cache_write_tokens, b.cache_write_tokens),
+        cost_basis=cost_basis,
     )
+
+
+def _merge_diagnostics(
+    primary: dict[str, Any] | None,
+    *others: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """合并 parent/child 运行的缓存诊断；primary 的稳定前缀优先。"""
+    merged = dict(primary or {})
+    reasons: list[str] = []
+    for item in (primary, *others):
+        if not isinstance(item, dict):
+            continue
+        for reason in item.get("cache_reset_reasons") or []:
+            if isinstance(reason, str) and reason not in reasons:
+                reasons.append(reason)
+        for key in ("prefix_signature", "memory_signature", "model", "provider"):
+            if merged.get(key) is None and item.get(key) is not None:
+                merged[key] = item[key]
+    if reasons:
+        merged["cache_reset_reasons"] = reasons
+    return merged
 
 
 async def _emit_sink(sink: Callable[[Any], Awaitable[None] | None] | None, event: Any) -> None:
@@ -273,6 +305,7 @@ async def run_orchestrated(
             events=list(result.events) + extra_events,
             stop_reason=result.stop_reason,
             metrics=result.metrics,
+            diagnostics=_merge_diagnostics(result.diagnostics),
         )
 
     async def run_parent(state: _OrchestrationState) -> _OrchestrationState:
@@ -343,6 +376,7 @@ async def run_orchestrated(
                     events=list(parent_result.events) + [handoff_event],
                     stop_reason="error",
                     metrics=parent_result.metrics,
+                    diagnostics=_merge_diagnostics(parent_result.diagnostics),
                 ),
                 "handoff_to": None,
             }
@@ -354,6 +388,7 @@ async def run_orchestrated(
                 events=list(parent_result.events) + [handoff_event] + list(child.events),
                 stop_reason=child.stop_reason,
                 metrics=_add_usage(parent_result.metrics, child.metrics),
+                diagnostics=_merge_diagnostics(child.diagnostics, parent_result.diagnostics),
                 handoff_to=target.name,
             ),
             "handoff_to": None,
@@ -624,4 +659,5 @@ async def resume_orchestrated(
         events=list(result.events) + list(final.events),
         stop_reason=final.stop_reason,
         metrics=_add_usage(result.metrics, final.metrics),
+        diagnostics=_merge_diagnostics(final.diagnostics, result.diagnostics),
     )

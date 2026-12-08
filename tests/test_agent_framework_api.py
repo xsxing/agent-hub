@@ -1,8 +1,8 @@
 """统一 agent API：注册表、通用端点、事件回放、取消与用量。"""
 
 import pytest
-from agent_runtime.app import create_app
-from agent_runtime.framework.llm import FakeGateway
+from agent_runtime.app import _cache_reset_reasons, create_app
+from agent_runtime.framework.llm import FakeGateway, LLMResponse
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
@@ -307,3 +307,112 @@ async def test_usage_endpoint(agent_client, agent_gateway, token):
     body = response.json()
     assert body["runs"] == 1
     assert body["llm_calls"] >= 1
+
+
+async def test_usage_endpoint_reports_cache_metrics(agent_client, agent_gateway, token):
+    agent_gateway.script.append(
+        LLMResponse(
+            content="回复",
+            usage={
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "total_tokens": 110,
+                "cache_hit_tokens": 40,
+                "cache_miss_tokens": 60,
+            },
+            cost=0.01,
+            cost_basis="cache_aware",
+            latency_ms=1.0,
+        )
+    )
+    sid = (
+        await agent_client.post(
+            "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+        )
+    ).json()["session_id"]
+
+    response = await agent_client.get(f"/api/agents/chat/chat/{sid}/usage", headers=auth(token))
+    assert response.status_code == 200
+    body = response.json()
+    assert body["cache_hit_tokens"] == 40
+    assert body["cache_miss_tokens"] == 60
+    assert body["cache_write_tokens"] == 0
+    assert body["cache_hit_rate"] == pytest.approx(0.4)
+    assert body["cost_basis"] == "cache_aware"
+    assert body["cache_reset_reasons"] == {}
+
+
+async def test_history_is_append_only_across_turns(agent_client, agent_gateway, token):
+    _text_reply(agent_gateway, "第一轮回复")
+    first = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "第一轮"}, headers=auth(token)
+    )
+    sid = first.json()["session_id"]
+
+    _text_reply(agent_gateway, "第二轮回复")
+    second = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "第二轮", "session_id": sid},
+        headers=auth(token),
+    )
+    assert second.status_code == 200
+
+    assert len(agent_gateway.seen) >= 2
+    first_messages = agent_gateway.seen[0]["messages"]
+    second_messages = agent_gateway.seen[1]["messages"]
+    # 第二轮输入必须包含第一轮完整输入作为前缀，且只追加新消息。
+    assert second_messages[: len(first_messages)] == first_messages
+    assert second_messages[-1]["role"] == "user"
+    assert second_messages[-1]["content"] == "第二轮"
+
+
+async def test_run_metrics_omit_cache_keys_when_not_reported(
+    agent_client, agent_gateway, agent_db, token
+):
+    _text_reply(agent_gateway, "回复")
+    sid = (
+        await agent_client.post(
+            "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+        )
+    ).json()["session_id"]
+
+    await agent_db.rollback()
+    row = await RunStore(agent_db).get(sid)
+    assert row is not None
+    metrics = row["metrics"] or {}
+    for key in (
+        "cache_hit_tokens",
+        "cache_miss_tokens",
+        "cache_write_tokens",
+        "cost_basis",
+    ):
+        assert key not in metrics
+
+
+def test_cache_reset_reasons_compares_known_diagnostics_only():
+    assert _cache_reset_reasons(None, {}) == []
+    # 旧运行缺诊断字段时不猜测。
+    assert _cache_reset_reasons({}, {"prefix_signature": "new"}) == []
+
+    previous = {
+        "prefix_signature": "old-prefix",
+        "memory_signature": "old-memory",
+        "model": "deepseek-chat",
+        "provider": "deepseek",
+    }
+    current = {
+        "prefix_signature": "new-prefix",
+        "memory_signature": "new-memory",
+        "model": "deepseek-reasoner",
+        "provider": "deepseek",
+    }
+    assert _cache_reset_reasons(previous, current) == [
+        "prefix_changed",
+        "memory_changed",
+        "model_changed",
+    ]
+
+    # 空 memory 签名与非空签名之间同样是一次变化。
+    assert _cache_reset_reasons({"memory_signature": ""}, {"memory_signature": "present"}) == [
+        "memory_changed"
+    ]

@@ -300,6 +300,22 @@ docker compose exec ollama sh -c \
 - 容器内地址：`http://ollama:11434/v1`；`AGENT_EMBEDDING_MODEL=bge-m3`、`AGENT_EMBEDDING_DIM=1024`。
 - 首次请求会加载模型（约几十秒），之后为毫秒级；知识库客户端需要给首次调用留足超时。
 
+## 模型缓存观测
+
+`GET /api/agents/<name>/chat/<sid>/usage` 汇总每个会话的缓存命中/未命中/写入 token、
+命中率、成本口径与重置原因计数。命中率下降时按以下顺序排查：
+
+1. 看 `cache_reset_reasons`：`compression`、`memory_changed`、`prefix_changed`、
+   `model_changed`、`provider_changed` 都会使后续前缀失效，属于预期重置。
+2. 确认供应商能力：DeepSeek 与已确认的 OpenAI 兼容模型自动缓存；GLM / 自定义默认
+   `unknown`，没有命中不代表应用出错。
+3. 检查静默失效源：system prompt 中的时间戳/随机值、工具集合变化、每轮重新种子
+   历史、模型或供应商切换。
+
+缓存是 best-effort：供应商可能因 TTL、驱逐或未达最小缓存单元而不命中；缓存指标只
+用于观测与成本估算，不驱动业务分支。供应商未上报缓存字段时，运行指标不写入缓存键；
+会话聚合中的缓存 token 显示为 0。
+
 ## 已知限制
 
 - Tool Bridge 的 MCP 会话池按 uvicorn worker 隔离：`--workers N` 时总连接数约为 `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。`MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。

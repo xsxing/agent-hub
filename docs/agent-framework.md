@@ -303,7 +303,7 @@ Markdown 标题提取，取不到用 URL。
 
 - **事件形状**：`LLMStreamEvent(text=..., response=None)` 表示一段文本增量，按到达顺序产出；
   最后一个事件为 `LLMStreamEvent(response=LLMResponse(...))`，携带聚合后的完整正文、
-  `tool_calls`、`usage`、`cost` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
+  `tool_calls`、`usage`、`cost`、`cost_basis` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
   聚合，不产生文本事件；结束时若参数拼接不是合法 JSON 对象，按 API 错误处理。
 - **供应商回退**：DeepSeek 走 `deepseek/<model>`，GLM / 自定义供应商走
   `openai/<model>` + `api_base`，与同步调用的映射一致。流式请求优先带
@@ -315,6 +315,27 @@ Markdown 标题提取，取不到用 URL。
 - **LangChain 适配**：`LLMGatewayChatModel` 实现 `_astream`，文本增量产出
   `AIMessageChunk`，结束 chunk 正文为空并携带 `tool_calls` / `usage_metadata` /
   `response_metadata`；`astream` 累加结果与 `ainvoke` 等价。
+
+### 3.9 模型侧缓存
+
+- **稳定前缀**：工具定义与静态 system prompt 组成缓存前缀，按供应商渲染顺序位于
+  messages 之前；同一会话内保持字节稳定。memory、结构化摘要、历史消息按固定层序
+  后置；时间戳、运行/会话标识、随机排序不得进入稳定前缀。
+- **逻辑分层而非强制拆消息**：memory 与摘要位于静态前缀之后、历史之前；实现可以
+  内联在 system 消息中，也可以拆成独立 system 消息。只接受单条 system 消息的
+  供应商在序列化时按层序合并。
+- **确定性**：工具按名称排序；相同工具集合产生相同 OpenAI 定义。工具集合、模型或
+  供应商变化视为缓存重置。
+- **供应商能力**：DeepSeek 与已确认的 OpenAI 兼容模型为自动前缀缓存，不发送缓存
+  参数；GLM / 自定义默认 `unknown`，只记录其实际上报的字段。Anthropic 等需显式
+  创建缓存的供应商本次不启用。
+- **用量与诊断**：`GET .../usage` 返回缓存命中/未命中/写入 token、命中率、成本口径
+  （`cache_aware` / `upper_bound`）与重置原因计数。运行开始时计算一次稳定前缀摘要，
+  与上一次终态运行比较，识别 `memory_changed` / `prefix_changed` / `model_changed` /
+  `provider_changed`；压缩记录 `compression`。
+- **前端展示**：`/agents/chat` 与 `/resume` 的「用量」面板展示同一份会话聚合；默认摘要
+  显示输入/输出 token、成本与缓存命中率，展开后显示缓存 token、成本口径、耗时、调用次数、
+  运行数与重置原因。供应商未上报缓存时显示「未上报」，不伪造 0%。
 
 ## 4. 数据表（Alembic）
 

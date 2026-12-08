@@ -250,6 +250,13 @@ class Usage(BaseModel):
     cost: float | None = None
     latency_ms: float | None = None
     llm_calls: int = 0
+    # 供应商上报的缓存用量；未上报时保持 None（不补零）。
+    cache_hit_tokens: int | None = None
+    cache_miss_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    # 成本口径：``cache_aware`` 表示按缓存价计算；``upper_bound`` 表示未计
+    # 缓存优惠的上限估算。
+    cost_basis: str | None = None
 
 
 class _EventBase(BaseModel):
@@ -373,4 +380,5 @@ class AgentResult(BaseModel):
     events: list[Event] = Field(default_factory=list)
     stop_reason: StopReason = "completed"
     metrics: Usage = Field(default_factory=Usage)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
     handoff_to: str | None = None

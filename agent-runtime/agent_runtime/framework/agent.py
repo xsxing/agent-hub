@@ -12,6 +12,7 @@ ToolContext、已解析工具与事件 sink 通过闭包注入，不进入 check
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import uuid
@@ -86,6 +87,7 @@ class AgentGraphState(TypedDict, total=False):
     loop_iterations: int
     pending_tool_calls: list[dict[str, Any]]
     metrics: dict[str, Any]
+    diagnostics: dict[str, Any]
     executed_tools: list[str]
     last_text: str
     reply: str | None
@@ -139,6 +141,9 @@ class _GraphRuntime:
     resolved: ResolvedTools | None = None
     model: LLMGatewayChatModel | None = None
     spec_by_name: dict[str, Any] = field(default_factory=dict)
+    # 运行开始时计算的稳定前缀摘要（工具 + 静态 system + 模型/供应商），
+    # 供应用层与上一次运行比较，识别缓存重置原因。
+    prefix_signature: str | None = None
 
 
 def build_messages(
@@ -259,6 +264,22 @@ def summarize_arguments(arguments: Any, *, limit: int = 200) -> dict[str, Any]:
     return summary
 
 
+#: 成本口径合并优先级：``upper_bound`` 表示至少一次调用未计缓存优惠，
+#: 因此优先于 ``cache_aware``。
+_COST_BASIS_PRECEDENCE = {"cache_aware": 1, "upper_bound": 2}
+
+
+def _merge_cost_basis(current: Any, incoming: Any) -> str | None:
+    """按优先级合并成本口径；无法识别时保留已有值。"""
+    if incoming not in _COST_BASIS_PRECEDENCE:
+        return current if current in _COST_BASIS_PRECEDENCE else None
+    if current not in _COST_BASIS_PRECEDENCE:
+        return incoming
+    if _COST_BASIS_PRECEDENCE[incoming] > _COST_BASIS_PRECEDENCE[current]:
+        return incoming
+    return current
+
+
 def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
     """把 AIMessage.response_metadata 中的网关指标累加到运行指标。"""
     metadata = message.response_metadata or {}
@@ -268,12 +289,23 @@ def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
             value = usage.get(name)
             if isinstance(value, int):
                 metrics[name] = (metrics.get(name) or 0) + value
+        for name in ("cache_hit_tokens", "cache_miss_tokens", "cache_write_tokens"):
+            value = usage.get(name)
+            if isinstance(value, int):
+                metrics[name] = (metrics.get(name) or 0) + value
     cost = metadata.get("gateway_cost")
     if cost is not None:
         metrics["cost"] = (metrics.get("cost") or 0.0) + float(cost)
     latency = metadata.get("gateway_latency_ms")
     if latency is not None:
         metrics["latency_ms"] = (metrics.get("latency_ms") or 0.0) + float(latency)
+    basis = metadata.get("gateway_cost_basis")
+    if basis is not None:
+        merged = _merge_cost_basis(metrics.get("cost_basis"), basis)
+        if merged is None:
+            metrics.pop("cost_basis", None)
+        else:
+            metrics["cost_basis"] = merged
     metrics["llm_calls"] = int(metrics.get("llm_calls") or 0) + 1
 
 
@@ -286,6 +318,10 @@ def _usage_from_state(state: AgentGraphState) -> Usage:
         cost=metrics.get("cost"),
         latency_ms=metrics.get("latency_ms"),
         llm_calls=int(metrics.get("llm_calls") or 0),
+        cache_hit_tokens=metrics.get("cache_hit_tokens"),
+        cache_miss_tokens=metrics.get("cache_miss_tokens"),
+        cache_write_tokens=metrics.get("cache_write_tokens"),
+        cost_basis=metrics.get("cost_basis"),
     )
 
 
@@ -368,6 +404,7 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "loop_iterations": 0,
         "pending_tool_calls": [],
         "metrics": {},
+        "diagnostics": {},
         "executed_tools": [],
         "last_text": "",
         "reply": None,
@@ -698,6 +735,26 @@ def _make_runtime(
     )
 
 
+def _stable_prefix_signature(
+    agent: AgentSpec,
+    resolved: ResolvedTools,
+    config: LLMConfig,
+) -> str:
+    """计算稳定前缀摘要：工具定义 + 静态 system prompt + 模型/供应商。
+
+    只用于跨运行比较缓存重置原因，不持久化提示词正文；工具定义已经按名称
+    排序，序列化使用稳定 key，保证相同输入得到相同摘要。
+    """
+    payload = {
+        "tools": resolved.openai_definitions(),
+        "system": agent.system_prompt,
+        "model": config.model,
+        "provider": config.provider,
+    }
+    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 async def _prepare_runtime(runtime: _GraphRuntime) -> None:
     runtime.resolved = await resolve_tools(runtime.agent.tools, runtime.ctx)
     runtime.spec_by_name = {spec.name: spec for spec in runtime.resolved.specs}
@@ -705,6 +762,9 @@ async def _prepare_runtime(runtime: _GraphRuntime) -> None:
         runtime.gateway,
         runtime.config,
         runtime.resolved.openai_definitions() or None,
+    )
+    runtime.prefix_signature = _stable_prefix_signature(
+        runtime.agent, runtime.resolved, runtime.config
     )
 
 
@@ -741,12 +801,18 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
     reply = state.get("reply")
     if reply is None:
         reply = state.get("last_text") or ""
+    diagnostics = dict(state.get("diagnostics") or {})
+    if runtime.prefix_signature:
+        diagnostics.setdefault("prefix_signature", runtime.prefix_signature)
+    diagnostics.setdefault("model", runtime.config.model)
+    diagnostics.setdefault("provider", runtime.config.provider)
     return AgentResult(
         reply=reply,
         executed_tools=list(state.get("executed_tools") or []),
         events=list(runtime.events),
         stop_reason=state.get("stop_reason") or "completed",  # type: ignore[arg-type]
         metrics=_usage_from_state(state),
+        diagnostics=diagnostics,
     )
 
 

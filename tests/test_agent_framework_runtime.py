@@ -1,11 +1,18 @@
 """框架运行时：工具循环、事件、取消、错误与指标。"""
 
 import json
+from dataclasses import replace
 
 import pytest
 from agent_runtime.framework.agent import (
     LOOP_CAP_TEXT,
     AgentInterrupted,
+    _accumulate_message,
+    _GraphRuntime,
+    _initial_state,
+    _stable_prefix_signature,
+    _to_agent_result,
+    _usage_from_state,
     build_messages,
     resume,
     run,
@@ -28,6 +35,7 @@ from agent_runtime.framework.tools import (
     ToolContext,
     resolve_tools,
 )
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 CONFIG = LLMConfig(
@@ -121,6 +129,69 @@ async def test_resolve_tools_filters_dedupes_and_sorts():
 
     bad_args = await resolved.execute("echo", "not-a-dict", CTX)
     assert bad_args.ok is False
+
+
+async def test_tool_definitions_are_deterministic_and_changed_set_is_detectable():
+    specs = [
+        ToolSpec(name="zeta", description="Z 工具"),
+        ToolSpec(name="alpha", description="A 工具"),
+        ToolSpec(
+            name="mike",
+            description="M 工具",
+            parameters={"type": "object", "properties": {"q": {"type": "string"}}},
+        ),
+    ]
+
+    async def execute(spec, arguments, ctx):
+        return Observation(ok=True, text="ok")
+
+    async def resolve(spec_list):
+        source = StaticToolSource("static", spec_list, execute)
+        return await resolve_tools(ToolBinding(sources=(source,)), CTX)
+
+    first = await resolve(specs)
+    # 来源顺序颠倒也必须得到同一份按名称排序的定义。
+    second = await resolve(list(reversed(specs)))
+    first_defs = first.openai_definitions()
+    second_defs = second.openai_definitions()
+
+    assert first_defs == second_defs
+    assert [definition["function"]["name"] for definition in first_defs] == [
+        "alpha",
+        "mike",
+        "zeta",
+    ]
+    # 字节级一致：顺序与字段都不依赖来源返回顺序。
+    assert json.dumps(first_defs, ensure_ascii=False) == json.dumps(second_defs, ensure_ascii=False)
+
+    # 工具集合变化可被识别为前缀变化（缓存重置）。
+    changed = await resolve([specs[0], specs[1]])
+    changed_defs = changed.openai_definitions()
+    assert changed_defs != first_defs
+    assert {definition["function"]["name"] for definition in changed_defs} == {
+        "alpha",
+        "zeta",
+    }
+
+
+async def test_prefix_signature_is_stable_and_changes_with_static_prefix():
+    async def execute(spec, arguments, ctx):
+        return Observation(ok=True, text="ok")
+
+    source = StaticToolSource("static", [ToolSpec(name="alpha", description="A")], execute)
+    resolved = await resolve_tools(ToolBinding(sources=(source,)), CTX)
+    baseline = _stable_prefix_signature(make_agent(), resolved, CONFIG)
+    assert baseline == _stable_prefix_signature(make_agent(), resolved, CONFIG)
+
+    changed_system = make_agent().model_copy(update={"system_prompt": "另一套提示词"})
+    assert _stable_prefix_signature(changed_system, resolved, CONFIG) != baseline
+
+    changed_model = replace(CONFIG, model="deepseek-reasoner")
+    assert _stable_prefix_signature(make_agent(), resolved, changed_model) != baseline
+
+    other_source = StaticToolSource("static", [ToolSpec(name="beta", description="B")], execute)
+    changed_tools = await resolve_tools(ToolBinding(sources=(other_source,)), CTX)
+    assert _stable_prefix_signature(make_agent(), changed_tools, CONFIG) != baseline
 
 
 async def test_static_tool_source_delegates_executor():
@@ -267,6 +338,144 @@ async def test_runtime_aggregates_metrics():
     assert result.metrics.cost == pytest.approx(0.002)
     assert result.metrics.latency_ms == pytest.approx(12.5)
     assert result.metrics.llm_calls == 1
+
+
+def _message(metadata: dict) -> AIMessage:
+    return AIMessage(content="", response_metadata=metadata)
+
+
+def test_accumulate_message_sums_cache_fields():
+    metrics: dict = {}
+    _accumulate_message(
+        metrics,
+        _message(
+            {
+                "gateway_usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "total_tokens": 12,
+                    "cache_hit_tokens": 4,
+                    "cache_miss_tokens": 6,
+                    "cache_write_tokens": 2,
+                },
+                "gateway_cost": 0.1,
+                "gateway_latency_ms": 5.0,
+            }
+        ),
+    )
+    _accumulate_message(
+        metrics,
+        _message(
+            {
+                "gateway_usage": {
+                    "prompt_tokens": 20,
+                    "cache_hit_tokens": 3,
+                }
+            }
+        ),
+    )
+
+    assert metrics["prompt_tokens"] == 30
+    assert metrics["completion_tokens"] == 2
+    assert metrics["total_tokens"] == 12
+    assert metrics["cache_hit_tokens"] == 7
+    assert metrics["cache_miss_tokens"] == 6
+    assert metrics["cache_write_tokens"] == 2
+    assert metrics["cost"] == pytest.approx(0.1)
+    assert metrics["latency_ms"] == pytest.approx(5.0)
+    assert metrics["llm_calls"] == 2
+
+
+def test_accumulate_message_omits_cache_keys_when_not_reported():
+    metrics: dict = {}
+    _accumulate_message(
+        metrics,
+        _message({"gateway_usage": {"prompt_tokens": 10, "total_tokens": 10}}),
+    )
+    assert "cache_hit_tokens" not in metrics
+    assert "cache_miss_tokens" not in metrics
+    assert "cache_write_tokens" not in metrics
+    assert "cost_basis" not in metrics
+
+
+def test_accumulate_message_cost_basis_upper_bound_wins():
+    metrics: dict = {}
+    _accumulate_message(
+        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "cache_aware"})
+    )
+    assert metrics["cost_basis"] == "cache_aware"
+
+    _accumulate_message(
+        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "upper_bound"})
+    )
+    assert metrics["cost_basis"] == "upper_bound"
+
+    # upper_bound 一旦出现，后续 cache_aware 不降级
+    _accumulate_message(
+        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "cache_aware"})
+    )
+    assert metrics["cost_basis"] == "upper_bound"
+
+
+def test_usage_from_state_includes_cache_fields_and_cost_basis():
+    usage = _usage_from_state(
+        {
+            "metrics": {
+                "prompt_tokens": 10,
+                "cache_hit_tokens": 4,
+                "cache_miss_tokens": 6,
+                "cache_write_tokens": 2,
+                "cost_basis": "upper_bound",
+                "llm_calls": 1,
+            }
+        }
+    )
+    assert usage.cache_hit_tokens == 4
+    assert usage.cache_miss_tokens == 6
+    assert usage.cache_write_tokens == 2
+    assert usage.cost_basis == "upper_bound"
+
+    empty = _usage_from_state({})
+    assert empty.cache_hit_tokens is None
+    assert empty.cache_miss_tokens is None
+    assert empty.cache_write_tokens is None
+    assert empty.cost_basis is None
+
+
+def _graph_runtime(run_id: str = "r1") -> _GraphRuntime:
+    return _GraphRuntime(
+        agent=make_agent(),
+        gateway=FakeGateway([]),
+        config=CONFIG,
+        ctx=CTX,
+        event_sink=None,
+        cancel_check=None,
+        run_id=run_id,
+        parent_run_id=None,
+    )
+
+
+def test_initial_state_has_empty_diagnostics():
+    state = _initial_state(messages(), _graph_runtime())
+    assert state["diagnostics"] == {}
+
+
+def test_to_agent_result_copies_diagnostics():
+    runtime = _graph_runtime()
+    result = _to_agent_result(
+        {"reply": "ok", "diagnostics": {"cache_reset_reasons": ["compression"]}},
+        runtime,
+    )
+    assert result.diagnostics == {
+        "cache_reset_reasons": ["compression"],
+        "model": "deepseek-chat",
+        "provider": "deepseek",
+    }
+
+    assert _to_agent_result({}, runtime).diagnostics == {
+        "model": "deepseek-chat",
+        "provider": "deepseek",
+    }
 
 
 class WriteSource:

@@ -141,6 +141,39 @@ def test_agent_result_serialization():
     assert AgentResult.model_validate(data).stop_reason == "completed"
 
 
+def test_usage_cache_fields_default_to_none():
+    usage = Usage()
+    assert usage.cache_hit_tokens is None
+    assert usage.cache_miss_tokens is None
+    assert usage.cache_write_tokens is None
+    assert usage.cost_basis is None
+
+    filled = Usage(
+        prompt_tokens=100,
+        cache_hit_tokens=60,
+        cache_miss_tokens=40,
+        cache_write_tokens=10,
+        cost_basis="cache_aware",
+    )
+    assert filled.cache_hit_tokens == 60
+    assert filled.cache_miss_tokens == 40
+    assert filled.cache_write_tokens == 10
+    assert filled.cost_basis == "cache_aware"
+    assert filled.model_dump()["cache_hit_tokens"] == 60
+
+
+def test_agent_result_diagnostics_defaults_empty_and_round_trips():
+    assert AgentResult(reply="ok").diagnostics == {}
+
+    result = AgentResult(
+        reply="ok",
+        diagnostics={"cache_reset_reasons": ["compression"], "prefix_signature": "abc"},
+    )
+    data = result.model_dump(mode="json")
+    assert data["diagnostics"]["cache_reset_reasons"] == ["compression"]
+    assert AgentResult.model_validate(data).diagnostics["prefix_signature"] == "abc"
+
+
 # ---------------------------------------------------------------------------
 # 工作区 ORM（设计 D2/D7）
 # ---------------------------------------------------------------------------

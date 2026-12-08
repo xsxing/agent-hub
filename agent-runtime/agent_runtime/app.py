@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -350,6 +351,38 @@ def _sse_event(name: str, payload: dict[str, Any]) -> str:
     """
     data = json.dumps(jsonable_encoder(payload), ensure_ascii=False)
     return f"event: {name}\ndata: {data}\n\n"
+
+
+def _cache_reset_reasons(
+    previous: dict[str, Any] | None,
+    current: dict[str, Any],
+) -> list[str]:
+    """比较上一次运行与本次运行的稳定前缀，返回缓存重置原因。
+
+    旧运行没有诊断字段时跳过对应比较，不猜测；原因去重由调用方负责。
+    """
+    if not previous:
+        return []
+    reasons: list[str] = []
+    previous_prefix = previous.get("prefix_signature")
+    current_prefix = current.get("prefix_signature")
+    if previous_prefix and current_prefix and previous_prefix != current_prefix:
+        reasons.append("prefix_changed")
+    if (
+        previous.get("memory_signature") is not None
+        and current.get("memory_signature") is not None
+        and previous.get("memory_signature") != current.get("memory_signature")
+    ):
+        reasons.append("memory_changed")
+    if previous.get("model") and current.get("model") and previous["model"] != current["model"]:
+        reasons.append("model_changed")
+    if (
+        previous.get("provider")
+        and current.get("provider")
+        and previous["provider"] != current["provider"]
+    ):
+        reasons.append("provider_changed")
+    return reasons
 
 
 class ChatBody(BaseModel):
@@ -1193,6 +1226,7 @@ def create_app(
             if not messages:
                 return {}
             updates: dict[str, Any] = {}
+            diagnostics: dict[str, Any] = dict(state.get("diagnostics") or {})
             working = list(messages)
 
             service = getattr(app.state, "memory_service", None)
@@ -1200,6 +1234,10 @@ def create_app(
                 last_user = next((m for m in reversed(messages) if message_role(m) == "user"), None)
                 query = message_content_text(last_user) if last_user is not None else None
                 memory = await service.build_context(user["id"], query)
+                # 空 memory 也记录签名，便于识别“从无到有/从有到无”的缓存变化。
+                diagnostics["memory_signature"] = (
+                    hashlib.sha256(memory.text.encode("utf-8")).hexdigest() if memory.text else ""
+                )
                 if memory.text:
                     for index, message in enumerate(working):
                         if message_role(message) != "system" or is_summary_message(message):
@@ -1249,6 +1287,13 @@ def create_app(
                 updates["summary"] = result.summary
                 updates["summary_version"] = stats.summary_version
 
+            reset_reason = getattr(stats, "cache_reset_reason", None)
+            if reset_reason:
+                reasons = list(diagnostics.get("cache_reset_reasons") or [])
+                if reset_reason not in reasons:
+                    reasons.append(reset_reason)
+                diagnostics["cache_reset_reasons"] = reasons
+
             if stats.compressed:
                 if not stats.degraded and result.summary is not None:
                     try:
@@ -1280,9 +1325,50 @@ def create_app(
                         "degrade_reason": stats.degrade_reason,
                     }
                 )
+            updates["diagnostics"] = diagnostics
             return updates
 
         return hook
+
+    async def _finish_run_with_diagnostics(
+        run_store: RunStore,
+        *,
+        run_id: str,
+        session_id: str,
+        result: Any,
+        config: LLMConfig,
+    ) -> None:
+        """把缓存诊断合并进运行指标后结束运行。"""
+        diagnostics = dict(getattr(result, "diagnostics", None) or {})
+        diagnostics.setdefault("model", config.model)
+        diagnostics.setdefault("provider", config.provider)
+        previous = await run_store.previous_metrics(session_id, exclude_run_id=run_id)
+        reasons = list(diagnostics.get("cache_reset_reasons") or [])
+        reasons.extend(_cache_reset_reasons(previous, diagnostics))
+        deduped = list(dict.fromkeys(reason for reason in reasons if reason))
+
+        metrics_obj = result.metrics
+        metrics = (
+            metrics_obj.model_dump(mode="json")
+            if hasattr(metrics_obj, "model_dump")
+            else dict(metrics_obj)
+        )
+        # 供应商未上报的缓存字段不落库，避免把“未上报”保存成 null/0。
+        for key in (
+            "cache_hit_tokens",
+            "cache_miss_tokens",
+            "cache_write_tokens",
+            "cost_basis",
+        ):
+            if metrics.get(key) is None:
+                metrics.pop(key, None)
+        if deduped:
+            metrics["cache_reset_reasons"] = deduped
+        for key in ("prefix_signature", "memory_signature", "model", "provider"):
+            value = diagnostics.get(key)
+            if value is not None:
+                metrics[key] = value
+        await run_store.finish(run_id, result.stop_reason, metrics)
 
     async def _run_agent_turn(
         agent_name: str,
@@ -1471,6 +1557,7 @@ def create_app(
                 "loop_iterations": 0,
                 "pending_tool_calls": [],
                 "metrics": {},
+                "diagnostics": {},
                 "executed_tools": [],
                 "last_text": "",
                 "reply": None,
@@ -1598,7 +1685,13 @@ def create_app(
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
             raise
 
-        await run_store.finish(run_id, result.stop_reason, result.metrics)
+        await _finish_run_with_diagnostics(
+            run_store,
+            run_id=run_id,
+            session_id=session_id,
+            result=result,
+            config=config,
+        )
         await append_message(session_id, "assistant", result.reply, session=session)
         if result.stop_reason not in ("error", "cancelled"):
             await _maybe_generate_session_title(
@@ -1823,7 +1916,13 @@ def create_app(
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
             raise
 
-        await run_store.finish(run_id, result.stop_reason, result.metrics)
+        await _finish_run_with_diagnostics(
+            run_store,
+            run_id=run_id,
+            session_id=session_id,
+            result=result,
+            config=config,
+        )
         if result.reply:
             await append_message(session_id, "assistant", result.reply, session=session)
             if result.stop_reason not in ("error", "cancelled"):

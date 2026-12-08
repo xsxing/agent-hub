@@ -297,6 +297,142 @@ async def test_structured_summary_replaces_old_window_and_keeps_recent():
     assert result.stats.estimated_after <= result.stats.trigger_tokens
 
 
+MEMORY_BLOCK = "[用户长期记忆]\n以下是该用户长期保存的偏好、事实与指令，请在回答时遵守。"
+
+OLD_SUMMARY = {
+    "goal": "旧目标",
+    "constraints": ["保持一页"],
+    "decisions": [],
+    "completed_actions": ["读取原简历"],
+    "artifacts": [],
+    "open_questions": [],
+    "next_steps": [],
+    "version": 1,
+    "covered_messages": 2,
+}
+
+
+def _history_with_memory(*, separate: bool) -> list[dict]:
+    """把 memory 内联进首条 system，或拆成紧随其后的独立 system 消息。"""
+    messages = long_history()
+    if separate:
+        messages.insert(1, {"role": "system", "content": MEMORY_BLOCK})
+    else:
+        messages[0] = {
+            "role": "system",
+            "content": f"{messages[0]['content']}\n{MEMORY_BLOCK}",
+        }
+    return messages
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["inline-memory", "separate-memory"])
+async def test_compression_orders_static_memory_summary_then_history(separate):
+    messages = _history_with_memory(separate=separate)
+    llm = FakeSummaryLLM([SUMMARY_RESPONSE])
+    result = await compress_context(
+        messages,
+        OLD_SUMMARY,
+        {"context_window": 1_000},
+        llm,
+        estimator=len,
+        output_reserve=100,
+        tool_reserve=0,
+        summary_timeout=None,
+    )
+
+    assert result.stats.compressed is True
+    # 静态 system prompt 始终位于最前，且保持原样。
+    assert result.messages[0]["role"] == "system"
+    assert result.messages[0]["content"].startswith("SYSTEM-PROMPT")
+
+    summary_index = next(
+        index
+        for index, message in enumerate(result.messages)
+        if isinstance(message, dict)
+        and message["role"] == "system"
+        and str(message["content"]).startswith(SUMMARY_PREFIX)
+    )
+    # memory 层位于摘要之前：内联时在同一 system 消息里，拆开时是独立 system 消息。
+    system_before_summary = [
+        message
+        for message in result.messages[:summary_index]
+        if isinstance(message, dict) and message["role"] == "system"
+    ]
+    assert any("用户长期记忆" in str(message["content"]) for message in system_before_summary)
+    if separate:
+        assert result.messages[1]["role"] == "system"
+        assert "用户长期记忆" in result.messages[1]["content"]
+    else:
+        assert "用户长期记忆" in result.messages[0]["content"]
+    # 摘要之后只剩历史消息，最后一条是本次问题。
+    assert all(
+        not isinstance(message, dict) or message["role"] != "system"
+        for message in result.messages[summary_index + 1 :]
+    )
+    assert result.messages[-1]["content"].startswith("final-question")
+
+
+async def test_compression_reports_cache_reset_reason_only_when_compressed():
+    # 未触发压缩：不记录重置原因。
+    below = await compress_context(
+        [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "small question"},
+        ],
+        None,
+        {"context_window": 100_000},
+        FakeSummaryLLM([]),
+        estimator=len,
+        output_reserve=100,
+        tool_reserve=0,
+    )
+    assert below.stats.compressed is False
+    assert below.stats.cache_reset_reason is None
+
+    # 结构化摘要压缩：记录 compression。
+    summarized = await compress_context(
+        long_history(),
+        None,
+        {"context_window": 1_000},
+        FakeSummaryLLM([SUMMARY_RESPONSE]),
+        estimator=len,
+        output_reserve=100,
+        tool_reserve=0,
+        summary_timeout=None,
+    )
+    assert summarized.stats.compressed is True
+    assert summarized.stats.cache_reset_reason == "compression"
+
+    # 降级路径同样属于压缩重置。
+    degraded = await compress_context(
+        long_history(),
+        None,
+        {"context_window": 1_000},
+        FakeSummaryLLM([RuntimeError("summary backend down")]),
+        estimator=len,
+        output_reserve=100,
+        tool_reserve=0,
+        summary_timeout=None,
+    )
+    assert degraded.stats.compressed is True and degraded.stats.degraded is True
+    assert degraded.stats.cache_reset_reason == "compression"
+
+    # 仅清理工具结果也会改变模型输入，同样记录 compression。
+    pruned = await compress_context(
+        tool_history(count=5, output="R" * 400),
+        None,
+        {"context_window": 2_000},
+        FakeSummaryLLM([]),
+        estimator=len,
+        output_reserve=100,
+        tool_reserve=0,
+        keep_recent_tool_results=2,
+        max_tool_result_tokens=80,
+    )
+    assert pruned.stats.compressed is True
+    assert pruned.stats.cache_reset_reason == "compression"
+
+
 async def test_summary_is_cumulative_and_preserves_old_unfinished_items():
     old_summary = {
         "goal": "旧目标",
@@ -519,3 +655,5 @@ async def test_usage_calibration_and_no_immediate_recompression():
     assert second.stats.degraded is False
     assert len(llm.calls) == 1
     assert second.stats.estimated_before <= second.stats.trigger_tokens
+    # 压缩完成后再次组装不再改写前缀，后续轮次可复用同一稳定前缀。
+    assert second.messages == first.messages

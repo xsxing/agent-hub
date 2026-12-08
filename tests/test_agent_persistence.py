@@ -28,7 +28,7 @@ from agent_runtime.history import create_session
 from agent_runtime.models import AgentEvent, AgentFile, AgentRun
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, update
 
 
 async def _create_session(db, user_id, kind="chat"):
@@ -221,6 +221,141 @@ async def test_concurrent_start_only_one_wins(agent_database_url):
         assert len(running) == 1
     finally:
         await engine.dispose()
+
+
+async def _finish_run_with_metrics(
+    db,
+    sid: str,
+    metrics: dict,
+    *,
+    started_at: dt.datetime,
+    status: str = "completed",
+) -> str:
+    """辅助：完成一次运行并固定 started_at，便于验证排序。"""
+    store = RunStore(db)
+    run_id = await store.start(sid, "chat")
+    await store.finish(run_id, status, metrics)
+    await db.execute(update(AgentRun).where(AgentRun.id == run_id).values(started_at=started_at))
+    await db.commit()
+    return run_id
+
+
+async def test_run_store_usage_aggregates_cache_tokens_before_rate(agent_db):
+    """多运行先累加 token 再算命中率，而不是平均各次运行的比例。"""
+    sid = await _create_session(agent_db, 20, "chat")
+    base = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    await _finish_run_with_metrics(
+        agent_db,
+        sid,
+        {
+            "prompt_tokens": 1000,
+            "cache_hit_tokens": 900,
+            "cache_miss_tokens": 100,
+            "cache_write_tokens": 50,
+            "cost_basis": "cache_aware",
+            "cache_reset_reasons": ["compression", "memory_changed"],
+        },
+        started_at=base,
+    )
+    await _finish_run_with_metrics(
+        agent_db,
+        sid,
+        {
+            "prompt_tokens": 10,
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 10,
+            "cache_write_tokens": 5,
+            "cost_basis": "upper_bound",
+            "cache_reset_reasons": ["compression"],
+        },
+        started_at=base + dt.timedelta(seconds=1),
+    )
+
+    usage = await RunStore(agent_db).usage(sid)
+    assert usage["prompt_tokens"] == 1010
+    assert usage["cache_hit_tokens"] == 900
+    assert usage["cache_miss_tokens"] == 110
+    assert usage["cache_write_tokens"] == 55
+    assert usage["cache_hit_rate"] == pytest.approx(900 / 1010)
+    assert usage["cache_hit_rate"] != pytest.approx(0.45)  # 不是 (0.9 + 0.0) / 2
+    assert usage["cost_basis"] == "upper_bound"
+    assert usage["cache_reset_reasons"] == {"compression": 2, "memory_changed": 1}
+
+
+async def test_run_store_usage_falls_back_to_hit_over_prompt(agent_db):
+    """缺少 cache_miss_tokens 时按 hit / prompt_tokens 计算。"""
+    sid = await _create_session(agent_db, 21, "chat")
+    base = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    await _finish_run_with_metrics(
+        agent_db,
+        sid,
+        {"prompt_tokens": 200, "cache_hit_tokens": 50},
+        started_at=base,
+    )
+
+    usage = await RunStore(agent_db).usage(sid)
+    assert usage["cache_hit_tokens"] == 50
+    assert usage["cache_miss_tokens"] == 0
+    assert usage["cache_hit_rate"] == pytest.approx(0.25)
+    assert usage["cost_basis"] is None
+    assert usage["cache_reset_reasons"] == {}
+
+
+async def test_run_store_usage_omits_hit_rate_when_not_computable(agent_db):
+    """没有任何缓存上报或没有 prompt token 时不返回命中率。"""
+    sid = await _create_session(agent_db, 22, "chat")
+    base = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    await _finish_run_with_metrics(
+        agent_db,
+        sid,
+        {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105, "llm_calls": 1},
+        started_at=base,
+    )
+    await _finish_run_with_metrics(agent_db, sid, {}, started_at=base + dt.timedelta(seconds=1))
+
+    usage = await RunStore(agent_db).usage(sid)
+    assert usage["prompt_tokens"] == 100
+    assert "cache_hit_rate" not in usage
+    assert usage["cache_hit_tokens"] == 0
+    assert usage["cache_miss_tokens"] == 0
+
+
+async def test_run_store_previous_metrics_excludes_current_and_picks_latest_terminal(agent_db):
+    sid = await _create_session(agent_db, 23, "chat")
+    base = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    await _finish_run_with_metrics(agent_db, sid, {"n": 1}, started_at=base)
+    second = await _finish_run_with_metrics(
+        agent_db, sid, {"n": 2}, started_at=base + dt.timedelta(seconds=1)
+    )
+    third = await _finish_run_with_metrics(
+        agent_db,
+        sid,
+        {"n": 3},
+        started_at=base + dt.timedelta(seconds=2),
+        status="error",
+    )
+    # 更新的 running 运行不是终态，不应被选中
+    store = RunStore(agent_db)
+    running = await store.start(sid, "chat")
+    await agent_db.execute(
+        update(AgentRun)
+        .where(AgentRun.id == running)
+        .values(started_at=base + dt.timedelta(seconds=3))
+    )
+    await agent_db.commit()
+
+    assert await store.previous_metrics(sid) == {"n": 3}
+    assert await store.previous_metrics(sid, exclude_run_id=third) == {"n": 2}
+    assert await store.previous_metrics(sid, exclude_run_id=second) == {"n": 3}
+
+
+async def test_run_store_previous_metrics_none_without_terminal_run(agent_db):
+    sid = await _create_session(agent_db, 24, "chat")
+    store = RunStore(agent_db)
+
+    assert await store.previous_metrics(sid) is None
+    await store.start(sid, "chat")
+    assert await store.previous_metrics(sid) is None
 
 
 # ---------------------------------------------------------------------------

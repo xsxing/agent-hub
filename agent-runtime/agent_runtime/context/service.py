@@ -79,6 +79,8 @@ class CompressionStats:
     summary_version: int = 0
     degrade_reason: str | None = None
     warning: str | None = None
+    # 缓存重置原因：本次压缩改变了稳定前缀，供运行指标记录；未压缩时为 None。
+    cache_reset_reason: str | None = None
 
     @property
     def trigger_tokens(self) -> int:
@@ -249,6 +251,7 @@ def _degraded_result(
             summary_version=_summary_version(summary),
             degrade_reason=reason,
             warning=budget.warning,
+            cache_reset_reason="compression",
         ),
     )
 
@@ -314,6 +317,7 @@ async def compress_context(
                 calibration_ratio=calibration.ratio,
                 summary_version=_summary_version(summary),
                 warning=current_budget.warning,
+                cache_reset_reason=None,
             ),
         )
 
@@ -330,12 +334,13 @@ async def compress_context(
     if after_prune <= current_budget.trigger_tokens:
         final_messages = _ensure_summary_message(current, summary, template)
         after = calibration.apply(estimate_messages(final_messages, estimator))
+        pruned_only = bool(pruned.cleaned or pruned.truncated)
         return CompressionResult(
             messages=final_messages,
             summary=summary,
             stats=CompressionStats(
                 budget=current_budget,
-                compressed=bool(pruned.cleaned or pruned.truncated),
+                compressed=pruned_only,
                 pruned_tool_results=pruned.cleaned,
                 truncated_tool_results=pruned.truncated,
                 estimated_before=before,
@@ -343,6 +348,7 @@ async def compress_context(
                 calibration_ratio=calibration.ratio,
                 summary_version=_summary_version(summary),
                 warning=current_budget.warning,
+                cache_reset_reason="compression" if pruned_only else None,
             ),
         )
 
@@ -413,6 +419,7 @@ async def compress_context(
                 calibration_ratio=calibration.ratio,
                 summary_version=merged["version"],
                 warning=current_budget.warning,
+                cache_reset_reason="compression",
             ),
         )
     except Exception as exc:

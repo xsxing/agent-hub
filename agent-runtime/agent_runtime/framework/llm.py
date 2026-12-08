@@ -39,6 +39,7 @@ class LLMResponse:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] | None = None
     cost: float | None = None
+    cost_basis: str | None = None
     latency_ms: float | None = None
 
 
@@ -155,6 +156,13 @@ _DEFAULT_MODEL_PREFIXES: dict[str, str] = {
 }
 _FALLBACK_MODEL_PREFIX = "openai"
 
+# 供应商/模型的缓存能力分类（见 design D4）。本次只走 auto 路径：不发送任何
+# 缓存参数，依靠稳定前缀命中；explicit / none / unknown 都不发送缓存参数。
+_AUTO_CACHE_PROVIDERS = frozenset({"deepseek", "openai"})
+_EXPLICIT_CACHE_PROVIDERS = frozenset({"anthropic", "claude"})
+# 已确认支持自动前缀缓存的 OpenAI 兼容模型前缀；未确认的模型保持 unknown。
+_AUTO_CACHE_MODEL_PREFIXES = ("gpt-", "o1", "o3", "o4", "deepseek-")
+
 
 def _import_litellm():
     """惰性导入 litellm。
@@ -180,6 +188,33 @@ def _qualified_model(provider: str, model: str) -> str:
     if model.startswith(prefix + "/"):
         return model
     return f"{prefix}/{model}"
+
+
+def provider_cache_capability(provider: str | None, model: str | None = None) -> str:
+    """返回供应商/模型的缓存能力分类：auto / explicit / none / unknown。
+
+    - ``auto``：自动前缀缓存（DeepSeek、已确认的 OpenAI 兼容模型），只依赖
+      稳定前缀，不发送缓存参数；
+    - ``explicit``：需要显式创建缓存（如 Anthropic），本次不启用；
+    - ``none``：已确认没有缓存能力；
+    - ``unknown``：未核实（GLM、custom 默认），不发送未经验证的缓存参数。
+
+    未识别的供应商一律返回 ``unknown``，不假设 OpenAI 兼容地址都自动缓存。
+    """
+    normalized = _normalize_provider(provider)
+    if normalized in _EXPLICIT_CACHE_PROVIDERS:
+        return "explicit"
+    if normalized in _AUTO_CACHE_PROVIDERS:
+        return "auto"
+    if normalized == "glm":
+        # GLM 不同版本的缓存能力不一致，除非按模型核实，否则保持 unknown。
+        return "unknown"
+    model_name = (model or "").strip().lower()
+    if "/" in model_name:
+        model_name = model_name.split("/", 1)[1]
+    if any(model_name.startswith(prefix) for prefix in _AUTO_CACHE_MODEL_PREFIXES):
+        return "auto"
+    return "unknown"
 
 
 def _request_params(
@@ -234,6 +269,60 @@ def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]]]:
     return content, tool_calls
 
 
+# 归一化后的缓存用量字段；缺失字段不写入，绝不补零或推算。
+_CACHE_TOKEN_KEYS = ("cache_hit_tokens", "cache_miss_tokens", "cache_write_tokens")
+
+
+def _usage_value(raw: Any, key: str) -> Any:
+    """从 dict 或对象形状的 usage 中取字段；缺失返回 None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw.get(key)
+    return getattr(raw, key, None)
+
+
+def _usage_int(value: Any) -> int | None:
+    """把 usage 字段转成 int；None 或不可转换的值按缺失处理。"""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_cache_usage(raw: Any) -> dict[str, int]:
+    """把各供应商的缓存用量形状归一化为 cache_* 字段。
+
+    兼容：
+    - DeepSeek：``prompt_cache_hit_tokens`` / ``prompt_cache_miss_tokens``；
+    - OpenAI 兼容：``prompt_tokens_details.cached_tokens`` 与顶层 ``cached_tokens``；
+    - Anthropic / litellm：``cache_read_input_tokens`` / ``cache_creation_input_tokens``。
+
+    只输出供应商实际上报的字段；缺失字段直接省略，避免把“未上报”误判为 0。
+    """
+    details = _usage_value(raw, "prompt_tokens_details")
+    candidates: dict[str, tuple[Any, ...]] = {
+        "cache_hit_tokens": (
+            _usage_value(raw, "prompt_cache_hit_tokens"),
+            _usage_value(raw, "cache_read_input_tokens"),
+            _usage_value(details, "cached_tokens"),
+            _usage_value(raw, "cached_tokens"),
+        ),
+        "cache_miss_tokens": (_usage_value(raw, "prompt_cache_miss_tokens"),),
+        "cache_write_tokens": (_usage_value(raw, "cache_creation_input_tokens"),),
+    }
+    cache: dict[str, int] = {}
+    for key, values in candidates.items():
+        for value in values:
+            parsed = _usage_int(value)
+            if parsed is not None:
+                cache[key] = parsed
+                break
+    return cache
+
+
 def _extract_usage(response: Any) -> dict[str, int] | None:
     """从响应中提取 token 用量；没有 usage 时返回 None。"""
     raw = getattr(response, "usage", None)
@@ -241,10 +330,16 @@ def _extract_usage(response: Any) -> dict[str, int] | None:
         return None
     usage: dict[str, int] = {}
     for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        value = raw.get(key) if isinstance(raw, dict) else getattr(raw, key, None)
-        if value is not None:
-            usage[key] = int(value)
+        parsed = _usage_int(_usage_value(raw, key))
+        if parsed is not None:
+            usage[key] = parsed
+    usage.update(_extract_cache_usage(raw))
     return usage or None
+
+
+def _has_cache_usage(usage: dict[str, int] | None) -> bool:
+    """usage 是否包含供应商上报的缓存字段（0 也算已上报）。"""
+    return usage is not None and any(key in usage for key in _CACHE_TOKEN_KEYS)
 
 
 def _safe_error_text(prefix: str, exc: BaseException, api_key: str) -> str:
@@ -387,6 +482,7 @@ async def _consume_completion_stream(
     api_key: str,
     prefix: str,
     cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
+    cache_cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
 ) -> AsyncIterator[LLMStreamEvent]:
     """消费流式 chunk：逐段产出文本，结束后产出完整 LLMResponse。"""
     accumulator = _StreamToolCallAccumulator()
@@ -421,15 +517,91 @@ async def _consume_completion_stream(
             cost = cost_fn(model, usage)
         except Exception:
             cost = None
+    cache_aware_cost = None
+    if cache_cost_fn is not None:
+        try:
+            cache_aware_cost = cache_cost_fn(model, usage)
+        except Exception:
+            cache_aware_cost = None
+    if cache_aware_cost is not None:
+        cost = cache_aware_cost
     yield LLMStreamEvent(
         response=LLMResponse(
             content="".join(parts),
             tool_calls=tool_calls,
             usage=usage,
             cost=cost,
+            cost_basis=_cost_basis(usage, cache_aware_cost),
             latency_ms=latency_ms,
         )
     )
+
+
+def _cost_basis(usage: dict[str, int] | None, cache_aware_cost: float | None) -> str | None:
+    """返回成本口径：无缓存 token 为 None；能按缓存价计算为 cache_aware。
+
+    有缓存 token 但拿不到缓存价格时，沿用非缓存价格估算并标为 upper_bound。
+    """
+    if not _has_cache_usage(usage):
+        return None
+    return "cache_aware" if cache_aware_cost is not None else "upper_bound"
+
+
+def _model_cost_info(litellm: Any, model: str) -> dict[str, Any] | None:
+    """从 litellm 的模型定价表中查找模型信息；先精确匹配再退回去掉前缀的名字。"""
+    costs = getattr(litellm, "model_cost", None)
+    if not isinstance(costs, dict):
+        return None
+    keys = [model]
+    if "/" in model:
+        keys.append(model.split("/", 1)[1])
+    for key in keys:
+        info = costs.get(key)
+        if isinstance(info, dict):
+            return info
+    return None
+
+
+def _litellm_cache_aware_cost(
+    litellm: Any, model: str, usage: dict[str, int] | None
+) -> float | None:
+    """按 litellm 定价中的缓存价计算成本；缺少必要价格时返回 None。
+
+    假设 ``cache_hit_tokens`` 是 ``prompt_tokens`` 的子集（OpenAI / DeepSeek
+    语义），``cache_write_tokens`` 按额外写入计费。
+    """
+    if not usage:
+        return None
+    hit = usage.get("cache_hit_tokens")
+    write = usage.get("cache_write_tokens")
+    if hit is None and write is None:
+        return None
+    prompt = usage.get("prompt_tokens")
+    if prompt is None:
+        return None
+    pricing = _model_cost_info(litellm, model)
+    if pricing is None:
+        return None
+    input_price = pricing.get("input_cost_per_token")
+    output_price = pricing.get("output_cost_per_token")
+    if input_price is None or output_price is None:
+        return None
+    read_price = pricing.get("cache_read_input_token_cost")
+    write_price = pricing.get("cache_creation_input_token_cost")
+    if hit and read_price is None:
+        return None
+    if write and write_price is None:
+        return None
+    completion = usage.get("completion_tokens") or 0
+    uncached_prompt = max(prompt - (hit or 0), 0)
+    cost = uncached_prompt * input_price + completion * output_price
+    if hit:
+        assert read_price is not None
+        cost += hit * read_price
+    if write:
+        assert write_price is not None
+        cost += write * write_price
+    return cost
 
 
 def _litellm_stream_cost(litellm: Any, model: str, usage: dict[str, int] | None) -> float | None:
@@ -479,16 +651,21 @@ class LitellmGateway:
 
         content, tool_calls = _parse_completion(response)
         usage = _extract_usage(response)
-        try:
-            cost = litellm.completion_cost(response)
-        except Exception:
-            # 供应商未提供价格信息或响应结构不可识别时，只记 token 与耗时。
-            cost = None
+        cache_aware_cost = _litellm_cache_aware_cost(litellm, model, usage)
+        if cache_aware_cost is not None:
+            cost = cache_aware_cost
+        else:
+            try:
+                cost = litellm.completion_cost(response)
+            except Exception:
+                # 供应商未提供价格信息或响应结构不可识别时，只记 token 与耗时。
+                cost = None
         return LLMResponse(
             content=content,
             tool_calls=tool_calls,
             usage=usage,
             cost=cost,
+            cost_basis=_cost_basis(usage, cache_aware_cost),
             latency_ms=latency_ms,
         )
 
@@ -528,6 +705,7 @@ class LitellmGateway:
             api_key=config.api_key,
             prefix="模型流式调用失败",
             cost_fn=lambda m, u: _litellm_stream_cost(litellm, m, u),
+            cache_cost_fn=lambda m, u: _litellm_cache_aware_cost(litellm, m, u),
         ):
             yield event
 
@@ -572,6 +750,7 @@ class OpenAICompatibleGateway:
             tool_calls=tool_calls,
             usage=usage,
             cost=None,
+            cost_basis=_cost_basis(usage, None),
             latency_ms=latency_ms,
         )
 

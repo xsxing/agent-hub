@@ -17,6 +17,7 @@ from agent_runtime.framework.llm import (
     LLMGatewayError,
     LLMResponse,
     OpenAICompatibleGateway,
+    provider_cache_capability,
 )
 
 # ---------------------------------------------------------------------------
@@ -45,6 +46,25 @@ def _usage(prompt_tokens=10, completion_tokens=5, total_tokens=15):
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
     )
+
+
+def _usage_with(**fields):
+    """在基础用量上附加供应商专有字段（缓存用量等）。"""
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    usage.update(fields)
+    return types.SimpleNamespace(**usage)
+
+
+def _pricing(**overrides):
+    """构造 litellm model_cost 条目，默认包含缓存读价格。"""
+    info = {
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "cache_read_input_token_cost": 1e-7,
+        "cache_creation_input_token_cost": 0.0,
+    }
+    info.update(overrides)
+    return info
 
 
 def _config(
@@ -307,6 +327,319 @@ async def test_litellm_missing_usage_is_none(monkeypatch):
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage is None
+
+
+# ---------------------------------------------------------------------------
+# 缓存用量归一化
+# ---------------------------------------------------------------------------
+
+
+async def test_litellm_extracts_deepseek_cache_usage(monkeypatch):
+    """DeepSeek 顶层 prompt_cache_hit/miss_tokens 归一化为 cache_* 字段。"""
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(
+                    prompt_cache_hit_tokens=100,
+                    prompt_cache_miss_tokens=900,
+                ),
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "cache_hit_tokens": 100,
+        "cache_miss_tokens": 900,
+    }
+
+
+async def test_litellm_extracts_openai_nested_cached_tokens(monkeypatch):
+    """OpenAI prompt_tokens_details.cached_tokens 映射为 cache_hit_tokens。"""
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(prompt_tokens_details=types.SimpleNamespace(cached_tokens=300)),
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.usage["cache_hit_tokens"] == 300
+    assert "cache_miss_tokens" not in result.usage
+    assert "cache_write_tokens" not in result.usage
+
+
+async def test_litellm_extracts_top_level_cached_tokens_from_dict_usage(monkeypatch):
+    """兼容 dict 形状的顶层 cached_tokens。"""
+    usage = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+        "cached_tokens": 250,
+    }
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=usage)))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.usage["cache_hit_tokens"] == 250
+    assert "cache_miss_tokens" not in result.usage
+
+
+async def test_litellm_extracts_cache_read_and_creation_tokens(monkeypatch):
+    """litellm / Anthropic 形状映射为 cache_hit_tokens 与 cache_write_tokens。"""
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(
+                    cache_read_input_tokens=120,
+                    cache_creation_input_tokens=30,
+                ),
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.usage["cache_hit_tokens"] == 120
+    assert result.usage["cache_write_tokens"] == 30
+    assert "cache_miss_tokens" not in result.usage
+
+
+async def test_litellm_omits_absent_cache_fields(monkeypatch):
+    """供应商未上报缓存用量时不输出任何 cache_* 键，也不补零。"""
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert set(result.usage) == {"prompt_tokens", "completion_tokens", "total_tokens"}
+
+
+async def test_cache_usage_sync_and_stream_parity(monkeypatch):
+    """同步与流式使用同一提取逻辑；流式以最后一个 usage 分片为准。"""
+    usage = _usage_with(
+        prompt_cache_hit_tokens=100,
+        prompt_cache_miss_tokens=900,
+    )
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=usage)))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+    sync_result = await LitellmGateway().chat([], None, _config())
+
+    stale = _usage_with(prompt_cache_hit_tokens=10, prompt_cache_miss_tokens=90)
+    _install_litellm_stream(
+        monkeypatch,
+        [_stream_factory([_text_chunk("ok"), _usage_chunk(stale), _usage_chunk(usage)])],
+    )
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+    stream_result = events[-1].response
+
+    assert stream_result.usage == sync_result.usage
+    assert stream_result.usage["cache_hit_tokens"] == 100
+    assert stream_result.usage["cache_miss_tokens"] == 900
+
+
+# ---------------------------------------------------------------------------
+# 供应商缓存能力分类与无缓存参数
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "provider, model, expected",
+    [
+        ("deepseek", None, "auto"),
+        ("deepseek", "deepseek-chat", "auto"),
+        ("openai", "gpt-4o", "auto"),
+        ("custom", "gpt-4o", "auto"),
+        ("custom", "o1-mini", "auto"),
+        ("custom", "o3-mini", "auto"),
+        ("custom", "o4-mini", "auto"),
+        ("custom", "deepseek-chat", "auto"),
+        ("custom", "openai/gpt-4o", "auto"),
+        ("glm", "glm-4.6", "unknown"),
+        ("glm", "gpt-4o", "unknown"),
+        ("custom", "my-model", "unknown"),
+        (None, None, "unknown"),
+        ("anthropic", "claude-3-5-sonnet-latest", "explicit"),
+        ("claude", None, "explicit"),
+    ],
+)
+def test_provider_cache_capability_mapping(provider, model, expected):
+    assert provider_cache_capability(provider, model) == expected
+
+
+@pytest.mark.parametrize(
+    "provider, model, base_url",
+    [
+        ("deepseek", "deepseek-chat", "https://api.deepseek.com"),
+        ("custom", "gpt-4o", "https://llm.example.com/v1"),
+        ("glm", "glm-4.6", "https://open.bigmodel.cn/api/paas/v4"),
+    ],
+)
+async def test_gateway_never_sends_cache_params(monkeypatch, provider, model, base_url):
+    """无论能力分类为何，请求参数都不包含 cache_control 等缓存键。"""
+    seen = {}
+    monkeypatch.setattr(litellm, "acompletion", _record(seen))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    cfg = _config(provider, base_url=base_url, model=model)
+    await LitellmGateway().chat([], None, cfg)
+    assert [key for key in seen if "cache" in key.lower()] == []
+
+
+# ---------------------------------------------------------------------------
+# 成本口径：cache_aware / upper_bound / 不可得
+# ---------------------------------------------------------------------------
+
+
+async def test_cost_basis_cache_aware(monkeypatch):
+    """定价含缓存读价格时按缓存价计算并标记 cache_aware。"""
+    monkeypatch.setitem(litellm.model_cost, "deepseek/deepseek-chat", _pricing())
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(
+                    prompt_tokens=1000,
+                    completion_tokens=100,
+                    total_tokens=1100,
+                    prompt_cache_hit_tokens=400,
+                    prompt_cache_miss_tokens=600,
+                ),
+            )
+        ),
+    )
+    # 非缓存估算故意返回一个明显不同的值，证明走的是缓存价路径。
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 9.9)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.cost_basis == "cache_aware"
+    assert result.cost == pytest.approx(0.00084)
+
+
+async def test_cost_basis_upper_bound_when_cache_price_missing(monkeypatch):
+    """缺少缓存价格时沿用原成本估算并标记 upper_bound。"""
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "deepseek/deepseek-chat",
+        _pricing(cache_read_input_token_cost=None),
+    )
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(
+                    prompt_cache_hit_tokens=400,
+                    prompt_cache_miss_tokens=600,
+                ),
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.42)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.cost == 0.42
+    assert result.cost_basis == "upper_bound"
+
+
+async def test_cost_basis_none_without_cache_usage(monkeypatch):
+    """没有缓存 token 时 cost_basis 为 None。"""
+    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.1)
+
+    result = await LitellmGateway().chat([], None, _config())
+    assert result.cost == 0.1
+    assert result.cost_basis is None
+
+
+async def test_cost_basis_upper_bound_when_cost_unavailable(monkeypatch):
+    """有缓存 token 但定价与成本都不可得时，cost 为 None、口径仍为 upper_bound。"""
+    cfg = _config(model="cache-test-model")  # 不在 litellm.model_cost 中
+
+    def boom(*args, **kwargs):
+        raise ValueError("no pricing info")
+
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(
+            _response(
+                "ok",
+                usage=_usage_with(
+                    prompt_cache_hit_tokens=100,
+                    prompt_cache_miss_tokens=900,
+                ),
+            )
+        ),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", boom)
+
+    result = await LitellmGateway().chat([], None, cfg)
+    assert result.cost is None
+    assert result.cost_basis == "upper_bound"
+
+
+async def test_stream_cost_basis_cache_aware(monkeypatch):
+    """流式路径同样按缓存价计算成本并标记 cache_aware。"""
+    monkeypatch.setitem(litellm.model_cost, "deepseek/deepseek-chat", _pricing())
+    usage = _usage_with(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_cache_hit_tokens=400,
+        prompt_cache_miss_tokens=600,
+    )
+    _install_litellm_stream(
+        monkeypatch,
+        [_stream_factory([_text_chunk("ok"), _usage_chunk(usage)])],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 9.9)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+    assert response.usage["cache_hit_tokens"] == 400
+    assert response.cost_basis == "cache_aware"
+    assert response.cost == pytest.approx(0.00084)
+
+
+async def test_stream_cost_basis_upper_bound(monkeypatch):
+    """流式路径缺少缓存价格时，保留原成本估算并标记 upper_bound。"""
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "deepseek/deepseek-chat",
+        _pricing(cache_read_input_token_cost=None),
+    )
+    usage = _usage_with(
+        prompt_cache_hit_tokens=400,
+        prompt_cache_miss_tokens=600,
+    )
+    _install_litellm_stream(
+        monkeypatch,
+        [_stream_factory([_text_chunk("ok"), _usage_chunk(usage)])],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.42)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+    assert response.cost == 0.42
+    assert response.cost_basis == "upper_bound"
 
 
 # ---------------------------------------------------------------------------

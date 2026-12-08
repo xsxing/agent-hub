@@ -19,7 +19,7 @@ import builtins
 import datetime as dt
 import uuid
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import TypeAdapter
 from sqlalchemy import delete, select, update
@@ -184,11 +184,16 @@ class RunStore:
         }
 
     async def usage(self, session_id: str) -> dict:
-        """聚合会话所有运行的 token/成本/耗时（缺失字段按 0 处理）。"""
+        """聚合会话所有运行的 token/成本/耗时（缺失字段按 0 处理）。
+
+        缓存 token 先累加再计算命中率，避免把各运行比例做平均；缺少
+        ``cache_miss_tokens`` 时回退到 ``hit / prompt_tokens``，两者都不可
+        计算时不返回 ``cache_hit_rate``。
+        """
         rows = (
             await self._session.scalars(select(AgentRun).where(AgentRun.session_id == session_id))
         ).all()
-        totals = {
+        totals: dict[str, Any] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
@@ -196,7 +201,17 @@ class RunStore:
             "latency_ms": 0.0,
             "llm_calls": 0,
             "runs": len(rows),
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+            "cache_write_tokens": 0,
         }
+        cache_seen = {
+            "cache_hit_tokens": False,
+            "cache_miss_tokens": False,
+            "cache_write_tokens": False,
+        }
+        cost_basis: str | None = None
+        reset_reasons: dict[str, int] = {}
         for row in rows:
             metrics = row.metrics or {}
             for key in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls"):
@@ -207,7 +222,51 @@ class RunStore:
                 value = metrics.get(key)
                 if isinstance(value, (int, float)):
                     totals[key] += value
+            for key in cache_seen:
+                value = metrics.get(key)
+                if isinstance(value, int):
+                    totals[key] += value
+                    cache_seen[key] = True
+            basis = metrics.get("cost_basis")
+            if basis == "upper_bound":
+                cost_basis = "upper_bound"
+            elif basis == "cache_aware" and cost_basis != "upper_bound":
+                cost_basis = "cache_aware"
+            reasons = metrics.get("cache_reset_reasons")
+            if isinstance(reasons, list):
+                for reason in reasons:
+                    if isinstance(reason, str) and reason:
+                        reset_reasons[reason] = reset_reasons.get(reason, 0) + 1
+
+        hit = totals["cache_hit_tokens"]
+        miss = totals["cache_miss_tokens"]
+        if cache_seen["cache_miss_tokens"] and hit + miss > 0:
+            totals["cache_hit_rate"] = hit / (hit + miss)
+        elif cache_seen["cache_hit_tokens"] and totals["prompt_tokens"] > 0:
+            totals["cache_hit_rate"] = hit / totals["prompt_tokens"]
+        totals["cost_basis"] = cost_basis
+        totals["cache_reset_reasons"] = reset_reasons
         return totals
+
+    async def previous_metrics(
+        self,
+        session_id: str,
+        *,
+        exclude_run_id: str | None = None,
+    ) -> dict | None:
+        """返回会话中最近一次终态运行的 metrics；没有则返回 None。
+
+        排序键为 ``started_at`` desc，``id`` desc 作为同一时刻的稳定兜底；
+        ``exclude_run_id`` 用于排除当前运行（例如运行开始时的对比）。
+        """
+        stmt = select(AgentRun.metrics).where(
+            AgentRun.session_id == session_id,
+            AgentRun.status.in_(TERMINAL_STATUSES),
+        )
+        if exclude_run_id is not None:
+            stmt = stmt.where(AgentRun.id != exclude_run_id)
+        stmt = stmt.order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(1)
+        return await self._session.scalar(stmt)
 
 
 async def purge_older_than(session: AsyncSession, cutoff: dt.datetime) -> dict[str, int]:

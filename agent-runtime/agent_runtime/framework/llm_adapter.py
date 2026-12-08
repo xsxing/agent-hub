@@ -134,6 +134,7 @@ def ai_message_from_response(response: LLMResponse, config: LLMConfig) -> AIMess
             "model": config.model,
             "gateway_usage": usage or None,
             "gateway_cost": response.cost,
+            "gateway_cost_basis": response.cost_basis,
             "gateway_latency_ms": response.latency_ms,
         },
     )

@@ -6,14 +6,33 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
-from agent_runtime.memory import InMemoryMemoryStore, MemoryNotFound, MemoryService
+from agent_runtime.memory import InMemoryMemoryStore, MemoryNotFound, MemoryRecord, MemoryService
 from agent_runtime.memory.api import current_memory_user, router
+from agent_runtime.memory.service import _fit_context
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 USER_A = {"id": 7, "username": "alice"}
 USER_B = {"id": 8, "username": "bob"}
+
+
+def _record(record_id: str, content: str, *, kind: str = "fact") -> MemoryRecord:
+    """构造时间戳完全相同的记录，验证输出不依赖时间/随机值。"""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    return MemoryRecord(
+        id=record_id,
+        kind=kind,
+        content=content,
+        confidence=1.0,
+        status="active",
+        source_session_id=None,
+        source_run_id=None,
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
 
 
 @pytest.fixture
@@ -161,6 +180,41 @@ async def test_context_respects_token_budget(service):
     assert 0 < len(context.memories) < 3
     assert 0 < context.tokens <= 220
     assert context.text.startswith("[用户长期记忆]")
+
+
+def test_fit_context_is_deterministic_and_excludes_volatile_fields():
+    records = [
+        _record("id-c", "用户使用 PostgreSQL"),
+        _record("id-a", "用户偏好深色模式", kind="preference"),
+        _record("id-b", "回答使用中文", kind="instruction"),
+    ]
+
+    first = _fit_context(list(records), 10_000)
+    second = _fit_context(list(records), 10_000)
+
+    assert first.text == second.text
+    assert [record.id for record in first.memories] == [record.id for record in second.memories]
+    # 只输出 kind 与内容，不包含记录时间戳或其他易变值。
+    assert "2026-01-01" not in first.text
+    assert first.text.startswith("[用户长期记忆]")
+
+
+async def test_build_context_order_is_stable_across_calls(service):
+    for content in ("用户偏好深色模式", "用户使用 PostgreSQL", "用户是后端工程师"):
+        await _create(service, USER_A["id"], content, kind="fact")
+
+    first = await service.build_context(USER_A["id"])
+    second = await service.build_context(USER_A["id"])
+    assert first.text == second.text
+    assert [record.id for record in first.memories] == [record.id for record in second.memories]
+
+    # 带检索词的路径也必须稳定（不能依赖后端返回的偶然顺序）。
+    first_query = await service.build_context(USER_A["id"], "用户")
+    second_query = await service.build_context(USER_A["id"], "用户")
+    assert first_query.text == second_query.text
+    assert [record.id for record in first_query.memories] == [
+        record.id for record in second_query.memories
+    ]
 
 
 async def test_list_filters_and_pagination(service):

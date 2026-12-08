@@ -1,8 +1,12 @@
 """多 agent 编排：delegate、handoff、事件归属与深度限制。"""
 
 from agent_runtime.framework.llm import FakeGateway, LLMConfig
-from agent_runtime.framework.models import AgentSpec
-from agent_runtime.framework.orchestration import run_orchestrated
+from agent_runtime.framework.models import AgentSpec, Usage
+from agent_runtime.framework.orchestration import (
+    _add_usage,
+    _merge_diagnostics,
+    run_orchestrated,
+)
 from agent_runtime.framework.tools import ToolContext
 
 CONFIG = LLMConfig(provider="deepseek", base_url="", api_key="k", model="m", temperature=0.3)
@@ -24,6 +28,45 @@ def messages():
 
 def agent(name, prompt="p"):
     return AgentSpec(name=name, title=name, system_prompt=prompt)
+
+
+def test_add_usage_includes_cache_fields_and_cost_basis():
+    first = Usage(
+        prompt_tokens=10,
+        cache_hit_tokens=4,
+        cache_miss_tokens=6,
+        cache_write_tokens=1,
+        cost_basis="cache_aware",
+    )
+    second = Usage(
+        prompt_tokens=5,
+        cache_hit_tokens=1,
+        cache_miss_tokens=4,
+        cost_basis="upper_bound",
+    )
+    total = _add_usage(first, second)
+    assert total.cache_hit_tokens == 5
+    assert total.cache_miss_tokens == 10
+    assert total.cache_write_tokens == 1
+    assert total.cost_basis == "upper_bound"
+
+
+def test_merge_diagnostics_keeps_primary_prefix_and_merges_reasons():
+    parent = {
+        "prefix_signature": "parent",
+        "memory_signature": "memory",
+        "cache_reset_reasons": ["compression"],
+    }
+    child = {
+        "prefix_signature": "child",
+        "model": "deepseek-reasoner",
+        "cache_reset_reasons": ["memory_changed", "compression"],
+    }
+    merged = _merge_diagnostics(child, parent)
+    assert merged["prefix_signature"] == "child"
+    assert merged["memory_signature"] == "memory"
+    assert merged["model"] == "deepseek-reasoner"
+    assert merged["cache_reset_reasons"] == ["memory_changed", "compression"]
 
 
 async def test_delegate_runs_child_and_attributes_events():
