@@ -53,7 +53,12 @@ PROVIDER_PRESETS: dict[str, dict] = {
         "name": "DeepSeek",
         "base_url": "https://api.deepseek.com",
         "supports_effort": True,
-        "fallback_models": ["deepseek-chat", "deepseek-flash", "deepseek-v4-pro"],
+        "fallback_models": [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-flash",
+            "deepseek-v4-pro",
+        ],
         "fallback_efforts": list(VALID_EFFORTS),
     },
     "glm": {

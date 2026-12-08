@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 
+import agent_runtime.framework.agent as agent_module
 import pytest
 from agent_runtime.framework.agent import (
     LOOP_CAP_TEXT,
@@ -670,3 +671,170 @@ async def test_run_without_token_sink_keeps_non_streaming():
     result = await run(make_agent(), messages(), gateway, CONFIG, CTX)
     assert result.reply == "直接文本"
     assert gateway.seen and not gateway.stream_seen
+
+
+# ---------------------------------------------------------------------------
+# 思考过程（design D2/D3）
+#
+# 网关与适配器（任务 1.1/1.3）已提供 reasoning 解析与 reasoning_sink；
+# 这里用真实 FakeGateway -> 适配器链路做端到端验证。
+# ---------------------------------------------------------------------------
+
+
+def test_initial_state_starts_with_empty_reasoning():
+    assert _initial_state(messages(), _graph_runtime())["reasoning"] == ""
+
+
+def test_to_agent_result_includes_reasoning():
+    runtime = _graph_runtime()
+    assert _to_agent_result({"reply": "ok"}, runtime).reasoning == ""
+    assert _to_agent_result({"reply": "ok", "reasoning": "先想"}, runtime).reasoning == "先想"
+
+
+async def test_runtime_accumulates_reasoning_across_model_calls():
+    source = RecordingSource()
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="",
+                reasoning="先想",
+                tool_calls=[{"name": "echo", "arguments": {"x": 1}, "id": "c1"}],
+            ),
+            LLMResponse(content="完成", reasoning="再想"),
+        ]
+    )
+
+    result = await run(make_agent([source]), messages(), gateway, CONFIG, CTX)
+
+    assert result.reply == "完成"
+    assert result.reasoning == "先想\n\n再想"
+    assert source.calls == [("echo", {"x": 1})]
+    assistant_reasoning = [
+        event.reasoning for event in result.events if event.kind == "assistant_message"
+    ]
+    assert assistant_reasoning == ["先想", "先想\n\n再想"]
+
+
+async def test_runtime_reads_reasoning_from_response_metadata(monkeypatch):
+    class _MetadataModel:
+        async def ainvoke(self, messages):
+            return AIMessage(content="ok", response_metadata={"gateway_reasoning": "元数据思考"})
+
+    monkeypatch.setattr(
+        agent_module,
+        "build_llm_gateway_model",
+        lambda gateway, config, tools=None, reasoning_sink=None: _MetadataModel(),
+    )
+
+    result = await run(make_agent(), messages(), FakeGateway([]), CONFIG, CTX)
+
+    assert result.reply == "ok"
+    assert result.reasoning == "元数据思考"
+
+
+async def test_runtime_without_reasoning_defaults_empty():
+    result = await run(make_agent(), messages(), FakeGateway([("答案", [])]), CONFIG, CTX)
+
+    assert result.reply == "答案"
+    assert result.reasoning == ""
+    assistant = [event for event in result.events if event.kind == "assistant_message"]
+    assert [event.reasoning for event in assistant] == [""]
+
+
+async def test_runtime_streaming_accumulates_reasoning():
+    gateway = FakeGateway([LLMResponse(content="流式文本", reasoning="流式思考")])
+
+    result = await run(
+        make_agent(),
+        messages(),
+        gateway,
+        CONFIG,
+        CTX,
+        token_sink=lambda text, name: None,
+    )
+
+    assert result.reply == "流式文本"
+    assert result.reasoning == "流式思考"
+    assert gateway.stream_seen and not gateway.seen
+
+
+async def test_run_wires_reasoning_sink_to_model_adapter():
+    gateway = FakeGateway([LLMResponse(content="完成", reasoning="增量思考")])
+    seen = []
+
+    async def sink(text, agent_name):
+        seen.append((text, agent_name))
+
+    await run(
+        make_agent(),
+        messages(),
+        gateway,
+        CONFIG,
+        CTX,
+        token_sink=lambda text, name: None,
+        reasoning_sink=sink,
+    )
+
+    # FakeGateway 按 chunk_size 切分思考增量；适配器逐段回调，运行时补 agent 名。
+    assert seen == [("增量思考", "test")]
+
+
+async def test_resume_wires_reasoning_sink_to_model_adapter(monkeypatch):
+    source = WriteSource()
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="",
+                reasoning="审批前",
+                tool_calls=[{"name": "save_resume", "arguments": {"title": "t"}, "id": "c1"}],
+            ),
+            LLMResponse(content="完成", reasoning="审批后"),
+        ]
+    )
+    captured = []
+    real_build = agent_module.build_llm_gateway_model
+
+    def spy_build(gateway, config, tools=None, reasoning_sink=None):
+        captured.append(reasoning_sink)
+        return real_build(gateway, config, tools, reasoning_sink=reasoning_sink)
+
+    monkeypatch.setattr(agent_module, "build_llm_gateway_model", spy_build)
+    seen = []
+
+    async def sink(text, agent_name):
+        seen.append((text, agent_name))
+
+    saver = InMemorySaver()
+    run_id = "run-reasoning-resume"
+    agent = make_agent([source])
+
+    with pytest.raises(AgentInterrupted):
+        await run(
+            agent,
+            messages(),
+            gateway,
+            CONFIG,
+            CTX,
+            checkpointer=saver,
+            run_id=run_id,
+            reasoning_sink=sink,
+        )
+
+    result = await resume(
+        agent,
+        gateway,
+        CONFIG,
+        CTX,
+        {"decision": "approve"},
+        checkpointer=saver,
+        run_id=run_id,
+        reasoning_sink=sink,
+    )
+
+    assert result.reply == "完成"
+    # 非流式恢复仍从最终 AIMessage 累计思考。
+    assert result.reasoning == "审批前\n\n审批后"
+    # run() 与 resume() 都把 reasoning_sink 交给适配器。
+    assert len(captured) == 2 and all(item is not None for item in captured)
+    await captured[1]("续想")
+    assert seen == [("续想", "test")]

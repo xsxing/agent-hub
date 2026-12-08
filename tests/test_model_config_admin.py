@@ -256,6 +256,46 @@ async def test_test_connection_context_window_falls_back_for_known_model(
     assert r.json()["models"][0]["context_window"] == 131072
 
 
+async def test_known_reasoner_is_supplemented_and_selectable(client, admin_and_user, monkeypatch):
+    """DeepSeek /models 不返回 reasoner 时，拉取与 options 都要补上它。"""
+    admin_tokens, user_tokens = admin_and_user
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"data": [{"id": "deepseek-flash"}]}
+
+    async def fake_fetch(*a, **k):
+        return FakeResponse()
+
+    monkeypatch.setattr("hub_server.model_config_admin._fetch_models", fake_fetch)
+    pull = await client.post(
+        TEST_URL,
+        json={"base_url": "https://api.deepseek.com", "api_key": "sk-good"},
+        headers=bearer(admin_tokens),
+    )
+    assert pull.status_code == 200, pull.json()
+    pulled = [model["id"] for model in pull.json()["models"]]
+    assert pulled[0] == "deepseek-flash"
+    assert "deepseek-reasoner" in pulled
+    assert pull.json()["source"] == "remote"
+
+    await client.post(
+        CFG_URL,
+        json={
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-good",
+            "model": "deepseek-flash",
+        },
+        headers=bearer(admin_tokens),
+    )
+    body = (await client.get(OPTIONS_URL, headers=bearer(user_tokens))).json()
+    ids = [model["id"] for model in body["models"]]
+    assert ids[0] == "deepseek-flash"
+    assert "deepseek-reasoner" in ids
+
+
 async def test_test_connection_bad_key(client, admin_and_user, monkeypatch):
     admin_tokens, _ = admin_and_user
 

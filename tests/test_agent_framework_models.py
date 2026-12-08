@@ -119,6 +119,28 @@ def test_event_union_round_trip():
     assert isinstance(parsed[6], HandoffEvent)
 
 
+def test_assistant_message_event_reasoning_defaults_empty_and_round_trips():
+    base = {"session_id": "s1", "run_id": "r1", "agent": "chat"}
+    event = AssistantMessageEvent(content="正文", **base)
+    assert event.reasoning == ""
+
+    with_reasoning = AssistantMessageEvent(content="正文", reasoning="先想后答", **base)
+    adapter = TypeAdapter(Event)
+    parsed = adapter.validate_python(with_reasoning.model_dump(mode="json"))
+    assert isinstance(parsed, AssistantMessageEvent)
+    assert parsed.content == "正文"
+    assert parsed.reasoning == "先想后答"
+
+
+def test_agent_result_reasoning_defaults_empty_and_serializes():
+    assert AgentResult(reply="ok").reasoning == ""
+
+    result = AgentResult(reply="ok", reasoning="先想后答")
+    data = result.model_dump(mode="json")
+    assert data["reasoning"] == "先想后答"
+    assert AgentResult.model_validate(data).reasoning == "先想后答"
+
+
 def test_agent_result_serialization():
     result = AgentResult(
         reply="完成",

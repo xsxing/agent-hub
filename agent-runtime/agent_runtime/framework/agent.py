@@ -54,6 +54,10 @@ LOOP_CAP_TEXT = "工具调用次数已达上限，未能完成本次请求，请
 # 编排场景下子 agent 共用同一个 sink，agent_name 用于标注来源。
 TokenSink = Callable[[str, str], Awaitable[None] | None]
 
+# 思考增量回调：``(reasoning_delta, agent_name)``。语义与 TokenSink 一致，
+# 应用层把增量转成 SSE `reasoning` 事件；编排场景下子 agent 共用同一 sink。
+ReasoningSink = Callable[[str, str], Awaitable[None] | None]
+
 # 审批/压缩/memory 的事件扩展点：通过 ctx.extra["event_extension_sink"] 注入。
 # 这些事件暂不进入 agent_events（Event 判别联合），后续能力落地时再持久化。
 EXTENSION_APPROVAL_REQUESTED = "approval_requested"
@@ -93,6 +97,8 @@ class AgentGraphState(TypedDict, total=False):
     reply: str | None
     stop_reason: str | None
     finished: bool
+    # 按运行累计的思考内容；多次模型调用之间用空行分隔。
+    reasoning: str
 
 
 class AgentInterrupted(Exception):
@@ -136,6 +142,7 @@ class _GraphRuntime:
     run_id: str
     parent_run_id: str | None
     token_sink: TokenSink | None = None
+    reasoning_sink: ReasoningSink | None = None
     events: list[Event] = field(default_factory=list)
     extension_sink: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     resolved: ResolvedTools | None = None
@@ -226,6 +233,31 @@ def _assistant_tool_calls(message: AIMessage) -> list[dict[str, Any]]:
             }
         )
     return calls
+
+
+def _message_reasoning(message: AIMessage) -> str:
+    """读取一次模型调用的完整思考内容；无内容时返回空串。
+
+    适配器把网关返回的思考放在 ``additional_kwargs["reasoning_content"]``，
+    兼容实现也可能放在 ``response_metadata["gateway_reasoning"]``。思考内容
+    只按字符串处理，不进入正文。
+    """
+    additional = message.additional_kwargs or {}
+    reasoning = additional.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        return reasoning
+    metadata = message.response_metadata or {}
+    reasoning = metadata.get("gateway_reasoning")
+    if isinstance(reasoning, str):
+        return reasoning
+    return ""
+
+
+def _append_reasoning(current: str, incoming: str) -> str:
+    """把本次思考追加到运行累计值，模型调用之间用空行分隔。"""
+    if not incoming:
+        return current
+    return f"{current}\n\n{incoming}" if current else incoming
 
 
 def _normalize_decision(value: Any) -> dict[str, Any]:
@@ -410,6 +442,7 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "reply": None,
         "stop_reason": None,
         "finished": False,
+        "reasoning": "",
     }
 
 
@@ -463,6 +496,8 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         _accumulate_message(metrics, message)
         content = message_text(message)
         last_text = content or state.get("last_text", "")
+        # 思考内容与正文严格分离：只累计模型元数据中的 reasoning，不混入 reply。
+        reasoning = _append_reasoning(state.get("reasoning") or "", _message_reasoning(message))
         await _emit(
             runtime,
             AssistantMessageEvent(
@@ -471,12 +506,14 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                 agent=runtime.agent.name,
                 parent_run_id=runtime.parent_run_id,
                 content=content,
+                reasoning=reasoning,
             ),
         )
         updates: dict[str, Any] = {
             "messages": [message],
             "metrics": metrics,
             "last_text": last_text,
+            "reasoning": reasoning,
         }
         # 流式运行期间客户端断开时，取消标记可能在本次模型调用进行中写入；
         # 模型返回后立刻收尾，避免继续执行工具或再发起后续模型调用。
@@ -719,6 +756,7 @@ def _make_runtime(
     run_id: str,
     parent_run_id: str | None,
     token_sink: TokenSink | None = None,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> _GraphRuntime:
     extra = ctx.extra or {}
     return _GraphRuntime(
@@ -731,6 +769,7 @@ def _make_runtime(
         run_id=run_id,
         parent_run_id=parent_run_id,
         token_sink=token_sink,
+        reasoning_sink=reasoning_sink,
         extension_sink=extra.get("event_extension_sink"),
     )
 
@@ -758,10 +797,21 @@ def _stable_prefix_signature(
 async def _prepare_runtime(runtime: _GraphRuntime) -> None:
     runtime.resolved = await resolve_tools(runtime.agent.tools, runtime.ctx)
     runtime.spec_by_name = {spec.name: spec for spec in runtime.resolved.specs}
+    adapter_sink = None
+    sink = runtime.reasoning_sink
+    if sink is not None:
+        # 适配器的 sink 只看到增量文本；agent 名称由当前运行时补上，
+        # 编排场景下子 agent 的增量因此能标注正确来源。
+        async def forward_reasoning(text: str) -> None:
+            await _maybe_await(sink(text, runtime.agent.name))
+
+        adapter_sink = forward_reasoning
+
     runtime.model = build_llm_gateway_model(
         runtime.gateway,
         runtime.config,
         runtime.resolved.openai_definitions() or None,
+        reasoning_sink=adapter_sink,
     )
     runtime.prefix_signature = _stable_prefix_signature(
         runtime.agent, runtime.resolved, runtime.config
@@ -808,6 +858,7 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
     diagnostics.setdefault("provider", runtime.config.provider)
     return AgentResult(
         reply=reply,
+        reasoning=state.get("reasoning") or "",
         executed_tools=list(state.get("executed_tools") or []),
         events=list(runtime.events),
         stop_reason=state.get("stop_reason") or "completed",  # type: ignore[arg-type]
@@ -831,6 +882,7 @@ async def run(
     thread_id: str | None = None,
     input_state: dict[str, Any] | None = None,
     token_sink: TokenSink | None = None,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> AgentResult:
     """异步执行一次 agent 运行。
 
@@ -854,6 +906,7 @@ async def run(
         run_id=run_id,
         parent_run_id=parent_run_id,
         token_sink=token_sink,
+        reasoning_sink=reasoning_sink,
     )
     try:
         last = messages[-1] if messages else None
@@ -922,6 +975,7 @@ async def resume(
     parent_run_id: str | None = None,
     checkpointer: Any | None = None,
     thread_id: str | None = None,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> AgentResult:
     """用 ``Command(resume=resume_value)`` 恢复暂停在同一 thread 上的图。
 
@@ -944,6 +998,7 @@ async def resume(
         cancel_check=cancel_check,
         run_id=run_id,
         parent_run_id=parent_run_id,
+        reasoning_sink=reasoning_sink,
     )
     try:
         await _prepare_runtime(runtime)
@@ -974,6 +1029,7 @@ __all__ = [
     "AgentGraphState",
     "AgentInterrupted",
     "LOOP_CAP_TEXT",
+    "ReasoningSink",
     "build_messages",
     "resume",
     "run",

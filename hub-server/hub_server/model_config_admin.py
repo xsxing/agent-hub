@@ -63,6 +63,22 @@ async def _json_object(request: Request) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _merge_preset_models(models: list[dict], provider_id: str) -> list[dict]:
+    """用内置清单补充供应商漏掉的已知模型；同 id 保留原条目与顺序。
+
+    DeepSeek 的 ``/models`` 不返回 ``deepseek-reasoner``，但该模型可正常调用；
+    补齐后设置页与会话模型切换控件才能选到它。
+    """
+    merged = list(models)
+    seen = {str(item.get("id")) for item in merged if isinstance(item, dict) and item.get("id")}
+    for item in preset_models(provider_id):
+        model_id = item.get("id")
+        if model_id and model_id not in seen:
+            merged.append(item)
+            seen.add(model_id)
+    return merged
+
+
 @router.get("/model-config/providers")
 async def model_providers(_user=Depends(get_current_user)) -> dict:
     """登录用户可读：供应商预设目录（不含任何 Key）。"""
@@ -86,10 +102,13 @@ async def model_options(
         }
     provider_id = row.provider or derive_provider(row.base_url)
     preset = get_preset(provider_id)
-    # 优先用管理员拉取并持久化的完整列表；没有则回退到当前配置的单个模型
-    models = await stored_model_options(session) or [
-        {"id": row.model, "name": row.model, "effort_levels": list(VALID_EFFORTS)}
-    ]
+    # 优先用管理员拉取并持久化的完整列表；没有则回退到当前配置的单个模型。
+    # 历史保存的列表可能缺少后加的已知模型（如 deepseek-reasoner），这里补齐。
+    models = _merge_preset_models(
+        await stored_model_options(session)
+        or [{"id": row.model, "name": row.model, "effort_levels": list(VALID_EFFORTS)}],
+        provider_id,
+    )
     return {
         "models": models,
         # 当前全局选中的模型（列表含多个候选，第一项不一定是它）
@@ -226,6 +245,10 @@ async def test_model_config(
         if not models and preset["fallback_models"]:
             models = preset_models(provider_id)
             source = "preset"
+
+    # 供应商 /models 可能漏掉已知模型（DeepSeek 不返回 deepseek-reasoner），
+    # 用内置清单补齐；同 id 的供应商条目优先，不覆盖。
+    models = _merge_preset_models(models, provider_id)
 
     # 持久化：非管理员、或刷新页面后，会话切换控件仍能拿到完整列表
     await save_model_options(session, models)

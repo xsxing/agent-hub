@@ -141,6 +141,19 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
   阈值后的下一次模型调用前自动执行，面板不提供手动压缩按钮，也没有手动压缩接口；`GET
   /api/agents/<name>/chat/<sid>/context` 仍用于读取占用与摘要。
 
+## 思考过程（推理模型）
+
+- 当模型返回 `reasoning` 时，`/agents/chat` 与 `/resume` 的助手气泡会在正文上方展示可折叠的
+  「思考过程」区块（`components/ThinkingBlock.vue`）。
+- 流式运行中且正文尚未开始时默认展开，并随 `reasoning` 事件增量更新；正文开始或运行结束后
+  自动收起。用户可随时手动展开/收起，手动选择不会被后续流式事件覆盖。
+- 思考内容与正文一样经 `MarkdownView`（marked + DOMPurify）消毒后渲染；没有思考内容时不渲染
+  该区块，用户消息不受影响。
+- 重新打开会话时从 `/messages` 的 `reasoning` 字段恢复；取消运行时已收到的思考内容会像部分
+  正文一样保留。
+- 需要选择会返回思考内容的推理模型（例如 `deepseek-reasoner`）。普通模型不返回 `reasoning`，
+  界面与原有行为一致。
+
 ## 认证与令牌管理
 
 - 登录态（access token / refresh token / 用户信息）持久化在 `localStorage`，key 为 `hub_server_auth`。

@@ -8,11 +8,25 @@ const MarkdownViewStub = {
   template: "<div class='markdown-stub' />",
 };
 
+function mountBubble(props) {
+  return mount(MessageBubble, {
+    props,
+    global: { stubs: { MarkdownView: MarkdownViewStub } },
+  });
+}
+
+// v-show 的可见性直接体现在内联 display 上；jsdom 的 computed style 在
+// 隐藏→显示切换后可能仍返回 none，因此断言内联样式。
+function panelDisplay(wrapper) {
+  return wrapper.find(".thinking-panel").element.style.display;
+}
+
 describe("MessageBubble", () => {
   it("renders assistant content through MarkdownView with workspace id", () => {
-    const wrapper = mount(MessageBubble, {
-      props: { role: "assistant", content: "hello", workspaceId: "w-1" },
-      global: { stubs: { MarkdownView: MarkdownViewStub } },
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "hello",
+      workspaceId: "w-1",
     });
 
     const markdown = wrapper.findComponent(MarkdownViewStub);
@@ -22,13 +36,102 @@ describe("MessageBubble", () => {
   });
 
   it("renders user content as plain text, never as Markdown", () => {
-    const wrapper = mount(MessageBubble, {
-      props: { role: "user", content: "**not bold**" },
-      global: { stubs: { MarkdownView: MarkdownViewStub } },
-    });
+    const wrapper = mountBubble({ role: "user", content: "**not bold**" });
 
     expect(wrapper.findComponent(MarkdownViewStub).exists()).toBe(false);
     expect(wrapper.text()).toContain("**not bold**");
     expect(wrapper.find("strong").exists()).toBe(false);
+  });
+
+  it("does not render a thinking block when reasoning is empty", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "answer",
+      reasoning: "",
+      streaming: false,
+    });
+
+    expect(wrapper.find(".thinking-block").exists()).toBe(false);
+    expect(wrapper.findComponent(MarkdownViewStub).props("text")).toBe("answer");
+  });
+
+  it("renders reasoning through MarkdownView above the assistant answer", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "最终答案",
+      reasoning: "**先分析**用户意图",
+      streaming: false,
+      workspaceId: "w-1",
+    });
+
+    expect(wrapper.text()).toContain("思考过程");
+    const markdowns = wrapper.findAllComponents(MarkdownViewStub);
+    expect(markdowns).toHaveLength(2);
+    expect(markdowns[0].props("text")).toBe("**先分析**用户意图");
+    expect(markdowns[0].props("workspaceId")).toBe("w-1");
+    expect(markdowns[1].props("text")).toBe("最终答案");
+  });
+
+  it("defaults expanded while streaming before any answer text", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "",
+      reasoning: "正在思考",
+      streaming: true,
+    });
+
+    const toggle = wrapper.find(".thinking-toggle");
+    expect(toggle.attributes("aria-expanded")).toBe("true");
+    expect(panelDisplay(wrapper)).not.toBe("none");
+  });
+
+  it("defaults collapsed once answer text arrives", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "正文",
+      reasoning: "思考内容",
+      streaming: true,
+    });
+
+    expect(wrapper.find(".thinking-toggle").attributes("aria-expanded")).toBe(
+      "false"
+    );
+    expect(panelDisplay(wrapper)).toBe("none");
+  });
+
+  it("can be expanded and keeps the user's toggle choice", async () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "",
+      reasoning: "思考内容",
+      streaming: true,
+    });
+
+    // 正文出现后自动收起（用户尚未手动切换）
+    await wrapper.setProps({ content: "正文" });
+    expect(panelDisplay(wrapper)).toBe("none");
+
+    // 用户手动展开
+    await wrapper.find(".thinking-toggle").trigger("click");
+    expect(wrapper.find(".thinking-toggle").attributes("aria-expanded")).toBe(
+      "true"
+    );
+    expect(panelDisplay(wrapper)).not.toBe("none");
+
+    // 流式结束不再覆盖用户选择
+    await wrapper.setProps({ streaming: false });
+    expect(panelDisplay(wrapper)).not.toBe("none");
+  });
+
+  it("ignores reasoning for user messages", () => {
+    const wrapper = mountBubble({
+      role: "user",
+      content: "hi",
+      reasoning: "不应展示",
+      streaming: true,
+    });
+
+    expect(wrapper.find(".thinking-block").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("思考过程");
   });
 });

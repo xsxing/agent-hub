@@ -102,15 +102,25 @@ async def append_message(
     role: str,
     content: str,
     session: AsyncSession | None = None,
+    *,
+    reasoning: str | None = None,
 ) -> None:
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。
 
+    ``reasoning`` 是助手消息的思考内容（无思考时为 None），只随助手消息写入。
     同时刷新 ``sessions.updated_at``：工作区会话列表按最近活动排序。
     """
     if role not in ROLES:
         raise ValueError(f"role 必须是 {ROLES} 之一，收到 {role!r}")
     async with _session_scope(session) as db:
-        db.add(Message(session_id=session_id, role=role, content=content))
+        db.add(
+            Message(
+                session_id=session_id,
+                role=role,
+                content=content,
+                reasoning=reasoning,
+            )
+        )
         await db.execute(
             update(ChatSession)
             .where(ChatSession.session_id == session_id)

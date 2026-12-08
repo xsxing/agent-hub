@@ -278,6 +278,8 @@ class UserMessageEvent(_EventBase):
 class AssistantMessageEvent(_EventBase):
     kind: Literal["assistant_message"] = "assistant_message"
     content: str
+    # 本次运行累计的思考内容（design D3）；无思考时为空串。
+    reasoning: str = ""
 
 
 class ToolCallEvent(_EventBase):
@@ -376,6 +378,7 @@ class AgentResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reply: str
+    reasoning: str = ""
     executed_tools: list[str] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
     stop_reason: StopReason = "completed"

@@ -18,7 +18,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .agent import AgentInterrupted, TokenSink
+from .agent import AgentInterrupted, ReasoningSink, TokenSink
 from .agent import resume as resume_agent
 from .agent import run as run_agent
 from .llm import LLMConfig, LLMGateway
@@ -147,6 +147,23 @@ def _merge_diagnostics(
     return merged
 
 
+def _merge_reasoning(*values: str | None) -> str:
+    """按出现顺序合并父/子 agent 的思考内容。
+
+    跳过空值，并用 ``\\n\\n`` 连接；完全相同的非空内容只保留一次，避免
+    delegate/handoff 的多条路径把同一段思考重复写入结果。
+    """
+    merged: list[str] = []
+    for value in values:
+        if not value:
+            continue
+        text = value.strip()
+        if not text or text in merged:
+            continue
+        merged.append(text)
+    return "\n\n".join(merged)
+
+
 async def _emit_sink(sink: Callable[[Any], Awaitable[None] | None] | None, event: Any) -> None:
     if sink is None:
         return
@@ -177,6 +194,7 @@ async def run_orchestrated(
     thread_id: str | None = None,
     input_state: dict[str, Any] | None = None,
     token_sink: TokenSink | None = None,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> AgentResult:
     """异步运行一个带 delegate/handoff 能力的 agent。"""
     run_id = run_id or str(uuid.uuid4())
@@ -185,6 +203,7 @@ async def run_orchestrated(
     ctx.extra["orchestration"] = budget
     extra_events: list[Any] = []
     extra_tools: list[str] = []
+    extra_reasoning: list[str] = []
     base_thread = thread_id or ctx.extra.get("langgraph_thread_id") or run_id
     child_seq = {"n": 0}
 
@@ -261,6 +280,7 @@ async def run_orchestrated(
                 checkpointer=checkpointer,
                 thread_id=next_thread(target, depth),
                 token_sink=token_sink,
+                reasoning_sink=reasoning_sink,
             )
         except AgentInterrupted:
             raise
@@ -269,6 +289,8 @@ async def run_orchestrated(
         budget["llm_calls"] += result.metrics.llm_calls
         extra_events.extend(result.events)
         extra_tools.extend(result.executed_tools)
+        if result.reasoning:
+            extra_reasoning.append(result.reasoning)
         if result.stop_reason == "error":
             return Observation(ok=False, text=result.reply or "子 agent 执行失败")
         return Observation(
@@ -301,6 +323,7 @@ async def run_orchestrated(
     def combined(result: AgentResult) -> AgentResult:
         return AgentResult(
             reply=result.reply,
+            reasoning=_merge_reasoning(result.reasoning, *extra_reasoning),
             executed_tools=list(result.executed_tools) + extra_tools,
             events=list(result.events) + extra_events,
             stop_reason=result.stop_reason,
@@ -323,6 +346,7 @@ async def run_orchestrated(
             thread_id=base_thread,
             input_state=input_state,
             token_sink=token_sink,
+            reasoning_sink=reasoning_sink,
         )
         budget["llm_calls"] += parent.metrics.llm_calls
         combined_parent = combined(parent)
@@ -365,6 +389,7 @@ async def run_orchestrated(
                 checkpointer=checkpointer,
                 thread_id=next_thread(target, budget["depth"] + 1),
                 token_sink=token_sink,
+                reasoning_sink=reasoning_sink,
             )
         except AgentInterrupted:
             raise
@@ -372,6 +397,7 @@ async def run_orchestrated(
             return {
                 "result": AgentResult(
                     reply=f"交接给 {target.name} 后执行失败: {exc.__class__.__name__}",
+                    reasoning=_merge_reasoning(parent_result.reasoning),
                     executed_tools=list(parent_result.executed_tools),
                     events=list(parent_result.events) + [handoff_event],
                     stop_reason="error",
@@ -384,6 +410,7 @@ async def run_orchestrated(
         return {
             "result": AgentResult(
                 reply=child.reply,
+                reasoning=_merge_reasoning(parent_result.reasoning, child.reasoning),
                 executed_tools=list(parent_result.executed_tools) + list(child.executed_tools),
                 events=list(parent_result.events) + [handoff_event] + list(child.events),
                 stop_reason=child.stop_reason,
@@ -527,6 +554,7 @@ async def _finalize_orchestration(
     run_id: str,
     event_sink: Callable[[Any], Awaitable[None] | None] | None,
     child_reply: str,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> AgentResult | None:
     """子 agent 审批恢复后，从父 checkpoint 继续完整编排工作流。
 
@@ -591,6 +619,7 @@ async def _finalize_orchestration(
             checkpointer=checkpointer,
             thread_id=f"{base_thread}:final:{run_id}",
             input_state=state,
+            reasoning_sink=reasoning_sink,
         )
     except AgentInterrupted:
         raise
@@ -610,6 +639,7 @@ async def resume_orchestrated(
     run_id: str | None = None,
     thread_id: str | None = None,
     checkpointer: Any | None = None,
+    reasoning_sink: ReasoningSink | None = None,
 ) -> AgentResult:
     """恢复编排运行中暂停的图。
 
@@ -635,6 +665,7 @@ async def resume_orchestrated(
         parent_run_id=run_id if depth else None,
         checkpointer=checkpointer,
         thread_id=thread_id or base_thread,
+        reasoning_sink=reasoning_sink,
     )
     if depth == 0:
         return result
@@ -650,11 +681,13 @@ async def resume_orchestrated(
         run_id=run_id,
         event_sink=event_sink,
         child_reply=result.reply,
+        reasoning_sink=reasoning_sink,
     )
     if final is None:
         return result
     return AgentResult(
         reply=final.reply,
+        reasoning=_merge_reasoning(result.reasoning, final.reasoning),
         executed_tools=list(result.executed_tools) + list(final.executed_tools),
         events=list(result.events) + list(final.events),
         stop_reason=final.stop_reason,

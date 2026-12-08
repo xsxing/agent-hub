@@ -125,6 +125,8 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    # 助手消息的思考内容；旧消息与无思考模型为 NULL。
+    reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -136,6 +138,7 @@ class Message(Base):
             "session_id": self.session_id,
             "role": self.role,
             "content": self.content,
+            "reasoning": self.reasoning,
             "created_at": self.created_at,
         }
 

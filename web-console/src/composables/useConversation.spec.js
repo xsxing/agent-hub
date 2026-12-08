@@ -76,6 +76,62 @@ describe("useConversation.onRunCompleted", () => {
   });
 });
 
+describe("useConversation.reasoning", () => {
+  it("maps history reasoning to a string and defaults missing/null to empty", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "assistant", content: "a", reasoning: "思考一" },
+      { role: "assistant", content: "b", reasoning: null },
+      { role: "user", content: "u" },
+    ]);
+    const conversation = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value).toHaveLength(3);
+    expect(conversation.messages.value[0]).toMatchObject({
+      role: "assistant",
+      content: "a",
+      reasoning: "思考一",
+    });
+    expect(conversation.messages.value[1].reasoning).toBe("");
+    expect(conversation.messages.value[2].reasoning).toBe("");
+  });
+
+  it("stores reasoning from a synchronous completed run", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "completed",
+      session_id: "s-1",
+      reply: "答案",
+      reasoning: "同步思考",
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(conversation.messages.value[1]).toMatchObject({
+      content: "答案",
+      reasoning: "同步思考",
+    });
+  });
+
+  it("defaults reasoning to empty when a completed run has none", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "completed",
+      session_id: "s-1",
+      reply: "答案",
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value[1].reasoning).toBe("");
+  });
+});
+
 describe("useConversation.usage", () => {
   it("normalizes token, cost and cache fields", async () => {
     getAgentUsage.mockResolvedValue({

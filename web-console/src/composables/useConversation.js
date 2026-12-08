@@ -142,6 +142,8 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     return (Array.isArray(history) ? history : []).map((m) => ({
       role: m && m.role === "assistant" ? "assistant" : "user",
       content: typeof (m && m.content) === "string" ? m.content : "",
+      // reasoning 可能为 null/缺失（旧消息或非推理模型）：统一映射为空串
+      reasoning: typeof (m && m.reasoning) === "string" ? m.reasoning : "",
       created_at: m && m.created_at,
     }));
   }
@@ -191,16 +193,26 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
     if (status === "completed") {
       pendingApproval.value = null;
+      // done/同步结果携带完整思考内容；字段缺失时保留流式已收到的部分
+      const finalReasoning =
+        typeof data.reasoning === "string" ? data.reasoning : null;
+      if (assistantMessage && finalReasoning !== null) {
+        assistantMessage.reasoning = finalReasoning;
+      }
       if (typeof data.reply === "string") {
         if (assistantMessage) {
           assistantMessage.content = data.reply;
           delete assistantMessage.streaming;
         } else {
-          messages.value.push({ role: "assistant", content: data.reply });
+          messages.value.push({
+            role: "assistant",
+            content: data.reply,
+            reasoning: finalReasoning || "",
+          });
         }
       } else if (assistantMessage) {
-        // 没有最终 reply：有流式文本就保留，否则移除空气泡（与同步路径不 push 一致）
-        if (hasAssistantText(assistantMessage)) {
+        // 没有最终 reply：有正文或思考内容就保留，否则移除空气泡（与同步路径不 push 一致）
+        if (hasAssistantPayload(assistantMessage)) {
           delete assistantMessage.streaming;
         } else {
           removeMessage(assistantMessage);
@@ -504,15 +516,28 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     );
   }
 
+  function hasAssistantReasoning(message) {
+    return Boolean(
+      message &&
+        typeof message.reasoning === "string" &&
+        message.reasoning.trim()
+    );
+  }
+
+  /** 正文或思考内容任一非空：用于决定是否保留占位气泡。 */
+  function hasAssistantPayload(message) {
+    return hasAssistantText(message) || hasAssistantReasoning(message);
+  }
+
   function removeMessage(message) {
     const index = messages.value.indexOf(message);
     if (index >= 0) messages.value.splice(index, 1);
   }
 
-  /** 取消/清空后收尾占位消息：有部分文本就保留并去掉 streaming 标记，否则移除空气泡。 */
+  /** 取消/清空后收尾占位消息：有部分正文或思考内容就保留并去掉 streaming 标记，否则移除空气泡。 */
   function finalizePartial(message, gen) {
     if (gen !== generation) return; // 已切换会话，界面已经重置
-    if (hasAssistantText(message)) {
+    if (hasAssistantPayload(message)) {
       delete message.streaming;
     } else {
       removeMessage(message);
@@ -538,6 +563,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           case "delta": {
             const piece = typeof data.text === "string" ? data.text : "";
             if (piece) assistantMessage.content += piece;
+            break;
+          }
+          case "reasoning": {
+            // 思考增量与正文严格分开；done 会再用完整内容覆盖
+            const piece = typeof data.text === "string" ? data.text : "";
+            if (piece) assistantMessage.reasoning += piece;
             break;
           }
           case "tool_status": {
@@ -603,7 +634,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     activeTool.value = null;
     sending.value = true;
     messages.value.push({ role: "user", content: trimmed });
-    let assistant = { role: "assistant", content: "", streaming: true };
+    let assistant = {
+      role: "assistant",
+      content: "",
+      reasoning: "",
+      streaming: true,
+    };
     messages.value.push(assistant);
     let record = beginStream();
 
@@ -633,7 +669,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           gen = generation;
           activeTool.value = null;
           errorMessage.value = "";
-          assistant = { role: "assistant", content: "", streaming: true };
+          assistant = {
+            role: "assistant",
+            content: "",
+            reasoning: "",
+            streaming: true,
+          };
           messages.value.push({ role: "user", content: trimmed });
           messages.value.push(assistant);
           record = beginStream();
@@ -660,8 +701,8 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       }
 
       if (terminal && terminal.type === "approval") {
-        // 审批中断不是完成：有已产生文本则保留，否则移除空占位气泡
-        if (hasAssistantText(assistant)) {
+        // 审批中断不是完成：有已产生正文或思考内容则保留，否则移除空占位气泡
+        if (hasAssistantPayload(assistant)) {
           delete assistant.streaming;
         } else {
           removeMessage(assistant);
@@ -696,7 +737,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         return;
       }
       if (gen !== generation) return;
-      if (hasAssistantText(assistant)) {
+      if (hasAssistantPayload(assistant)) {
         delete assistant.streaming;
       } else {
         removeMessage(assistant);

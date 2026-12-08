@@ -373,3 +373,137 @@ describe("useConversation 流式状态迁移", () => {
     expect(conversation.sending.value).toBe(false);
   });
 });
+
+describe("useConversation 思考过程", () => {
+  it("reasoning 事件增量追加，且不混入正文", async () => {
+    const stream = streamEvents([
+      { event: "reasoning", data: { agent: "chat", text: "先" } },
+      { event: "reasoning", data: { agent: "chat", text: "想一想" } },
+      { event: "delta", data: { agent: "chat", text: "答案" } },
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "答案",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    const assistant = conversation.messages.value[1];
+    expect(assistant.content).toBe("答案");
+    // done 未携带 reasoning 时保留流式已收到的内容
+    expect(assistant.reasoning).toBe("先想一想");
+    expect("streaming" in assistant).toBe(false);
+  });
+
+  it("done 用完整 reasoning 覆盖流式增量", async () => {
+    const stream = streamEvents([
+      { event: "reasoning", data: { text: "部分" } },
+      { event: "delta", data: { text: "答案" } },
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "答案",
+          reasoning: "完整的思考内容",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value[1]).toMatchObject({
+      content: "答案",
+      reasoning: "完整的思考内容",
+    });
+  });
+
+  it("没有思考内容时 reasoning 为空串", async () => {
+    const stream = streamEvents([
+      { event: "delta", data: { text: "答案" } },
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "答案",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value[1].reasoning).toBe("");
+  });
+
+  it("取消运行保留已收到的思考内容（即使正文为空）", async () => {
+    const stream = vi.fn((sid, message, { signal, onEvent }) => {
+      onEvent({ event: "reasoning", data: { text: "部分思考" } });
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          reject(error);
+        });
+      });
+    });
+    const { conversation } = makeConversation({ stream });
+    conversation.sessionId.value = "s-1";
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    await conversation.cancelStream();
+    await pending;
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(conversation.messages.value[1].content).toBe("");
+    expect(conversation.messages.value[1].reasoning).toBe("部分思考");
+    expect("streaming" in conversation.messages.value[1]).toBe(false);
+  });
+
+  it("404 重试时重置先前收到的思考内容", async () => {
+    const stream = vi
+      .fn()
+      .mockImplementationOnce(async (sid, message, { onEvent }) => {
+        onEvent({ event: "reasoning", data: { text: "旧会话思考" } });
+        throw new ApiError("会话不存在", 404, "not_found");
+      })
+      .mockImplementationOnce(async (sid, message, { onEvent }) => {
+        onEvent({
+          event: "done",
+          data: {
+            run_id: "run-2",
+            session_id: "s-new",
+            status: "completed",
+            reply: "ok",
+            reasoning: "新会话思考",
+          },
+        });
+      });
+    const { conversation } = makeConversation({ stream });
+    conversation.sessionId.value = "s-old";
+
+    await conversation.sendUserMessage("hi");
+
+    expect(stream).toHaveBeenCalledTimes(2);
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "ok",
+    ]);
+    expect(conversation.messages.value[1].reasoning).toBe("新会话思考");
+    expect(conversation.messages.value[1].reasoning).not.toContain("旧会话");
+  });
+});

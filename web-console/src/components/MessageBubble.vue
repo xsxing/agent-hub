@@ -4,14 +4,20 @@
 // marked + DOMPurify → v-html）；user 内容按纯文本 pre-wrap 展示，绝不走 v-html。
 import { computed } from "vue";
 import MarkdownView from "./MarkdownView.vue";
+import ThinkingBlock from "./ThinkingBlock.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
   content: { type: String, required: true },
+  reasoning: { type: String, default: "" },
+  streaming: { type: Boolean, default: false },
   workspaceId: { type: String, default: "" },
 });
 
 const isUser = computed(() => props.role === "user");
+const hasContent = computed(
+  () => typeof props.content === "string" && props.content.trim() !== ""
+);
 </script>
 
 <template>
@@ -20,8 +26,16 @@ const isUser = computed(() => props.role === "user");
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
       <!-- user：纯文本（插值，无注入风险） -->
       <p v-if="isUser" class="plain">{{ content }}</p>
+      <!-- assistant：可折叠思考过程（有 reasoning 时才渲染）在正文上方 -->
+      <ThinkingBlock
+        v-if="!isUser"
+        :reasoning="reasoning"
+        :streaming="streaming"
+        :has-content="hasContent"
+        :workspace-id="workspaceId"
+      />
       <!-- assistant：Markdown（可信图片签名 + marked + DOMPurify 消毒） -->
-      <MarkdownView v-else :text="content" :workspace-id="workspaceId" />
+      <MarkdownView v-if="!isUser" :text="content" :workspace-id="workspaceId" />
     </div>
     <div v-if="isUser" class="avatar avatar-me" aria-hidden="true">我</div>
   </div>

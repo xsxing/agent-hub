@@ -1,5 +1,7 @@
 """统一 agent API：注册表、通用端点、事件回放、取消与用量。"""
 
+import json
+
 import pytest
 from agent_runtime.app import _cache_reset_reasons, create_app
 from agent_runtime.framework.llm import FakeGateway, LLMResponse
@@ -17,6 +19,25 @@ from tests.conftest import login, register
 
 def auth(token):
     return {"Authorization": f"Bearer {token}"}
+
+
+def parse_sse(body):
+    """解析 SSE 响应体为 [(event_name, data_dict)]；忽略心跳注释。"""
+    frames = []
+    for block in body.split("\n\n"):
+        block = block.strip()
+        if not block or block.startswith(":"):
+            continue
+        event = "message"
+        data_lines = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].lstrip())
+        if data_lines:
+            frames.append((event, json.loads("\n".join(data_lines))))
+    return frames
 
 
 @pytest.fixture
@@ -416,3 +437,84 @@ def test_cache_reset_reasons_compares_known_diagnostics_only():
     assert _cache_reset_reasons({"memory_signature": ""}, {"memory_signature": "present"}) == [
         "memory_changed"
     ]
+
+
+async def test_sync_chat_returns_reasoning_and_persists_it(agent_client, agent_gateway, token):
+    agent_gateway.script.append(LLMResponse(content="正文回复", reasoning="先分析问题，再给出结论"))
+    response = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["reply"] == "正文回复"
+    assert body["reasoning"] == "先分析问题，再给出结论"
+
+    messages = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    rows = [(row["role"], row["content"], row["reasoning"]) for row in messages.json()]
+    assert rows == [
+        ("user", "你好", None),
+        ("assistant", "正文回复", "先分析问题，再给出结论"),
+    ]
+    # 思考内容不得混入正文
+    assert "先分析问题" not in body["reply"]
+
+
+async def test_sync_chat_redacts_credentials_in_reasoning(agent_client, agent_gateway, token):
+    agent_gateway.script.append(
+        LLMResponse(
+            content="好的",
+            reasoning="请求头 Authorization: Bearer abcdefghijklmnop 且 key=sk-live123456789",
+        )
+    )
+    response = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "hi"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "abcdefghijklmnop" not in body["reasoning"]
+    assert "live123456789" not in body["reasoning"]
+    assert "[REDACTED]" in body["reasoning"]
+
+    messages = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    stored = messages.json()[1]["reasoning"]
+    assert "abcdefghijklmnop" not in stored
+    assert "live123456789" not in stored
+    assert "[REDACTED]" in stored
+
+
+async def test_stream_emits_reasoning_events_and_done_payload(agent_client, agent_gateway, token):
+    agent_gateway.script.append(LLMResponse(content="流式正文", reasoning="流式思考过程"))
+    response = await agent_client.post(
+        "/api/agents/chat/chat/stream", json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+
+    events = parse_sse(response.text)
+    reasoning_events = [data for name, data in events if name == "reasoning"]
+    assert "".join(data["text"] for data in reasoning_events) == "流式思考过程"
+    assert all(data["agent"] == "chat" for data in reasoning_events)
+
+    deltas = [data["text"] for name, data in events if name == "delta"]
+    assert "".join(deltas) == "流式正文"
+    assert "流式思考过程" not in "".join(deltas)
+
+    done = next(data for name, data in events if name == "done")
+    assert done["reply"] == "流式正文"
+    assert done["reasoning"] == "流式思考过程"
+
+
+async def test_stream_done_reasoning_redacts_credentials(agent_client, agent_gateway, token):
+    agent_gateway.script.append(LLMResponse(content="ok", reasoning="Bearer abcdefghijklmnop"))
+    response = await agent_client.post(
+        "/api/agents/chat/chat/stream", json={"message": "hi"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+
+    events = parse_sse(response.text)
+    done = next(data for name, data in events if name == "done")
+    assert "abcdefghijklmnop" not in done["reasoning"]
+    assert "[REDACTED]" in done["reasoning"]

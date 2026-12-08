@@ -33,9 +33,14 @@ class LLMConfig:
 
 @dataclass(frozen=True)
 class LLMResponse:
-    """一次模型调用的结果。"""
+    """一次模型调用的结果。
+
+    ``reasoning`` 是供应商返回的思考内容，与正文 ``content`` 严格分离；
+    供应商未返回时为空字符串。
+    """
 
     content: str
+    reasoning: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] | None = None
     cost: float | None = None
@@ -47,11 +52,13 @@ class LLMResponse:
 class LLMStreamEvent:
     """流式调用中的单个事件。
 
-    ``text`` 非空表示文本增量；``response`` 非空表示流结束，携带聚合后的
-    完整响应（content / tool_calls / usage / cost / latency_ms）。
+    ``reasoning`` 非空表示思考内容增量，``text`` 非空表示正文增量；
+    ``response`` 非空表示流结束，携带聚合后的完整响应
+    （content / reasoning / tool_calls / usage / cost / latency_ms）。
     """
 
     text: str = ""
+    reasoning: str = ""
     response: LLMResponse | None = None
 
 
@@ -85,8 +92,8 @@ class FakeGateway:
     """脚本化假网关：按序弹出 LLMResponse，并记录每次入参。
 
     script 元素可以是 LLMResponse，也可以是 (content, tool_calls) 二元组。
-    ``stream_chat`` 复用同一队列，把 content 按 ``chunk_size`` 分片产出，
-    最后产出携带完整响应的结束事件。
+    ``stream_chat`` 复用同一队列：先按 ``chunk_size`` 切分 reasoning，再切分
+    content，最后产出携带完整响应的结束事件。
     """
 
     def __init__(self, script: list[Any] | None = None, *, chunk_size: int = 4):
@@ -100,8 +107,16 @@ class FakeGateway:
         self.stream_seen: list[dict[str, Any]] = []
         self.chunk_size = max(1, chunk_size)
 
-    def add(self, content: str, tool_calls: list[dict[str, Any]] | None = None) -> FakeGateway:
-        self.script.append(LLMResponse(content=content, tool_calls=tool_calls or []))
+    def add(
+        self,
+        content: str,
+        tool_calls: list[dict[str, Any]] | None = None,
+        *,
+        reasoning: str = "",
+    ) -> FakeGateway:
+        self.script.append(
+            LLMResponse(content=content, reasoning=reasoning, tool_calls=tool_calls or [])
+        )
         return self
 
     def _pop_response(self) -> LLMResponse:
@@ -134,7 +149,11 @@ class FakeGateway:
             {"messages": [dict(m) for m in messages], "tools": tools, "config": config}
         )
         response = self._pop_response()
+        reasoning = response.reasoning or ""
         content = response.content or ""
+        # 思考内容先于正文产出，保证客户端先收到 reasoning 事件。
+        for start in range(0, len(reasoning), self.chunk_size):
+            yield LLMStreamEvent(reasoning=reasoning[start : start + self.chunk_size])
         for start in range(0, len(content), self.chunk_size):
             yield LLMStreamEvent(text=content[start : start + self.chunk_size])
         yield LLMStreamEvent(response=response)
@@ -243,11 +262,48 @@ def _request_params(
     return params
 
 
-def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]]]:
-    """解析 OpenAI 风格的响应，返回 (content, tool_calls)。
+# 供应商常用的思考字段名；按顺序取第一个非空字符串。
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking")
+
+
+def _source_field(source: Any, key: str) -> Any:
+    """从 dict / 对象 / litellm ``model_extra`` 中读取字段；缺失返回 None。"""
+    if isinstance(source, dict):
+        value = source.get(key)
+        if value is not None:
+            return value
+        model_extra = source.get("model_extra")
+    else:
+        value = getattr(source, key, None)
+        if value is not None:
+            return value
+        model_extra = getattr(source, "model_extra", None)
+    if isinstance(model_extra, dict):
+        return model_extra.get(key)
+    return None
+
+
+def _extract_reasoning(source: Any) -> str:
+    """提取供应商返回的思考内容，与正文严格分离。
+
+    兼容 ``reasoning_content`` / ``reasoning`` / ``thinking``，以及 dict、
+    普通对象与 litellm 的 ``model_extra`` 形态。只返回非空字符串；字段缺失或
+    值不是字符串时返回空串，不报错也不伪造内容。
+    """
+    if source is None:
+        return ""
+    for key in _REASONING_FIELDS:
+        value = _source_field(source, key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]], str]:
+    """解析 OpenAI 风格的响应，返回 (content, tool_calls, reasoning)。
 
     tool_calls 的 arguments 是 JSON 字符串；解析失败按 API 类错误处理，
-    不把空参数当成合法调用。
+    不把空参数当成合法调用。reasoning 只来自思考字段，不并入 content。
     """
     choices = getattr(response, "choices", None)
     if not choices:
@@ -255,6 +311,7 @@ def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]]]:
         raise LLMGatewayError("api", "模型返回的响应没有 choices")
     message = choices[0].message
     content = getattr(message, "content", None) or ""
+    reasoning = _extract_reasoning(message)
     try:
         tool_calls = [
             {
@@ -266,7 +323,7 @@ def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]]]:
         ]
     except (ValueError, TypeError, AttributeError) as exc:
         raise LLMGatewayError("api", f"模型返回的 tool_calls 无法解析: {exc}") from None
-    return content, tool_calls
+    return content, tool_calls, reasoning
 
 
 # 归一化后的缓存用量字段；缺失字段不写入，绝不补零或推算。
@@ -381,22 +438,25 @@ def _openai_error_kind(exc: BaseException) -> str:
     return "api"
 
 
-def _stream_delta(chunk: Any) -> tuple[str, Any, dict[str, int] | None]:
-    """从流式 chunk 中取出文本增量、工具调用增量与 usage。
+def _stream_delta(
+    chunk: Any,
+) -> tuple[str, str, Any, dict[str, int] | None]:
+    """从流式 chunk 中取出正文增量、思考增量、工具调用增量与 usage。
 
     tool_calls 分片只用于聚合，不产生文本；usage 通常出现在最后一个空 choices
-    的 chunk 上，也可能完全没有。
+    的 chunk 上，也可能完全没有。思考内容与正文分别返回，绝不合并。
     """
     choices = getattr(chunk, "choices", None) or []
     usage = _extract_usage(chunk)
     if not choices:
-        return "", (), usage
+        return "", "", (), usage
     delta = getattr(choices[0], "delta", None)
     if delta is None:
-        return "", (), usage
+        return "", "", (), usage
     text = getattr(delta, "content", None) or ""
+    reasoning = _extract_reasoning(delta)
     tool_calls = getattr(delta, "tool_calls", None) or ()
-    return text, tool_calls, usage
+    return text, reasoning, tool_calls, usage
 
 
 class _StreamToolCallAccumulator:
@@ -484,18 +544,23 @@ async def _consume_completion_stream(
     cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
     cache_cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
 ) -> AsyncIterator[LLMStreamEvent]:
-    """消费流式 chunk：逐段产出文本，结束后产出完整 LLMResponse。"""
+    """消费流式 chunk：先产出思考增量、再产出文本增量，结束后产出完整响应。"""
     accumulator = _StreamToolCallAccumulator()
     parts: list[str] = []
+    reasoning_parts: list[str] = []
     usage: dict[str, int] | None = None
     chunk = first_chunk
     try:
         while chunk is not None and iterator is not None:
-            text, tool_deltas, chunk_usage = _stream_delta(chunk)
+            text, reasoning, tool_deltas, chunk_usage = _stream_delta(chunk)
             if chunk_usage is not None:
                 usage = chunk_usage
             for delta in tool_deltas:
                 accumulator.add(delta)
+            # 同一分片同时包含思考与正文时，先推思考事件，再推正文事件。
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                yield LLMStreamEvent(reasoning=reasoning)
             if text:
                 parts.append(text)
                 yield LLMStreamEvent(text=text)
@@ -528,6 +593,7 @@ async def _consume_completion_stream(
     yield LLMStreamEvent(
         response=LLMResponse(
             content="".join(parts),
+            reasoning="".join(reasoning_parts),
             tool_calls=tool_calls,
             usage=usage,
             cost=cost,
@@ -649,7 +715,7 @@ class LitellmGateway:
             ) from None
         latency_ms = (time.monotonic() - started) * 1000.0
 
-        content, tool_calls = _parse_completion(response)
+        content, tool_calls, reasoning = _parse_completion(response)
         usage = _extract_usage(response)
         cache_aware_cost = _litellm_cache_aware_cost(litellm, model, usage)
         if cache_aware_cost is not None:
@@ -662,6 +728,7 @@ class LitellmGateway:
                 cost = None
         return LLMResponse(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
             cost=cost,
@@ -743,10 +810,11 @@ class OpenAICompatibleGateway:
             ) from None
         latency_ms = (time.monotonic() - started) * 1000.0
 
-        content, tool_calls = _parse_completion(response)
+        content, tool_calls, reasoning = _parse_completion(response)
         usage = _extract_usage(response)
         return LLMResponse(
             content=content,
+            reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
             cost=None,

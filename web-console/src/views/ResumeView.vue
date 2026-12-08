@@ -635,10 +635,11 @@ async function handleRunCompleted({ sessionId: sid, runId } = {}) {
 }
 
 watch(
-  // 消息数变化或最后一条内容增长（流式增量）都滚到底部
+  // 消息数变化或最后一条正文/思考增长（流式增量）都滚到底部
   () => [
     messages.value.length,
     messages.value[messages.value.length - 1]?.content?.length || 0,
+    messages.value[messages.value.length - 1]?.reasoning?.length || 0,
   ],
   async () => {
     await nextTick();
@@ -954,6 +955,8 @@ onMounted(() => {
           :key="i"
           :role="m.role"
           :content="m.content"
+          :reasoning="m.reasoning"
+          :streaming="!!m.streaming"
           :workspace-id="workspaceStore.selectedWorkspaceId"
         />
         <ApprovalCard

@@ -47,9 +47,36 @@ async def test_append_and_list_messages_ordered(agent_db):
     assert [r["role"] for r in rows] == ["user", "assistant", "user"]
     # 升序即 id 递增；键齐全；时间列带时区
     assert [r["id"] for r in rows] == sorted(r["id"] for r in rows)
-    assert set(rows[0]) == {"id", "session_id", "role", "content", "created_at"}
+    assert set(rows[0]) == {"id", "session_id", "role", "content", "reasoning", "created_at"}
     assert all(r["session_id"] == sid for r in rows)
     assert all(r["created_at"].tzinfo is not None for r in rows)
+
+
+async def test_append_and_list_message_reasoning(agent_db):
+    sid = await _create_session(agent_db, 4, "chat")
+    await append_message(sid, "assistant", "正文", session=agent_db, reasoning="思考过程")
+    await append_message(sid, "user", "下一问", session=agent_db)
+
+    rows = await list_messages(sid, session=agent_db)
+    assert rows[0]["content"] == "正文"
+    assert rows[0]["reasoning"] == "思考过程"
+    # 没有思考内容的消息写入 NULL，旧调用方无需传 reasoning
+    assert rows[1]["reasoning"] is None
+
+
+async def test_messages_reasoning_column_migrated(agent_db):
+    from sqlalchemy import text
+
+    result = await agent_db.execute(
+        text(
+            "SELECT is_nullable, data_type FROM information_schema.columns "
+            "WHERE table_name = 'messages' AND column_name = 'reasoning'"
+        )
+    )
+    row = result.first()
+    assert row is not None
+    assert row[0] == "YES"  # 可空：旧消息与无思考内容的消息保持兼容
+    assert row[1] == "text"
 
 
 async def test_append_message_rejects_unknown_role(agent_db):

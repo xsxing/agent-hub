@@ -167,12 +167,12 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史 |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；助手消息可含 `reasoning`（推理模型返回的思考内容） |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
@@ -213,12 +213,13 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 |---|---|---|
 | `meta` | `{run_id, session_id}` | 首个数据事件；新会话首 token 前即可据此取消 |
 | `delta` | `{agent, text}` | 助手文本增量；按到达顺序拼接后等于最终 `reply` |
+| `reasoning` | `{agent, text}` | 推理模型的思考内容增量；与正文 `delta` 严格分开 |
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
-| `done` | `{run_id, session_id, status: "completed", reply, suggested_actions?}` | 正常终止帧 |
+| `done` | `{run_id, session_id, status: "completed", reply, reasoning, suggested_actions?}` | 正常终止帧；`reasoning` 为完整思考内容 |
 | `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
 
-每 15 秒可能收到 `: ping` 注释心跳。`delta` 与 `tool_status` 不写入事件表；完整助手消息仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。
+每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning` 与 `tool_status` 不写入事件表；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。
 
 ```bash
 curl -N -X POST http://localhost:8080/api/agents/chat/chat/stream \

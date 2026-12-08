@@ -1287,3 +1287,284 @@ async def test_openai_gateway_stream_midstream_error_is_classified(monkeypatch):
 
     assert info.value.kind == "network"
     assert [event.text for event in received] == ["partial"]
+
+
+# ---------------------------------------------------------------------------
+# 思考内容：字段提取与同步响应
+# ---------------------------------------------------------------------------
+
+
+def _reasoning_chunk(reasoning, content=None):
+    """构造一个带思考增量的流式 chunk；content 非空时同时携带正文。"""
+    delta = types.SimpleNamespace(content=content, reasoning_content=reasoning, tool_calls=None)
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(delta=delta)], usage=None)
+
+
+def test_extract_reasoning_supports_field_names_and_shapes():
+    """helper 兼容 reasoning_content/reasoning/thinking 与 dict/model_extra。"""
+    from agent_runtime.framework.llm import _extract_reasoning
+
+    assert _extract_reasoning({"reasoning_content": "a"}) == "a"
+    assert _extract_reasoning({"reasoning": "b"}) == "b"
+    assert _extract_reasoning({"thinking": "c"}) == "c"
+    assert _extract_reasoning({"model_extra": {"reasoning_content": "d"}}) == "d"
+    assert _extract_reasoning({"model_extra": {"reasoning": "e"}}) == "e"
+
+    obj = types.SimpleNamespace(reasoning_content="f")
+    assert _extract_reasoning(obj) == "f"
+    model_extra_obj = types.SimpleNamespace(model_extra={"thinking": "g"})
+    assert _extract_reasoning(model_extra_obj) == "g"
+
+
+def test_extract_reasoning_ignores_missing_and_non_string_values():
+    """缺失、None 与非字符串思考字段一律按空串处理，不报错也不伪造。"""
+    from agent_runtime.framework.llm import _extract_reasoning
+
+    assert _extract_reasoning(None) == ""
+    assert _extract_reasoning({}) == ""
+    assert _extract_reasoning({"reasoning_content": None}) == ""
+    assert _extract_reasoning({"reasoning_content": 123}) == ""
+    assert _extract_reasoning({"reasoning": ["not", "text"]}) == ""
+    assert _extract_reasoning(types.SimpleNamespace(content="正文")) == ""
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+async def test_litellm_chat_extracts_reasoning_separately(monkeypatch, field):
+    """非流式响应中的思考字段进入 reasoning，正文仍保持独立。"""
+    response = _response("正文")
+    setattr(response.choices[0].message, field, "思考内容")
+    monkeypatch.setattr(litellm, "acompletion", _const(response))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+
+    assert result.reasoning == "思考内容"
+    assert result.content == "正文"
+    assert "思考内容" not in result.content
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
+async def test_litellm_chat_extracts_reasoning_from_model_extra(monkeypatch, field):
+    """litellm 把未知思考字段放进 model_extra 时也能读取。"""
+    response = _response("正文")
+    response.choices[0].message.model_extra = {field: "思考内容"}
+    monkeypatch.setattr(litellm, "acompletion", _const(response))
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+
+    assert result.reasoning == "思考内容"
+    assert result.content == "正文"
+
+
+async def test_litellm_chat_without_reasoning_keeps_empty_string(monkeypatch):
+    """未返回思考字段时 reasoning 为空串，正文与工具解析不受影响。"""
+    monkeypatch.setattr(
+        litellm,
+        "acompletion",
+        _const(_response("ok", tool_calls=[_tool_call("c1", "add", "{}")])),
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
+
+    result = await LitellmGateway().chat([], None, _config())
+
+    assert result.reasoning == ""
+    assert result.content == "ok"
+    assert result.tool_calls == [{"name": "add", "arguments": {}, "id": "c1"}]
+
+
+async def test_openai_gateway_chat_extracts_reasoning(monkeypatch):
+    """OpenAI 兼容兜底网关使用同一套思考字段提取逻辑。"""
+    response = _response("正文")
+    response.choices[0].message.reasoning_content = "思考内容"
+    _install_fake_openai(monkeypatch, response=response)
+
+    result = await OpenAICompatibleGateway().chat([], None, _config())
+
+    assert result.reasoning == "思考内容"
+    assert result.content == "正文"
+
+
+# ---------------------------------------------------------------------------
+# 思考内容：流式事件
+# ---------------------------------------------------------------------------
+
+
+async def test_litellm_stream_yields_reasoning_before_text_and_full_final(monkeypatch):
+    """思考事件先于正文，结束响应携带完整思考与正文。"""
+    _install_litellm_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [
+                    _reasoning_chunk("思考"),
+                    _reasoning_chunk("过程"),
+                    _text_chunk("正文"),
+                    _usage_chunk(_usage()),
+                ]
+            )
+        ],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+
+    assert [(event.reasoning, event.text) for event in events[:-1]] == [
+        ("思考", ""),
+        ("过程", ""),
+        ("", "正文"),
+    ]
+    response = events[-1].response
+    assert response.reasoning == "思考过程"
+    assert response.content == "正文"
+
+
+async def test_litellm_stream_separates_reasoning_and_text_in_same_delta(monkeypatch):
+    """同一分片同时带思考与正文时，二者分别进入 reasoning 与 text。"""
+    _install_litellm_stream(
+        monkeypatch,
+        [_stream_factory([_reasoning_chunk("思考", content="正文")])],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+
+    assert [(event.reasoning, event.text) for event in events[:-1]] == [
+        ("思考", ""),
+        ("", "正文"),
+    ]
+    assert events[-1].response.reasoning == "思考"
+    assert events[-1].response.content == "正文"
+
+
+async def test_litellm_stream_without_reasoning_stays_empty(monkeypatch):
+    """没有思考字段时所有事件的 reasoning 为空，原有文本流行为不变。"""
+    _install_litellm_stream(monkeypatch, [_stream_factory([_text_chunk("你好")])])
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+
+    assert [event.text for event in events[:-1]] == ["你好"]
+    assert all(event.reasoning == "" for event in events)
+    assert events[-1].response.reasoning == ""
+
+
+async def test_fake_gateway_streams_reasoning_chunks_before_text():
+    """FakeGateway 先切分思考，再切分正文，结束响应保留完整思考。"""
+    response = LLMResponse(content="正文", reasoning="思考内容")
+    events = await _collect(FakeGateway([response], chunk_size=2).stream_chat([], None, _config()))
+
+    assert [(event.reasoning, event.text) for event in events[:-1]] == [
+        ("思考", ""),
+        ("内容", ""),
+        ("", "正文"),
+    ]
+    assert events[-1].response is response
+    assert events[-1].response.reasoning == "思考内容"
+
+
+async def test_fake_gateway_add_accepts_reasoning():
+    """add() 支持思考参数，且不破坏既有 (content, tool_calls) 脚本。"""
+    plain = await FakeGateway([("hello", [])]).chat([], None, _config())
+    scripted = await FakeGateway().add("正文", reasoning="思考").chat([], None, _config())
+    events = await _collect(
+        FakeGateway().add("正文", reasoning="思考").stream_chat([], None, _config())
+    )
+
+    assert plain.content == "hello"
+    assert plain.reasoning == ""
+    assert scripted.reasoning == "思考"
+    assert events[-1].response.reasoning == "思考"
+
+
+# ---------------------------------------------------------------------------
+# 思考内容：LLMGatewayChatModel 适配器
+# ---------------------------------------------------------------------------
+
+
+async def test_chat_model_reasoning_sink_incremental_and_final_metadata():
+    """astream 把思考增量交给 sink，不混入正文；结束 chunk 带完整思考。"""
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    received: list[str] = []
+
+    async def sink(text):
+        received.append(text)
+
+    response = LLMResponse(content="正文", reasoning="思考过程")
+    model = build_llm_gateway_model(
+        FakeGateway([response], chunk_size=2),
+        _config(),
+        reasoning_sink=sink,
+    )
+
+    chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
+
+    assert received == ["思考", "过程"]
+    assert "".join(chunk.content for chunk in chunks) == "正文"
+    final = next(
+        chunk for chunk in reversed(chunks) if chunk.additional_kwargs.get("reasoning_content")
+    )
+    assert final.content == ""
+    assert final.additional_kwargs["reasoning_content"] == "思考过程"
+    assert final.response_metadata["gateway_reasoning"] == "思考过程"
+
+
+async def test_chat_model_supports_sync_reasoning_sink():
+    """reasoning_sink 返回普通值时直接调用，无需 await。"""
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    received: list[str] = []
+    model = build_llm_gateway_model(
+        FakeGateway([LLMResponse(content="正文", reasoning="思考")]),
+        _config(),
+        reasoning_sink=received.append,
+    )
+
+    _ = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
+
+    assert received == ["思考"]
+
+
+async def test_chat_model_ainvoke_exposes_reasoning_metadata():
+    """同步调用路径把完整思考写入 additional_kwargs 与 response_metadata。"""
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    model = build_llm_gateway_model(
+        FakeGateway([LLMResponse(content="正文", reasoning="思考内容")]),
+        _config(),
+    )
+
+    message = await model.ainvoke([HumanMessage(content="hi")])
+
+    assert message.content == "正文"
+    assert message.additional_kwargs["reasoning_content"] == "思考内容"
+    assert message.response_metadata["gateway_reasoning"] == "思考内容"
+
+
+async def test_chat_model_without_reasoning_has_no_reasoning_metadata():
+    """无思考内容时不写入空元数据，流式 sink 也不会被调用。"""
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    received: list[str] = []
+
+    async def sink(text):
+        received.append(text)
+
+    model = build_llm_gateway_model(
+        FakeGateway([("hello", []), ("hello", [])]),
+        _config(),
+        reasoning_sink=sink,
+    )
+
+    message = await model.ainvoke([HumanMessage(content="hi")])
+    chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
+
+    assert received == []
+    assert "reasoning_content" not in message.additional_kwargs
+    assert "gateway_reasoning" not in message.response_metadata
+    assert all("reasoning_content" not in chunk.additional_kwargs for chunk in chunks)

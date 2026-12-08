@@ -60,7 +60,7 @@ from .context import (
 )
 from .context import router as context_router
 from .context.store import context_payload, get_active_summary, save_summary
-from .context.summary import is_summary_message, normalize_summary
+from .context.summary import is_summary_message, normalize_summary, redact_secrets
 from .context.tokens import message_content_text, message_role
 from .deepseek import DeepseekError
 from .extensions import (
@@ -187,6 +187,11 @@ def _session_title(content: str | None) -> str:
     if not text:
         return "新会话"
     return text[:SESSION_TITLE_LENGTH]
+
+
+def _redacted_reasoning(result: Any) -> str:
+    """运行结果的思考内容；持久化与下发前过滤凭据，无思考时返回空串。"""
+    return redact_secrets(getattr(result, "reasoning", "") or "")
 
 
 def _extension_event(payload: dict[str, Any]) -> Any | None:
@@ -776,6 +781,7 @@ def create_app(
             {
                 "role": row["role"],
                 "content": row["content"],
+                "reasoning": row.get("reasoning"),
                 "created_at": row["created_at"].isoformat(),
             }
             for row in rows
@@ -1378,6 +1384,7 @@ def create_app(
         session: AsyncSession,
         *,
         token_sink: TokenSink | None = None,
+        reasoning_sink: Callable[[str, str], Awaitable[None] | None] | None = None,
         event_forward: Any | None = None,
         session_ready: Callable[[str], Awaitable[None]] | None = None,
         run_ready: Callable[[str, str], Awaitable[None]] | None = None,
@@ -1385,7 +1392,8 @@ def create_app(
         """统一 agent 运行：校验、会话、运行、事件落库、统一 run 响应。
 
         同步端点与 SSE 端点共用本函数；``token_sink`` 用于文本增量，
-        ``event_forward`` 用于实时转发已落库事件（工具状态）。
+        ``reasoning_sink`` 用于思考内容增量，``event_forward`` 用于实时转发
+        已落库事件（工具状态）。
         """
         agent = get_agent(agent_name)
         if agent is None:
@@ -1627,6 +1635,7 @@ def create_app(
                     thread_id=thread_id,
                     input_state=input_state,
                     token_sink=token_sink,
+                    reasoning_sink=reasoning_sink,
                 )
             else:
                 result = await run_agent_runtime(
@@ -1642,6 +1651,7 @@ def create_app(
                     thread_id=thread_id,
                     input_state=input_state,
                     token_sink=token_sink,
+                    reasoning_sink=reasoning_sink,
                 )
         except AgentInterrupted as exc:
             # 等待审批：run 保持 running（会话继续互斥），不写 assistant 消息。
@@ -1692,7 +1702,14 @@ def create_app(
             result=result,
             config=config,
         )
-        await append_message(session_id, "assistant", result.reply, session=session)
+        reasoning = _redacted_reasoning(result)
+        await append_message(
+            session_id,
+            "assistant",
+            result.reply,
+            session=session,
+            reasoning=reasoning or None,
+        )
         if result.stop_reason not in ("error", "cancelled"):
             await _maybe_generate_session_title(
                 session=session,
@@ -1709,6 +1726,7 @@ def create_app(
             "session_id": session_id,
             "status": "completed",
             "reply": result.reply,
+            "reasoning": reasoning,
         }
         if agent.suggest_actions:
             payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
@@ -1923,8 +1941,15 @@ def create_app(
             result=result,
             config=config,
         )
+        reasoning = _redacted_reasoning(result)
         if result.reply:
-            await append_message(session_id, "assistant", result.reply, session=session)
+            await append_message(
+                session_id,
+                "assistant",
+                result.reply,
+                session=session,
+                reasoning=reasoning or None,
+            )
             if result.stop_reason not in ("error", "cancelled"):
                 await _maybe_generate_session_title(
                     session=session,
@@ -1940,6 +1965,7 @@ def create_app(
             "session_id": session_id,
             "status": "completed",
             "reply": result.reply,
+            "reasoning": reasoning,
         }
         if agent.suggest_actions:
             payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
@@ -1995,15 +2021,16 @@ def create_app(
         run = await RunStore(session).get(session_id)
         if run is not None and run["id"] == run_id and run["status"] == "completed":
             rows = await list_messages(session_id, session=session)
-            reply = next(
-                (row["content"] for row in reversed(rows) if row["role"] == "assistant"),
-                "",
+            assistant_row = next(
+                (row for row in reversed(rows) if row["role"] == "assistant"),
+                None,
             )
             return {
                 "run_id": run_id,
                 "session_id": session_id,
                 "status": "completed",
-                "reply": reply,
+                "reply": assistant_row["content"] if assistant_row is not None else "",
+                "reasoning": (assistant_row.get("reasoning") or "") if assistant_row else "",
             }
         return None
 
@@ -2815,6 +2842,9 @@ def create_app(
         async def token_sink(text: str, agent: str) -> None:
             await queue.put(("delta", {"agent": agent, "text": text}))
 
+        async def reasoning_sink(text: str, agent: str) -> None:
+            await queue.put(("reasoning", {"agent": agent, "text": text}))
+
         async def event_forward(event: Any) -> None:
             session_id = getattr(event, "session_id", None)
             if session_id:
@@ -2854,6 +2884,7 @@ def create_app(
                         user,
                         stream_session,
                         token_sink=token_sink,
+                        reasoning_sink=reasoning_sink,
                         event_forward=event_forward,
                         session_ready=session_ready,
                         run_ready=run_ready,

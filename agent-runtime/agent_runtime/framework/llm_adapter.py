@@ -10,8 +10,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
@@ -124,19 +125,25 @@ def ai_message_from_response(response: LLMResponse, config: LLMConfig) -> AIMess
     additional_kwargs: dict[str, Any] = {}
     if raw_arguments:
         additional_kwargs["raw_tool_arguments"] = raw_arguments
+    response_metadata: dict[str, Any] = {
+        "provider": config.provider,
+        "model": config.model,
+        "gateway_usage": usage or None,
+        "gateway_cost": response.cost,
+        "gateway_cost_basis": response.cost_basis,
+        "gateway_latency_ms": response.latency_ms,
+    }
+    reasoning = response.reasoning or ""
+    if reasoning:
+        # 完整思考内容随消息元数据持久化，供图状态与运行时读取。
+        additional_kwargs["reasoning_content"] = reasoning
+        response_metadata["gateway_reasoning"] = reasoning
     return AIMessage(
         content=response.content or "",
         tool_calls=tool_calls,
         additional_kwargs=additional_kwargs,
         usage_metadata=usage_metadata,
-        response_metadata={
-            "provider": config.provider,
-            "model": config.model,
-            "gateway_usage": usage or None,
-            "gateway_cost": response.cost,
-            "gateway_cost_basis": response.cost_basis,
-            "gateway_latency_ms": response.latency_ms,
-        },
+        response_metadata=response_metadata,
     )
 
 
@@ -152,6 +159,7 @@ class LLMGatewayChatModel(BaseChatModel):
     gateway: Any
     llm_config: LLMConfig
     tools: list[dict[str, Any]] | None = Field(default=None)
+    reasoning_sink: Callable[[str], Awaitable[None] | None] | None = Field(default=None)
 
     @property
     def _llm_type(self) -> str:
@@ -204,10 +212,11 @@ class LLMGatewayChatModel(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        """消费网关流式事件：文本增量逐段产出，结束 chunk 只带聚合元数据。
+        """消费网关流式事件：思考交给 setter，正文增量逐段产出。
 
-        结束 chunk 的正文为空，避免与前面的文本分片重复累加；tool_calls、
-        usage/cost/latency 等元数据复用 ``ai_message_from_response`` 的转换。
+        思考内容不进入文本流，避免污染正文累加与 token 回调；每个思考增量通过
+        ``reasoning_sink`` 交给运行时（同步或异步均可）。结束 chunk 的正文为空，
+        携带完整思考与其余聚合元数据。
         """
         final_response: LLMResponse | None = None
         async for event in self.gateway.stream_chat(
@@ -217,6 +226,10 @@ class LLMGatewayChatModel(BaseChatModel):
         ):
             if event.response is not None:
                 final_response = event.response
+            if event.reasoning and self.reasoning_sink is not None:
+                outcome = self.reasoning_sink(event.reasoning)
+                if inspect.isawaitable(outcome):
+                    await outcome
             if not event.text:
                 continue
             if run_manager is not None:
@@ -241,10 +254,15 @@ def build_llm_gateway_model(
     gateway: LLMGateway,
     config: LLMConfig,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_sink: Callable[[str], Awaitable[None] | None] | None = None,
 ) -> LLMGatewayChatModel:
-    """构造图内模型适配器；tools 为 OpenAI function 定义。"""
+    """构造图内模型适配器；tools 为 OpenAI function 定义。
+
+    ``reasoning_sink`` 接收流式思考增量，可为同步或异步可调用对象。
+    """
     return LLMGatewayChatModel(
         gateway=gateway,
         llm_config=config,
         tools=tools or None,
+        reasoning_sink=reasoning_sink,
     )
