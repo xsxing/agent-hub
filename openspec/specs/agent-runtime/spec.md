@@ -18,7 +18,6 @@
 - **WHEN** 客户端请求一个不存在或被禁用的 agent 名称
 - **THEN** 系统返回 404 与结构化错误体，不创建会话、不调用模型
 
-
 ### Requirement: 运行时执行带工具回填的会话循环
 
 运行时 MUST 把系统提示词、最近 N 条 user/assistant 历史与本次用户消息拼成模型输入；模型返回工具调用时 MUST 逐个执行、按 OpenAI 消息格式回填工具结果并继续，直到模型不再要求工具或达到循环上限。
@@ -43,7 +42,6 @@
 - **WHEN** 达到 `max_loops` 后模型仍要求工具
 - **THEN** 运行时返回固定中文提示（含"未能完成"），`stop_reason` 为 `loop_cap`，不再执行工具
 
-
 ### Requirement: 工具绑定支持静态、REST 代理与 MCP 直连来源
 
 系统 SHALL 支持静态定义与经 Tool Bridge 的 REST 代理两种工具来源；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
@@ -63,7 +61,6 @@
 #### Scenario: 工具传输失败
 - **WHEN** Tool Bridge不可达或返回非 401 的异常状态
 - **THEN** 运行时抛出传输错误，由应用层映射为 502，不把故障伪装成业务失败
-
 
 ### Requirement: 运行过程产出结构化事件
 
@@ -204,3 +201,51 @@
 #### Scenario: planning 子 agent 透传
 - **WHEN** planning 编排委派子 agent 执行任务
 - **THEN** 子 agent 的文本增量、工具状态与审批事件通过同一响应流推送
+
+### Requirement: 思考过程事件与结果
+
+运行时 MUST 按运行累计模型返回的思考内容，并写入 `assistant_message` 事件与 run 结果。流式端点 MUST 额外推送 `reasoning` 事件（字段 `agent`、`text`），正常结束的 `done` MUST 携带完整 `reasoning`；同步端点 MUST 在 run 结果中返回同一内容。思考内容 MUST NOT 混入正文。
+
+#### Scenario: 同步运行返回思考
+
+- **WHEN** 同步运行使用的模型返回思考内容
+- **THEN** run 结果的 `reasoning` 包含完整思考，`reply` 只包含正文
+
+#### Scenario: 流式运行推送思考
+
+- **WHEN** 流式运行收到思考增量
+- **THEN** 客户端收到 `reasoning` 事件，正文增量仍通过 `delta` 推送，`done` 携带完整 `reasoning`
+
+#### Scenario: 多轮工具调用
+
+- **WHEN** 一次运行内模型多次返回思考
+- **THEN** 运行时按发生顺序累计，结果与事件包含全部思考内容
+
+#### Scenario: 编排合并
+
+- **WHEN** 父 agent 或子 agent 返回思考内容
+- **THEN** 最终 run 结果合并各自思考内容，不丢失任一方的非空内容
+
+#### Scenario: 无思考内容
+
+- **WHEN** 模型没有返回思考
+- **THEN** `reasoning` 为空，正文、工具、用量与事件行为不变
+
+### Requirement: 思考过程持久化与历史
+
+助手消息 MUST 持久化思考内容，历史接口 MUST 返回该字段；同步与流式运行 MUST 产生相同的持久化结果。持久化与事件中 MUST 过滤令牌、API Key 与完整认证请求头。
+
+#### Scenario: 历史恢复思考
+
+- **WHEN** 重新打开一个包含思考内容的会话
+- **THEN** 历史消息返回该助手消息的 `reasoning`
+
+#### Scenario: 同步与流式一致
+
+- **WHEN** 相同输入分别通过同步与流式端点运行
+- **THEN** 两次产生的助手消息 `reasoning` 一致
+
+#### Scenario: 凭据过滤
+
+- **WHEN** 思考内容包含疑似 Bearer 令牌、API Key 或认证请求头
+- **THEN** 持久化与事件 payload 中不出现这些凭据
