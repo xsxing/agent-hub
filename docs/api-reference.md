@@ -167,7 +167,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
@@ -189,6 +189,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
+
+#### 技能调用展示
+
+前端用 `/skill-name` 触发技能时，请求的 `message` 仍只包含剥离命令后的正文（模型上下文不把斜杠命令当普通指令），同时把原始输入放在可选的 `display_message` 中。后端用 `display_message` 持久化并返回用户消息，因此历史记录与消息气泡能保留 `/backend-interviewer` 这样的调用，而已有会话后续轮次仍以 `message` 作为模型输入。未提供 `display_message` 时行为与原来完全一致。
+
+#### 文件引用
+
+`file_refs` 是工作区相对路径数组（默认最多 5 个文件、单文件 64 KiB、总计 128 KiB，可通过 `AGENT_FILE_REF_MAX_FILES` / `AGENT_FILE_REF_MAX_BYTES` / `AGENT_FILE_REF_TOTAL_BYTES` 调整）。后端只读取当前会话工作区内的普通 UTF-8 文本文件；路径越界、目录、缺失、二进制或超限返回 `400 invalid_file_ref`，且不创建运行。文件内容作为本轮模型的数据上下文注入，原始用户消息仍以 `@path` 文本持久化，历史接口返回原始消息而不是文件正文。
 
 #### 会话用量
 

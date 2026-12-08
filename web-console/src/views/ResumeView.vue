@@ -17,9 +17,11 @@ import KnowledgePicker from "../components/KnowledgePicker.vue";
 import WebSearchToggle from "../components/WebSearchToggle.vue";
 import WebSearchProviderSelect from "../components/WebSearchProviderSelect.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
+import FileReferencePicker from "../components/FileReferencePicker.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
+import LoadedSkills from "../components/LoadedSkills.vue";
 import UsagePanel from "../components/UsagePanel.vue";
 import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
@@ -30,6 +32,7 @@ import { useConversation } from "../composables/useConversation";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
 import { useSkillCommand } from "../composables/useSkillCommand";
+import { useFileMention } from "../useFileMention";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendResumeChatMessage,
@@ -58,6 +61,19 @@ const workspaceStore = useWorkspaceStore();
 const draft = ref("");
 const listEl = ref(null);
 const draftInput = ref(null);
+const pendingFileRefs = ref([]);
+// 仅用于界面/落库展示的原始输入（含 `/skill-name`）；请求正文仍是剥离后的消息。
+const pendingDisplayMessage = ref("");
+
+// `@` 文件引用：输入识别、选择回填与发送前提取
+const {
+  pickerOpen,
+  pickerQuery,
+  handleInput,
+  selectFile,
+  closePicker,
+  extractRefs,
+} = useFileMention({ draft, textarea: draftInput });
 
 // —— 会话级技能 / 知识库选择 ——
 const skills = ref([]);
@@ -76,6 +92,10 @@ const webSearchProviderSaving = ref(false);
 const webSearchError = ref("");
 const webSearchProviderError = ref("");
 const skillHint = ref("");
+const selectedSkills = computed(() =>
+  skills.value.filter((skill) => selectedSkillIds.value.includes(skill.id))
+);
+const skillNames = computed(() => skills.value.map((skill) => skill.name));
 
 const conversation = useConversation({
   agent: "resume",
@@ -294,6 +314,10 @@ function buildResourceExtra(sid) {
       sid || !webSearchEnabled.value ? undefined : webSearch.value,
     web_search_provider:
       sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
+    // 本轮消息中 `@path` 提取出的工作区相对路径（design.md D1）
+    file_refs: pendingFileRefs.value,
+    // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
+    display_message: pendingDisplayMessage.value,
   };
 }
 
@@ -685,8 +709,15 @@ function submit() {
     return;
   }
   skillHint.value = "";
+  // 先记录本轮引用与展示文本再清空草稿（buildResourceExtra 在发送时读取）。
+  // 命中 `/skill-name` 时保留原始输入用于消息气泡，请求仍发剥离后的正文。
+  pendingDisplayMessage.value = result.matched ? text.trim() : "";
+  pendingFileRefs.value = extractRefs(draft.value);
+  closePicker();
   draft.value = "";
-  sendResumeMessage(result.message);
+  sendResumeMessage(result.message, {
+    displayText: pendingDisplayMessage.value,
+  });
 }
 
 /** 点击建议动作按钮：message 走同一条发送路径，按钮随发送消失 */
@@ -699,8 +730,13 @@ function onSuggested(action) {
  * 发送包装：复用共享发送逻辑，成功结束后刷新左栏列表——
  * "对话让它保存 → 左栏出现"不刷新页面即可成立。
  */
-async function sendResumeMessage(text) {
-  await sendUserMessage(text);
+async function sendResumeMessage(text, { displayText } = {}) {
+  try {
+    await sendUserMessage(text, { displayText });
+  } finally {
+    pendingFileRefs.value = [];
+    pendingDisplayMessage.value = "";
+  }
   refreshResumes();
   // 首次发送后侧栏出现新会话；已有会话则刷新更新时间排序
   refreshSessions();
@@ -927,6 +963,7 @@ onMounted(() => {
       <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
       <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
+      <LoadedSkills :skills="selectedSkills" />
       <ContextPanel :context="context" :loading="contextLoading" />
       <UsagePanel
         :usage="usage"
@@ -958,6 +995,7 @@ onMounted(() => {
           :reasoning="m.reasoning"
           :streaming="!!m.streaming"
           :workspace-id="workspaceStore.selectedWorkspaceId"
+          :skill-names="skillNames"
         />
         <ApprovalCard
           v-if="pendingApproval"
@@ -995,12 +1033,20 @@ onMounted(() => {
       />
 
       <footer class="composer">
+        <FileReferencePicker
+          :open="pickerOpen"
+          :workspace-id="workspaceStore.selectedWorkspaceId"
+          :query="pickerQuery"
+          @select="selectFile"
+          @close="closePicker"
+        />
         <textarea
           ref="draftInput"
           v-model="draft"
           rows="2"
           placeholder="输入消息，Enter 发送，Shift+Enter 换行"
           :disabled="busy"
+          @input="handleInput"
           @keydown="onKeydown"
         ></textarea>
         <button
@@ -1370,6 +1416,7 @@ onMounted(() => {
 }
 
 .composer {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 10px;

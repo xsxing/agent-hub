@@ -1,0 +1,459 @@
+<script setup>
+// `@` 文件引用选择器（design.md D4 / tasks 2.2）。
+//
+// - 仅在 open 且存在 workspaceId 时懒加载当前目录（listWorkspaceFiles）；
+// - 目录点击进入下一层，文件点击 emit 工作区相对路径；
+// - query（`@` 之后的文字）在已加载目录内做大小写不敏感过滤；
+// - 覆盖加载 / 空目录 / 无匹配 / 读取失败 / 无工作区状态；
+// - 绝对定位在输入框上方，自身滚动，不占用 composer 布局、不阻塞输入。
+import { computed, ref, watch } from "vue";
+import { listWorkspaceFiles } from "../api/workspaces";
+
+const props = defineProps({
+  open: { type: Boolean, default: false },
+  workspaceId: { type: String, default: "" },
+  query: { type: String, default: "" },
+});
+
+const emit = defineEmits(["select", "close"]);
+
+const entries = ref([]);
+const currentPath = ref("");
+const loading = ref(false);
+const error = ref("");
+const truncated = ref(false);
+
+// 请求代次：切换目录 / 关闭后丢弃迟到的响应。
+let requestToken = 0;
+
+function asPath(value) {
+  return value === "." || value === null || value === undefined
+    ? ""
+    : String(value);
+}
+
+/** 后端条目 → {name, path, isDir}，兼容 snake_case / camelCase 与不同 type/kind。 */
+function normalizeEntry(raw, basePath) {
+  if (!raw || typeof raw !== "object") return null;
+  const rawPath = asPath(raw.path);
+  const name = String(
+    raw.name || raw.filename || (rawPath ? rawPath.split("/").pop() : "")
+  );
+  if (!name) return null;
+  const isDir =
+    raw.is_dir === true ||
+    raw.isDir === true ||
+    raw.type === "dir" ||
+    raw.type === "directory" ||
+    raw.kind === "dir" ||
+    raw.kind === "directory";
+  const path = rawPath || (basePath ? `${basePath}/${name}` : name);
+  return { name, path, isDir };
+}
+
+function sortEntries(list) {
+  return list.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+}
+
+async function load(path) {
+  if (!props.workspaceId) {
+    entries.value = [];
+    currentPath.value = "";
+    loading.value = false;
+    error.value = "";
+    truncated.value = false;
+    return;
+  }
+  const normalizedPath = asPath(path);
+  const token = ++requestToken;
+  loading.value = true;
+  error.value = "";
+  try {
+    const data = await listWorkspaceFiles(props.workspaceId, normalizedPath);
+    if (token !== requestToken) return;
+    const rawEntries = Array.isArray(data)
+      ? data
+      : (data && (data.entries || data.items)) || [];
+    currentPath.value = asPath((data && data.path) || normalizedPath);
+    entries.value = sortEntries(
+      rawEntries
+        .map((item) => normalizeEntry(item, currentPath.value))
+        .filter(Boolean)
+    );
+    truncated.value = Boolean(data && data.truncated);
+  } catch (err) {
+    if (token !== requestToken) return;
+    entries.value = [];
+    truncated.value = false;
+    error.value =
+      err && err.message ? err.message : "文件列表加载失败，请稍后重试";
+  } finally {
+    if (token === requestToken) loading.value = false;
+  }
+}
+
+watch(
+  () => [props.open, props.workspaceId],
+  ([open]) => {
+    // 关闭时让在途请求作废；再次打开重新从根目录加载。
+    requestToken += 1;
+    loading.value = false;
+    if (!open) return;
+    entries.value = [];
+    currentPath.value = "";
+    error.value = "";
+    truncated.value = false;
+    if (props.workspaceId) load("");
+  },
+  { immediate: true }
+);
+
+const segments = computed(() =>
+  currentPath.value.split("/").filter(Boolean)
+);
+
+const parentPath = computed(() => {
+  const list = segments.value;
+  return list.length > 1 ? list.slice(0, -1).join("/") : "";
+});
+
+const normalizedQuery = computed(() =>
+  props.query.replace(/^"/, "").trim().toLowerCase()
+);
+
+const filteredEntries = computed(() => {
+  const query = normalizedQuery.value;
+  if (!query) return entries.value;
+  return entries.value.filter(
+    (entry) =>
+      entry.name.toLowerCase().includes(query) ||
+      entry.path.toLowerCase().includes(query)
+  );
+});
+
+function pathAt(index) {
+  return segments.value.slice(0, index + 1).join("/");
+}
+
+function navigate(path) {
+  load(path);
+}
+
+function reload() {
+  load(currentPath.value);
+}
+
+function pick(entry) {
+  if (!entry || entry.isDir) return;
+  emit("select", entry.path);
+}
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="file-picker"
+    role="dialog"
+    aria-label="文件引用"
+  >
+    <header class="picker-head">
+      <nav class="breadcrumb" aria-label="目录路径">
+        <button type="button" @mousedown.prevent @click="navigate('')">
+          根目录
+        </button>
+        <template v-for="(segment, index) in segments" :key="index">
+          <span class="sep">/</span>
+          <button
+            type="button"
+            @mousedown.prevent
+            @click="navigate(pathAt(index))"
+          >
+            {{ segment }}
+          </button>
+        </template>
+      </nav>
+      <button
+        type="button"
+        class="picker-close"
+        aria-label="关闭文件选择器"
+        @mousedown.prevent
+        @click="emit('close')"
+      >
+        关闭
+      </button>
+    </header>
+
+    <div class="picker-body">
+      <div v-if="!workspaceId" class="picker-hint">
+        当前没有工作区，无法引用文件。
+      </div>
+      <div v-else-if="loading" class="picker-hint">文件加载中…</div>
+      <div v-else-if="error" class="picker-error" role="alert">
+        <span>{{ error }}</span>
+        <button type="button" class="retry" @click="reload">重试</button>
+      </div>
+      <div v-else-if="entries.length === 0" class="picker-hint">
+        此目录为空。
+      </div>
+      <div v-else-if="filteredEntries.length === 0" class="picker-hint">
+        没有匹配的文件。
+      </div>
+      <ul v-else class="picker-list">
+        <li
+          v-for="entry in filteredEntries"
+          :key="entry.path"
+          class="picker-item"
+        >
+          <button
+            v-if="entry.isDir"
+            type="button"
+            class="picker-row dir"
+            @mousedown.prevent
+            @click="navigate(entry.path)"
+          >
+            <span class="kind">目录</span>
+            <span class="name">{{ entry.name }}</span>
+            <span class="go">进入</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="picker-row"
+            @mousedown.prevent
+            @click="pick(entry)"
+          >
+            <span class="kind">文件</span>
+            <span class="name">{{ entry.name }}</span>
+          </button>
+        </li>
+      </ul>
+    </div>
+
+    <footer class="picker-foot">
+      <span class="count">
+        {{ filteredEntries.length }} 项
+        <template v-if="normalizedQuery">
+          / 共 {{ entries.length }} 项
+        </template>
+      </span>
+      <button
+        v-if="segments.length"
+        type="button"
+        class="up"
+        :disabled="loading"
+        @mousedown.prevent
+        @click="navigate(parentPath)"
+      >
+        上一级
+      </button>
+    </footer>
+
+    <div v-if="truncated" class="picker-truncated">
+      当前目录条目过多，仅显示部分内容。
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.file-picker {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  max-height: 300px;
+  border: 1px solid var(--border, #d0d3d9);
+  border-radius: 12px;
+  background: var(--surface, #fff);
+  box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid #eef0f3;
+  background: #fafbfc;
+}
+
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.breadcrumb button {
+  max-width: 140px;
+  padding: 2px 5px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: #3370ff;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.breadcrumb button:hover {
+  background: #f0f5ff;
+}
+
+.breadcrumb .sep {
+  color: #b7bcc5;
+}
+
+.picker-close {
+  flex-shrink: 0;
+  border: none;
+  background: none;
+  color: #5b6472;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.picker-close:hover {
+  color: #3370ff;
+}
+
+.picker-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.picker-hint {
+  padding: 18px 10px;
+  text-align: center;
+  color: #8a919f;
+  font-size: 13px;
+}
+
+.picker-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px;
+  padding: 8px 10px;
+  border: 1px solid #f5c2c7;
+  border-radius: 8px;
+  background: #fdf0f1;
+  color: #b42318;
+  font-size: 12px;
+}
+
+.picker-error .retry {
+  flex-shrink: 0;
+  border: none;
+  background: none;
+  color: #3370ff;
+  font-size: 12px;
+  padding: 0;
+}
+
+.picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.picker-item {
+  margin: 0;
+}
+
+.picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.picker-row:hover {
+  background: #f5f6f8;
+}
+
+.picker-row .kind {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #f3f4f6;
+  color: #5b6472;
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.picker-row.dir .kind {
+  background: #eef2ff;
+  color: #4338ca;
+}
+
+.picker-row .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #1f2329;
+  font-size: 13px;
+}
+
+.picker-row .go {
+  flex-shrink: 0;
+  color: #8a919f;
+  font-size: 11px;
+}
+
+.picker-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-top: 1px solid #eef0f3;
+  background: #fafbfc;
+}
+
+.picker-foot .count {
+  color: #8a919f;
+  font-size: 11px;
+}
+
+.picker-foot .up {
+  border: none;
+  background: none;
+  color: #3370ff;
+  font-size: 12px;
+  padding: 0;
+}
+
+.picker-foot .up:disabled {
+  color: #b7bcc5;
+  cursor: not-allowed;
+}
+
+.picker-truncated {
+  padding: 4px 10px 6px;
+  color: #92400e;
+  background: #fffbeb;
+  font-size: 11px;
+}
+</style>

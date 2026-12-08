@@ -5,6 +5,7 @@
 import { computed } from "vue";
 import MarkdownView from "./MarkdownView.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
+import UserMessageText from "./UserMessageText.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
@@ -12,6 +13,8 @@ const props = defineProps({
   reasoning: { type: String, default: "" },
   streaming: { type: Boolean, default: false },
   workspaceId: { type: String, default: "" },
+  // 用户消息开头命中这些 `/name` 时渲染为技能调用 chip。
+  skillNames: { type: Array, default: () => [] },
 });
 
 const isUser = computed(() => props.role === "user");
@@ -24,8 +27,8 @@ const hasContent = computed(
   <div class="bubble-row" :class="isUser ? 'row-user' : 'row-assistant'">
     <div v-if="!isUser" class="avatar avatar-ai" aria-hidden="true">✦</div>
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
-      <!-- user：纯文本（插值，无注入风险） -->
-      <p v-if="isUser" class="plain">{{ content }}</p>
+      <!-- user：纯文本（插值，无注入风险）+ @文件引用 chip -->
+      <UserMessageText v-if="isUser" :text="content" :skill-names="skillNames" />
       <!-- assistant：可折叠思考过程（有 reasoning 时才渲染）在正文上方 -->
       <ThinkingBlock
         v-if="!isUser"
@@ -103,11 +106,6 @@ const hasContent = computed(
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow-xs);
-}
-
-.plain {
-  margin: 0;
-  white-space: pre-wrap;
 }
 
 /* Markdown 内容样式由 MarkdownView 自己持有（其渲染 .md 容器） */

@@ -25,6 +25,42 @@ describe("buildChatBody", () => {
     ).toEqual({ message: "你好" });
   });
 
+  it("forwards file_refs when provided", () => {
+    expect(
+      buildChatBody("s-1", "看看这个文件", {
+        file_refs: ["notes/interview-notes.md"],
+      })
+    ).toEqual({
+      session_id: "s-1",
+      message: "看看这个文件",
+      file_refs: ["notes/interview-notes.md"],
+    });
+  });
+
+  it("omits empty file_refs", () => {
+    expect(buildChatBody("", "你好", { file_refs: [] })).toEqual({
+      message: "你好",
+    });
+  });
+
+  it("forwards display_message without changing the model message", () => {
+    expect(
+      buildChatBody("s-1", "怎么退款", {
+        display_message: "/refund-policy 怎么退款",
+      })
+    ).toEqual({
+      session_id: "s-1",
+      message: "怎么退款",
+      display_message: "/refund-policy 怎么退款",
+    });
+  });
+
+  it("omits blank display_message", () => {
+    expect(
+      buildChatBody("", "你好", { display_message: "   " })
+    ).toEqual({ message: "你好" });
+  });
+
   it("keeps existing session and resource fields", () => {
     expect(
       buildChatBody("s-1", "你好", {

@@ -85,3 +85,48 @@
 #### Scenario: 技能加载失败
 - **WHEN** `load_skill` 读取失败
 - **THEN** 工具返回错误文本，模型可继续回答，不使会话崩溃
+
+### Requirement: 已加载技能的可见标识
+
+`/agents/chat` 与 `/resume` SHALL 在会话绑定技能时显示明确的「已加载技能」标识，至少包含技能标题与 `/skill-name`。标识 MUST 随技能选择实时更新，并在会话恢复时根据已保存的 `skill_ids` 重建；没有绑定技能时 MUST NOT 渲染。标识 MUST NOT 阻塞输入、消息渲染或技能选择面板。
+
+#### Scenario: 选择技能后显示
+
+- **WHEN** 用户在聊天或简历页选择「后端面试官」技能
+- **THEN** 对话区域显示「已加载技能：后端面试官 `/backend-interviewer`」
+
+#### Scenario: 恢复会话绑定
+
+- **WHEN** 用户重新打开一个已绑定技能的会话
+- **THEN** 页面从会话资源读回技能并显示相同的已加载技能标识
+
+#### Scenario: 多个技能
+
+- **WHEN** 会话绑定了多个技能
+- **THEN** 标识逐个显示每个技能的标题与 `/skill-name`
+
+#### Scenario: 未绑定技能
+
+- **WHEN** 会话没有绑定任何技能
+- **THEN** 页面不渲染已加载技能标识，原有布局不变
+
+### Requirement: 技能调用在用户消息中可见
+
+聊天页和简历页 SHALL 在用户通过 `/skill-name` 发送消息时，把原始斜杠调用保留在用户消息气泡与会话历史中；请求的 `message` MUST 仍是剥离命令后的正文，模型上下文 MUST NOT 因展示需要收到该斜杠命令。
+
+#### Scenario: 斜杠调用可见
+
+- **WHEN** 用户输入 `/backend-interviewer 设计一道后端面试题` 并发送
+- **THEN** 用户消息气泡显示 `/backend-interviewer` 技能调用 chip
+- **AND** 刷新会话或恢复历史后仍显示该调用
+- **AND** 模型收到的用户消息正文不含 `/backend-interviewer`
+
+#### Scenario: 未使用斜杠
+
+- **WHEN** 用户发送一条普通消息
+- **THEN** 用户消息按原文展示，不出现技能调用 chip
+
+#### Scenario: 未知斜杠命令
+
+- **WHEN** 用户输入 `/not-a-skill 你好`
+- **THEN** 页面按普通文本发送和展示，不绑定技能

@@ -609,15 +609,23 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     return terminal;
   }
 
-  /** 发送一条消息：注入 stream 时走流式，否则保持原有同步行为。 */
-  async function sendUserMessage(text) {
+  /**
+   * 发送一条消息：注入 stream 时走流式，否则保持原有同步行为。
+   * `displayText` 只影响界面气泡与落库展示（例如保留 `/skill-name`），
+   * 请求仍发送剥离命令后的 `text`。
+   */
+  async function sendUserMessage(text, { displayText } = {}) {
     const trimmed = text.trim();
     if (!trimmed || busy.value) return;
+    const display =
+      typeof displayText === "string" && displayText.trim()
+        ? displayText.trim()
+        : trimmed;
     if (typeof stream === "function") {
-      await sendUserMessageStreaming(trimmed);
+      await sendUserMessageStreaming(trimmed, display);
       return;
     }
-    await sendUserMessageSync(trimmed);
+    await sendUserMessageSync(trimmed, display);
   }
 
   /**
@@ -627,13 +635,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * - approval / done / error 终止并按既有 run 结果语义收尾；
    * - 首个文本前 404 且存在本地 session 时清空并重试一次（不带 session_id）。
    */
-  async function sendUserMessageStreaming(trimmed) {
+  async function sendUserMessageStreaming(trimmed, display = trimmed) {
     let gen = generation;
     errorMessage.value = "";
     suggestedActions.value = [];
     activeTool.value = null;
     sending.value = true;
-    messages.value.push({ role: "user", content: trimmed });
+    messages.value.push({ role: "user", content: display });
     let assistant = {
       role: "assistant",
       content: "",
@@ -675,7 +683,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             reasoning: "",
             streaming: true,
           };
-          messages.value.push({ role: "user", content: trimmed });
+          messages.value.push({ role: "user", content: display });
           messages.value.push(assistant);
           record = beginStream();
           terminal = await consumeStream("", trimmed, assistant, record, gen);
@@ -754,11 +762,11 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   }
 
   /** 同步发送（未注入 stream 时的既有路径）。 */
-  async function sendUserMessageSync(trimmed) {
+  async function sendUserMessageSync(trimmed, display = trimmed) {
     let gen = generation;
     errorMessage.value = "";
     sending.value = true;
-    messages.value.push({ role: "user", content: trimmed });
+    messages.value.push({ role: "user", content: display });
     try {
       let data;
       try {
@@ -769,7 +777,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）。
         clear();
         gen = generation;
-        messages.value.push({ role: "user", content: trimmed });
+        messages.value.push({ role: "user", content: display });
         data = await send("", trimmed);
       }
       if (gen !== generation) return; // 迟到的响应：丢弃，不写界面与存储

@@ -80,6 +80,11 @@ class Settings:
     max_workspace_bytes: int = 20 * 1024 * 1024
     max_workspace_files: int = 1000
 
+    # 聊天文件引用：引用数量、单文件与总大小上限（字节）
+    file_ref_max_files: int = 5
+    file_ref_max_bytes: int = 65536
+    file_ref_total_bytes: int = 131072
+
     # 可信图片来源：签名密钥、URL 有效期与单图/附件总量限制
     asset_signing_key: str = ""
     asset_url_ttl: int = 600
@@ -205,6 +210,15 @@ class Settings:
             ),
             max_workspace_files=_env_int(
                 "AGENT_MAX_WORKSPACE_FILES", cls.max_workspace_files, minimum=1
+            ),
+            file_ref_max_files=_env_int(
+                "AGENT_FILE_REF_MAX_FILES", cls.file_ref_max_files, minimum=1
+            ),
+            file_ref_max_bytes=_env_int(
+                "AGENT_FILE_REF_MAX_BYTES", cls.file_ref_max_bytes, minimum=1
+            ),
+            file_ref_total_bytes=_env_int(
+                "AGENT_FILE_REF_TOTAL_BYTES", cls.file_ref_total_bytes, minimum=1
             ),
             asset_signing_key=asset_signing_key,
             asset_url_ttl=_env_int(

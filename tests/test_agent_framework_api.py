@@ -46,6 +46,26 @@ def agent_gateway():
 
 
 @pytest.fixture
+def agent_app(tmp_path, monkeypatch, live_server, agent_database_url, agent_gateway):
+    """隔离工作区根目录，避免文件引用测试写入共享的 /tmp。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    monkeypatch.setenv("AGENT_APPROVAL_TOKEN_KEY", "test-approval-key-0123456789abcdef")
+    monkeypatch.setenv("AGENT_WORKSPACE_ROOT", str(tmp_path / "wsroot"))
+    from agent_runtime.app import create_app as _agent_create_app
+
+    return _agent_create_app(
+        llm_gateway=agent_gateway,
+        checkpointer=InMemorySaver(),
+        store=InMemoryStore(),
+    )
+
+
+@pytest.fixture
 async def token(client):
     await register(client, "apiagentuser")
     return (await login(client, "apiagentuser"))["access_token"]
@@ -544,3 +564,267 @@ async def test_stream_done_reasoning_redacts_credentials(agent_client, agent_gat
     done = next(data for name, data in events if name == "done")
     assert "abcdefghijklmnop" not in done["reasoning"]
     assert "[REDACTED]" in done["reasoning"]
+
+
+# ---------------------------------------------------------------------------
+# 文件引用（change add-file-references）
+# ---------------------------------------------------------------------------
+
+
+async def _setup_user_workspace(agent_client, agent_db, client, token):
+    headers = auth(token)
+    me = await client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200, me.text
+    user_id = me.json()["id"]
+    workspace_id = await ensure_default_workspace_id(user_id, agent_db)
+    return headers, user_id, workspace_id
+
+
+async def _upload_workspace_text(
+    agent_client, headers, workspace_id, filename: str, data: bytes, path: str = ""
+) -> None:
+    response = await agent_client.post(
+        f"/api/workspaces/{workspace_id}/files?path={path}",
+        headers=headers,
+        files={"files": (filename, data, "text/plain")},
+    )
+    assert response.status_code == 200, response.text
+
+
+async def _chat_with_refs(
+    agent_client, agent_db, headers, user_id: str, workspace_id: str, message: str, refs
+):
+    session_id = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"session_id": session_id, "message": message, "file_refs": refs},
+        headers=headers,
+    )
+    return response, session_id
+
+
+async def test_chat_file_refs_injected_but_history_keeps_original_message(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    await _upload_workspace_text(
+        agent_client, headers, workspace_id, "notes.txt", b"alpha\nbeta", path="docs"
+    )
+    _text_reply(agent_gateway, "收到")
+
+    response, session_id = await _chat_with_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        "请总结 @docs/notes.txt",
+        ["docs/notes.txt"],
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "收到"
+
+    seen = agent_gateway.seen[-1]["messages"]
+    user_messages = [message for message in seen if message["role"] == "user"]
+    assert user_messages[-1]["content"].startswith("请总结 @docs/notes.txt")
+    assert "<referenced_files>" in user_messages[-1]["content"]
+    assert "alpha\nbeta" in user_messages[-1]["content"]
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/messages", headers=headers
+    )
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assert rows[0]["role"] == "user"
+    assert rows[0]["content"] == "请总结 @docs/notes.txt"
+    assert "alpha\nbeta" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize(
+    ("upload_path", "filename", "payload", "refs", "match"),
+    [
+        ("", "ok.txt", b"ok", ["../secret"], ".."),
+        ("", "ok.txt", b"ok", ["missing.txt"], "文件不存在"),
+        ("docs", "keep.txt", b"ok", ["docs"], "目录"),
+        ("", "binary.bin", b"a\x00b", ["binary.bin"], "NUL"),
+        ("", "big.txt", b"x" * 70000, ["big.txt"], "单文件上限"),
+    ],
+)
+async def test_chat_invalid_file_refs_return_400_without_starting_run(
+    agent_client,
+    agent_gateway,
+    agent_db,
+    client,
+    token,
+    upload_path,
+    filename,
+    payload,
+    refs,
+    match,
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    await _upload_workspace_text(
+        agent_client, headers, workspace_id, filename, payload, path=upload_path
+    )
+
+    response, session_id = await _chat_with_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        "读一下",
+        refs,
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "invalid_file_ref"
+    assert match in detail["message"]
+
+    await agent_db.rollback()
+    assert await RunStore(agent_db).get(session_id) is None
+
+
+def test_strip_skill_invocation_keeps_unknown_slash_text():
+    from agent_runtime.app import _strip_skill_invocation
+
+    assert (
+        _strip_skill_invocation("/backend-interviewer 设计一道题", {"backend-interviewer"})
+        == "设计一道题"
+    )
+    assert (
+        _strip_skill_invocation("/etc/passwd 是什么", {"backend-interviewer"})
+        == "/etc/passwd 是什么"
+    )
+    assert _strip_skill_invocation("普通消息", {"backend-interviewer"}) == "普通消息"
+
+
+async def test_chat_display_message_keeps_skill_command_in_history_but_not_model_input(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    _text_reply(agent_gateway, "好的")
+
+    session_id = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={
+            "session_id": session_id,
+            "message": "怎么退款",
+            "display_message": "/refund-policy 怎么退款",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+
+    user_messages = [
+        message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
+    ]
+    assert user_messages[-1]["content"] == "怎么退款"
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/messages", headers=headers
+    )
+    assert history.status_code == 200, history.text
+    assert history.json()[0]["content"] == "/refund-policy 怎么退款"
+
+
+async def test_chat_model_history_strips_skill_command_from_prior_turns(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    skill_response = await agent_client.post(
+        "/api/skills",
+        files={
+            "file": (
+                "SKILL.md",
+                (
+                    "---\n"
+                    "name: refund-policy\n"
+                    "title: 退款政策\n"
+                    "description: 退款\n"
+                    "when_to_use: 用户询问退款\n"
+                    "---\n\n"
+                    "先检索退款政策。\n"
+                ).encode(),
+            )
+        },
+        headers=headers,
+    )
+    assert skill_response.status_code == 201, skill_response.text
+    skill_id = skill_response.json()["id"]
+
+    session_id = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    bind = await agent_client.patch(
+        f"/api/agents/chat/chat/{session_id}/resources",
+        json={"skill_ids": [skill_id]},
+        headers=headers,
+    )
+    assert bind.status_code == 200, bind.text
+
+    _text_reply(agent_gateway, "好的")
+    first = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={
+            "session_id": session_id,
+            "message": "怎么退款",
+            "display_message": "/refund-policy 怎么退款",
+        },
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+
+    _text_reply(agent_gateway, "继续")
+    second = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"session_id": session_id, "message": "继续"},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+
+    user_messages = [
+        message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
+    ]
+    assert any(message["content"] == "怎么退款" for message in user_messages)
+    assert all("/refund-policy" not in message["content"] for message in user_messages)
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/messages", headers=headers
+    )
+    assert history.json()[0]["content"] == "/refund-policy 怎么退款"
+
+
+async def test_chat_without_file_refs_behaves_unchanged(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    _text_reply(agent_gateway, "你好")
+
+    session_id = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"session_id": session_id, "message": "普通消息"},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+
+    user_messages = [
+        message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
+    ]
+    assert user_messages[-1]["content"] == "普通消息"
+    assert "<referenced_files>" not in user_messages[-1]["content"]
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/messages", headers=headers
+    )
+    assert history.json()[0]["content"] == "普通消息"

@@ -11,10 +11,13 @@ import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
+import LoadedSkills from "./LoadedSkills.vue";
 import UsagePanel from "./UsagePanel.vue";
 import SkillCommandMenu from "./SkillCommandMenu.vue";
+import FileReferencePicker from "./FileReferencePicker.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
+import { useFileMention } from "../useFileMention";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -37,7 +40,21 @@ const props = defineProps({
 
 const workspaceStore = useWorkspaceStore();
 const draft = ref("");
+const draftInput = ref(null);
+const pendingFileRefs = ref([]);
+// 仅用于界面/落库展示的原始输入（含 `/skill-name`）；请求正文仍是剥离后的消息。
+const pendingDisplayMessage = ref("");
 const listEl = ref(null);
+
+// `@` 文件引用：输入识别、选择回填与发送前提取
+const {
+  pickerOpen,
+  pickerQuery,
+  handleInput,
+  selectFile,
+  closePicker,
+  extractRefs,
+} = useFileMention({ draft, textarea: draftInput });
 const skills = ref([]);
 const selectedSkillIds = ref([]);
 const skillError = ref("");
@@ -62,6 +79,10 @@ const webSearchProviderSaving = ref(false);
 const webSearchError = ref("");
 const webSearchProviderError = ref("");
 const skillHint = ref("");
+const selectedSkills = computed(() =>
+  skills.value.filter((skill) => selectedSkillIds.value.includes(skill.id))
+);
+const skillNames = computed(() => skills.value.map((skill) => skill.name));
 
 // `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
 const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
@@ -86,6 +107,10 @@ function buildMessageExtra(sid) {
       sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
     // 新会话首次发送必须带 workspace_id（design.md D3）
     workspace_id: workspaceStore.selectedWorkspaceId,
+    // 本轮消息中 `@path` 提取出的工作区相对路径（design.md D1）
+    file_refs: pendingFileRefs.value,
+    // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
+    display_message: pendingDisplayMessage.value,
   };
 }
 
@@ -328,8 +353,20 @@ async function submit() {
     return;
   }
   skillHint.value = "";
+  // 先记录本轮引用与展示文本再清空草稿（buildMessageExtra 在发送时读取）。
+  // 命中 `/skill-name` 时保留原始输入用于消息气泡，请求仍发剥离后的正文。
+  pendingDisplayMessage.value = result.matched ? text.trim() : "";
+  pendingFileRefs.value = extractRefs(draft.value);
+  closePicker();
   draft.value = "";
-  await sendUserMessage(result.message);
+  try {
+    await sendUserMessage(result.message, {
+      displayText: pendingDisplayMessage.value,
+    });
+  } finally {
+    pendingFileRefs.value = [];
+    pendingDisplayMessage.value = "";
+  }
   refreshSessions();
 }
 </script>
@@ -388,6 +425,8 @@ async function submit() {
       </div>
     </header>
 
+    <LoadedSkills :skills="selectedSkills" />
+
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
     <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
     <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
@@ -425,6 +464,7 @@ async function submit() {
         :reasoning="m.reasoning"
         :streaming="!!m.streaming"
         :workspace-id="workspaceStore.selectedWorkspaceId"
+        :skill-names="skillNames"
       />
       <ApprovalCard
         v-if="pendingApproval"
@@ -449,11 +489,20 @@ async function submit() {
     />
 
     <footer class="composer">
+      <FileReferencePicker
+        :open="pickerOpen"
+        :workspace-id="workspaceStore.selectedWorkspaceId"
+        :query="pickerQuery"
+        @select="selectFile"
+        @close="closePicker"
+      />
       <textarea
+        ref="draftInput"
         v-model="draft"
         rows="2"
         placeholder="输入消息，Enter 发送，Shift+Enter 换行"
         :disabled="busy"
+        @input="handleInput"
         @keydown="onKeydown"
       ></textarea>
       <button
@@ -534,6 +583,7 @@ async function submit() {
 }
 
 .composer {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 10px;

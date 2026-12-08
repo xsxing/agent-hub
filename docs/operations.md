@@ -188,6 +188,9 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_MAX_FILE_BYTES` | Agent Runtime | `1048576` | 单文件上限（字节） |
 | `AGENT_MAX_WORKSPACE_BYTES` | Agent Runtime | `20971520` | 单工作区总量上限（字节） |
 | `AGENT_MAX_WORKSPACE_FILES` | Agent Runtime | `1000` | 单工作区文件数上限 |
+| `AGENT_FILE_REF_MAX_FILES` | Agent Runtime | `5` | 单条消息最多引用的工作区文件数 |
+| `AGENT_FILE_REF_MAX_BYTES` | Agent Runtime | `65536` | 单个引用文件最大字节数 |
+| `AGENT_FILE_REF_TOTAL_BYTES` | Agent Runtime | `131072` | 单条消息引用文件总字节上限 |
 | `AGENT_TERMINAL_TIMEOUT` | Agent Runtime | `30` | 终端命令超时秒数 |
 | `AGENT_TERMINAL_OUTPUT_LIMIT` | Agent Runtime | `65536` | 终端输出截断字节数 |
 | `AGENT_TOOL_CACHE_TTL` | Agent Runtime | `60` | 工具发现缓存秒数 |

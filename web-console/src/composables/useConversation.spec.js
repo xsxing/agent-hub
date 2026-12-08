@@ -76,6 +76,27 @@ describe("useConversation.onRunCompleted", () => {
   });
 });
 
+describe("useConversation.displayMessage", () => {
+  it("shows displayText in the user bubble but sends the stripped message", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "completed",
+      session_id: "s-1",
+      reply: "ok",
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("怎么退款", {
+      displayText: "/refund-policy 怎么退款",
+    });
+
+    expect(send).toHaveBeenCalledWith("", "怎么退款");
+    expect(conversation.messages.value[0]).toMatchObject({
+      role: "user",
+      content: "/refund-policy 怎么退款",
+    });
+  });
+});
+
 describe("useConversation.reasoning", () => {
   it("maps history reasoning to a string and defaults missing/null to empty", async () => {
     const fetchMessages = vi.fn().mockResolvedValue([

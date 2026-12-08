@@ -14,6 +14,17 @@ export function buildChatBody(sessionId, message, extra = {}) {
   body.message = message;
   if (extra && Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (extra && Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
+  if (extra && Array.isArray(extra.file_refs) && extra.file_refs.length) {
+    body.file_refs = extra.file_refs;
+  }
+  // 用户消息展示文本：保留 `/skill-name` 调用，模型仍只读剥离后的 message。
+  if (
+    extra &&
+    typeof extra.display_message === "string" &&
+    extra.display_message.trim()
+  ) {
+    body.display_message = extra.display_message;
+  }
   if (extra && typeof extra.web_search === "boolean") {
     body.web_search = extra.web_search;
   }
@@ -94,20 +105,9 @@ export function listAgents() {
 
 /** POST /api/agents/<name>/chat → 统一 run 结果（completed 或 requires_approval） */
 export function sendAgentMessage(agent, sessionId, message, extra = {}) {
-  const body = sessionId ? { session_id: sessionId, message } : { message };
-  if (Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
-  if (Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
-  if (typeof extra.web_search === "boolean") body.web_search = extra.web_search;
-  if (typeof extra.web_search_provider === "string" && extra.web_search_provider) {
-    body.web_search_provider = extra.web_search_provider;
-  }
-  // 工作区归属：新会话首次发送时带 workspace_id（design.md D3）
-  if (typeof extra.workspace_id === "string" && extra.workspace_id) {
-    body.workspace_id = extra.workspace_id;
-  }
   return request(`/api/agents/${encodeURIComponent(agent)}/chat`, {
     method: "POST",
-    body,
+    body: buildChatBody(sessionId, message, extra),
   });
 }
 

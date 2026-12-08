@@ -68,6 +68,7 @@ from .extensions import (
     ensure_database_ready,
     get_session,
 )
+from .file_refs import FileReferenceError, render_file_references, resolve_file_references
 from .framework.agent import AgentInterrupted, TokenSink
 from .framework.agent import build_messages as build_agent_messages
 from .framework.agent import resume as resume_agent_runtime
@@ -187,6 +188,21 @@ def _session_title(content: str | None) -> str:
     if not text:
         return "新会话"
     return text[:SESSION_TITLE_LENGTH]
+
+
+def _strip_skill_invocation(content: str, skill_names: set[str]) -> str:
+    """历史用户消息展示可以保留 `/skill-name`，模型上下文只接收正文。"""
+    if not content or not skill_names:
+        return content
+    stripped = content.lstrip()
+    if not stripped.startswith("/"):
+        return content
+    parts = stripped.split(None, 1)
+    if len(parts) != 2:
+        return content
+    if parts[0][1:] not in skill_names:
+        return content
+    return parts[1]
 
 
 def _redacted_reasoning(result: Any) -> str:
@@ -394,11 +410,16 @@ class ChatBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     message: str
+    # 用户消息的展示文本：保留 `/skill-name` 等调用前缀，模型仍只接收 message。
+    # 未提供时落库与展示都用 message。
+    display_message: str | None = None
     session_id: str | None = None
     # 新会话可指定自己的工作区；缺省落到默认工作区。已有会话必须一致。
     workspace_id: str | None = None
     skill_ids: list[str] | None = None
     kb_ids: list[str] | None = None
+    # 工作区相对路径引用：内容仅注入本轮模型上下文，原始 message 仍落库
+    file_refs: list[str] | None = None
     # 会话级联网搜索开关；新会话用它初始化，已有会话显式提供则更新
     web_search: bool | None = None
     # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
@@ -1524,8 +1545,41 @@ def create_app(
         gateway, config, backend = await _gateway_for(agent, override, token)
         agent, resolved_web_search = _apply_web_search(agent, session_row, config)
 
-        # 历史要先取再追加：build_messages 会把本次消息拼在末尾
+        # 文件引用：读取工作区文本文件并注入本轮模型上下文。必须在创建 run
+        # 之前解析，非法引用返回 400 且不留下运行记录。
+        model_message = body.message
+        if body.file_refs:
+            _workspace_row, workspace_base = await _workspace_base(
+                session, session_row.workspace_id, user
+            )
+            try:
+                refs = await run_in_threadpool(
+                    resolve_file_references,
+                    workspace_base,
+                    body.file_refs,
+                    max_files=settings.file_ref_max_files,
+                    max_bytes=settings.file_ref_max_bytes,
+                    max_total_bytes=settings.file_ref_total_bytes,
+                )
+            except (FileReferenceError, WorkspacePathInvalid) as exc:
+                _http_error(400, "invalid_file_ref", str(exc))
+            rendered = render_file_references(refs)
+            if rendered:
+                model_message = f"{body.message}\n\n{rendered}"
+
+        # 历史要先取再追加：build_messages 会把本次消息拼在末尾。
+        # 展示层保留 `/skill-name`，模型历史仍用剥离后的正文。
         history_rows = await list_messages(session_id, session=session)
+        bound_skill_names = {skill.name for skill in bound_skills}
+        history_for_model = [
+            {
+                **row,
+                "content": _strip_skill_invocation(row.get("content") or "", bound_skill_names),
+            }
+            if row.get("role") == "user"
+            else row
+            for row in history_rows
+        ]
 
         run_store = RunStore(session)
         try:
@@ -1536,9 +1590,13 @@ def create_app(
             # 首个 token 前把 run/session 标识交给流式执行器，前端据此即可取消。
             await run_ready(session_id, run_id)
 
-        await append_message(session_id, "user", body.message, session=session)
+        # 会话历史展示用户原始输入（含 `/skill-name` 调用）；模型上下文仍用
+        # 剥离后的 model_message，避免把斜杠命令当成普通指令。
+        await append_message(
+            session_id, "user", body.display_message or body.message, session=session
+        )
         messages = build_agent_messages(
-            history_rows, body.message, agent.system_prompt, agent.history_limit
+            history_for_model, model_message, agent.system_prompt, agent.history_limit
         )
         # system prompt 使用稳定 id：同一 thread 的后续轮次（delta input）按 id
         # 替换，而不是追加第二条 system 消息。
@@ -1553,7 +1611,7 @@ def create_app(
                 "messages": [
                     SystemMessage(content=agent.system_prompt, id=system_id),
                     HumanMessage(
-                        content=body.message,
+                        content=model_message,
                         id=f"msg:{int(latest_message_id)}" if latest_message_id else None,
                     ),
                 ],
@@ -1751,7 +1809,9 @@ def create_app(
             except Exception as exc:  # noqa: BLE001 - checkpoint 失败不影响聊天
                 logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
 
-        memory_messages = [{"role": row["role"], "content": row["content"]} for row in history_rows]
+        memory_messages = [
+            {"role": row["role"], "content": row["content"]} for row in history_for_model
+        ]
         memory_messages.extend(
             [
                 {"role": "user", "content": body.message},
