@@ -2,7 +2,7 @@
 name = "agent-runtime"
 version = "0.1.0"
 description = "Agent Runtime 服务（FastAPI + 异步 LLM + 透传鉴权 + 知识库）"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi==0.165.0",
     "uvicorn==0.54.0",

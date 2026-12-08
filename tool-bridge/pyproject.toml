@@ -2,7 +2,7 @@
 name = "tool-bridge"
 version = "0.1.0"
 description = "Tool Bridge：调用 MCP 的一方（FastAPI REST 服务 + 命令行）"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi==0.165.0",
     "uvicorn==0.54.0",
