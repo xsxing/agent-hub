@@ -9,7 +9,7 @@ from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
-from agent_runtime.history import create_session
+from agent_runtime.history import create_session, list_messages
 from agent_runtime.workspaces.service import ensure_default_workspace_id
 from asgi_lifespan import LifespanManager
 
@@ -385,6 +385,32 @@ async def test_history_is_append_only_across_turns(agent_client, agent_gateway, 
     assert second_messages[: len(first_messages)] == first_messages
     assert second_messages[-1]["role"] == "user"
     assert second_messages[-1]["content"] == "第二轮"
+
+
+async def test_new_turn_does_not_reuse_previous_reasoning(
+    agent_client, agent_gateway, agent_db, token
+):
+    """新的一轮必须从空 reasoning 开始，不能继承上一轮。"""
+    agent_gateway.script.append(LLMResponse(content="第一轮回复", reasoning="第一轮思考"))
+    first = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "第一轮"}, headers=auth(token)
+    )
+    sid = first.json()["session_id"]
+
+    agent_gateway.script.append(LLMResponse(content="第二轮回复", reasoning=""))
+    second = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "第二轮", "session_id": sid},
+        headers=auth(token),
+    )
+    assert second.status_code == 200
+
+    await agent_db.rollback()
+    rows = await list_messages(sid, session=agent_db)
+    assistant_rows = [row for row in rows if row["role"] == "assistant"]
+    assert len(assistant_rows) == 2
+    assert assistant_rows[0]["reasoning"] == "第一轮思考"
+    assert not assistant_rows[1].get("reasoning")
 
 
 async def test_run_metrics_omit_cache_keys_when_not_reported(

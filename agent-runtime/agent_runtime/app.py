@@ -167,7 +167,7 @@ def _approval_timeout() -> int:
 def _arguments_summary(arguments: dict[str, Any] | None) -> str:
     try:
         text = json.dumps(arguments or {}, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         text = str(arguments)
     return (
         text
@@ -1566,6 +1566,9 @@ def create_app(
                 "pending_tool_calls": [],
                 "metrics": {},
                 "diagnostics": {},
+                # 思考内容是每次运行的累计值，新的一轮必须从空开始，
+                # 否则会把上一轮的 reasoning 串到本轮助手消息里。
+                "reasoning": "",
                 "executed_tools": [],
                 "last_text": "",
                 "reply": None,
