@@ -54,7 +54,7 @@ def test_unsupported_parameter_type_is_rejected():
     with pytest.raises(TypeError):
 
         @tool(description="不支持可选类型")
-        def broken(value: "int | None"):
+        def broken(value: int | None):
             return value
 
 

@@ -62,7 +62,7 @@ docker compose ps         # 等 db/hub-server/tool-bridge/sandbox/agent-runtime 
 
 ### 方式 B：本地三进程 + 前端
 
-需要 Python 3.11+、Node.js、Docker（只用它跑 `db`）。
+需要 Python 3.14+、Node.js、Docker（只用它跑 `db`）。
 
 ```bash
 # 1) 依赖
