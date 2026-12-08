@@ -11,6 +11,7 @@ import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
+import UsagePanel from "./UsagePanel.vue";
 import SkillCommandMenu from "./SkillCommandMenu.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
@@ -120,6 +121,10 @@ const {
   restoringCheckpointId,
   context,
   contextLoading,
+  usage,
+  usageLoading,
+  usageError,
+  loadUsage,
   sendUserMessage,
   cancelStream,
   sendApprovalDecision,
@@ -387,6 +392,12 @@ async function submit() {
     <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
     <ContextPanel :context="context" :loading="contextLoading" />
+    <UsagePanel
+      :usage="usage"
+      :loading="usageLoading"
+      :error="usageError"
+      @refresh="loadUsage({ silent: false })"
+    />
     <CheckpointPanel
       v-if="showCheckpoints"
       :checkpoints="checkpoints"

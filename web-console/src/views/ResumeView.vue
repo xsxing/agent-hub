@@ -20,6 +20,7 @@ import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
+import UsagePanel from "../components/UsagePanel.vue";
 import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
 import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
@@ -119,6 +120,10 @@ const {
   restoringCheckpointId,
   context,
   contextLoading,
+  usage,
+  usageLoading,
+  usageError,
+  loadUsage,
   sendUserMessage,
   cancelStream,
   startNew: clearConversation,
@@ -922,6 +927,12 @@ onMounted(() => {
       <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
       <ContextPanel :context="context" :loading="contextLoading" />
+      <UsagePanel
+        :usage="usage"
+        :loading="usageLoading"
+        :error="usageError"
+        @refresh="loadUsage({ silent: false })"
+      />
       <CheckpointPanel
         v-if="showCheckpoints"
         :checkpoints="checkpoints"

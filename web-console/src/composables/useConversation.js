@@ -19,6 +19,7 @@ import {
   createCheckpoint as createAgentCheckpoint,
   decideApproval,
   getAgentContext,
+  getAgentUsage,
   listApprovals,
   listCheckpoints as listAgentCheckpoints,
   restoreCheckpoint as restoreAgentCheckpoint,
@@ -65,6 +66,11 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   const context = ref(null);
   const contextLoading = ref(false);
 
+  // 会话用量 / 缓存命中率（服务端聚合；读取失败不阻塞对话）
+  const usage = ref(null);
+  const usageLoading = ref(false);
+  const usageError = ref("");
+
   // 输入区整体忙碌：发送中或审批处理中都不应再发消息
   const busy = computed(() => sending.value || deciding.value);
 
@@ -101,6 +107,9 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     restoringCheckpointId.value = "";
     context.value = null;
     contextLoading.value = false;
+    usage.value = null;
+    usageLoading.value = false;
+    usageError.value = "";
   }
 
   function clear() {
@@ -268,6 +277,58 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     };
   }
 
+  function normalizeResetReasons(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    return Object.entries(raw)
+      .map(([key, value]) => ({ key, count: num(value) }))
+      .filter((entry) => entry.count != null && entry.count > 0);
+  }
+
+  /**
+   * 归一化 /usage 响应。缓存命中率只在服务端明确返回时才展示；
+   * 没有缓存字段时保持 null，由面板显示“未上报”，不伪造 0%。
+   */
+  function normalizeUsage(data) {
+    if (!data || typeof data !== "object") return null;
+    const raw =
+      data.usage && typeof data.usage === "object" && !Array.isArray(data.usage)
+        ? data.usage
+        : data;
+    const cacheHitTokens = num(raw.cache_hit_tokens ?? raw.cacheHitTokens);
+    const cacheMissTokens = num(raw.cache_miss_tokens ?? raw.cacheMissTokens);
+    const cacheWriteTokens = num(raw.cache_write_tokens ?? raw.cacheWriteTokens);
+    let cacheHitRate = num(raw.cache_hit_rate ?? raw.cacheHitRate);
+    if (cacheHitRate != null && cacheHitRate > 1.5) cacheHitRate /= 100;
+    const hasCacheReport =
+      cacheHitRate != null ||
+      (cacheHitTokens != null && cacheHitTokens > 0) ||
+      (cacheMissTokens != null && cacheMissTokens > 0) ||
+      (cacheWriteTokens != null && cacheWriteTokens > 0);
+    return {
+      promptTokens: num(raw.prompt_tokens ?? raw.promptTokens),
+      completionTokens: num(raw.completion_tokens ?? raw.completionTokens),
+      totalTokens: num(raw.total_tokens ?? raw.totalTokens),
+      cost: num(raw.cost),
+      costBasis:
+        typeof raw.cost_basis === "string"
+          ? raw.cost_basis
+          : typeof raw.costBasis === "string"
+            ? raw.costBasis
+            : null,
+      latencyMs: num(raw.latency_ms ?? raw.latencyMs),
+      llmCalls: num(raw.llm_calls ?? raw.llmCalls),
+      runs: num(raw.runs),
+      cacheHitTokens,
+      cacheMissTokens,
+      cacheWriteTokens,
+      cacheHitRate,
+      hasCacheReport,
+      resetReasons: normalizeResetReasons(
+        raw.cache_reset_reasons ?? raw.cacheResetReasons
+      ),
+    };
+  }
+
   function normalizeApprovals(data) {
     const raw = Array.isArray(data)
       ? data
@@ -318,6 +379,29 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
   }
 
+  async function loadUsage({ silent = true } = {}) {
+    const sid = sessionId.value;
+    if (!sid || !agent) {
+      usage.value = null;
+      usageError.value = "";
+      return;
+    }
+    const gen = generation;
+    usageLoading.value = true;
+    if (!silent) usageError.value = "";
+    try {
+      const data = await getAgentUsage(agent, sid);
+      if (gen !== generation || sid !== sessionId.value) return;
+      usage.value = normalizeUsage(data);
+      usageError.value = "";
+    } catch (error) {
+      if (gen !== generation || sid !== sessionId.value) return;
+      if (!silent) usageError.value = errorText(error, "用量加载失败");
+    } finally {
+      if (gen === generation) usageLoading.value = false;
+    }
+  }
+
   async function loadContext() {
     const sid = sessionId.value;
     if (!sid || !agent) {
@@ -345,6 +429,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   function refreshAfterRun(status) {
     if (status === "completed") loadCheckpoints();
     loadContext();
+    loadUsage();
   }
 
   /**
@@ -391,6 +476,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         loadPendingApprovals(true),
         loadCheckpoints(),
         loadContext(),
+        loadUsage(),
       ]);
     } catch (error) {
       if (gen !== generation) return;
@@ -765,7 +851,11 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         messages.value = [];
         errorMessage.value = "回退成功，但历史刷新失败，请刷新页面";
       }
-      await Promise.all([loadCheckpoints({ silent: false }), loadContext()]);
+      await Promise.all([
+        loadCheckpoints({ silent: false }),
+        loadContext(),
+        loadUsage(),
+      ]);
     } catch (error) {
       if (gen !== generation) return;
       errorMessage.value = errorText(error, "回退失败");
@@ -796,6 +886,9 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     restoringCheckpointId,
     context,
     contextLoading,
+    usage,
+    usageLoading,
+    usageError,
     loadSession,
     sendUserMessage,
     cancelStream,
@@ -803,6 +896,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     sendApprovalDecision,
     loadCheckpoints,
     loadContext,
+    loadUsage,
     createCheckpoint,
     restoreCheckpoint,
   };

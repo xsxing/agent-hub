@@ -16,6 +16,7 @@ vi.mock("../api/agent", () => ({
   createCheckpoint: vi.fn(),
   decideApproval: vi.fn(),
   getAgentContext: vi.fn().mockResolvedValue({}),
+  getAgentUsage: vi.fn().mockResolvedValue({}),
   listApprovals: vi.fn().mockResolvedValue([]),
   listCheckpoints: vi.fn().mockResolvedValue([]),
   restoreCheckpoint: vi.fn(),
