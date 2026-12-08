@@ -296,3 +296,81 @@ def test_chat_session_web_search_provider_is_nullable_and_serialized():
 
     auto = ChatSession(session_id="s-2", user_id=7, kind="chat", workspace_id="w-1")
     assert auto.as_dict()["web_search_provider"] is None
+
+
+# ---------------------------------------------------------------------------
+# 流式：LLMGatewayChatModel._astream
+# ---------------------------------------------------------------------------
+
+
+def _stream_config():
+    from agent_runtime.framework.llm import LLMConfig
+
+    return LLMConfig(
+        provider="deepseek",
+        base_url="https://api.deepseek.com",
+        api_key="sk-test",
+        model="deepseek-chat",
+    )
+
+
+def _stream_script():
+    from agent_runtime.framework.llm import LLMResponse
+
+    return LLMResponse(
+        content="第一段第二段",
+        tool_calls=[{"name": "add", "arguments": {"a": 1}, "id": "call_1"}],
+        usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        cost=0.01,
+        latency_ms=12.0,
+    )
+
+
+async def test_chat_model_astream_matches_ainvoke():
+    """astream 累加结果与 ainvoke 在正文、工具调用与元数据上等价。"""
+    from agent_runtime.framework.llm import FakeGateway
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    config = _stream_config()
+    plain_model = build_llm_gateway_model(FakeGateway([_stream_script()]), config)
+    stream_model = build_llm_gateway_model(FakeGateway([_stream_script()], chunk_size=2), config)
+    messages = [HumanMessage(content="hi")]
+
+    expected = await plain_model.ainvoke(messages)
+    chunks = [chunk async for chunk in stream_model.astream(messages)]
+    combined = chunks[0]
+    for chunk in chunks[1:]:
+        combined = combined + chunk
+
+    assert combined.content == expected.content == "第一段第二段"
+    assert combined.tool_calls == expected.tool_calls
+    assert combined.usage_metadata == expected.usage_metadata
+    assert combined.response_metadata == expected.response_metadata
+
+
+async def test_chat_model_astream_empty_final_chunk_carries_metadata():
+    """结束 chunk 正文为空，避免与文本分片重复；元数据与工具调用在其上。"""
+    from agent_runtime.framework.llm import FakeGateway
+    from agent_runtime.framework.llm_adapter import build_llm_gateway_model
+    from langchain_core.messages import HumanMessage
+
+    model = build_llm_gateway_model(FakeGateway([_stream_script()]), _stream_config())
+    chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]
+
+    # BaseChatModel.astream 会在末尾追加一个 chunk_position="last" 的空 chunk；
+    # 携带元数据的结束 chunk 是它前面的那一个。
+    assert chunks[-1].content == ""
+    assert chunks[-1].chunk_position == "last"
+    assert "".join(chunk.content for chunk in chunks[:-2]) == "第一段第二段"
+    final = next(chunk for chunk in reversed(chunks) if chunk.tool_calls)
+    assert final.content == ""
+    assert final.tool_calls == [
+        {"name": "add", "args": {"a": 1}, "id": "call_1", "type": "tool_call"}
+    ]
+    assert final.usage_metadata == {
+        "input_tokens": 3,
+        "output_tokens": 2,
+        "total_tokens": 5,
+    }
+    assert final.response_metadata["gateway_cost"] == 0.01

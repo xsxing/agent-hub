@@ -11,6 +11,7 @@ import litellm
 import openai
 import pytest
 from agent_runtime.framework.llm import (
+    FakeGateway,
     LitellmGateway,
     LLMConfig,
     LLMGatewayError,
@@ -516,3 +517,440 @@ async def test_both_gateways_share_response_shape(monkeypatch):
     assert isinstance(litellm_result, LLMResponse)
     assert isinstance(openai_result, LLMResponse)
     assert litellm_result.usage == openai_result.usage
+
+
+# ---------------------------------------------------------------------------
+# 流式：测试替身
+# ---------------------------------------------------------------------------
+
+
+def _text_chunk(text):
+    return types.SimpleNamespace(
+        choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content=text, tool_calls=None))],
+        usage=None,
+    )
+
+
+def _tool_chunk(index, *, call_id=None, name=None, arguments=None):
+    function = types.SimpleNamespace(name=name, arguments=arguments)
+    delta = types.SimpleNamespace(
+        content=None,
+        tool_calls=[types.SimpleNamespace(index=index, id=call_id, function=function)],
+    )
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(delta=delta)], usage=None)
+
+
+def _usage_chunk(usage):
+    return types.SimpleNamespace(choices=[], usage=usage)
+
+
+def _stream_factory(chunks, error=None):
+    """返回一个可重复调用的工厂，每次调用产出新的异步 chunk 迭代器。"""
+
+    def build():
+        async def iterator():
+            for chunk in chunks:
+                yield chunk
+            if error is not None:
+                raise error
+
+        return iterator()
+
+    return build
+
+
+def _install_litellm_stream(monkeypatch, results, calls=None):
+    """results 元素为异常或 chunk 工厂；依次在 acompletion 调用中消费。"""
+    calls = [] if calls is None else calls
+
+    async def fake(**kwargs):
+        calls.append(kwargs)
+        result = results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result()
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    return calls
+
+
+class _StreamClient:
+    """openai.AsyncOpenAI 替身：create 返回异步 chunk 迭代器或抛异常。"""
+
+    def __init__(self, results, calls):
+        self._results = list(results)
+        self.calls = calls
+        self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self._create))
+
+    async def _create(self, **kwargs):
+        self.calls.append(kwargs)
+        result = self._results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result()
+
+
+def _install_fake_openai_stream(monkeypatch, results, calls=None):
+    calls = [] if calls is None else calls
+
+    def fake_openai(**kwargs):
+        return _StreamClient(results, calls)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", fake_openai)
+    return calls
+
+
+async def _collect(iterator):
+    return [event async for event in iterator]
+
+
+# ---------------------------------------------------------------------------
+# FakeGateway：流式
+# ---------------------------------------------------------------------------
+
+
+async def test_fake_gateway_streams_text_chunks_then_final_response():
+    response = LLMResponse(
+        content="abcdefghij",
+        tool_calls=[{"name": "add", "arguments": {"a": 1}, "id": "c1"}],
+        usage={"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        cost=0.01,
+        latency_ms=12.0,
+    )
+    gateway = FakeGateway([response])
+
+    events = await _collect(
+        gateway.stream_chat([{"role": "user", "content": "hi"}], None, _config())
+    )
+
+    assert [event.text for event in events[:-1]] == ["abcd", "efgh", "ij"]
+    assert all(event.response is None for event in events[:-1])
+    assert events[-1].text == ""
+    assert events[-1].response is response
+    assert gateway.script == []
+    assert gateway.stream_seen[0]["messages"] == [{"role": "user", "content": "hi"}]
+
+
+async def test_fake_gateway_stream_chunk_size_is_configurable():
+    gateway = FakeGateway([LLMResponse(content="abcdef")], chunk_size=2)
+    events = await _collect(gateway.stream_chat([], None, _config()))
+    assert [event.text for event in events[:-1]] == ["ab", "cd", "ef"]
+
+
+async def test_fake_gateway_chat_still_works_and_does_not_touch_stream_seen():
+    gateway = FakeGateway([("hello", [])])
+    result = await gateway.chat([], None, _config())
+    assert result.content == "hello"
+    assert len(gateway.seen) == 1
+    assert gateway.stream_seen == []
+
+
+async def test_fake_gateway_emits_only_final_event_for_empty_content():
+    response = LLMResponse(content="", tool_calls=[{"name": "x", "arguments": {}, "id": "1"}])
+    events = await _collect(FakeGateway([response]).stream_chat([], None, _config()))
+    assert len(events) == 1
+    assert events[0].text == ""
+    assert events[0].response is response
+
+
+# ---------------------------------------------------------------------------
+# LitellmGateway：流式
+# ---------------------------------------------------------------------------
+
+
+async def test_litellm_stream_yields_text_and_final_response(monkeypatch):
+    calls = _install_litellm_stream(
+        monkeypatch,
+        [_stream_factory([_text_chunk("你好"), _text_chunk("，世界"), _usage_chunk(_usage())])],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.02)
+
+    events = await _collect(
+        LitellmGateway().stream_chat([{"role": "user", "content": "hi"}], None, _config())
+    )
+
+    assert [event.text for event in events[:-1]] == ["你好", "，世界"]
+    response = events[-1].response
+    assert response is not None
+    assert response.content == "你好，世界"
+    assert response.tool_calls == []
+    assert response.usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+    assert response.cost == 0.02
+    assert response.latency_ms is not None and response.latency_ms >= 0
+    assert calls[0]["stream"] is True
+    assert calls[0]["stream_options"] == {"include_usage": True}
+
+
+async def test_litellm_stream_aggregates_tool_call_chunks(monkeypatch):
+    _install_litellm_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [
+                    _tool_chunk(0, call_id="call_1", name="create_resume", arguments='{"title":'),
+                    _tool_chunk(1, call_id="call_2", name="list_resumes", arguments="{}"),
+                    _tool_chunk(0, arguments=' "x"}'),
+                    _usage_chunk(_usage()),
+                ]
+            )
+        ],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+
+    assert [event.text for event in events[:-1]] == []
+    assert response.content == ""
+    assert response.tool_calls == [
+        {"name": "create_resume", "arguments": {"title": "x"}, "id": "call_1"},
+        {"name": "list_resumes", "arguments": {}, "id": "call_2"},
+    ]
+
+
+@pytest.mark.parametrize("raw", ["{not json}", "[1, 2]"])
+async def test_litellm_stream_invalid_tool_arguments_raises_api_error(monkeypatch, raw):
+    _install_litellm_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [
+                    _tool_chunk(0, call_id="call_1", name="add", arguments=raw),
+                    _usage_chunk(_usage()),
+                ]
+            )
+        ],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect(LitellmGateway().stream_chat([], None, _config()))
+    assert info.value.kind == "api"
+    assert "tool_calls" in str(info.value)
+
+
+async def test_litellm_stream_without_usage_still_records_latency(monkeypatch):
+    calls = _install_litellm_stream(monkeypatch, [_stream_factory([_text_chunk("hi")])])
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+
+    assert response.content == "hi"
+    assert response.usage is None
+    assert response.cost is None
+    assert response.latency_ms is not None and response.latency_ms >= 0
+    assert len(calls) == 1
+
+
+async def test_litellm_stream_retries_without_stream_options_on_api_error(monkeypatch):
+    calls = _install_litellm_stream(
+        monkeypatch,
+        [
+            ValueError("stream_options not supported"),
+            _stream_factory([_text_chunk("ok"), _usage_chunk(_usage())]),
+        ],
+    )
+    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
+
+    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
+
+    assert [event.text for event in events[:-1]] == ["ok"]
+    assert calls[0]["stream"] is True
+    assert calls[0]["stream_options"] == {"include_usage": True}
+    assert calls[1]["stream"] is True
+    assert "stream_options" not in calls[1]
+
+
+async def test_litellm_stream_auth_error_does_not_retry_and_redacts_key(monkeypatch):
+    key = "sk-stream-secret"
+    calls = _install_litellm_stream(
+        monkeypatch,
+        [litellm.AuthenticationError(f"bad credential {key}", "deepseek", "deepseek-chat")],
+    )
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect(LitellmGateway().stream_chat([], None, _config(api_key=key)))
+    assert info.value.kind == "auth"
+    assert key not in str(info.value)
+    assert "***" in str(info.value)
+    assert len(calls) == 1
+
+
+async def test_litellm_stream_midstream_error_is_classified(monkeypatch):
+    _install_litellm_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [_text_chunk("partial")],
+                error=litellm.APIConnectionError("down", "openai", "glm-4.6"),
+            )
+        ],
+    )
+    received = []
+    with pytest.raises(LLMGatewayError) as info:
+        async for event in LitellmGateway().stream_chat([], None, _config()):
+            received.append(event)
+
+    assert info.value.kind == "network"
+    assert [event.text for event in received] == ["partial"]
+
+
+# ---------------------------------------------------------------------------
+# OpenAICompatibleGateway：流式
+# ---------------------------------------------------------------------------
+
+
+async def test_openai_gateway_stream_yields_text_and_final_response(monkeypatch):
+    calls = _install_fake_openai_stream(
+        monkeypatch,
+        [_stream_factory([_text_chunk("hello"), _usage_chunk(_usage())])],
+    )
+    cfg = _config(provider="glm", base_url="https://glm.example/v4", model="glm-4.6")
+
+    events = await _collect(
+        OpenAICompatibleGateway().stream_chat([{"role": "user", "content": "hi"}], None, cfg)
+    )
+
+    assert [event.text for event in events[:-1]] == ["hello"]
+    response = events[-1].response
+    assert response.content == "hello"
+    assert response.usage == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+    assert response.cost is None
+    assert response.latency_ms is not None and response.latency_ms >= 0
+    assert calls[0]["model"] == "glm-4.6"
+    assert calls[0]["stream"] is True
+    assert calls[0]["stream_options"] == {"include_usage": True}
+
+
+async def test_openai_gateway_stream_aggregates_tool_call_chunks(monkeypatch):
+    _install_fake_openai_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [
+                    _tool_chunk(0, call_id="call_1", name="get_resume", arguments='{"id":'),
+                    _tool_chunk(0, arguments=' "r1"}'),
+                    _usage_chunk(_usage()),
+                ]
+            )
+        ],
+    )
+    events = await _collect(OpenAICompatibleGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+
+    assert response.tool_calls == [
+        {"name": "get_resume", "arguments": {"id": "r1"}, "id": "call_1"}
+    ]
+
+
+async def test_openai_gateway_stream_invalid_arguments_raises_api_error(monkeypatch):
+    _install_fake_openai_stream(
+        monkeypatch,
+        [_stream_factory([_tool_chunk(0, call_id="call_1", name="add", arguments="[bad")])],
+    )
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect(OpenAICompatibleGateway().stream_chat([], None, _config()))
+    assert info.value.kind == "api"
+
+
+async def test_openai_gateway_stream_without_usage_still_records_latency(monkeypatch):
+    _install_fake_openai_stream(monkeypatch, [_stream_factory([_text_chunk("hi")])])
+
+    events = await _collect(OpenAICompatibleGateway().stream_chat([], None, _config()))
+    response = events[-1].response
+
+    assert response.content == "hi"
+    assert response.usage is None
+    assert response.latency_ms is not None and response.latency_ms >= 0
+
+
+async def test_openai_gateway_stream_retries_without_stream_options(monkeypatch):
+    calls = _install_fake_openai_stream(
+        monkeypatch,
+        [
+            openai.BadRequestError(
+                "stream_options unsupported",
+                response=_fake_httpx_response(400),
+                body=None,
+            ),
+            _stream_factory([_text_chunk("ok")]),
+        ],
+    )
+
+    events = await _collect(OpenAICompatibleGateway().stream_chat([], None, _config()))
+
+    assert [event.text for event in events[:-1]] == ["ok"]
+    assert calls[0]["stream_options"] == {"include_usage": True}
+    assert calls[1]["stream"] is True
+    assert "stream_options" not in calls[1]
+
+
+@pytest.mark.parametrize(
+    "exc, expected_kind",
+    [
+        (
+            openai.AuthenticationError("bad key", response=_fake_httpx_response(401), body=None),
+            "auth",
+        ),
+        (openai.APIConnectionError(request=_fake_httpx_request()), "network"),
+        (httpx2.ConnectError("refused"), "network"),
+        (OSError("socket down"), "network"),
+        (
+            openai.RateLimitError("limited", response=_fake_httpx_response(429), body=None),
+            "api",
+        ),
+    ],
+)
+async def test_openai_gateway_stream_error_classification(monkeypatch, exc, expected_kind):
+    calls = _install_fake_openai_stream(monkeypatch, [exc])
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect(OpenAICompatibleGateway().stream_chat([], None, _config()))
+    assert info.value.kind == expected_kind
+    # API 类错误会在产出前去掉 stream_options 重试一次；auth/network 不重试。
+    assert len(calls) == (2 if expected_kind == "api" else 1)
+
+
+async def test_openai_gateway_stream_error_message_does_not_leak_api_key(monkeypatch):
+    key = "sk-openai-stream-secret"
+    _install_fake_openai_stream(
+        monkeypatch,
+        [
+            openai.AuthenticationError(
+                f"bad credential {key}", response=_fake_httpx_response(401), body=None
+            )
+        ],
+    )
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect(OpenAICompatibleGateway().stream_chat([], None, _config(api_key=key)))
+    assert key not in str(info.value)
+    assert "***" in str(info.value)
+
+
+async def test_openai_gateway_stream_midstream_error_is_classified(monkeypatch):
+    _install_fake_openai_stream(
+        monkeypatch,
+        [
+            _stream_factory(
+                [_text_chunk("partial")],
+                error=openai.APIConnectionError(request=_fake_httpx_request()),
+            )
+        ],
+    )
+    received = []
+    with pytest.raises(LLMGatewayError) as info:
+        async for event in OpenAICompatibleGateway().stream_chat([], None, _config()):
+            received.append(event)
+
+    assert info.value.kind == "network"
+    assert [event.text for event in received] == ["partial"]

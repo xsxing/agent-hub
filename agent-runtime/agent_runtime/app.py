@@ -19,11 +19,13 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any, NoReturn
 
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
@@ -31,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_tools
@@ -65,7 +67,7 @@ from .extensions import (
     ensure_database_ready,
     get_session,
 )
-from .framework.agent import AgentInterrupted
+from .framework.agent import AgentInterrupted, TokenSink
 from .framework.agent import build_messages as build_agent_messages
 from .framework.agent import resume as resume_agent_runtime
 from .framework.agent import run as run_agent_runtime
@@ -338,6 +340,16 @@ async def get_current_user(
 
 def _http_error(status: int, code: str, message: str) -> NoReturn:
     raise HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
+def _sse_event(name: str, payload: dict[str, Any]) -> str:
+    """把事件编码为一条 SSE 帧（事件名 + 单行 JSON data）。
+
+    使用 FastAPI 的 ``jsonable_encoder`` 与普通 JSON 响应保持相同的
+    datetime/UUID 等类型编码，避免审批 payload 里的时间字段序列化失败。
+    """
+    data = json.dumps(jsonable_encoder(payload), ensure_ascii=False)
+    return f"event: {name}\ndata: {data}\n\n"
 
 
 class ChatBody(BaseModel):
@@ -1272,20 +1284,27 @@ def create_app(
 
         return hook
 
-    async def _handle_agent(
+    async def _run_agent_turn(
         agent_name: str,
         body: ChatBody,
-        request: Request,
+        token: str,
         user: dict,
         session: AsyncSession,
+        *,
+        token_sink: TokenSink | None = None,
+        event_forward: Any | None = None,
+        session_ready: Callable[[str], Awaitable[None]] | None = None,
+        run_ready: Callable[[str, str], Awaitable[None]] | None = None,
     ):
-        """统一 agent 端点：校验、会话、运行、事件落库、统一 run 响应。"""
+        """统一 agent 运行：校验、会话、运行、事件落库、统一 run 响应。
+
+        同步端点与 SSE 端点共用本函数；``token_sink`` 用于文本增量，
+        ``event_forward`` 用于实时转发已落库事件（工具状态）。
+        """
         agent = get_agent(agent_name)
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
         agent_spec = agent
-
-        token = request.state.token
 
         providers, default_provider = await _web_search_context(token)
         requested_provider = (body.web_search_provider or "").strip().lower() or None
@@ -1380,6 +1399,10 @@ def create_app(
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
+        if session_ready is not None:
+            # 尽早把 session_id 交给流式执行器：新会话首次发送后在首个 token
+            # 之前断开时，也能据此请求取消，而不是让运行继续跑完。
+            await session_ready(session_id)
         thread_id = await _ensure_thread(session, session_id)
         override = {
             "model": session_row.model_override,
@@ -1415,6 +1438,9 @@ def create_app(
             run_id = await run_store.start(session_id, agent.name)
         except SessionBusy:
             _http_error(409, "session_busy", "该会话已有运行中的请求，请稍后再试")
+        if run_ready is not None:
+            # 首个 token 前把 run/session 标识交给流式执行器，前端据此即可取消。
+            await run_ready(session_id, run_id)
 
         await append_message(session_id, "user", body.message, session=session)
         messages = build_agent_messages(
@@ -1456,6 +1482,8 @@ def create_app(
 
         async def sink(event):
             await event_store.append(event)
+            if event_forward is not None:
+                await event_forward(event)
 
         async def extension_sink(event: dict[str, Any]) -> None:
             converted = _extension_event(event)
@@ -1511,6 +1539,7 @@ def create_app(
                     checkpointer=app.state.checkpointer,
                     thread_id=thread_id,
                     input_state=input_state,
+                    token_sink=token_sink,
                 )
             else:
                 result = await run_agent_runtime(
@@ -1525,6 +1554,7 @@ def create_app(
                     checkpointer=app.state.checkpointer,
                     thread_id=thread_id,
                     input_state=input_state,
+                    token_sink=token_sink,
                 )
         except AgentInterrupted as exc:
             # 等待审批：run 保持 running（会话继续互斥），不写 assistant 消息。
@@ -1555,6 +1585,11 @@ def create_app(
                 "status": "requires_approval",
                 "approval": _approval_payload(approval),
             }
+        except asyncio.CancelledError:
+            # 流式连接断开/进程取消：确保运行记录离开 running，避免会话永久 409。
+            with suppress(Exception):
+                await run_store.finish(run_id, "cancelled")
+            raise
         except Exception:
             # 事件已尽量落库；运行记录必须离开 running，避免会话永久 409
             try:
@@ -2658,6 +2693,172 @@ def create_app(
             for agent in list_agents()
         ]
 
+    async def _sse_stream(
+        agent_name: str,
+        body: ChatBody,
+        token: str,
+        user: dict,
+        request: Request,
+    ):
+        """独立 DB 会话执行运行，把 token 增量与工具状态转成 SSE。"""
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        seen: dict[str, str] = {}
+        if body.session_id:
+            seen["session_id"] = body.session_id
+
+        async def session_ready(session_id: str) -> None:
+            seen.setdefault("session_id", session_id)
+
+        async def run_ready(session_id: str, run_id: str) -> None:
+            seen.setdefault("session_id", session_id)
+            await queue.put(("meta", {"run_id": run_id, "session_id": session_id}))
+
+        async def token_sink(text: str, agent: str) -> None:
+            await queue.put(("delta", {"agent": agent, "text": text}))
+
+        async def event_forward(event: Any) -> None:
+            session_id = getattr(event, "session_id", None)
+            if session_id:
+                seen.setdefault("session_id", session_id)
+            kind = getattr(event, "kind", None)
+            if kind == "tool_call":
+                await queue.put(
+                    (
+                        "tool_status",
+                        {
+                            "agent": event.agent,
+                            "tool": event.tool_name,
+                            "phase": "start",
+                        },
+                    )
+                )
+            elif kind == "tool_result":
+                await queue.put(
+                    (
+                        "tool_status",
+                        {
+                            "agent": event.agent,
+                            "tool": event.tool_name,
+                            "phase": "end",
+                            "ok": bool(event.ok),
+                        },
+                    )
+                )
+
+        async def runner() -> None:
+            try:
+                async with app.state.sessionmaker() as stream_session:
+                    payload = await _run_agent_turn(
+                        agent_name,
+                        body,
+                        token,
+                        user,
+                        stream_session,
+                        token_sink=token_sink,
+                        event_forward=event_forward,
+                        session_ready=session_ready,
+                        run_ready=run_ready,
+                    )
+                if payload.get("session_id"):
+                    seen.setdefault("session_id", payload["session_id"])
+                await queue.put(("__result__", payload))
+            except HTTPException as exc:
+                await queue.put(("__http_error__", exc))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 统一转成流内 error
+                logger.exception("流式运行失败 (%s)", type(exc).__name__)
+                await queue.put(("__error__", exc))
+
+        disconnected = asyncio.Event()
+
+        cancel_tasks: dict[str, asyncio.Task] = {}
+
+        async def cancel_run(session_id: str) -> None:
+            try:
+                async with app.state.sessionmaker() as cancel_session:
+                    await RunStore(cancel_session).request_cancel(session_id)
+            except Exception:  # noqa: BLE001 - 清理失败不影响连接收尾
+                logger.exception("SSE request_cancel 失败")
+
+        async def watch_disconnect() -> None:
+            # ASGI spec >= 2.4 的 StreamingResponse 不再代读 receive；
+            # request.is_disconnected() 在 uvicorn 下也观察不到断开。
+            # 这里独占 receive；断开时用独立任务请求取消，避免生成器
+            # 同时被服务器取消导致 finally 里的 await 被中断。
+            while True:
+                message = await request.receive()
+                if message.get("type") == "http.disconnect":
+                    session_id = seen.get("session_id")
+                    if session_id:
+                        cancel_tasks["task"] = asyncio.create_task(cancel_run(session_id))
+                    disconnected.set()
+                    return
+
+        task = asyncio.create_task(runner())
+        watcher = asyncio.create_task(watch_disconnect())
+        try:
+            while True:
+                get_task = asyncio.create_task(queue.get())
+                wait_disc = asyncio.create_task(disconnected.wait())
+                done, pending = await asyncio.wait(
+                    {get_task, wait_disc},
+                    timeout=15.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for pending_task in pending:
+                    pending_task.cancel()
+                if wait_disc in done:
+                    get_task.cancel()
+                    break
+                if get_task not in done:
+                    # 15s 无事件：发送注释心跳，避免中间层空闲超时。
+                    yield ": ping\n\n"
+                    continue
+                kind, payload = get_task.result()
+
+                if kind == "__result__":
+                    if payload.get("status") == "requires_approval":
+                        yield _sse_event("approval", payload)
+                    else:
+                        yield _sse_event("done", payload)
+                    break
+                if kind == "__http_error__":
+                    detail = payload.detail if isinstance(payload.detail, dict) else {}
+                    yield _sse_event(
+                        "error",
+                        {
+                            "code": detail.get("code", "http_error"),
+                            "message": detail.get("message", str(payload.detail)),
+                        },
+                    )
+                    break
+                if kind == "__error__":
+                    yield _sse_event(
+                        "error",
+                        {"code": "internal_error", "message": "运行失败，请稍后重试"},
+                    )
+                    break
+                yield _sse_event(kind, payload)
+        finally:
+            watcher.cancel()
+            with suppress(BaseException):
+                await watcher
+            # 客户端断开或生成器被关闭：请求取消并等待运行收尾（保留部分回复）。
+            if not task.done():
+                session_id = seen.get("session_id")
+                if session_id and "task" not in cancel_tasks:
+                    cancel_tasks["task"] = asyncio.create_task(cancel_run(session_id))
+                with suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(task), timeout=30.0)
+                if not task.done():
+                    task.cancel()
+                    with suppress(BaseException):
+                        await task
+            else:
+                with suppress(Exception):
+                    task.result()
+
     @app.post("/api/agents/{agent_name}/chat")
     async def agent_chat(
         agent_name: str,
@@ -2666,7 +2867,34 @@ def create_app(
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
-        return await _handle_agent(agent_name, body, request, user, session)
+        return await _run_agent_turn(agent_name, body, request.state.token, user, session)
+
+    @app.post("/api/agents/{agent_name}/chat/stream")
+    async def agent_chat_stream(
+        agent_name: str,
+        body: ChatBody,
+        request: Request,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if body.session_id is not None:
+            if await _owned_session(session, body.session_id, agent.name, user) is None:
+                _http_error(404, "not_found", "会话不存在")
+            if await RunStore(session).is_busy(body.session_id):
+                _http_error(409, "session_busy", "该会话已有运行中的请求，请稍后再试")
+
+        return StreamingResponse(
+            _sse_stream(agent_name, body, request.state.token, user, request),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     async def _get_model_config(session: AsyncSession, session_id: str, kind: str, user: dict):
         session_row = await _owned_session(session, session_id, kind, user)

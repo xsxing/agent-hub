@@ -14,7 +14,12 @@ const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
 
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
-globalThis.navigator = dom.window.navigator;
+// Node 24 的内置 navigator 是只读 getter，直接赋值会 TypeError；用 defineProperty 覆盖。
+Object.defineProperty(globalThis, "navigator", {
+  value: dom.window.navigator,
+  configurable: true,
+  writable: true,
+});
 globalThis.Node = dom.window.Node;
 globalThis.Element = dom.window.Element;
 globalThis.HTMLElement = dom.window.HTMLElement;

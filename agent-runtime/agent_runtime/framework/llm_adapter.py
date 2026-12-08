@@ -11,18 +11,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import ConfigDict, Field
 
 from .llm import LLMConfig, LLMGateway, LLMResponse
@@ -193,6 +195,45 @@ class LLMGatewayChatModel(BaseChatModel):
         )
         message = ai_message_from_response(response, self.llm_config)
         return ChatResult(generations=[ChatGeneration(message=message)])
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        """消费网关流式事件：文本增量逐段产出，结束 chunk 只带聚合元数据。
+
+        结束 chunk 的正文为空，避免与前面的文本分片重复累加；tool_calls、
+        usage/cost/latency 等元数据复用 ``ai_message_from_response`` 的转换。
+        """
+        final_response: LLMResponse | None = None
+        async for event in self.gateway.stream_chat(
+            to_openai_messages(messages),
+            self.tools or None,
+            self.llm_config,
+        ):
+            if event.response is not None:
+                final_response = event.response
+            if not event.text:
+                continue
+            if run_manager is not None:
+                await run_manager.on_llm_new_token(event.text)
+            yield ChatGenerationChunk(message=AIMessageChunk(content=event.text))
+
+        if final_response is None:
+            return
+        message = ai_message_from_response(final_response, self.llm_config)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="",
+                tool_calls=message.tool_calls,
+                additional_kwargs=message.additional_kwargs,
+                usage_metadata=message.usage_metadata,
+                response_metadata=message.response_metadata,
+            )
+        )
 
 
 def build_llm_gateway_model(

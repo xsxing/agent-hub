@@ -18,6 +18,7 @@ import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendAgentMessage,
+  streamAgentMessage,
   getAgentMessages,
   getAgentResources,
   updateAgentResources,
@@ -71,22 +72,35 @@ const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
     },
   });
 
+function buildMessageExtra(sid) {
+  return {
+    skill_ids: selectedSkillIds.value,
+    kb_ids: selectedKbIds.value,
+    // 新会话随首条消息提交；已有会话的切换已经 PATCH 到资源接口，
+    // 不再重复携带，避免资源尚未读回时把服务端状态覆盖成 false。
+    // 能力不可用时也不提交，由后端保持默认关闭。
+    web_search:
+      sid || !webSearchEnabled.value ? undefined : webSearch.value,
+    web_search_provider:
+      sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
+    // 新会话首次发送必须带 workspace_id（design.md D3）
+    workspace_id: workspaceStore.selectedWorkspaceId,
+  };
+}
+
 const conversation = useConversation({
   agent: props.agent,
+  // 同步发送保留（流式不可用时/既有语义）；实际发送走下方 stream。
   send: (sid, message) =>
-    sendAgentMessage(props.agent, sid, message, {
-      skill_ids: selectedSkillIds.value,
-      kb_ids: selectedKbIds.value,
-      // 新会话随首条消息提交；已有会话的切换已经 PATCH 到资源接口，
-      // 不再重复携带，避免资源尚未读回时把服务端状态覆盖成 false。
-      // 能力不可用时也不提交，由后端保持默认关闭。
-      web_search:
-        sid || !webSearchEnabled.value ? undefined : webSearch.value,
-      web_search_provider:
-        sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
-      // 新会话首次发送必须带 workspace_id（design.md D3）
-      workspace_id: workspaceStore.selectedWorkspaceId,
-    }),
+    sendAgentMessage(props.agent, sid, message, buildMessageExtra(sid)),
+  stream: (sid, message, options) =>
+    streamAgentMessage(
+      props.agent,
+      sid,
+      message,
+      buildMessageExtra(sid),
+      options
+    ),
   fetchMessages: (sid) => getAgentMessages(props.agent, sid),
 });
 
@@ -99,6 +113,7 @@ const {
   busy,
   errorMessage,
   pendingApproval,
+  activeTool,
   checkpoints,
   checkpointsLoading,
   checkpointCreating,
@@ -106,6 +121,7 @@ const {
   context,
   contextLoading,
   sendUserMessage,
+  cancelStream,
   sendApprovalDecision,
   loadCheckpoints,
   createCheckpoint,
@@ -268,7 +284,11 @@ async function onWebSearchProviderChange(value) {
 }
 
 watch(
-  () => messages.value.length,
+  // 消息数变化或最后一条内容增长（流式增量）都滚到底部
+  () => [
+    messages.value.length,
+    messages.value[messages.value.length - 1]?.content?.length || 0,
+  ],
   async () => {
     await nextTick();
     if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
@@ -398,7 +418,10 @@ async function submit() {
         :busy="deciding"
         @decide="onApprovalDecide"
       />
-      <div v-if="sending" class="hint thinking">对方正在输入…</div>
+      <div v-if="activeTool" class="hint thinking tool-status">
+        正在执行 {{ activeTool.tool || "工具" }}…
+      </div>
+      <div v-else-if="sending" class="hint thinking">对方正在输入…</div>
       <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
     </div>
 
@@ -419,6 +442,14 @@ async function submit() {
         :disabled="busy"
         @keydown="onKeydown"
       ></textarea>
+      <button
+        v-if="sending"
+        type="button"
+        class="btn btn-secondary btn-cancel"
+        @click="cancelStream"
+      >
+        取消
+      </button>
       <button
         type="button"
         class="btn btn-primary btn-send"
@@ -616,5 +647,14 @@ async function submit() {
   min-width: 84px;
   min-height: 44px;
   border-radius: 12px;
+}
+
+.btn-cancel {
+  min-height: 44px;
+  border-radius: 12px;
+}
+
+.tool-status {
+  color: var(--brand-600);
 }
 </style>

@@ -440,3 +440,24 @@ async def test_multiple_approvals_interrupt_one_tool_at_a_time():
         ("save_resume", {"title": "a"}),
         ("save_resume", {"title": "b"}),
     ]
+
+
+async def test_run_uses_token_sink_and_streams_deltas():
+    gateway = FakeGateway([("流式文本", [])])
+    seen = []
+
+    async def sink(text, agent_name):
+        seen.append((agent_name, text))
+
+    result = await run(make_agent(), messages(), gateway, CONFIG, CTX, token_sink=sink)
+    assert result.reply == "流式文本"
+    assert "".join(text for _, text in seen) == "流式文本"
+    assert {name for name, _ in seen} == {"test"}
+    assert gateway.stream_seen and not gateway.seen
+
+
+async def test_run_without_token_sink_keeps_non_streaming():
+    gateway = FakeGateway([("直接文本", [])])
+    result = await run(make_agent(), messages(), gateway, CONFIG, CTX)
+    assert result.reply == "直接文本"
+    assert gateway.seen and not gateway.stream_seen

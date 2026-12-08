@@ -42,6 +42,44 @@ uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 
 新增的 agent 运行用例覆盖：pydantic 模型/事件、LangGraph 图运行时、litellm 与 OpenAI 兼容网关、REST 工具源、checkpoint/回退与状态复制、审批 interrupt/resume 与超时、memory 提炼/注入、上下文压缩、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实 Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/去重/分页权限/失败重试/取消/stale/多 worker 领取（`tests/test_knowledge_jobs.py`）。
 
+## 前端流式调试（chat / resume）
+
+聊天页与简历页默认调用 `POST /api/agents/<name>/chat/stream` 消费 SSE；同步端点 `POST /api/agents/<name>/chat` 仍保留。前端实现位置：
+
+- `web-console/src/sse.js`：增量 SSE 解析器（按空行分帧、多行 `data:` 拼接、忽略 `:` 心跳、坏 JSON 返回 `parseError` 而不断流）。
+- `web-console/src/api/agent.js` 的 `streamAgentMessage(agent, sessionId, message, extra, {signal, onEvent})`：`fetch` + `AbortController`，非 2xx 时按普通 JSON 错误体抛出带 `status` 的 `ApiError`。
+- `web-console/src/composables/useConversation.js`：`delta` 追加助手气泡、`tool_status` 维护 `activeTool`、`approval` 复用审批卡片、`done` 复用完成收尾、`error` 保留部分文本；`cancelStream()` 中止读取并调用既有取消接口。
+
+事件序列（`event: <name>` + `data: <json>`）：
+
+| 事件 | 数据 | 说明 |
+| --- | --- | --- |
+| `meta` | `{run_id, session_id}` | 首个数据事件，前端据此提前获得会话 id |
+| `delta` | `{agent, text}` | 助手文本增量 |
+| `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具开始/结束 |
+| `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧，展示审批卡片 |
+| `done` | `{run_id, session_id, status: "completed", reply, suggested_actions?}` | 终止帧 |
+| `error` | `{code, message}` | 终止帧，保留已产生文本 |
+
+调试步骤：
+
+1. `cd web-console && npm run dev`（Vite 默认 5173；现有 `/api` 代理默认透传 SSE，无需改后端或 nginx）。
+2. 浏览器 DevTools → Network → 选中 `chat/stream` 请求 → Response / EventStream 面板，确认 `delta` 逐帧到达而不是一次性出现；工具执行时界面出现“正在执行 <tool>…”并在结束/审批/完成时消失。
+3. 也可用 curl 直连 Vite 代理观察分帧（token 取浏览器 localStorage `hub_server_auth` 的 `accessToken`，不要提交到仓库）：
+
+```bash
+TOKEN="<accessToken>"
+curl -N -X POST http://localhost:5173/api/agents/chat/chat/stream \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -d '{"message":"你好"}'
+```
+
+取消与重试语义：点击“取消”会 `AbortController.abort()` 并调用 `POST .../cancel`，已渲染的部分回复保留；流式请求在产生任何文本前返回 404 且存在本地 session id 时，会清空会话并去掉 `session_id` 重试一次（与同步发送一致）。
+
+前端测试：`cd web-console && npm test`（包含 `src/sse.test.js` 的分帧/多行数据/注释/坏 JSON/跨 chunk 用例，以及 `useConversation` 流式状态迁移用例）；`npm run build` 校验构建。
+
 ## 新增一个工具
 
 在 `hub-server/hub_server/orders.py` 里照着写一个带类型注解的函数即可，入参 schema 会自动生成：

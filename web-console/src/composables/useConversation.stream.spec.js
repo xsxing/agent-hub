@@ -1,0 +1,374 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../api", () => ({
+  ApiError: class ApiError extends Error {
+    constructor(message, status, code) {
+      super(message);
+      this.name = "ApiError";
+      this.status = status;
+      this.code = code;
+    }
+  },
+}));
+
+vi.mock("../api/agent", () => ({
+  cancelAgentRun: vi.fn().mockResolvedValue({ cancelled: true }),
+  createCheckpoint: vi.fn(),
+  decideApproval: vi.fn(),
+  getAgentContext: vi.fn().mockResolvedValue({}),
+  listApprovals: vi.fn().mockResolvedValue([]),
+  listCheckpoints: vi.fn().mockResolvedValue([]),
+  restoreCheckpoint: vi.fn(),
+}));
+
+import { ApiError } from "../api";
+import { cancelAgentRun } from "../api/agent";
+import { useConversation } from "./useConversation";
+
+function tick() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** 构造一个按顺序同步回调事件的假 stream。 */
+function streamEvents(events) {
+  return vi.fn(async (sid, message, options = {}) => {
+    for (const event of events) options.onEvent(event);
+  });
+}
+
+function makeConversation(overrides = {}) {
+  const stream = overrides.stream || vi.fn().mockResolvedValue(undefined);
+  const conversation = useConversation({
+    agent: "chat",
+    send: vi.fn(),
+    fetchMessages: vi.fn().mockResolvedValue([]),
+    stream,
+    ...overrides,
+  });
+  return { conversation, stream };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("useConversation 流式状态迁移", () => {
+  it("delta 追加到占位消息，done 用最终 reply 收尾并通知 onRunCompleted", async () => {
+    const stream = streamEvents([
+      { event: "delta", data: { agent: "chat", text: "你" } },
+      { event: "delta", data: { agent: "chat", text: "好" } },
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "你好！",
+          suggested_actions: [
+            { action: "more", label: "继续", message: "继续" },
+          ],
+        },
+      },
+    ]);
+    const onRunCompleted = vi.fn();
+    const { conversation } = makeConversation({ stream, onRunCompleted });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(conversation.messages.value[0].content).toBe("hi");
+    expect(conversation.messages.value[1].content).toBe("你好！");
+    expect("streaming" in conversation.messages.value[1]).toBe(false);
+    expect(conversation.sessionId.value).toBe("s-1");
+    expect(conversation.suggestedActions.value).toHaveLength(1);
+    expect(conversation.sending.value).toBe(false);
+    expect(conversation.activeTool.value).toBeNull();
+    expect(onRunCompleted).toHaveBeenCalledWith({
+      sessionId: "s-1",
+      runId: "run-1",
+    });
+  });
+
+  it("tool_status start 暴露 activeTool，end 后清除", async () => {
+    let release;
+    const stream = vi.fn(async (sid, message, { onEvent }) => {
+      onEvent({
+        event: "tool_status",
+        data: { agent: "chat", tool: "search_knowledge", phase: "start" },
+      });
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+      onEvent({
+        event: "tool_status",
+        data: { agent: "chat", tool: "search_knowledge", phase: "end", ok: true },
+      });
+      onEvent({
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      });
+    });
+    const { conversation } = makeConversation({ stream });
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    expect(conversation.activeTool.value).toEqual({
+      tool: "search_knowledge",
+      agent: "chat",
+    });
+
+    release();
+    await pending;
+    expect(conversation.activeTool.value).toBeNull();
+  });
+
+  it("approval 复用 normalizeApproval、移除空占位气泡且不显示为完成", async () => {
+    const stream = streamEvents([
+      {
+        event: "approval",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "requires_approval",
+          approval: {
+            id: "a-1",
+            tool: "save_resume",
+            arguments_summary: "{}",
+            expires_at: "2026-01-01T00:00:00Z",
+          },
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual(["user"]);
+    expect(conversation.pendingApproval.value).toMatchObject({
+      id: "a-1",
+      tool: "save_resume",
+    });
+    expect(conversation.sending.value).toBe(false);
+  });
+
+  it("approval 前已产生文本时保留部分回复", async () => {
+    const stream = streamEvents([
+      { event: "delta", data: { text: "先查一下" } },
+      {
+        event: "approval",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "requires_approval",
+          approval: { id: "a-1", tool: "save_resume" },
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "先查一下",
+    ]);
+    expect("streaming" in conversation.messages.value[1]).toBe(false);
+    expect(conversation.pendingApproval.value.id).toBe("a-1");
+  });
+
+  it("error 事件展示可读错误并保留已产生文本", async () => {
+    const stream = streamEvents([
+      { event: "delta", data: { text: "部分回复" } },
+      { event: "error", data: { code: "model_error", message: "模型调用失败" } },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "部分回复",
+    ]);
+    expect("streaming" in conversation.messages.value[1]).toBe(false);
+    expect(conversation.errorMessage.value).toBe("模型调用失败");
+    expect(conversation.sending.value).toBe(false);
+    expect(conversation.activeTool.value).toBeNull();
+  });
+
+  it("error 前没有文本时移除助手占位气泡", async () => {
+    const stream = streamEvents([
+      { event: "error", data: { code: "boom", message: "运行失败" } },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual(["user"]);
+    expect(conversation.errorMessage.value).toBe("运行失败");
+    expect(conversation.sending.value).toBe(false);
+  });
+
+  it("首个文本前 404 且存在本地会话：清空后不带 session_id 重试一次", async () => {
+    const stream = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError("会话不存在", 404, "not_found"))
+      .mockImplementationOnce(async (sid, message, { onEvent }) => {
+        onEvent({
+          event: "done",
+          data: {
+            run_id: "run-2",
+            session_id: "s-new",
+            status: "completed",
+            reply: "ok",
+          },
+        });
+      });
+    const { conversation } = makeConversation({ stream });
+    conversation.sessionId.value = "s-old";
+
+    await conversation.sendUserMessage("hi");
+
+    expect(stream).toHaveBeenCalledTimes(2);
+    expect(stream.mock.calls[0][0]).toBe("s-old");
+    expect(stream.mock.calls[1][0]).toBe("");
+    expect(conversation.sessionId.value).toBe("s-new");
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "ok",
+    ]);
+    expect(conversation.errorMessage.value).toBe("");
+    expect(conversation.sending.value).toBe(false);
+  });
+
+  it("已产生文本后的 404 不重试，保留部分回复并提示错误", async () => {
+    const stream = vi.fn(async (sid, message, { onEvent }) => {
+      onEvent({ event: "delta", data: { text: "部分" } });
+      throw new ApiError("会话不存在", 404, "not_found");
+    });
+    const { conversation } = makeConversation({ stream });
+    conversation.sessionId.value = "s-old";
+
+    await conversation.sendUserMessage("hi");
+
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "部分",
+    ]);
+    expect(conversation.errorMessage.value).toBe("会话不存在");
+    expect(conversation.sending.value).toBe(false);
+  });
+
+  it("cancelStream 中止读取、调用取消接口并保留部分回复", async () => {
+    let capturedSignal;
+    const stream = vi.fn((sid, message, { signal, onEvent }) => {
+      capturedSignal = signal;
+      onEvent({ event: "delta", data: { text: "部分回复" } });
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          reject(error);
+        });
+      });
+    });
+    const { conversation } = makeConversation({ stream });
+    conversation.sessionId.value = "s-1";
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    expect(conversation.sending.value).toBe(true);
+
+    const cancelled = conversation.cancelStream();
+    expect(capturedSignal.aborted).toBe(true);
+    expect(cancelAgentRun).toHaveBeenCalledWith("chat", "s-1");
+    await cancelled;
+    await pending;
+
+    expect(conversation.sending.value).toBe(false);
+    expect(conversation.errorMessage.value).toBe("");
+    expect(conversation.messages.value.map((m) => m.content)).toEqual([
+      "hi",
+      "部分回复",
+    ]);
+    expect("streaming" in conversation.messages.value[1]).toBe(false);
+  });
+
+  it("切换/清空会话后丢弃迟到事件", async () => {
+    let release;
+    const stream = vi.fn((sid, message, { onEvent }) => {
+      onEvent({ event: "delta", data: { text: "old" } });
+      return new Promise((resolve) => {
+        release = () => {
+          onEvent({ event: "delta", data: { text: "late" } });
+          onEvent({
+            event: "done",
+            data: {
+              run_id: "run-1",
+              session_id: "s-1",
+              status: "completed",
+              reply: "late",
+            },
+          });
+          resolve();
+        };
+      });
+    });
+    const { conversation } = makeConversation({ stream });
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    expect(conversation.messages.value).toHaveLength(2);
+
+    conversation.startNew();
+    release();
+    await pending;
+
+    expect(conversation.messages.value).toEqual([]);
+    expect(conversation.sessionId.value).toBe("");
+    expect(conversation.errorMessage.value).toBe("");
+    expect(conversation.sending.value).toBe(false);
+    expect(conversation.activeTool.value).toBeNull();
+  });
+
+  it("meta 提前写入 session_id，cancelStream 调用取消接口并保留部分文本", async () => {
+    let release;
+    const stream = vi.fn(async (sid, message, options = {}) => {
+      options.onEvent({
+        event: "meta",
+        data: { run_id: "run-meta", session_id: "s-meta" },
+      });
+      options.onEvent({ event: "delta", data: { agent: "chat", text: "部分" } });
+      await new Promise((resolve) => {
+        release = resolve;
+        options.signal.addEventListener("abort", resolve, { once: true });
+      });
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    });
+    const { conversation } = makeConversation({ stream });
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    expect(conversation.sessionId.value).toBe("s-meta");
+
+    await conversation.cancelStream();
+    release();
+    await pending;
+
+    expect(cancelAgentRun).toHaveBeenCalledWith("chat", "s-meta");
+    expect(conversation.messages.value.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(conversation.messages.value[1].content).toBe("部分");
+    expect(conversation.sending.value).toBe(false);
+  });
+});

@@ -49,6 +49,10 @@ from .tools import ResolvedTools, ToolContext, resolve_tools
 
 LOOP_CAP_TEXT = "工具调用次数已达上限，未能完成本次请求，请简化要求后重试。"
 
+# 流式文本回调：``(text_delta, agent_name)``。应用层把增量转成 SSE `delta`；
+# 编排场景下子 agent 共用同一个 sink，agent_name 用于标注来源。
+TokenSink = Callable[[str, str], Awaitable[None] | None]
+
 # 审批/压缩/memory 的事件扩展点：通过 ctx.extra["event_extension_sink"] 注入。
 # 这些事件暂不进入 agent_events（Event 判别联合），后续能力落地时再持久化。
 EXTENSION_APPROVAL_REQUESTED = "approval_requested"
@@ -129,6 +133,7 @@ class _GraphRuntime:
     cancel_check: Callable[[], bool | Awaitable[bool]] | None
     run_id: str
     parent_run_id: str | None
+    token_sink: TokenSink | None = None
     events: list[Event] = field(default_factory=list)
     extension_sink: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     resolved: ResolvedTools | None = None
@@ -396,7 +401,27 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             return {"cancel_requested": True, "stop_reason": "cancelled"}
         assert runtime.model is not None
         messages = list(state.get("messages") or [])
-        message = await runtime.model.ainvoke(messages)
+        if runtime.token_sink is None:
+            message = await runtime.model.ainvoke(messages)
+        else:
+            accumulated = None
+            async for chunk in runtime.model.astream(messages):
+                text = message_text(chunk)
+                if text:
+                    await _maybe_await(runtime.token_sink(text, runtime.agent.name))
+                accumulated = chunk if accumulated is None else accumulated + chunk
+            if accumulated is None:
+                message = AIMessage(content="")
+            else:
+                # 分片累加得到 AIMessageChunk；还原为与 ainvoke 等价的 AIMessage，
+                # 供后续 _assistant_tool_calls / 指标聚合沿用既有逻辑。
+                message = AIMessage(
+                    content=message_text(accumulated),
+                    tool_calls=list(accumulated.tool_calls or []),
+                    additional_kwargs=dict(accumulated.additional_kwargs or {}),
+                    usage_metadata=accumulated.usage_metadata,
+                    response_metadata=dict(accumulated.response_metadata or {}),
+                )
         metrics = dict(state.get("metrics") or {})
         _accumulate_message(metrics, message)
         content = message_text(message)
@@ -416,6 +441,16 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             "metrics": metrics,
             "last_text": last_text,
         }
+        # 流式运行期间客户端断开时，取消标记可能在本次模型调用进行中写入；
+        # 模型返回后立刻收尾，避免继续执行工具或再发起后续模型调用。
+        if await _is_cancelled(runtime):
+            updates.update(
+                cancel_requested=True,
+                pending_tool_calls=[],
+                reply=last_text,
+                stop_reason="cancelled",
+            )
+            return updates
         usage = (message.response_metadata or {}).get("gateway_usage") or {}
         prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
         if isinstance(prompt_tokens, int):
@@ -646,6 +681,7 @@ def _make_runtime(
     cancel_check: Callable[[], bool | Awaitable[bool]] | None,
     run_id: str,
     parent_run_id: str | None,
+    token_sink: TokenSink | None = None,
 ) -> _GraphRuntime:
     extra = ctx.extra or {}
     return _GraphRuntime(
@@ -657,6 +693,7 @@ def _make_runtime(
         cancel_check=cancel_check,
         run_id=run_id,
         parent_run_id=parent_run_id,
+        token_sink=token_sink,
         extension_sink=extra.get("event_extension_sink"),
     )
 
@@ -727,6 +764,7 @@ async def run(
     checkpointer: Any | None = None,
     thread_id: str | None = None,
     input_state: dict[str, Any] | None = None,
+    token_sink: TokenSink | None = None,
 ) -> AgentResult:
     """异步执行一次 agent 运行。
 
@@ -749,6 +787,7 @@ async def run(
         cancel_check=cancel_check,
         run_id=run_id,
         parent_run_id=parent_run_id,
+        token_sink=token_sink,
     )
     try:
         last = messages[-1] if messages else None

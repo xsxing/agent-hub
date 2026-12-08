@@ -106,6 +106,15 @@ class RunStore:
             raise SessionBusy(f"会话 {session_id!r} 已有运行中的 agent") from exc
         return run_id
 
+    async def is_busy(self, session_id: str) -> bool:
+        """只读预检：该会话当前是否有运行中的 run（不创建记录）。"""
+        result = await self._session.execute(
+            select(AgentRun.id)
+            .where(AgentRun.session_id == session_id, AgentRun.status == "running")
+            .limit(1)
+        )
+        return result.first() is not None
+
     async def finish(
         self,
         run_id: str,

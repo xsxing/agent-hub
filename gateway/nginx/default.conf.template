@@ -80,6 +80,26 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # Agent 流式聊天（SSE）：POST /api/agents/{agent_name}/chat/stream
+    # 正则 location 在匹配顺序上先于下方 /api 前缀匹配；必须关闭缓冲、缓存并放长
+    # 读写超时，否则 SSE 分帧会被攒成整块，前端表现为“一次性到达”。
+    # proxy_set_header 保持与 /api 相同的鉴权/转发头透传。
+    location ~ ^/api/agents/[^/]+/chat/stream$ {
+        set $stream_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $stream_upstream;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # 不向上游透传客户端连接头，避免长连接被提前关闭
+        proxy_set_header Connection "";
+    }
+
     # 其余 API（聊天/简历等）→ Agent Runtime（与 vite.config.js 的 /api 规则一致）
     location /api {
         set $api_upstream ${UPSTREAM_AGENT_RUNTIME};

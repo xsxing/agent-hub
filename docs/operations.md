@@ -52,6 +52,32 @@ Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 80
 
 知识库上传链路：单文件 ≤20MB、批量 ≤10 文件/20MB，gateway nginx `client_max_body_size 25m`、`proxy_read_timeout` / `proxy_send_timeout` 300s。异步入库由 `kb-worker` 执行，页面只创建任务；worker 启动失败或 embedding 未配置不会阻塞 `gateway`/`agent-runtime` 启动，任务会进入 failed 并记录原因。
 
+### 流式输出与代理
+
+agent-runtime 的 `POST /api/agents/{agent_name}/chat/stream` 返回 `text/event-stream`（SSE）。gateway/nginx 为该路径单独配置了正则 location：关闭 `proxy_buffering` / `proxy_cache`，`proxy_read_timeout` / `proxy_send_timeout` 放大到 3600s，其余 `/api` 规则不变。修改 `gateway/nginx/default.conf.template` 后需重建或重启 gateway 才生效。
+
+- **必须关闭代理缓冲**：nginx（以及任何外层反向代理/CDN）缓冲该响应时，SSE 分帧会被攒成整块，前端表现为“等待很久后一次性出现全文”，即假流式。
+- **超时要求**：长回复、多轮工具调用与 planning 编排可能持续数分钟到数十分钟；读/写超时必须明显大于单次运行时长（当前 3600s），不能被 server 级默认的 300s 或外层代理的短超时截断。
+- **上游要求**：agent-runtime 需在响应头带 `X-Accel-Buffering: no` / `Cache-Control: no-cache`，并在每个事件后刷新输出；上游自身缓冲同样会造成假流式。
+- **压缩**：对 `text/event-stream` 开启 gzip 也会把分帧攒起来，中间层应关闭该路径的压缩。
+
+用 `curl -N`（禁用客户端缓冲）观察分帧，正常应看到 `event:` / `data:` 逐条到达：
+
+```bash
+curl -N -sS -X POST "http://localhost:8080/api/agents/general/chat/stream" \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: text/event-stream" \
+  -d '{"message":"写一段两百字介绍"}'
+```
+
+排障（现象：一次性到达或连接中途断开）：
+
+1. **代理缓冲**：确认请求命中流式 location（可看 `docker compose exec gateway nginx -T` 或访问日志），且 `proxy_buffering off;` 生效；逐层检查是否还有 CDN / 负载均衡 / 外层 nginx 在缓冲。
+2. **压缩**：确认中间层没有对 `text/event-stream` 做 gzip（压缩依赖攒够块才输出）。
+3. **上游未 flush**：直连 agent-runtime（容器内 8000 端口）用同样的 `curl -N` 验证；若直连仍一次性到达，问题在应用侧（生成器未逐事件 yield / flush）。
+4. **超时与心跳**：空闲超过各级代理的读超时会断开；后端每 15s 的 `: ping` 注释心跳用于保活，若仍断开需核对每一级的 read timeout。
+
 ### 常用运维命令
 
 ```bash

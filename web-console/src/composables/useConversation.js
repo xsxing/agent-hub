@@ -15,6 +15,7 @@
 import { computed, ref } from "vue";
 import { ApiError } from "../api";
 import {
+  cancelAgentRun,
   createCheckpoint as createAgentCheckpoint,
   decideApproval,
   getAgentContext,
@@ -27,13 +28,18 @@ import {
  * @param {object} options
  * @param {string} options.agent agent 名称（"chat" / "resume" / 自定义 agent）
  * @param {(sessionId: string, message: string) => Promise<object>} options.send
- *   返回统一 run 结果（completed / requires_approval）
+ *   同步发送（返回统一 run 结果）；保留给未注入 stream 的场景与既有语义。
+ * @param {(sessionId: string, message: string, options: {
+ *   signal: AbortSignal,
+ *   onEvent: (event: {event: string, data: any}) => void,
+ * }) => Promise<unknown>} [options.stream]
+ *   流式发送。注入后 `sendUserMessage` 改走流式分支；未注入时保持同步发送。
  * @param {(sessionId: string) => Promise<Array<{role: string, content: string}>>} options.fetchMessages
  * @param {(payload: {sessionId: string, runId: string}) => Promise<void>|void} [options.onRunCompleted]
  *   一次 run 以 completed 结束后调用（发送与审批两条路径都调用）；回调错误被吞掉，
  *   不影响本次运行结果。
  */
-export function useConversation({ agent, send, fetchMessages, onRunCompleted }) {
+export function useConversation({ agent, send, stream, fetchMessages, onRunCompleted }) {
   const messages = ref([]); // [{role, content, created_at?}]
   const sessionId = ref("");
   const loading = ref(false); // 恢复历史中
@@ -45,6 +51,9 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
 
   // 待审批项：null 或 {id, tool, arguments_summary, expires_at}
   const pendingApproval = ref(null);
+
+  // 流式运行中正在执行的工具：null 或 {tool, agent}（tool_status start 设置、end 清除）
+  const activeTool = ref(null);
 
   // checkpoint 时间线
   const checkpoints = ref([]);
@@ -62,6 +71,28 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
   // 会话代次：每次清空 +1；异步操作在 await 后核对，代次变了就丢弃结果
   let generation = 0;
 
+  // 当前流式请求：{controller, cancelled}；同一时刻只允许一个（busy 已做互斥）
+  let activeStream = null;
+
+  function beginStream() {
+    const record = { controller: new AbortController(), cancelled: false };
+    activeStream = record;
+    return record;
+  }
+
+  /** 丢弃进行中的流（清空/切换会话时调用）：不提示错误，也不调用服务端取消。 */
+  function discardActiveStream() {
+    const record = activeStream;
+    activeStream = null;
+    if (!record) return;
+    record.cancelled = true;
+    try {
+      record.controller.abort();
+    } catch {
+      // AbortController 异常不影响界面状态
+    }
+  }
+
   function clearSideState() {
     pendingApproval.value = null;
     checkpoints.value = [];
@@ -74,10 +105,12 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
 
   function clear() {
     generation += 1;
+    discardActiveStream();
     messages.value = [];
     sessionId.value = "";
     errorMessage.value = "";
     suggestedActions.value = [];
+    activeTool.value = null;
     clearSideState();
   }
 
@@ -126,9 +159,13 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
 
   /**
    * 应用一次统一的 run 结果。
+   * @param {object} data
+   * @param {{assistantMessage?: object}} [options]
+   *   流式分支传入已存在的助手占位消息：completed 时用 reply 覆盖其内容
+   *   （而不是再 push 一条，避免出现重复气泡）。
    * @returns {"completed"|"requires_approval"}
    */
-  function applyRunResult(data) {
+  function applyRunResult(data, { assistantMessage } = {}) {
     if (!data || typeof data !== "object") {
       throw new Error("响应格式异常");
     }
@@ -146,7 +183,19 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
     if (status === "completed") {
       pendingApproval.value = null;
       if (typeof data.reply === "string") {
-        messages.value.push({ role: "assistant", content: data.reply });
+        if (assistantMessage) {
+          assistantMessage.content = data.reply;
+          delete assistantMessage.streaming;
+        } else {
+          messages.value.push({ role: "assistant", content: data.reply });
+        }
+      } else if (assistantMessage) {
+        // 没有最终 reply：有流式文本就保留，否则移除空气泡（与同步路径不 push 一致）
+        if (hasAssistantText(assistantMessage)) {
+          delete assistantMessage.streaming;
+        } else {
+          removeMessage(assistantMessage);
+        }
       }
       suggestedActions.value = normalizeActions(data.suggested_actions);
       return "completed";
@@ -324,10 +373,12 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
     if (!sid) return;
     // 让进行中的发送 / 审批结果作废
     generation += 1;
+    discardActiveStream();
     const gen = generation;
     loading.value = true;
     errorMessage.value = "";
     suggestedActions.value = [];
+    activeTool.value = null;
     messages.value = [];
     sessionId.value = sid;
     clearSideState();
@@ -359,13 +410,224 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
     }
   }
 
+  function hasAssistantText(message) {
+    return Boolean(
+      message &&
+        typeof message.content === "string" &&
+        message.content.trim()
+    );
+  }
+
+  function removeMessage(message) {
+    const index = messages.value.indexOf(message);
+    if (index >= 0) messages.value.splice(index, 1);
+  }
+
+  /** 取消/清空后收尾占位消息：有部分文本就保留并去掉 streaming 标记，否则移除空气泡。 */
+  function finalizePartial(message, gen) {
+    if (gen !== generation) return; // 已切换会话，界面已经重置
+    if (hasAssistantText(message)) {
+      delete message.streaming;
+    } else {
+      removeMessage(message);
+    }
+    activeTool.value = null;
+  }
+
   /**
-   * 发送一条消息。stale id（404）时清历史，不带 session_id 重试一次。
-   * `requires_approval` 时保留乐观插入的用户消息，只设置 pendingApproval。
+   * 消费一次流式运行：把 SSE 事件映射到界面状态。
+   * @returns {Promise<null|{type: "approval"|"done"|"error", data: object}>}
+   *   终止事件；连接提前结束时返回 null。
    */
+  async function consumeStream(sid, message, assistantMessage, record, gen) {
+    let terminal = null;
+    await stream(sid, message, {
+      signal: record.controller.signal,
+      onEvent(event) {
+        if (gen !== generation) return; // 切换会话后到达的迟到事件：丢弃
+        if (!event || typeof event !== "object") return;
+        const data =
+          event.data && typeof event.data === "object" ? event.data : {};
+        switch (event.event) {
+          case "delta": {
+            const piece = typeof data.text === "string" ? data.text : "";
+            if (piece) assistantMessage.content += piece;
+            break;
+          }
+          case "tool_status": {
+            const tool = typeof data.tool === "string" ? data.tool : "";
+            if (data.phase === "start") {
+              activeTool.value = {
+                tool,
+                agent: typeof data.agent === "string" ? data.agent : "",
+              };
+            } else if (data.phase === "end") {
+              // 结束事件只清掉对应的工具，避免迟到事件误清新工具
+              if (!activeTool.value || !tool || activeTool.value.tool === tool) {
+                activeTool.value = null;
+              }
+            }
+            break;
+          }
+          case "meta":
+            // 首个 token 前拿到会话 id：新会话也能立即调用取消接口。
+            if (typeof data.session_id === "string" && data.session_id) {
+              sessionId.value = data.session_id;
+            }
+            break;
+          case "approval":
+            terminal = { type: "approval", data };
+            break;
+          case "done":
+            terminal = { type: "done", data };
+            break;
+          case "error":
+            terminal = { type: "error", data };
+            break;
+          default:
+            break;
+        }
+      },
+    });
+    return terminal;
+  }
+
+  /** 发送一条消息：注入 stream 时走流式，否则保持原有同步行为。 */
   async function sendUserMessage(text) {
     const trimmed = text.trim();
     if (!trimmed || busy.value) return;
+    if (typeof stream === "function") {
+      await sendUserMessageStreaming(trimmed);
+      return;
+    }
+    await sendUserMessageSync(trimmed);
+  }
+
+  /**
+   * 流式发送：
+   * - 乐观插入用户消息与 streaming 助手占位消息；
+   * - delta 追加、tool_status 更新 activeTool；
+   * - approval / done / error 终止并按既有 run 结果语义收尾；
+   * - 首个文本前 404 且存在本地 session 时清空并重试一次（不带 session_id）。
+   */
+  async function sendUserMessageStreaming(trimmed) {
+    let gen = generation;
+    errorMessage.value = "";
+    suggestedActions.value = [];
+    activeTool.value = null;
+    sending.value = true;
+    messages.value.push({ role: "user", content: trimmed });
+    let assistant = { role: "assistant", content: "", streaming: true };
+    messages.value.push(assistant);
+    let record = beginStream();
+
+    try {
+      let terminal;
+      try {
+        terminal = await consumeStream(
+          sessionId.value,
+          trimmed,
+          assistant,
+          record,
+          gen
+        );
+      } catch (error) {
+        if (record.cancelled) {
+          finalizePartial(assistant, gen);
+          return;
+        }
+        if (gen !== generation) return;
+        if (
+          isNotFound(error) &&
+          sessionId.value &&
+          !hasAssistantText(assistant)
+        ) {
+          // 存储的会话已失效：与同步发送一致，清空后不带 id 重试一次。
+          clear();
+          gen = generation;
+          activeTool.value = null;
+          errorMessage.value = "";
+          assistant = { role: "assistant", content: "", streaming: true };
+          messages.value.push({ role: "user", content: trimmed });
+          messages.value.push(assistant);
+          record = beginStream();
+          terminal = await consumeStream("", trimmed, assistant, record, gen);
+        } else {
+          throw error;
+        }
+      }
+
+      if (record.cancelled) {
+        finalizePartial(assistant, gen);
+        return;
+      }
+      if (gen !== generation) return;
+
+      if (terminal && terminal.type === "error") {
+        const message =
+          terminal.data &&
+          typeof terminal.data.message === "string" &&
+          terminal.data.message
+            ? terminal.data.message
+            : "运行失败，请稍后重试";
+        throw new Error(message);
+      }
+
+      if (terminal && terminal.type === "approval") {
+        // 审批中断不是完成：有已产生文本则保留，否则移除空占位气泡
+        if (hasAssistantText(assistant)) {
+          delete assistant.streaming;
+        } else {
+          removeMessage(assistant);
+        }
+        const status = applyRunResult({
+          ...terminal.data,
+          status: terminal.data.status || "requires_approval",
+        });
+        refreshAfterRun(status);
+        return;
+      }
+
+      if (terminal && terminal.type === "done") {
+        // 与同步完成收尾一致：用最终 reply 覆盖气泡，再刷新旁路状态并通知调用方
+        const status = applyRunResult(terminal.data, {
+          assistantMessage: assistant,
+        });
+        refreshAfterRun(status);
+        if (status === "completed") await notifyRunCompleted(terminal.data);
+        return;
+      }
+
+      // 没有终止帧也没有被取消：连接提前结束
+      throw new Error(
+        hasAssistantText(assistant)
+          ? "连接中断，回复可能不完整"
+          : "连接中断，请稍后重试"
+      );
+    } catch (error) {
+      if (record.cancelled) {
+        finalizePartial(assistant, gen);
+        return;
+      }
+      if (gen !== generation) return;
+      if (hasAssistantText(assistant)) {
+        delete assistant.streaming;
+      } else {
+        removeMessage(assistant);
+      }
+      activeTool.value = null;
+      errorMessage.value = errorText(error, "发送失败，请稍后重试");
+      suggestedActions.value = [];
+    } finally {
+      if (activeStream === record) activeStream = null;
+      // 解除发送锁：即使期间被清空也要复位，避免 sending 永久卡住
+      sending.value = false;
+      activeTool.value = null;
+    }
+  }
+
+  /** 同步发送（未注入 stream 时的既有路径）。 */
+  async function sendUserMessageSync(trimmed) {
     let gen = generation;
     errorMessage.value = "";
     sending.value = true;
@@ -400,6 +662,31 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
       // 解除发送锁：即使期间被清空也要复位，避免 sending 永久卡住
       sending.value = false;
     }
+  }
+
+  /**
+   * 用户取消流式运行：中止本地读取、调用现有取消接口，并保留已产生的部分回复。
+   * sending 由发送流程的 finally 复位。
+   */
+  async function cancelStream() {
+    const record = activeStream;
+    if (!record) return false;
+    record.cancelled = true;
+    try {
+      record.controller.abort();
+    } catch {
+      // 中止失败时仍继续调用服务端取消
+    }
+    const sid = sessionId.value;
+    if (agent && sid) {
+      try {
+        await cancelAgentRun(agent, sid);
+      } catch {
+        // 取消失败不阻塞本地中止；界面按已取消处理
+      }
+    }
+    activeTool.value = null;
+    return true;
   }
 
   /**
@@ -502,6 +789,7 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
     suggestedActions,
     errorMessage,
     pendingApproval,
+    activeTool,
     checkpoints,
     checkpointsLoading,
     checkpointCreating,
@@ -510,6 +798,7 @@ export function useConversation({ agent, send, fetchMessages, onRunCompleted }) 
     contextLoading,
     loadSession,
     sendUserMessage,
+    cancelStream,
     startNew,
     sendApprovalDecision,
     loadCheckpoints,

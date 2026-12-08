@@ -18,7 +18,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .agent import AgentInterrupted
+from .agent import AgentInterrupted, TokenSink
 from .agent import resume as resume_agent
 from .agent import run as run_agent
 from .llm import LLMConfig, LLMGateway
@@ -144,6 +144,7 @@ async def run_orchestrated(
     checkpointer: Any | None = None,
     thread_id: str | None = None,
     input_state: dict[str, Any] | None = None,
+    token_sink: TokenSink | None = None,
 ) -> AgentResult:
     """异步运行一个带 delegate/handoff 能力的 agent。"""
     run_id = run_id or str(uuid.uuid4())
@@ -227,6 +228,7 @@ async def run_orchestrated(
                 cancel_check=ctx.cancel_check,
                 checkpointer=checkpointer,
                 thread_id=next_thread(target, depth),
+                token_sink=token_sink,
             )
         except AgentInterrupted:
             raise
@@ -287,6 +289,7 @@ async def run_orchestrated(
             checkpointer=checkpointer,
             thread_id=base_thread,
             input_state=input_state,
+            token_sink=token_sink,
         )
         budget["llm_calls"] += parent.metrics.llm_calls
         combined_parent = combined(parent)
@@ -328,6 +331,7 @@ async def run_orchestrated(
                 cancel_check=ctx.cancel_check,
                 checkpointer=checkpointer,
                 thread_id=next_thread(target, budget["depth"] + 1),
+                token_sink=token_sink,
             )
         except AgentInterrupted:
             raise

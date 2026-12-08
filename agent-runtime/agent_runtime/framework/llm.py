@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -41,6 +42,18 @@ class LLMResponse:
     latency_ms: float | None = None
 
 
+@dataclass(frozen=True)
+class LLMStreamEvent:
+    """流式调用中的单个事件。
+
+    ``text`` 非空表示文本增量；``response`` 非空表示流结束，携带聚合后的
+    完整响应（content / tool_calls / usage / cost / latency_ms）。
+    """
+
+    text: str = ""
+    response: LLMResponse | None = None
+
+
 class LLMGatewayError(Exception):
     """模型调用失败；kind 语义与现有 DeepseekError 一致。"""
 
@@ -59,14 +72,23 @@ class LLMGateway(Protocol):
         config: LLMConfig,
     ) -> LLMResponse: ...
 
+    def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        config: LLMConfig,
+    ) -> AsyncIterator[LLMStreamEvent]: ...
+
 
 class FakeGateway:
     """脚本化假网关：按序弹出 LLMResponse，并记录每次入参。
 
     script 元素可以是 LLMResponse，也可以是 (content, tool_calls) 二元组。
+    ``stream_chat`` 复用同一队列，把 content 按 ``chunk_size`` 分片产出，
+    最后产出携带完整响应的结束事件。
     """
 
-    def __init__(self, script: list[Any] | None = None):
+    def __init__(self, script: list[Any] | None = None, *, chunk_size: int = 4):
         self.script: list[LLMResponse] = [
             item
             if isinstance(item, LLMResponse)
@@ -74,10 +96,21 @@ class FakeGateway:
             for item in (script or [])
         ]
         self.seen: list[dict[str, Any]] = []
+        self.stream_seen: list[dict[str, Any]] = []
+        self.chunk_size = max(1, chunk_size)
 
     def add(self, content: str, tool_calls: list[dict[str, Any]] | None = None) -> FakeGateway:
         self.script.append(LLMResponse(content=content, tool_calls=tool_calls or []))
         return self
+
+    def _pop_response(self) -> LLMResponse:
+        if not self.script:
+            raise AssertionError("FakeGateway 脚本已耗尽")
+        item = self.script.pop(0)
+        if isinstance(item, LLMResponse):
+            return item
+        content, tool_calls = item
+        return LLMResponse(content=content or "", tool_calls=list(tool_calls or []))
 
     async def chat(
         self,
@@ -88,13 +121,22 @@ class FakeGateway:
         self.seen.append(
             {"messages": [dict(m) for m in messages], "tools": tools, "config": config}
         )
-        if not self.script:
-            raise AssertionError("FakeGateway 脚本已耗尽")
-        item = self.script.pop(0)
-        if isinstance(item, LLMResponse):
-            return item
-        content, tool_calls = item
-        return LLMResponse(content=content or "", tool_calls=list(tool_calls or []))
+        return self._pop_response()
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        config: LLMConfig,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        self.stream_seen.append(
+            {"messages": [dict(m) for m in messages], "tools": tools, "config": config}
+        )
+        response = self._pop_response()
+        content = response.content or ""
+        for start in range(0, len(content), self.chunk_size):
+            yield LLMStreamEvent(text=content[start : start + self.chunk_size])
+        yield LLMStreamEvent(response=response)
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +277,172 @@ def _litellm_error_kind(litellm: Any, exc: BaseException) -> str:
     return "api"
 
 
+def _openai_error_kind(exc: BaseException) -> str:
+    """把 OpenAI SDK 异常归类为 auth / network / api，与非流式路径一致。"""
+    if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError)):
+        return "auth"
+    if isinstance(exc, (openai.APIConnectionError, httpx2.HTTPError, OSError)):
+        return "network"
+    return "api"
+
+
+def _stream_delta(chunk: Any) -> tuple[str, Any, dict[str, int] | None]:
+    """从流式 chunk 中取出文本增量、工具调用增量与 usage。
+
+    tool_calls 分片只用于聚合，不产生文本；usage 通常出现在最后一个空 choices
+    的 chunk 上，也可能完全没有。
+    """
+    choices = getattr(chunk, "choices", None) or []
+    usage = _extract_usage(chunk)
+    if not choices:
+        return "", (), usage
+    delta = getattr(choices[0], "delta", None)
+    if delta is None:
+        return "", (), usage
+    text = getattr(delta, "content", None) or ""
+    tool_calls = getattr(delta, "tool_calls", None) or ()
+    return text, tool_calls, usage
+
+
+class _StreamToolCallAccumulator:
+    """按 index 聚合流式 tool_calls 分片。"""
+
+    def __init__(self) -> None:
+        self._calls: dict[int, dict[str, str]] = {}
+
+    def add(self, delta: Any) -> None:
+        index = getattr(delta, "index", 0)
+        if index is None:
+            index = 0
+        entry = self._calls.setdefault(int(index), {"id": "", "name": "", "arguments": ""})
+        call_id = getattr(delta, "id", None)
+        if call_id:
+            entry["id"] = str(call_id)
+        function = getattr(delta, "function", None)
+        if function is None:
+            return
+        name = getattr(function, "name", None)
+        if name:
+            entry["name"] = str(name)
+        arguments = getattr(function, "arguments", None)
+        if arguments:
+            entry["arguments"] += str(arguments)
+
+    def finalize(self) -> list[dict[str, Any]]:
+        """把累积的字符串参数解析为 dict；非法 JSON / 非对象按 API 错误处理。"""
+        calls: list[dict[str, Any]] = []
+        for index in sorted(self._calls):
+            entry = self._calls[index]
+            raw = entry["arguments"]
+            try:
+                arguments = json.loads(raw)
+            except (ValueError, TypeError) as exc:
+                raise LLMGatewayError("api", f"流式 tool_calls 参数无法解析: {exc}") from None
+            if not isinstance(arguments, dict):
+                raise LLMGatewayError("api", "流式 tool_calls 参数不是 JSON 对象")
+            calls.append({"name": entry["name"], "arguments": arguments, "id": entry["id"]})
+        return calls
+
+
+async def _open_completion_stream(
+    create: Callable[..., Any],
+    params: dict[str, Any],
+    *,
+    classify: Callable[[BaseException], str],
+    api_key: str,
+    prefix: str,
+) -> tuple[Any | None, Any | None]:
+    """打开流式请求并预取第一个 chunk，返回 (iterator, first_chunk)。
+
+    优先带 ``stream_options={"include_usage": True}``；若在产出任何 chunk 前
+    因 API 类错误失败，去掉该参数重试一次。auth/network 错误不重试。
+    """
+    attempts = [
+        {**params, "stream": True, "stream_options": {"include_usage": True}},
+        {**params, "stream": True},
+    ]
+    for index, request in enumerate(attempts):
+        try:
+            stream = await create(**request)
+            iterator = stream.__aiter__()
+            first_chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            return None, None
+        except Exception as exc:  # 流式握手/首个 chunk 的错误统一在此归类
+            kind = classify(exc)
+            if index == 0 and kind == "api":
+                continue
+            raise LLMGatewayError(kind, _safe_error_text(prefix, exc, api_key)) from None
+        return iterator, first_chunk
+    raise LLMGatewayError("api", f"{prefix}: 上游流式调用失败")
+
+
+async def _consume_completion_stream(
+    iterator: Any | None,
+    first_chunk: Any | None,
+    *,
+    started: float,
+    model: str,
+    classify: Callable[[BaseException], str],
+    api_key: str,
+    prefix: str,
+    cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
+) -> AsyncIterator[LLMStreamEvent]:
+    """消费流式 chunk：逐段产出文本，结束后产出完整 LLMResponse。"""
+    accumulator = _StreamToolCallAccumulator()
+    parts: list[str] = []
+    usage: dict[str, int] | None = None
+    chunk = first_chunk
+    try:
+        while chunk is not None and iterator is not None:
+            text, tool_deltas, chunk_usage = _stream_delta(chunk)
+            if chunk_usage is not None:
+                usage = chunk_usage
+            for delta in tool_deltas:
+                accumulator.add(delta)
+            if text:
+                parts.append(text)
+                yield LLMStreamEvent(text=text)
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                break
+    except LLMGatewayError:
+        raise
+    except Exception as exc:  # 已开始输出后的错误：按既有分类抛出，由调用方转 error 事件
+        kind = classify(exc)
+        raise LLMGatewayError(kind, _safe_error_text(prefix, exc, api_key)) from None
+
+    tool_calls = accumulator.finalize()
+    latency_ms = (time.monotonic() - started) * 1000.0
+    cost = None
+    if cost_fn is not None:
+        try:
+            cost = cost_fn(model, usage)
+        except Exception:
+            cost = None
+    yield LLMStreamEvent(
+        response=LLMResponse(
+            content="".join(parts),
+            tool_calls=tool_calls,
+            usage=usage,
+            cost=cost,
+            latency_ms=latency_ms,
+        )
+    )
+
+
+def _litellm_stream_cost(litellm: Any, model: str, usage: dict[str, int] | None) -> float | None:
+    """按流结束时的 token 用量估算成本；信息不足或失败返回 None。"""
+    if not usage:
+        return None
+    return litellm.completion_cost(
+        model=model,
+        prompt_tokens=usage.get("prompt_tokens") or 0,
+        completion_tokens=usage.get("completion_tokens") or 0,
+    )
+
+
 class LitellmGateway:
     """基于 litellm 的默认模型网关。
 
@@ -284,6 +492,45 @@ class LitellmGateway:
             latency_ms=latency_ms,
         )
 
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        config: LLMConfig,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        """流式调用模型，逐段产出文本，结束时产出完整 LLMResponse。"""
+        litellm = _import_litellm()
+        provider = _normalize_provider(config.provider)
+        model = _qualified_model(provider, config.model)
+        params = _request_params(messages, tools, config, model)
+        params["api_key"] = config.api_key
+        if provider != "deepseek" and config.base_url:
+            params["api_base"] = config.base_url
+
+        started = time.monotonic()
+
+        def classify(exc: BaseException) -> str:
+            return _litellm_error_kind(litellm, exc)
+
+        iterator, first_chunk = await _open_completion_stream(
+            litellm.acompletion,
+            params,
+            classify=classify,
+            api_key=config.api_key,
+            prefix="模型流式调用失败",
+        )
+        async for event in _consume_completion_stream(
+            iterator,
+            first_chunk,
+            started=started,
+            model=model,
+            classify=classify,
+            api_key=config.api_key,
+            prefix="模型流式调用失败",
+            cost_fn=lambda m, u: _litellm_stream_cost(litellm, m, u),
+        ):
+            yield event
+
 
 class OpenAICompatibleGateway:
     """基于 openai SDK 的兜底网关，与 LLMGateway 协议一致。
@@ -327,3 +574,31 @@ class OpenAICompatibleGateway:
             cost=None,
             latency_ms=latency_ms,
         )
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        config: LLMConfig,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        """以 OpenAI 兼容方式流式调用，语义与 LitellmGateway.stream_chat 一致。"""
+        params = _request_params(messages, tools, config, config.model)
+        client = openai.AsyncOpenAI(api_key=config.api_key, base_url=config.base_url)
+        started = time.monotonic()
+        iterator, first_chunk = await _open_completion_stream(
+            client.chat.completions.create,
+            params,
+            classify=_openai_error_kind,
+            api_key=config.api_key,
+            prefix="模型流式调用失败",
+        )
+        async for event in _consume_completion_stream(
+            iterator,
+            first_chunk,
+            started=started,
+            model=config.model,
+            classify=_openai_error_kind,
+            api_key=config.api_key,
+            prefix="模型流式调用失败",
+        ):
+            yield event

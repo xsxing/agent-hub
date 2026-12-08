@@ -168,6 +168,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
 | POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, session_id?, workspace_id?, kb_ids?, skill_ids?}`；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, approval?}` |
+| POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
@@ -188,6 +189,28 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
+
+#### 流式聊天
+
+`POST /api/agents/<name>/chat/stream` 以 SSE 推送同一次运行。每帧为 `event: <name>\ndata: <json>\n\n`：
+
+| 事件 | 数据 | 说明 |
+|---|---|---|
+| `meta` | `{run_id, session_id}` | 首个数据事件；新会话首 token 前即可据此取消 |
+| `delta` | `{agent, text}` | 助手文本增量；按到达顺序拼接后等于最终 `reply` |
+| `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
+| `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
+| `done` | `{run_id, session_id, status: "completed", reply, suggested_actions?}` | 正常终止帧 |
+| `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
+
+每 15 秒可能收到 `: ping` 注释心跳。`delta` 与 `tool_status` 不写入事件表；完整助手消息仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。
+
+```bash
+curl -N -X POST http://localhost:8080/api/agents/chat/chat/stream \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"你好"}'
+```
 
 ### 工作区接口
 

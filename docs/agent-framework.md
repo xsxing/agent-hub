@@ -296,6 +296,26 @@ Markdown 标题提取，取不到用 URL。
 不发起任何搜索/抓取请求。费用方面，DeepSeek 约 $0.75/千次成功请求，Tavily 每月
 1000 免费 credits、之后约 $0.008/credit；会话默认关闭以控制成本。
 
+### 3.8 模型网关流式契约
+
+`LLMGateway` 在同步 `chat` 之外提供 `stream_chat(messages, tools, config)`，返回
+`AsyncIterator[LLMStreamEvent]`；非流式路径行为不变。
+
+- **事件形状**：`LLMStreamEvent(text=..., response=None)` 表示一段文本增量，按到达顺序产出；
+  最后一个事件为 `LLMStreamEvent(response=LLMResponse(...))`，携带聚合后的完整正文、
+  `tool_calls`、`usage`、`cost` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
+  聚合，不产生文本事件；结束时若参数拼接不是合法 JSON 对象，按 API 错误处理。
+- **供应商回退**：DeepSeek 走 `deepseek/<model>`，GLM / 自定义供应商走
+  `openai/<model>` + `api_base`，与同步调用的映射一致。流式请求优先带
+  `stream_options={"include_usage": True}`；供应商在产出任何 chunk 前以 API 类错误
+  拒绝该选项时，去掉它重试一次。供应商未提供 usage 时仍记录耗时。
+- **错误分类**：沿用 auth / network / api 三类。鉴权与网络错误直接抛出，不做
+  `stream_options` 回退；已开始输出后的错误同样按分类抛出，由应用层转成流内
+  `error` 事件。错误文本统一经 `_safe_error_text` 去掉 API Key。
+- **LangChain 适配**：`LLMGatewayChatModel` 实现 `_astream`，文本增量产出
+  `AIMessageChunk`，结束 chunk 正文为空并携带 `tool_calls` / `usage_metadata` /
+  `response_metadata`；`astream` 累加结果与 `ainvoke` 等价。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |

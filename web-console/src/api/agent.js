@@ -1,5 +1,7 @@
 // 后端 API 封装：会话与简历接口（路径相对同源，dev 走 vite 代理，部署走 nginx）
-import { request } from "../api";
+import { ApiError, extractError, request } from "../api";
+import { useAuthStore } from "../stores/auth";
+import { SseParser } from "../sse";
 
 /**
  * 构造聊天请求体：仅在传入了数组时才附加 skill_ids / kb_ids，
@@ -107,6 +109,135 @@ export function sendAgentMessage(agent, sessionId, message, extra = {}) {
     method: "POST",
     body,
   });
+}
+
+/** 流式运行的终止事件：收到任意一个即可停止读取。 */
+const TERMINAL_STREAM_EVENTS = new Set(["done", "approval", "error"]);
+
+/** 读取当前 access token：优先 Pinia；单测/未安装 Pinia 时退回 localStorage。 */
+function currentAccessToken() {
+  try {
+    const auth = useAuthStore();
+    if (auth && typeof auth.accessToken === "string" && auth.accessToken) {
+      return auth.accessToken;
+    }
+  } catch {
+    // Pinia 尚未安装（例如直接调用 API 的单测）：继续尝试 localStorage
+  }
+  try {
+    if (typeof window === "undefined") return "";
+    const raw = window.localStorage.getItem("hub_server_auth");
+    if (!raw) return "";
+    const data = JSON.parse(raw);
+    return typeof data.accessToken === "string" ? data.accessToken : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 把流式端点返回的 HTTP 错误体（普通 JSON，不是 SSE）转成 ApiError。
+ * 保留 response.status，调用方可据此识别 404 会话失效。
+ */
+async function toStreamApiError(response) {
+  let message = `请求失败（HTTP ${response.status}）`;
+  let code = "";
+  try {
+    const data = await response.json();
+    const extracted = extractError(data);
+    if (extracted.message) message = extracted.message;
+    if (extracted.code) code = extracted.code;
+  } catch {
+    // 响应体不是 JSON：使用默认消息
+  }
+  return new ApiError(message, response.status, code);
+}
+
+/**
+ * POST /api/agents/<name>/chat/stream → 逐帧消费 SSE。
+ *
+ * 请求体与同步端点一致（复用 buildChatBody）。HTTP 层错误（401/404/409 等）
+ * 仍是普通 JSON，非 2xx 时解析错误体并抛出 ApiError；2xx 后：
+ * - `delta` / `tool_status` 实时回调；
+ * - `approval` / `done` / `error` 为终止帧，收到后停止读取（坏 JSON 帧直接跳过）。
+ *
+ * @param {string} agent
+ * @param {string} sessionId
+ * @param {string} message
+ * @param {object} [extra] skill_ids / kb_ids / web_search / workspace_id 等
+ * @param {{signal?: AbortSignal, onEvent?: (event: {event: string, data: any, raw: string}) => void}} [options]
+ * @returns {Promise<{terminated: boolean}>}
+ */
+export async function streamAgentMessage(agent, sessionId, message, extra = {}, options = {}) {
+  const { signal, onEvent } = options || {};
+  const headers = {
+    Accept: "text/event-stream",
+    "Content-Type": "application/json",
+  };
+  const token = currentAccessToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  let response;
+  try {
+    response = await fetch(
+      `/api/agents/${encodeURIComponent(agent)}/chat/stream`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(buildChatBody(sessionId, message, extra)),
+        signal,
+      }
+    );
+  } catch (error) {
+    if (error && error.name === "AbortError") throw error;
+    throw new ApiError("网络异常，请稍后重试", 0, "network_error");
+  }
+
+  if (!response.ok) throw await toStreamApiError(response);
+  if (!response.body || typeof response.body.getReader !== "function") {
+    throw new ApiError("当前浏览器不支持流式响应", 0, "stream_unsupported");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parser = new SseParser();
+  let terminated = false;
+
+  const dispatch = (events) => {
+    for (const event of events) {
+      // 坏 JSON 不影响后续帧：跳过该帧，流继续消费
+      if (event.parseError) continue;
+      if (typeof onEvent === "function") onEvent(event);
+      if (TERMINAL_STREAM_EVENTS.has(event.event)) {
+        terminated = true;
+        break; // 终止帧之后的同 chunk 内容不再分发
+      }
+    }
+  };
+
+  try {
+    while (!terminated) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      dispatch(parser.feed(decoder.decode(value, { stream: true })));
+    }
+    if (!terminated) {
+      // 连接正常结束但还没收到终止帧：处理解码器与解析器的残留
+      dispatch(parser.feed(decoder.decode()));
+      dispatch(parser.flush());
+    }
+  } catch (error) {
+    if (error && error.name === "AbortError") throw error;
+    throw new ApiError("流式连接中断，请稍后重试", 0, "stream_interrupted");
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // 流已结束或连接已断开：忽略取消错误
+    }
+  }
+
+  return { terminated };
 }
 
 /** GET /api/agents/<name>/chat/<sid>/resources → {skill_ids, skills, kb_ids, knowledge_bases, web_search} */

@@ -32,6 +32,7 @@ import { useSkillCommand } from "../composables/useSkillCommand";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendResumeChatMessage,
+  streamAgentMessage,
   getResumeChatMessages,
   getAgentResources,
   getAgentEvents,
@@ -84,6 +85,17 @@ const conversation = useConversation({
       ...buildResourceExtra(sid),
       workspace_id: workspaceStore.selectedWorkspaceId,
     }),
+  stream: (sid, message, options) =>
+    streamAgentMessage(
+      "resume",
+      sid,
+      message,
+      {
+        ...buildResourceExtra(sid),
+        workspace_id: workspaceStore.selectedWorkspaceId,
+      },
+      options
+    ),
   fetchMessages: getResumeChatMessages,
   // 每次 run 完成（发送或审批恢复）后同步 save_resume 事件：
   // 拿新简历 id / 应用暂存照片（见 handleRunCompleted）。
@@ -100,6 +112,7 @@ const {
   errorMessage,
   suggestedActions,
   pendingApproval,
+  activeTool,
   checkpoints,
   checkpointsLoading,
   checkpointCreating,
@@ -107,6 +120,7 @@ const {
   context,
   contextLoading,
   sendUserMessage,
+  cancelStream,
   startNew: clearConversation,
   sendApprovalDecision,
   loadCheckpoints,
@@ -616,7 +630,11 @@ async function handleRunCompleted({ sessionId: sid, runId } = {}) {
 }
 
 watch(
-  () => messages.value.length,
+  // 消息数变化或最后一条内容增长（流式增量）都滚到底部
+  () => [
+    messages.value.length,
+    messages.value[messages.value.length - 1]?.content?.length || 0,
+  ],
   async () => {
     await nextTick();
     if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
@@ -933,7 +951,10 @@ onMounted(() => {
           :busy="deciding"
           @decide="onApprovalDecide"
         />
-        <div v-if="sending" class="hint thinking">对方正在输入…</div>
+        <div v-if="activeTool" class="hint thinking tool-status">
+          正在执行 {{ activeTool.tool || "工具" }}…
+        </div>
+        <div v-else-if="sending" class="hint thinking">对方正在输入…</div>
         <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
       </div>
 
@@ -968,6 +989,15 @@ onMounted(() => {
           :disabled="busy"
           @keydown="onKeydown"
         ></textarea>
+        <button
+          v-if="sending"
+          type="button"
+          class="btn btn-secondary btn-cancel"
+          :disabled="photoBusy"
+          @click="cancelStream"
+        >
+          取消
+        </button>
         <button
           type="button"
           class="btn btn-primary btn-send"
@@ -1353,6 +1383,14 @@ onMounted(() => {
 
 .btn-send {
   min-width: 76px;
+}
+
+.btn-cancel {
+  min-width: 64px;
+}
+
+.tool-status {
+  color: var(--brand-600);
 }
 
 /* 窄屏：工作区侧栏改为抽屉，主区占满宽度 */
