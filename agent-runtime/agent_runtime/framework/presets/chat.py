@@ -17,6 +17,7 @@ CHAT_AGENT = AgentSpec(
     max_loops=8,
     history_limit=40,
     temperature=0.3,
+    suggestion_mode="ai",
     workspace_tools=True,
     skills_enabled=True,
     knowledge_enabled=True,

@@ -116,7 +116,7 @@
 
 ### Requirement: 统一 Agent API
 
-系统 SHALL 提供 `/api/agents`、`/api/agents/{name}/chat`、消息历史、会话级模型配置、资源绑定、取消与事件回放端点，作为唯一的聊天/简历接口。聊天端点 MUST 返回统一 run 结果 `{run_id, session_id, status, reply?, approval?}`：`status=completed` 时带 `reply`，`status=requires_approval` 时带审批信息。旧 `/api/chat` 与 `/api/resume/chat` 兼容端点 MUST NOT 再提供；`/api/resume/list`、`/api/resume/{id}` 等简历 CRUD 保持不变。错误响应 MUST 遵循 `service-runtime` 的统一错误契约，状态码语义保持不变。
+系统 SHALL 提供 `/api/agents`、`/api/agents/{name}/chat`、消息历史、会话级模型配置、资源绑定、取消与事件回放端点，作为唯一的聊天/简历接口。聊天端点 MUST 返回统一 run 结果 `{run_id, session_id, status, reply?, approval?}`：`status=completed` 时带 `reply`；完成结果 MAY 携带可选 `suggested_actions`，其生成、超时或失败 MUST NOT 改变 `reply`、运行状态或错误契约；`status=requires_approval` 时带审批信息。旧 `/api/chat` 与 `/api/resume/chat` 兼容端点 MUST NOT 再提供；`/api/resume/list`、`/api/resume/{id}` 等简历 CRUD 保持不变。错误响应 MUST 遵循 `service-runtime` 的统一错误契约，状态码语义保持不变。
 
 #### Scenario: 列出可用 agent
 
@@ -132,6 +132,11 @@
 
 - **WHEN** 客户端调用 `POST /api/agents/resume/chat`
 - **THEN** 返回带 `reply` 与 `suggested_actions` 的 completed 结果，简历工具循环行为不变
+
+#### Scenario: 非简历 agent 完成结果携带话题推荐
+
+- **WHEN** 非简历 agent 完成一轮成功回复
+- **THEN** completed 结果包含 `suggested_actions`（可为空数组），推荐生成失败或超时不影响 `reply` 与 `status`
 
 #### Scenario: 审批中断
 

@@ -123,6 +123,7 @@ from .skills.service import (
     skill_payload,
 )
 from .suggest_actions import suggest_actions
+from .topic_suggestions import generate_topic_suggestions
 from .web_search.prompt import apply_web_search
 from .web_search.resolver import (
     PROVIDER_NAMES,
@@ -1192,6 +1193,41 @@ def create_app(
             .limit(1)
         )
 
+    async def _last_user_content(session: AsyncSession, session_id: str) -> str | None:
+        """返回会话最后一条 user 消息正文；没有时返回 None。"""
+        return await session.scalar(
+            select(Message.content)
+            .where(Message.session_id == session_id, Message.role == "user")
+            .order_by(Message.id.desc())
+            .limit(1)
+        )
+
+    async def _attach_suggested_actions(
+        *,
+        agent: Any,
+        result: Any,
+        user_message: str | None,
+        gateway: Any,
+        config: LLMConfig,
+        payload: dict[str, Any],
+    ) -> None:
+        """按 ``suggestion_mode`` 写入建议动作；增强信息失败不影响主回复。"""
+        if agent.suggestion_mode == "none":
+            return
+        if result.stop_reason in ("error", "cancelled", "loop_cap"):
+            payload["suggested_actions"] = []
+            return
+        if agent.suggestion_mode == "resume":
+            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
+            return
+        payload["suggested_actions"] = await generate_topic_suggestions(
+            gateway=gateway,
+            config=config,
+            user_message=user_message,
+            assistant_reply=result.reply,
+            settings=settings,
+        )
+
     async def _maybe_generate_session_title(
         *,
         session: AsyncSession,
@@ -1789,8 +1825,14 @@ def create_app(
             "reply": result.reply,
             "reasoning": reasoning,
         }
-        if agent.suggest_actions:
-            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
+        await _attach_suggested_actions(
+            agent=agent,
+            result=result,
+            user_message=body.message,
+            gateway=gateway,
+            config=config,
+            payload=payload,
+        )
 
         if result.stop_reason not in ("error", "cancelled"):
             try:
@@ -2030,8 +2072,14 @@ def create_app(
             "reply": result.reply,
             "reasoning": reasoning,
         }
-        if agent.suggest_actions:
-            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
+        await _attach_suggested_actions(
+            agent=agent,
+            result=result,
+            user_message=await _last_user_content(session, session_id),
+            gateway=gateway,
+            config=config,
+            payload=payload,
+        )
 
         if result.stop_reason not in ("error", "cancelled"):
             try:

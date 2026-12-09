@@ -128,6 +128,25 @@ def configure_session_titles(monkeypatch, session_titles_enabled):
 
 
 @pytest.fixture
+def topic_suggestions_enabled():
+    """是否在测试 app 中启用 AI 话题推荐；话题推荐专属测试覆盖为 True。"""
+    return False
+
+
+@pytest.fixture(autouse=True)
+def configure_topic_suggestions(monkeypatch, topic_suggestions_enabled):
+    """默认关闭话题推荐，避免每轮额外调用未脚本化的 FakeGateway。
+
+    该 autouse fixture 会在 ``agent_app`` 等应用 fixture 创建应用前执行；
+    话题推荐专属测试通过覆盖 ``topic_suggestions_enabled`` 打开。
+    """
+    monkeypatch.setenv(
+        "AGENT_TOPIC_SUGGESTIONS_ENABLED",
+        "true" if topic_suggestions_enabled else "false",
+    )
+
+
+@pytest.fixture
 def app(database_url, monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "test-secret-" * 4)
     monkeypatch.setenv("HUB_SERVER_DATABASE_URL", database_url)

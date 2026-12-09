@@ -203,6 +203,9 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_SESSION_TITLE_ENABLED` | Agent Runtime | `true` | 首轮成功后是否自动生成会话标题；关闭时不调用标题模型，回退与手动改名仍可用 |
 | `AGENT_SESSION_TITLE_MAX_CHARS` | Agent Runtime | `30` | 自动生成标题的最大字符数（≥1）；手动改名固定允许 1..80 字符 |
 | `AGENT_SESSION_TITLE_TIMEOUT` | Agent Runtime | `10` | 标题生成调用超时（秒，≥1）；超时保留回退标题，不影响聊天响应 |
+| `AGENT_TOPIC_SUGGESTIONS_ENABLED` | Agent Runtime | `true` | 普通对话完成后是否用当前模型生成话题推荐；关闭时不调用推荐模型，仅影响 `suggested_actions` |
+| `AGENT_TOPIC_SUGGESTIONS_TIMEOUT` | Agent Runtime | `5` | 话题推荐生成调用超时（秒，≥1）；超时返回空推荐，不影响聊天响应与输入 |
+| `AGENT_TOPIC_SUGGESTIONS_MAX` | Agent Runtime | `3` | 单次回复最多返回的话题推荐数量（≥1） |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/过期会话数据的保留天数；不删除仍存在的用户工作区 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |

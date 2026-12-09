@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff"]
 ApprovalMode = Literal["destructive", "all", "none"]
+SuggestionMode = Literal["none", "resume", "ai"]
 
 # 写操作工具名启发式：默认审批策略下，这些工具执行前需要用户确认。
 # 名字前缀覆盖常见 CRUD/工作区写入操作；显式 ``destructive`` 标记与
@@ -202,7 +203,7 @@ class AgentSpec(BaseModel):
     max_loops: int = 8
     history_limit: int = 40
     temperature: float = 0.3
-    suggest_actions: bool = False
+    suggestion_mode: SuggestionMode = "none"
     workspace_tools: bool = False
     skills_enabled: bool = False
     knowledge_enabled: bool = False

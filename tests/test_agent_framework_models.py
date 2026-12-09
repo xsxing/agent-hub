@@ -81,6 +81,7 @@ def test_agent_spec_defaults_and_validation():
     assert spec.temperature == 0.3
     assert spec.enabled is True
     assert spec.workspace_tools is False
+    assert spec.suggestion_mode == "none"
 
     with pytest.raises(ValidationError):
         AgentSpec(name="bad name", title="x", system_prompt="x")
@@ -88,6 +89,16 @@ def test_agent_spec_defaults_and_validation():
         AgentSpec(name="x", title="x", system_prompt="x", max_loops=0)
     with pytest.raises(ValidationError):
         AgentSpec(name="x", title="x", system_prompt="x", temperature=3)
+    with pytest.raises(ValidationError):
+        AgentSpec(name="x", title="x", system_prompt="x", suggestion_mode="bogus")
+
+
+def test_agent_presets_suggestion_modes():
+    from agent_runtime.agents import AGENTS
+
+    assert AGENTS["resume"].suggestion_mode == "resume"
+    for name in ("chat", "general", "planner", "executor", "planning"):
+        assert AGENTS[name].suggestion_mode == "ai"
 
 
 def test_tool_binding_deny_wins_over_allow():

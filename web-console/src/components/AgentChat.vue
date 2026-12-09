@@ -15,6 +15,7 @@ import LoadedSkills from "./LoadedSkills.vue";
 import UsagePanel from "./UsagePanel.vue";
 import SkillCommandMenu from "./SkillCommandMenu.vue";
 import FileReferencePicker from "./FileReferencePicker.vue";
+import SuggestedActions from "./SuggestedActions.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
@@ -138,6 +139,7 @@ const {
   deciding,
   busy,
   errorMessage,
+  suggestedActions,
   pendingApproval,
   activeTool,
   checkpoints,
@@ -337,6 +339,13 @@ function onKeydown(event) {
   }
 }
 
+/** 点击话题推荐：与手工输入走同一条发送路径，发送后刷新会话列表。 */
+async function onSuggested(action) {
+  if (busy.value || !action || !action.message) return;
+  await sendUserMessage(action.message);
+  refreshSessions();
+}
+
 async function submit() {
   const text = draft.value;
   if (!text.trim() || busy.value) return;
@@ -480,6 +489,12 @@ async function submit() {
     </div>
 
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
+
+    <SuggestedActions
+      :actions="suggestedActions"
+      :disabled="busy"
+      @select="onSuggested"
+    />
 
     <div v-if="skillHint" class="skill-hint" role="alert">{{ skillHint }}</div>
     <SkillCommandMenu

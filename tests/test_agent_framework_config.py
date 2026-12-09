@@ -51,6 +51,9 @@ def _clear(monkeypatch):
         "AGENT_SESSION_TITLE_ENABLED",
         "AGENT_SESSION_TITLE_MAX_CHARS",
         "AGENT_SESSION_TITLE_TIMEOUT",
+        "AGENT_TOPIC_SUGGESTIONS_ENABLED",
+        "AGENT_TOPIC_SUGGESTIONS_TIMEOUT",
+        "AGENT_TOPIC_SUGGESTIONS_MAX",
         "AGENT_WEB_SEARCH_ENABLED",
         "AGENT_WEB_SEARCH_PROVIDER",
         "AGENT_WEB_SEARCH_DEEPSEEK_API_KEY",
@@ -111,6 +114,9 @@ def test_defaults(monkeypatch):
     assert settings.session_title_enabled is True
     assert settings.session_title_max_chars == 30
     assert settings.session_title_timeout == 10
+    assert settings.topic_suggestions_enabled is True
+    assert settings.topic_suggestions_timeout == 5
+    assert settings.topic_suggestions_max == 3
     assert settings.web_search_enabled is True
     assert settings.web_search_provider == "auto"
     assert settings.web_search_deepseek_api_key == ""
@@ -234,6 +240,32 @@ def test_invalid_session_title_boolean(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_SESSION_TITLE_ENABLED", "maybe")
     with pytest.raises(ConfigError, match="AGENT_SESSION_TITLE_ENABLED"):
+        Settings.from_env()
+
+
+def test_topic_suggestion_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_TOPIC_SUGGESTIONS_ENABLED", "false")
+    monkeypatch.setenv("AGENT_TOPIC_SUGGESTIONS_TIMEOUT", "9")
+    monkeypatch.setenv("AGENT_TOPIC_SUGGESTIONS_MAX", "2")
+    settings = Settings.from_env()
+    assert settings.topic_suggestions_enabled is False
+    assert settings.topic_suggestions_timeout == 9
+    assert settings.topic_suggestions_max == 2
+
+
+@pytest.mark.parametrize("name", ["AGENT_TOPIC_SUGGESTIONS_TIMEOUT", "AGENT_TOPIC_SUGGESTIONS_MAX"])
+def test_topic_suggestion_limits_must_be_positive(monkeypatch, name):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
+
+
+def test_invalid_topic_suggestion_boolean(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_TOPIC_SUGGESTIONS_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_TOPIC_SUGGESTIONS_ENABLED"):
         Settings.from_env()
 
 

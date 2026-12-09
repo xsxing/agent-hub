@@ -18,6 +18,7 @@ import WebSearchToggle from "../components/WebSearchToggle.vue";
 import WebSearchProviderSelect from "../components/WebSearchProviderSelect.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import FileReferencePicker from "../components/FileReferencePicker.vue";
+import SuggestedActions from "../components/SuggestedActions.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
@@ -1012,18 +1013,11 @@ onMounted(() => {
 
       <div v-if="openError" class="error-bar" role="alert">{{ openError }}</div>
       <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
-      <div v-if="suggestedActions.length" class="suggested-actions" role="group" aria-label="建议操作">
-        <button
-          v-for="action in suggestedActions"
-          :key="action.action"
-          type="button"
-          class="btn btn-secondary suggested"
-          :disabled="busy"
-          @click="onSuggested(action)"
-        >
-          {{ action.label }}
-        </button>
-      </div>
+      <SuggestedActions
+        :actions="suggestedActions"
+        :disabled="busy"
+        @select="onSuggested"
+      />
 
       <div v-if="skillHint" class="skill-hint" role="alert">{{ skillHint }}</div>
       <SkillCommandMenu
@@ -1381,18 +1375,6 @@ onMounted(() => {
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0 16px;
-}
-
-.suggested-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 16px 8px;
-}
-
-.suggested {
-  font-size: 13px;
-  padding: 6px 12px;
 }
 
 .error-bar {

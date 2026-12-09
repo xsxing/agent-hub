@@ -39,6 +39,7 @@ PLANNER_AGENT = AgentSpec(
     max_loops=6,
     history_limit=40,
     temperature=0.3,
+    suggestion_mode="ai",
     workspace_tools=True,
 )
 
@@ -54,6 +55,7 @@ EXECUTOR_AGENT = AgentSpec(
     max_loops=8,
     history_limit=40,
     temperature=0.3,
+    suggestion_mode="ai",
     workspace_tools=True,
 )
 
@@ -69,5 +71,6 @@ PLANNING_AGENT = AgentSpec(
     max_loops=8,
     history_limit=40,
     temperature=0.3,
+    suggestion_mode="ai",
     workspace_tools=True,
 )

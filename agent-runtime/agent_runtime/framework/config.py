@@ -154,6 +154,11 @@ class Settings:
     session_title_max_chars: int = 30
     session_title_timeout: int = 10
 
+    # 话题推荐：普通对话完成后用当前模型生成相关追问；失败/关闭不影响回复
+    topic_suggestions_enabled: bool = True
+    topic_suggestions_timeout: int = 5
+    topic_suggestions_max: int = 3
+
     # 可选 embedding 服务；为空时知识库接口返回 503，平台启动不受影响
     embedding_base_url: str = ""
     embedding_api_key: str = ""
@@ -342,6 +347,15 @@ class Settings:
             ),
             session_title_timeout=_env_int(
                 "AGENT_SESSION_TITLE_TIMEOUT", cls.session_title_timeout, minimum=1
+            ),
+            topic_suggestions_enabled=_env_bool(
+                "AGENT_TOPIC_SUGGESTIONS_ENABLED", cls.topic_suggestions_enabled
+            ),
+            topic_suggestions_timeout=_env_int(
+                "AGENT_TOPIC_SUGGESTIONS_TIMEOUT", cls.topic_suggestions_timeout, minimum=1
+            ),
+            topic_suggestions_max=_env_int(
+                "AGENT_TOPIC_SUGGESTIONS_MAX", cls.topic_suggestions_max, minimum=1
             ),
             embedding_base_url=_env_str("AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url),
             embedding_api_key=_env_str("AGENT_EMBEDDING_API_KEY", cls.embedding_api_key),
