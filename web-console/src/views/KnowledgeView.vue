@@ -38,7 +38,6 @@ const creating = ref(false);
 const detail = ref(null);
 const detailLoading = ref(false);
 const uploading = ref(false);
-const fileInput = ref(null);
 const taskNotice = ref("");
 
 // 详情抽屉内的直接检索
@@ -184,10 +183,6 @@ async function runSearch() {
   } finally {
     if (requestId === searchRequestId) searching.value = false;
   }
-}
-
-function pickFile() {
-  fileInput.value?.click();
 }
 
 async function onFile(event) {
@@ -396,16 +391,22 @@ onMounted(async () => {
           <p class="kb-desc">{{ detail.description || "无描述" }}</p>
           <div class="upload-row">
             <input
-              ref="fileInput"
+              id="kb-file-input"
               class="file-input"
               type="file"
               multiple
+              :disabled="uploading || detail.status !== 'active'"
               accept=".pdf,.docx,.md,.markdown,.xlsx,.csv,.tsv,.html,.htm,.json,.txt,.log,.yaml,.yml,.xml,.ini,.conf,.toml,.py,.js,.ts,.jsx,.tsx,.java,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.sql,.css,.scss,.vue"
               @change="onFile"
             />
-            <button type="button" class="btn btn-primary" :disabled="uploading || detail.status !== 'active'" @click="pickFile">
+            <label
+              for="kb-file-input"
+              class="btn btn-primary upload-label"
+              :class="{ disabled: uploading || detail.status !== 'active' }"
+              :aria-disabled="uploading || detail.status !== 'active'"
+            >
               {{ uploading ? "创建任务中…" : "上传文档" }}
-            </button>
+            </label>
             <span class="hint-inline">
               支持 PDF/DOCX/Markdown/XLSX/CSV/TSV/HTML/JSON/纯文本，单文件 ≤20MB；
               可多选，后台任务入库；扫描 PDF 需先 OCR
@@ -764,7 +765,25 @@ input {
 }
 
 .file-input {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.upload-label {
+  cursor: pointer;
+}
+
+.upload-label.disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  pointer-events: none;
 }
 
 .drawer h3 {
