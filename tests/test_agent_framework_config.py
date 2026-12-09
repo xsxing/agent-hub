@@ -12,6 +12,13 @@ def _clear(monkeypatch):
         "AGENT_MAX_FILE_BYTES",
         "AGENT_MAX_WORKSPACE_BYTES",
         "AGENT_MAX_WORKSPACE_FILES",
+        "AGENT_FILE_REF_MAX_FILES",
+        "AGENT_FILE_REF_MAX_BYTES",
+        "AGENT_FILE_REF_TOTAL_BYTES",
+        "AGENT_SESSION_REF_MAX_SESSIONS",
+        "AGENT_SESSION_REF_MAX_MESSAGES",
+        "AGENT_SESSION_REF_MAX_CHARS",
+        "AGENT_SESSION_REF_TOTAL_CHARS",
         "AGENT_ASSET_SIGNING_KEY",
         "AGENT_ASSET_URL_TTL",
         "AGENT_IMAGE_MAX_BYTES",
@@ -78,6 +85,10 @@ def test_defaults(monkeypatch):
     assert settings.max_file_bytes == 1024 * 1024
     assert settings.max_workspace_bytes == 20 * 1024 * 1024
     assert settings.max_workspace_files == 1000
+    assert settings.session_ref_max_sessions == 3
+    assert settings.session_ref_max_messages == 12
+    assert settings.session_ref_max_chars == 4000
+    assert settings.session_ref_total_chars == 8000
     assert settings.asset_url_ttl == 600
     assert settings.image_max_bytes == 5 * 1024 * 1024
     assert settings.asset_max_count == 50
@@ -276,6 +287,39 @@ def test_blank_values_fall_back_to_defaults(monkeypatch):
     settings = Settings.from_env()
     assert settings.workspace_root == "/tmp/agent-hub-workspaces"
     assert settings.retention_days == 30
+
+
+def test_session_ref_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SESSION_REF_MAX_SESSIONS", "5")
+    monkeypatch.setenv("AGENT_SESSION_REF_MAX_MESSAGES", "20")
+    monkeypatch.setenv("AGENT_SESSION_REF_MAX_CHARS", "1234")
+    monkeypatch.setenv("AGENT_SESSION_REF_TOTAL_CHARS", "5678")
+    settings = Settings.from_env()
+    assert settings.session_ref_max_sessions == 5
+    assert settings.session_ref_max_messages == 20
+    assert settings.session_ref_max_chars == 1234
+    assert settings.session_ref_total_chars == 5678
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AGENT_SESSION_REF_MAX_SESSIONS",
+        "AGENT_SESSION_REF_MAX_MESSAGES",
+        "AGENT_SESSION_REF_MAX_CHARS",
+        "AGENT_SESSION_REF_TOTAL_CHARS",
+    ],
+)
+def test_session_ref_limits_must_be_positive_integers(monkeypatch, name):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
+
+    monkeypatch.setenv(name, "not-a-number")
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
 
 
 def test_asset_url_ttl_upper_bound(monkeypatch):

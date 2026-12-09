@@ -39,12 +39,39 @@ function scanMentions(value) {
     const start = match.index + prefix.length;
     const path = match[2] !== undefined ? match[2] : match[3];
     if (path === undefined || path === "") continue;
+    // `@session:<id>` 是会话引用，不是文件路径。
+    if (path.startsWith("session:")) continue;
     mentions.push({
       start,
       end: match.index + match[0].length,
       path,
       text: text.slice(start, match.index + match[0].length),
       quoted: match[2] !== undefined,
+    });
+  }
+  return mentions;
+}
+
+/**
+ * 扫描消息中的会话引用 token：`@session:<id>`，`@` 前必须是行首或空白。
+ * @param {string} value
+ * @returns {Array<{start:number,end:number,id:string,text:string}>}
+ */
+export function scanSessionMentions(value) {
+  const text = asText(value);
+  if (!text) return [];
+  const pattern = /(^|\s)@session:([A-Za-z0-9-]+)/g;
+  const mentions = [];
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    const prefix = match[1] || "";
+    const start = match.index + prefix.length;
+    const end = match.index + match[0].length;
+    mentions.push({
+      start,
+      end,
+      id: match[2],
+      text: text.slice(start, end),
     });
   }
   return mentions;
@@ -119,6 +146,22 @@ export function extractFileRefs(value) {
     if (seen.has(mention.path)) continue;
     seen.add(mention.path);
     refs.push(mention.path);
+  }
+  return refs;
+}
+
+/**
+ * 提取消息中的会话引用 id，去重且保持首次出现顺序。
+ * @param {string} value
+ * @returns {string[]}
+ */
+export function extractSessionRefs(value) {
+  const seen = new Set();
+  const refs = [];
+  for (const mention of scanSessionMentions(value)) {
+    if (seen.has(mention.id)) continue;
+    seen.add(mention.id);
+    refs.push(mention.id);
   }
   return refs;
 }

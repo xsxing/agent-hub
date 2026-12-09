@@ -191,6 +191,10 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_FILE_REF_MAX_FILES` | Agent Runtime | `5` | 单条消息最多引用的工作区文件数 |
 | `AGENT_FILE_REF_MAX_BYTES` | Agent Runtime | `65536` | 单个引用文件最大字节数 |
 | `AGENT_FILE_REF_TOTAL_BYTES` | Agent Runtime | `131072` | 单条消息引用文件总字节上限 |
+| `AGENT_SESSION_REF_MAX_SESSIONS` | Agent Runtime | `3` | 单条消息最多引用的其他会话数（≥1）；超出返回 400 `invalid_session_ref` |
+| `AGENT_SESSION_REF_MAX_MESSAGES` | Agent Runtime | `12` | 每个被引用会话最多读取的最近消息条数（≥1） |
+| `AGENT_SESSION_REF_MAX_CHARS` | Agent Runtime | `4000` | 每个被引用会话注入的字符预算（≥1）；超出时从最近消息向前截断 |
+| `AGENT_SESSION_REF_TOTAL_CHARS` | Agent Runtime | `8000` | 单条消息所有会话引用合计字符预算（≥1）；超出时从最近消息向前截断 |
 | `AGENT_TERMINAL_TIMEOUT` | Agent Runtime | `30` | 终端命令超时秒数 |
 | `AGENT_TERMINAL_OUTPUT_LIMIT` | Agent Runtime | `65536` | 终端输出截断字节数 |
 | `AGENT_TOOL_CACHE_TTL` | Agent Runtime | `60` | 工具发现缓存秒数 |

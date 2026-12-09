@@ -26,25 +26,49 @@
 - **WHEN** 用户创建新工作区成功
 - **THEN** 侧栏自动选中新工作区并显示空会话状态
 
-### Requirement: 会话列表与工作区上下文的会话创建
+### Requirement: 按 agent 隔离的会话列表
 
-侧栏 SHALL 列出所选工作区的会话，至少展示 agent 标识、标题或首条用户消息摘要与更新时间。点击会话 MUST 打开其历史；新建会话 MUST 落在当前工作区，并在首次发送时携带 `workspace_id`。
+侧栏 SHALL 默认只列出所选工作区中当前 agent 的会话（`/agents/{name}` 按该 agent，`/resume` 按 resume，其余 agent 同理），至少展示标题或首条用户消息摘要与更新时间；顶部 SHALL 提供「当前 agent / 全部」切换，切到「全部」时显示当前工作区所有 agent 的会话，并在会话项显示 agent 标识。默认视图 MUST NOT 显示其他 agent 的会话，也 MUST NOT 在会话项中重复展示当前 agent 标识。点击会话 MUST 打开其历史；新建会话 MUST 落在当前工作区，并在首次发送时携带 `workspace_id`。
+
+#### Scenario: 只显示当前 agent
+
+- **WHEN** 同一工作区存在 chat、resume 与通用 agent 的会话，用户打开 `/agents/chat`
+- **THEN** 侧栏只显示 chat 会话，不显示 resume 或通用 agent 的会话
+
+#### Scenario: 查看全部会话
+
+- **WHEN** 用户在侧栏顶部切换到「全部」
+- **THEN** 侧栏显示当前工作区所有 agent 的会话，并为每条会话显示 agent 标识
+
+#### Scenario: 切回当前 agent
+
+- **WHEN** 用户在「全部」视图切回「当前 agent」
+- **THEN** 侧栏重新只显示当前 agent 的会话，agent 标识隐藏
 
 #### Scenario: 打开历史会话
+
 - **WHEN** 用户点击侧栏中的会话
 - **THEN** 主区域加载该会话的完整历史
 
 #### Scenario: 在当前工作区新建会话
+
 - **WHEN** 用户在当前工作区点击新建会话并发送第一条消息
-- **THEN** 新会话归属该工作区，并出现在侧栏会话列表中
+- **THEN** 新会话归属该工作区，并出现在当前 agent 的侧栏会话列表中
 
-#### Scenario: 跨 agent 会话混合展示
-- **WHEN** 同一工作区中存在 chat、resume 与通用 agent 的会话
-- **THEN** 侧栏列出全部会话并标明各自的 agent
+#### Scenario: 切换 agent 刷新列表
 
-#### Scenario: 空工作区
-- **WHEN** 所选工作区没有会话
-- **THEN** 显示空状态与新建会话入口，不显示其他工作区的会话
+- **WHEN** 用户在聊天页切换 Agent 下拉选择
+- **THEN** 侧栏立即改为新 agent 的会话列表，不保留上一个 agent 的会话项
+
+#### Scenario: 其他 agent 的会话不出现
+
+- **WHEN** 当前 agent 有历史会话，同时工作区中还有简历或通用 agent 的会话
+- **THEN** 侧栏不显示其他 agent 的会话项，也不显示其 agent 徽标
+
+#### Scenario: 当前 agent 无会话
+
+- **WHEN** 所选工作区没有当前 agent 的会话，但存在其他 agent 的会话
+- **THEN** 侧栏显示当前 agent 的空状态与新建会话入口，不借用其他 agent 的会话填充
 
 ### Requirement: 工作区文件浏览器
 
@@ -239,36 +263,51 @@
 - **WHEN** 响应没有缓存重置原因
 - **THEN** 面板不展示重置原因区块
 
-### Requirement: 输入框 @ 文件引用与展示
+### Requirement: 输入框 @ 文件与会话引用
 
-`/agents/chat` 与 `/resume` 的输入框 SHALL 支持 `@` 引用当前工作区文件：弹出可浏览目录、可按 `@` 后文字过滤的文件选择器；选中后 MUST 在草稿中插入 `@path`，发送时 MUST 携带对应 `file_refs`。用户消息与历史消息 MUST 把 `@path` 渲染为文件引用 chip。无工作区、空目录、加载失败时 MUST 显示可读状态；`@` 引用 MUST NOT 影响现有 `/` 技能触发。
+`/agents/chat` 与 `/resume` 的输入框 SHALL 支持 `@` 引用当前工作区文件或同一工作区的其他会话：选择器 MUST 提供「文件 / 会话」切换；文件选择 MUST 插入 `@path` 并携带 `file_refs`；会话选择 MUST 插入 `@session:<id>` 并携带 `session_refs`；用户消息与历史消息 MUST 把 `@path` 渲染为文件 chip、把 `@session:<id>` 渲染为会话 chip（标题来自持久化快照）。无工作区、空目录/无会话、加载失败时 MUST 显示可读状态；`@` 引用 MUST NOT 影响 `/` 技能触发。
 
-#### Scenario: @ 打开文件选择器
+#### Scenario: @ 打开引用选择器
 
 - **WHEN** 用户在输入框输入 `@`
-- **THEN** 页面弹出当前工作区文件选择器，显示目录与文件，并可按后续输入过滤
+- **THEN** 页面弹出引用选择器，可在「文件」与「会话」之间切换
 
 #### Scenario: 选择文件并发送
 
 - **WHEN** 用户从选择器选中 `docs/spec.md` 并发送消息
 - **THEN** 草稿包含 `@docs/spec.md`，请求携带 `file_refs=["docs/spec.md"]`
 
+#### Scenario: 选择会话并发送
+
+- **WHEN** 用户在「会话」中选择同一工作区的另一个会话并发送
+- **THEN** 草稿包含该会话的 `@session:<id>` 标记，请求携带对应的 `session_refs`
+
 #### Scenario: 消息内文件引用
 
 - **WHEN** 用户消息或历史消息包含 `@docs/spec.md`
 - **THEN** 页面把它显示为文件引用 chip，而不是普通文本
 
+#### Scenario: 消息内会话引用
+
+- **WHEN** 用户消息或历史消息包含 `@session:<id>`
+- **THEN** 页面把它显示为「会话：标题」chip，标题来自该消息的持久化引用快照
+
+#### Scenario: 会话列表排除当前会话
+
+- **WHEN** 用户打开「会话」列表
+- **THEN** 列出当前工作区所有 agent 的会话，但排除当前正在打开的会话
+
 #### Scenario: 简历页同样支持
 
-- **WHEN** 用户在 `/resume` 输入 `@` 并选择文件
+- **WHEN** 用户在 `/resume` 输入 `@` 并选择文件或会话
 - **THEN** 简历页与聊天页行为一致
 
 #### Scenario: 无工作区或读取失败
 
-- **WHEN** 当前没有工作区，或文件列表/引用读取失败
+- **WHEN** 当前没有工作区，或文件/会话列表加载失败
 - **THEN** 选择器显示可读提示，不阻塞用户继续输入或发送普通文本
 
 #### Scenario: 与 / 技能共存
 
-- **WHEN** 用户在输入框同时使用 `/skill-name` 和 `@file`
-- **THEN** 技能绑定与文件引用都生效，互不覆盖
+- **WHEN** 用户在输入框同时使用 `/skill-name` 和 `@` 引用
+- **THEN** 技能绑定、文件引用与会话引用都生效，互不覆盖

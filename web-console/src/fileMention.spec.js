@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   extractFileRefs,
+  extractSessionRefs,
   findMention,
   insertMention,
+  scanSessionMentions,
   splitMentionSegments,
 } from "./fileMention";
 
@@ -86,6 +88,43 @@ describe("extractFileRefs", () => {
 
   it("requires start or whitespace before @", () => {
     expect(extractFileRefs("x@file.md")).toEqual([]);
+  });
+
+  it("does not treat a session reference as a file", () => {
+    expect(extractFileRefs("@session:abc-123 @docs/a.md")).toEqual([
+      "docs/a.md",
+    ]);
+  });
+});
+
+describe("session mentions", () => {
+  it("scans @session:<id> at start and after whitespace", () => {
+    expect(scanSessionMentions("@session:abc-123 please")).toEqual([
+      {
+        start: 0,
+        end: "@session:abc-123".length,
+        id: "abc-123",
+        text: "@session:abc-123",
+      },
+    ]);
+    const value = "参考 @session:def-456 回答";
+    expect(scanSessionMentions(value)[0].id).toBe("def-456");
+  });
+
+  it("does not scan emails or non-whitespace prefixes", () => {
+    expect(scanSessionMentions("a@session:x")).toEqual([]);
+  });
+
+  it("extracts and dedupes session ids while ignoring files", () => {
+    expect(
+      extractSessionRefs("@session:b @docs/a.md @session:a @session:b")
+    ).toEqual(["b", "a"]);
+  });
+
+  it("leaves session markers as text in file segmentation", () => {
+    expect(splitMentionSegments("参考 @session:abc-123 回答")).toEqual([
+      { type: "text", text: "参考 @session:abc-123 回答" },
+    ]);
   });
 });
 

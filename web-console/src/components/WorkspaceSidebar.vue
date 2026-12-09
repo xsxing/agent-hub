@@ -12,6 +12,8 @@ const props = defineProps({
   workspaces: { type: Array, default: () => [] },
   selectedId: { type: String, default: "" },
   sessions: { type: Array, default: () => [] },
+  // 当前页面 agent：侧栏只展示该 agent 的会话；为空时回退全部。
+  agent: { type: String, default: "" },
   activeSessionId: { type: String, default: "" },
   loadingWorkspaces: { type: Boolean, default: false },
   loadingSessions: { type: Boolean, default: false },
@@ -41,12 +43,23 @@ const newName = ref("");
 const renaming = ref(false);
 const renameName = ref("");
 const menuOpen = ref(false);
+// 默认只看当前 agent；用户可显式切到「全部」查看同工作区的跨 agent 会话。
+const showAll = ref(false);
 
 const selectedWorkspace = computed(
   () => props.workspaces.find((item) => item.id === props.selectedId) || null
 );
 const isDefaultSelected = computed(
   () => Boolean(selectedWorkspace.value && selectedWorkspace.value.isDefault)
+);
+const visibleSessions = computed(() => {
+  const list = Array.isArray(props.sessions) ? props.sessions : [];
+  if (showAll.value) return list;
+  const agent = typeof props.agent === "string" ? props.agent : "";
+  return agent ? list.filter((session) => session.agent === agent) : list;
+});
+const emptyLabel = computed(() =>
+  showAll.value ? "当前工作区还没有会话" : "当前 agent 还没有会话"
 );
 
 watch(
@@ -361,6 +374,23 @@ function onRename(session, event) {
         </button>
       </div>
 
+      <div class="ws-session-scope" role="group" aria-label="会话范围">
+        <button
+          type="button"
+          :class="{ active: !showAll }"
+          @click="showAll = false"
+        >
+          当前 agent
+        </button>
+        <button
+          type="button"
+          :class="{ active: showAll }"
+          @click="showAll = true"
+        >
+          全部
+        </button>
+      </div>
+
       <div v-if="sessionsError" class="ws-error" role="alert">
         {{ sessionsError }}
       </div>
@@ -370,9 +400,9 @@ function onRename(session, event) {
       >
         会话加载中…
       </div>
-      <div v-else-if="sessions.length === 0" class="ws-empty">
+      <div v-else-if="visibleSessions.length === 0" class="ws-empty">
         <div class="ws-empty-icon" aria-hidden="true">✦</div>
-        <p>当前工作区还没有会话</p>
+        <p>{{ emptyLabel }}</p>
         <button
           type="button"
           class="btn btn-primary btn-sm"
@@ -385,7 +415,7 @@ function onRename(session, event) {
 
       <ul v-else class="ws-session-list">
         <li
-          v-for="session in sessions"
+          v-for="session in visibleSessions"
           :key="session.sessionId"
           class="ws-session"
           :class="{ active: session.sessionId === activeSessionId }"
@@ -397,7 +427,11 @@ function onRename(session, event) {
             @click="onOpenSession(session)"
           >
             <span class="ws-session-top">
-              <span class="ws-agent-badge" :class="agentClass(session.agent)">
+              <span
+                v-if="showAll"
+                class="ws-agent-badge"
+                :class="agentClass(session.agent)"
+              >
                 {{ agentLabel(session.agent) }}
               </span>
               <span class="ws-session-time">
@@ -705,7 +739,32 @@ function onRename(session, event) {
   color: #92400e;
 }
 
+.ws-session-scope {
+  display: flex;
+  gap: 4px;
+  margin: 0 12px 6px;
+}
+
+.ws-session-scope button {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted, #8a919f);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.ws-session-scope button.active {
+  border-color: var(--brand-100, #dbe8ff);
+  background: var(--brand-50, #eef4ff);
+  color: var(--brand-700, #1f4fc4);
+  font-weight: 600;
+}
+
 .ws-session-time {
+  margin-left: auto;
   color: #8a919f;
   font-size: 11px;
   flex-shrink: 0;
@@ -984,13 +1043,6 @@ function onRename(session, event) {
 
 .ws-session.active .ws-session-title {
   color: var(--brand-700);
-}
-
-.ws-agent-badge {
-  padding: 0 7px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 18px;
 }
 
 .ws-session-time {

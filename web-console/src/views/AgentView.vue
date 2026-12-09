@@ -209,6 +209,7 @@ onMounted(() => {
       :workspaces="store.workspaces"
       :selected-id="store.selectedWorkspaceId"
       :sessions="store.sessions"
+      :agent="selected"
       :active-session-id="activeSessionId"
       :loading-workspaces="store.loadingWorkspaces"
       :loading-sessions="store.loadingSessions"

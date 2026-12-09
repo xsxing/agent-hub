@@ -16,6 +16,8 @@ const props = defineProps({
   workspaceId: { type: String, default: "" },
   // 用户消息中命中这些 `/name` 时渲染为技能调用 chip。
   skillNames: { type: Array, default: () => [] },
+  // 用户消息的会话引用快照 [{session_id,title}]。
+  sessionRefs: { type: Array, default: () => [] },
   // 该轮回答前显示的技能（由 useConversation 从用户消息快照/显式调用推导）。
   turnSkills: { type: Array, default: () => [] },
 });
@@ -31,7 +33,12 @@ const hasContent = computed(
     <div v-if="!isUser" class="avatar avatar-ai" aria-hidden="true">✦</div>
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
       <!-- user：纯文本（插值，无注入风险）+ @文件引用 chip -->
-      <UserMessageText v-if="isUser" :text="content" :skill-names="skillNames" />
+      <UserMessageText
+        v-if="isUser"
+        :text="content"
+        :skill-names="skillNames"
+        :session-refs="sessionRefs"
+      />
       <!-- assistant：该轮技能标识在思考过程与正文上方 -->
       <LoadedSkills v-if="!isUser" :skills="turnSkills" compact />
       <!-- assistant：可折叠思考过程（有 reasoning 时才渲染）在正文上方 -->

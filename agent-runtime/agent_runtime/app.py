@@ -112,6 +112,11 @@ from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .models import Workspace as WorkspaceRow
+from .session_refs import (
+    SessionReferenceError,
+    render_session_references,
+    resolve_session_references,
+)
 from .session_titles import generate_session_title
 from .skills.api import router as skills_router
 from .skills.package import SkillParseError
@@ -214,6 +219,45 @@ def _strip_skill_invocation(content: str, skill_names: set[str]) -> str:
     if stripped == content:
         return content
     # 标记移除后可能留下连续空格/行首尾空白；只整理空白，不改变其余正文。
+    cleaned = re.sub(r"[ \t]{2,}", " ", stripped)
+    cleaned = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", cleaned)
+    return cleaned.strip()
+
+
+# 会话引用 token：`@session:<id>`，id 由前端插入（uuid），未知 id 原样保留。
+_SESSION_REF_TOKEN_RE = re.compile(r"@session:([0-9A-Za-z_-]+)")
+
+
+def _session_ref_ids(snapshot: Any) -> set[str]:
+    """从消息的 ``session_refs`` 快照提取 id；形状不符的元素忽略。"""
+
+    if not isinstance(snapshot, list):
+        return set()
+    ids: set[str] = set()
+    for item in snapshot:
+        if isinstance(item, dict):
+            session_id = item.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                ids.add(session_id)
+    return ids
+
+
+def _strip_session_references(content: str, session_ids: set[str]) -> str:
+    """从模型消息中剥离已解析 id 的 ``@session:<id>`` 标记。
+
+    只删除本轮实际解析成功的会话 id；未知标记原样保留。删除后整理多余空白，
+    但不改变其余正文。
+    """
+
+    if not content or not session_ids:
+        return content
+
+    def _replace(match: re.Match[str]) -> str:
+        return "" if match.group(1) in session_ids else match.group(0)
+
+    stripped = _SESSION_REF_TOKEN_RE.sub(_replace, content)
+    if stripped == content:
+        return content
     cleaned = re.sub(r"[ \t]{2,}", " ", stripped)
     cleaned = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", cleaned)
     return cleaned.strip()
@@ -434,6 +478,8 @@ class ChatBody(BaseModel):
     kb_ids: list[str] | None = None
     # 工作区相对路径引用：内容仅注入本轮模型上下文，原始 message 仍落库
     file_refs: list[str] | None = None
+    # 同一工作区其他会话的引用：内容仅注入本轮模型上下文，快照随用户消息落库
+    session_refs: list[str] | None = None
     # 会话级联网搜索开关；新会话用它初始化，已有会话显式提供则更新
     web_search: bool | None = None
     # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
@@ -819,6 +865,7 @@ def create_app(
                 "reasoning": row.get("reasoning"),
                 "skills": row.get("skills"),
                 "suggested_actions": row.get("suggested_actions"),
+                "session_refs": row.get("session_refs"),
                 "created_at": row["created_at"].isoformat(),
             }
             for row in rows
@@ -1608,6 +1655,35 @@ def create_app(
         # 当前轮正文同样剥离任意位置命中本轮技能名的标记；文件引用内容
         # 追加在剥离之后，避免把引用文件里的斜杠文本误当成技能调用。
         model_message = _strip_skill_invocation(body.message, bound_skill_names)
+
+        # 会话引用：同样在创建 run 之前解析；非法/越权/当前会话/数量超限返回
+        # 400 且不留下运行记录。模型消息先剥离已解析 id 的标记，再在文件引用
+        # 块之后追加会话数据块。
+        session_references = []
+        if body.session_refs:
+            try:
+                session_references = await resolve_session_references(
+                    session,
+                    session_row.workspace_id,
+                    session_id,
+                    body.session_refs,
+                    user["id"],
+                    settings.session_ref_max_sessions,
+                    settings.session_ref_max_messages,
+                    settings.session_ref_max_chars,
+                    settings.session_ref_total_chars,
+                )
+            except SessionReferenceError as exc:
+                _http_error(400, "invalid_session_ref", str(exc))
+            model_message = _strip_session_references(
+                model_message, {ref.session_id for ref in session_references}
+            )
+        session_ref_snapshot = (
+            [{"session_id": ref.session_id, "title": ref.title} for ref in session_references]
+            if session_references
+            else None
+        )
+
         if body.file_refs:
             _workspace_row, workspace_base = await _workspace_base(
                 session, session_row.workspace_id, user
@@ -1627,13 +1703,22 @@ def create_app(
             if rendered:
                 model_message = f"{model_message}\n\n{rendered}"
 
+        if session_references:
+            rendered_sessions = render_session_references(session_references)
+            if rendered_sessions:
+                model_message = f"{model_message}\n\n{rendered_sessions}"
+
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾。
-        # 展示层保留 `/skill-name`，模型历史仍用剥离后的正文。
+        # 展示层保留 `/skill-name` 与 `@session:` 标记，模型历史仍用剥离后的
+        # 正文；旧消息的会话引用按持久化快照的 id 剥离。
         history_rows = await list_messages(session_id, session=session)
         history_for_model = [
             {
                 **row,
-                "content": _strip_skill_invocation(row.get("content") or "", bound_skill_names),
+                "content": _strip_session_references(
+                    _strip_skill_invocation(row.get("content") or "", bound_skill_names),
+                    _session_ref_ids(row.get("session_refs")),
+                ),
             }
             if row.get("role") == "user"
             else row
@@ -1657,6 +1742,7 @@ def create_app(
             body.display_message or body.message,
             session=session,
             skills=skill_snapshot,
+            session_refs=session_ref_snapshot,
         )
         messages = build_agent_messages(
             history_for_model, model_message, agent.system_prompt, agent.history_limit

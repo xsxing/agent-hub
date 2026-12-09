@@ -17,6 +17,9 @@ export function buildChatBody(sessionId, message, extra = {}) {
   if (extra && Array.isArray(extra.file_refs) && extra.file_refs.length) {
     body.file_refs = extra.file_refs;
   }
+  if (extra && Array.isArray(extra.session_refs) && extra.session_refs.length) {
+    body.session_refs = extra.session_refs;
+  }
   // 用户消息展示文本：保留 `/skill-name` 调用，模型仍只读剥离后的 message。
   if (
     extra &&

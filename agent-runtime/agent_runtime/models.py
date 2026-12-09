@@ -133,6 +133,9 @@ class Message(Base):
     # 助手消息该轮的建议动作 [{action, label, message}]；旧消息、用户消息与
     # 非 completed 的助手消息为 NULL，只用于历史恢复，不参与模型上下文。
     suggested_actions: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
+    # 用户消息发送时的会话引用快照 [{session_id, title}]；旧消息为 NULL，
+    # 只用于历史展示，不参与会话归属或模型上下文。
+    session_refs: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -147,6 +150,7 @@ class Message(Base):
             "reasoning": self.reasoning,
             "skills": self.skills,
             "suggested_actions": self.suggested_actions,
+            "session_refs": self.session_refs,
             "created_at": self.created_at,
         }
 

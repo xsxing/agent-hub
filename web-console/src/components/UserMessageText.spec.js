@@ -120,6 +120,68 @@ describe("UserMessageText", () => {
     expect(text.indexOf("@notes/a.md")).toBeLessThan(text.indexOf("出题"));
   });
 
+  it("renders a session reference chip with the snapshot title", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text: "请参考 @session:s1 回答",
+        sessionRefs: [{ session_id: "s1", title: "目标公司调研" }],
+      },
+    });
+
+    const chip = wrapper.find(".session-chip");
+    expect(chip.exists()).toBe(true);
+    expect(chip.text()).toContain("会话：目标公司调研");
+    const text = wrapper.text();
+    expect(text.indexOf("请参考")).toBeLessThan(text.indexOf("会话：目标公司调研"));
+    expect(text.indexOf("会话：目标公司调研")).toBeLessThan(text.indexOf("回答"));
+  });
+
+  it("renders multiple session chips", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text: "@session:s1 和 @session:s2",
+        sessionRefs: [
+          { session_id: "s1", title: "目标公司调研" },
+          { session_id: "s2", title: "面试笔记" },
+        ],
+      },
+    });
+
+    expect(wrapper.findAll(".session-chip")).toHaveLength(2);
+    expect(wrapper.text()).toContain("会话：目标公司调研");
+    expect(wrapper.text()).toContain("会话：面试笔记");
+  });
+
+  it("keeps a session marker as text when there is no snapshot", () => {
+    const wrapper = mount(UserMessageText, {
+      props: { text: "请参考 @session:s1 回答", sessionRefs: [] },
+    });
+
+    expect(wrapper.find(".session-chip").exists()).toBe(false);
+    expect(wrapper.text()).toContain("@session:s1");
+  });
+
+  it("renders skill, session and file chips together in order", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text: "/backend-interviewer 参考 @session:s1 和 @notes/a.md 出题",
+        skillNames: ["backend-interviewer"],
+        sessionRefs: [{ session_id: "s1", title: "目标公司调研" }],
+      },
+    });
+
+    expect(wrapper.find(".skill-chip").text()).toContain("/backend-interviewer");
+    expect(wrapper.find(".session-chip").text()).toContain("会话：目标公司调研");
+    expect(wrapper.find(".file-chip").text()).toBe("@notes/a.md");
+    const text = wrapper.text();
+    expect(text.indexOf("/backend-interviewer")).toBeLessThan(
+      text.indexOf("会话：目标公司调研")
+    );
+    expect(text.indexOf("会话：目标公司调研")).toBeLessThan(
+      text.indexOf("@notes/a.md")
+    );
+  });
+
   it("keeps an unknown slash command as plain text", () => {
     const wrapper = mount(UserMessageText, {
       props: { text: "/etc/passwd 是什么", skillNames: ["backend-interviewer"] },

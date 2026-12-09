@@ -33,6 +33,7 @@ import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
+import { extractSessionRefs } from "../fileMention";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
   sendResumeChatMessage,
@@ -71,6 +72,7 @@ const {
   pickerQuery,
   handleInput,
   selectFile,
+  selectSession,
   closePicker,
   extractRefs,
 } = useFileMention({ draft, textarea: draftInput });
@@ -316,9 +318,19 @@ function buildResourceExtra(sid) {
       sid || !webSearchProvider.value ? undefined : webSearchProvider.value,
     // 本轮消息中 `@path` 提取出的工作区相对路径（design.md D1）
     file_refs: pendingFileRefs.value,
+    // 本轮消息中 `@session:<id>` 提取出的会话引用。
+    session_refs: extractSessionRefs(pendingDisplayMessage.value),
     // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
     display_message: pendingDisplayMessage.value,
   };
+}
+
+/** 从展示文本提取会话 id，并用工作区会话标题组成乐观消息快照。 */
+function sessionRefsFromDisplay(text) {
+  return extractSessionRefs(text).map((id) => {
+    const found = workspaceStore.sessions.find((item) => item.sessionId === id);
+    return { session_id: id, title: (found && found.title) || "会话" };
+  });
 }
 
 // `/` 自动补全：命中技能时写入会话选择，发送前剥离前缀
@@ -710,14 +722,15 @@ function submit() {
   }
   skillHint.value = "";
   // 先记录本轮引用与展示文本再清空草稿（buildResourceExtra 在发送时读取）。
-  // 命中 `/skill-name` 时保留原始输入用于消息气泡，请求仍发剥离后的正文。
-  pendingDisplayMessage.value = result.matched ? text.trim() : "";
+  // 原始输入用于消息气泡（技能/文件/会话引用 chip）；请求正文仍用 result.message。
+  pendingDisplayMessage.value = text.trim();
   pendingFileRefs.value = extractRefs(draft.value);
   closePicker();
   draft.value = "";
   sendResumeMessage(result.message, {
     displayText: pendingDisplayMessage.value,
     skills: selectedSkills.value,
+    sessionRefs: sessionRefsFromDisplay(pendingDisplayMessage.value),
   });
 }
 
@@ -731,9 +744,9 @@ function onSuggested(action) {
  * 发送包装：复用共享发送逻辑，成功结束后刷新左栏列表——
  * "对话让它保存 → 左栏出现"不刷新页面即可成立。
  */
-async function sendResumeMessage(text, { displayText, skills } = {}) {
+async function sendResumeMessage(text, { displayText, skills, sessionRefs } = {}) {
   try {
-    await sendUserMessage(text, { displayText, skills });
+    await sendUserMessage(text, { displayText, skills, sessionRefs });
   } finally {
     pendingFileRefs.value = [];
     pendingDisplayMessage.value = "";
@@ -850,6 +863,7 @@ onMounted(() => {
       :workspaces="workspaces"
       :selected-id="selectedWorkspaceId"
       :sessions="sessions"
+      agent="resume"
       :active-session-id="sessionId"
       :loading-workspaces="loadingWorkspaces"
       :loading-sessions="loadingSessions"
@@ -996,6 +1010,7 @@ onMounted(() => {
           :streaming="!!m.streaming"
           :workspace-id="workspaceStore.selectedWorkspaceId"
           :skill-names="skillNames"
+          :session-refs="m.sessionRefs"
           :turn-skills="m.turnSkills"
         />
         <ApprovalCard
@@ -1031,7 +1046,10 @@ onMounted(() => {
           :open="pickerOpen"
           :workspace-id="workspaceStore.selectedWorkspaceId"
           :query="pickerQuery"
+          :sessions="workspaceStore.sessions"
+          :current-session-id="sessionId"
           @select="selectFile"
+          @select-session="selectSession"
           @close="closePicker"
         />
         <textarea

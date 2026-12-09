@@ -261,6 +261,39 @@ describe("useConversation 流式状态迁移", () => {
     expect(conversation.suggestedActions.value).toEqual(suggestions);
   });
 
+  it("实时发送携带会话引用快照", async () => {
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+    const refs = [{ session_id: "s1", title: "目标公司调研" }];
+
+    await conversation.sendUserMessage("参考一下", { sessionRefs: refs });
+
+    expect(conversation.messages.value[0].sessionRefs).toEqual(refs);
+  });
+
+  it("历史恢复会话引用快照", async () => {
+    const refs = [{ session_id: "s1", title: "目标公司调研" }];
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "参考 @session:s1", session_refs: refs },
+      { role: "assistant", content: "回答" },
+    ]);
+    const { conversation } = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value[0].sessionRefs).toEqual(refs);
+  });
+
   it("tool_status start 暴露 activeTool，end 后清除", async () => {
     let release;
     const stream = vi.fn(async (sid, message, { onEvent }) => {

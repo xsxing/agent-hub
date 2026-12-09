@@ -88,6 +88,31 @@ export function useFileMention({ draft, textarea } = {}) {
     return result;
   }
 
+  /**
+   * 选中会话：把当前 `@query` 替换为 `@session:<id> `，关闭 picker 并恢复光标。
+   * @param {{sessionId?: string, session_id?: string, id?: string}} session
+   */
+  async function selectSession(session) {
+    const id =
+      session &&
+      (session.sessionId || session.session_id || session.id || "");
+    if (typeof id !== "string" || !id) return null;
+    const value = asText(draft && draft.value);
+    const target = range.value || { start: value.length, end: value.length };
+    const result = insertMention(value, target, `session:${id}`);
+    if (draft && typeof draft === "object" && "value" in draft) {
+      draft.value = result.value;
+    }
+    closePicker();
+    await nextTick();
+    const element = resolveTextarea(textarea);
+    if (element) {
+      element.focus();
+      element.setSelectionRange(result.cursor, result.cursor);
+    }
+    return result;
+  }
+
   /** 发送前提取引用；不传 value 时使用当前草稿。 */
   function extractRefs(value) {
     const source =
@@ -103,6 +128,7 @@ export function useFileMention({ draft, textarea } = {}) {
     range,
     handleInput,
     selectFile,
+    selectSession,
     closePicker,
     extractRefs,
   };

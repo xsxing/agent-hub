@@ -55,6 +55,7 @@ async def test_append_and_list_messages_ordered(agent_db):
         "reasoning",
         "skills",
         "suggested_actions",
+        "session_refs",
         "created_at",
     }
     assert all(r["session_id"] == sid for r in rows)
@@ -86,6 +87,21 @@ async def test_append_and_list_message_skills_snapshot(agent_db):
     # 用户消息保留本轮快照；助手消息不重复落库；旧调用方不传 skills 时为 NULL。
     assert rows[0]["skills"] == snapshot
     assert rows[1]["skills"] is None
+
+
+async def test_append_and_list_message_session_refs_snapshot(agent_db):
+    sid = await _create_session(agent_db, 7, "chat")
+    snapshot = [
+        {"session_id": "sess-1", "title": "目标公司调研"},
+        {"session_id": "sess-2", "title": "面试复盘"},
+    ]
+    await append_message(sid, "user", "参考这两个会话", session=agent_db, session_refs=snapshot)
+    await append_message(sid, "assistant", "好的", session=agent_db)
+
+    rows = await list_messages(sid, session=agent_db)
+    # 用户消息保留引用快照；助手消息与旧调用方不传时为 NULL。
+    assert rows[0]["session_refs"] == snapshot
+    assert rows[1]["session_refs"] is None
 
 
 async def test_append_and_list_message_suggested_actions(agent_db):
@@ -122,6 +138,21 @@ async def test_messages_suggested_actions_column_migrated(agent_db):
     row = result.first()
     assert row is not None
     assert row[0] == "YES"  # 可空：旧消息不回填
+    assert row[1] == "jsonb"
+
+
+async def test_messages_session_refs_column_migrated(agent_db):
+    from sqlalchemy import text
+
+    result = await agent_db.execute(
+        text(
+            "SELECT is_nullable, data_type FROM information_schema.columns "
+            "WHERE table_name = 'messages' AND column_name = 'session_refs'"
+        )
+    )
+    row = result.first()
+    assert row is not None
+    assert row[0] == "YES"  # 可空：旧消息不回填，读取侧按无快照处理
     assert row[1] == "jsonb"
 
 

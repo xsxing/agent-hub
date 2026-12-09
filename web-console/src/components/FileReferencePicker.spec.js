@@ -143,4 +143,65 @@ describe("FileReferencePicker", () => {
     expect(wrapper.find(".file-picker").exists()).toBe(false);
     expect(listWorkspaceFiles).not.toHaveBeenCalled();
   });
+
+  it("lists workspace sessions in the 会话 tab and excludes the current session", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    const sessions = [
+      { sessionId: "s1", agent: "chat", title: "当前会话", updatedAt: "2026-12-09T10:00:00Z" },
+      { sessionId: "s2", agent: "chat", title: "目标公司调研", updatedAt: "2026-12-09T11:00:00Z" },
+      { sessionId: "s3", agent: "resume", title: "简历初稿", updatedAt: "2026-12-08T11:00:00Z" },
+    ];
+    const wrapper = mountPicker({ sessions, currentSessionId: "s1" });
+    await flushPromises();
+
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+
+    const rows = wrapper.findAll(".picker-row.session");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].text()).toContain("目标公司调研");
+    expect(rows[0].text()).toContain("聊天");
+    expect(rows[1].text()).toContain("简历初稿");
+    expect(rows[1].text()).toContain("简历");
+    expect(wrapper.text()).not.toContain("当前会话");
+  });
+
+  it("emits select-session when a session is chosen", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    const sessions = [
+      { sessionId: "s2", agent: "chat", title: "目标公司调研", updatedAt: "2026-12-09T11:00:00Z" },
+    ];
+    const wrapper = mountPicker({ sessions, currentSessionId: "s1" });
+    await flushPromises();
+
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+    await wrapper.find(".picker-row.session").trigger("click");
+
+    expect(wrapper.emitted("select-session")).toEqual([[sessions[0]]]);
+  });
+
+  it("filters sessions by title and agent", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    const sessions = [
+      { sessionId: "s2", agent: "chat", title: "目标公司调研", updatedAt: "" },
+      { sessionId: "s3", agent: "resume", title: "简历初稿", updatedAt: "" },
+    ];
+    const wrapper = mountPicker({ sessions, query: "调研" });
+    await flushPromises();
+
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+
+    const rows = wrapper.findAll(".picker-row.session");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].text()).toContain("目标公司调研");
+  });
+
+  it("shows a no-session state in the 会话 tab", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    const wrapper = mountPicker({ sessions: [], currentSessionId: "s1" });
+    await flushPromises();
+
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+
+    expect(wrapper.find(".picker-hint").text()).toContain("暂无可引用的会话");
+  });
 });

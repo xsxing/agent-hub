@@ -106,6 +106,7 @@ async def append_message(
     reasoning: str | None = None,
     skills: list[dict] | None = None,
     suggested_actions: list[dict] | None = None,
+    session_refs: list[dict] | None = None,
 ) -> None:
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。
 
@@ -114,6 +115,8 @@ async def append_message(
     旧消息与不关心快照的调用方保持兼容。
     ``suggested_actions`` 是 completed 助手消息的建议动作
     ``[{action, label, message}]``；不传或非 completed 的消息写 NULL。
+    ``session_refs`` 是用户消息的会话引用快照 ``[{session_id, title}]``；
+    不传则写 NULL，旧消息与不关心快照的调用方保持兼容。
     同时刷新 ``sessions.updated_at``：工作区会话列表按最近活动排序。
     """
     if role not in ROLES:
@@ -127,6 +130,7 @@ async def append_message(
                 reasoning=reasoning,
                 skills=skills,
                 suggested_actions=suggested_actions,
+                session_refs=session_refs,
             )
         )
         await db.execute(

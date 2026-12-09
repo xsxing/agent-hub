@@ -139,6 +139,26 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     return error && error.message ? error.message : fallback;
   }
 
+  function normalizeSessionRefs(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const refs = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const id =
+        typeof item.session_id === "string"
+          ? item.session_id
+          : typeof item.sessionId === "string"
+            ? item.sessionId
+            : "";
+      const title = typeof item.title === "string" ? item.title : "";
+      if (!id || !title || seen.has(id)) continue;
+      seen.add(id);
+      refs.push({ session_id: id, title });
+    }
+    return refs;
+  }
+
   function mapHistory(history) {
     let pendingText = "";
     let pendingSkills = [];
@@ -157,6 +177,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           content,
           reasoning,
           skills,
+          sessionRefs: normalizeSessionRefs(m && m.session_refs),
           suggestedActions: [],
           created_at: m && m.created_at,
         };
@@ -672,7 +693,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * `displayText` 只影响界面气泡与落库展示（例如保留 `/skill-name`），
    * 请求仍发送剥离命令后的 `text`。
    */
-  async function sendUserMessage(text, { displayText, skills } = {}) {
+  async function sendUserMessage(text, { displayText, skills, sessionRefs } = {}) {
     const trimmed = text.trim();
     if (!trimmed || busy.value) return;
     const display =
@@ -680,11 +701,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         ? displayText.trim()
         : trimmed;
     const snapshot = normalizeSkillSnapshot(skills);
+    const sessionSnapshot = normalizeSessionRefs(sessionRefs);
     if (typeof stream === "function") {
-      await sendUserMessageStreaming(trimmed, display, snapshot);
+      await sendUserMessageStreaming(trimmed, display, snapshot, sessionSnapshot);
       return;
     }
-    await sendUserMessageSync(trimmed, display, snapshot);
+    await sendUserMessageSync(trimmed, display, snapshot, sessionSnapshot);
   }
 
   /**
@@ -694,15 +716,26 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * - approval / done / error 终止并按既有 run 结果语义收尾；
    * - 首个文本前 404 且存在本地 session 时清空并重试一次（不带 session_id）。
    */
-  async function sendUserMessageStreaming(trimmed, display = trimmed, skills = []) {
+  async function sendUserMessageStreaming(
+    trimmed,
+    display = trimmed,
+    skills = [],
+    sessionRefs = []
+  ) {
     let gen = generation;
     const snapshot = normalizeSkillSnapshot(skills);
+    const sessionSnapshot = normalizeSessionRefs(sessionRefs);
     const turnSkills = resolveTurnSkills(display, snapshot);
     errorMessage.value = "";
     suggestedActions.value = [];
     activeTool.value = null;
     sending.value = true;
-    messages.value.push({ role: "user", content: display, skills: snapshot });
+    messages.value.push({
+      role: "user",
+      content: display,
+      skills: snapshot,
+      sessionRefs: sessionSnapshot,
+    });
     let assistant = {
       role: "assistant",
       content: "",
@@ -746,7 +779,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             turnSkills,
             streaming: true,
           };
-          messages.value.push({ role: "user", content: display, skills: snapshot });
+          messages.value.push({
+            role: "user",
+            content: display,
+            skills: snapshot,
+            sessionRefs: sessionSnapshot,
+          });
           messages.value.push(assistant);
           record = beginStream();
           terminal = await consumeStream("", trimmed, assistant, record, gen);
@@ -825,12 +863,23 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   }
 
   /** 同步发送（未注入 stream 时的既有路径）。 */
-  async function sendUserMessageSync(trimmed, display = trimmed, skills = []) {
+  async function sendUserMessageSync(
+    trimmed,
+    display = trimmed,
+    skills = [],
+    sessionRefs = []
+  ) {
     let gen = generation;
     const snapshot = normalizeSkillSnapshot(skills);
+    const sessionSnapshot = normalizeSessionRefs(sessionRefs);
     errorMessage.value = "";
     sending.value = true;
-    messages.value.push({ role: "user", content: display, skills: snapshot });
+    messages.value.push({
+      role: "user",
+      content: display,
+      skills: snapshot,
+      sessionRefs: sessionSnapshot,
+    });
     try {
       let data;
       try {
@@ -841,7 +890,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）。
         clear();
         gen = generation;
-        messages.value.push({ role: "user", content: display, skills: snapshot });
+        messages.value.push({
+          role: "user",
+          content: display,
+          skills: snapshot,
+          sessionRefs: sessionSnapshot,
+        });
         data = await send("", trimmed);
       }
       if (gen !== generation) return; // 迟到的响应：丢弃，不写界面与存储

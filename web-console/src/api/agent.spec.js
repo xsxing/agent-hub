@@ -43,6 +43,24 @@ describe("buildChatBody", () => {
     });
   });
 
+  it("forwards session_refs when provided", () => {
+    expect(
+      buildChatBody("s-1", "参考这个会话", {
+        session_refs: ["session-1"],
+      })
+    ).toEqual({
+      session_id: "s-1",
+      message: "参考这个会话",
+      session_refs: ["session-1"],
+    });
+  });
+
+  it("omits empty session_refs", () => {
+    expect(buildChatBody("", "你好", { session_refs: [] })).toEqual({
+      message: "你好",
+    });
+  });
+
   it("forwards display_message without changing the model message", () => {
     expect(
       buildChatBody("s-1", "怎么退款", {

@@ -89,6 +89,12 @@ class Settings:
     file_ref_max_bytes: int = 65536
     file_ref_total_bytes: int = 131072
 
+    # 会话引用：引用会话数、单会话消息条数、单会话/总字符预算
+    session_ref_max_sessions: int = 3
+    session_ref_max_messages: int = 12
+    session_ref_max_chars: int = 4000
+    session_ref_total_chars: int = 8000
+
     # 可信图片来源：签名密钥、URL 有效期与单图/附件总量限制
     asset_signing_key: str = ""
     asset_url_ttl: int = 600
@@ -250,6 +256,18 @@ class Settings:
             ),
             file_ref_total_bytes=_env_int(
                 "AGENT_FILE_REF_TOTAL_BYTES", cls.file_ref_total_bytes, minimum=1
+            ),
+            session_ref_max_sessions=_env_int(
+                "AGENT_SESSION_REF_MAX_SESSIONS", cls.session_ref_max_sessions, minimum=1
+            ),
+            session_ref_max_messages=_env_int(
+                "AGENT_SESSION_REF_MAX_MESSAGES", cls.session_ref_max_messages, minimum=1
+            ),
+            session_ref_max_chars=_env_int(
+                "AGENT_SESSION_REF_MAX_CHARS", cls.session_ref_max_chars, minimum=1
+            ),
+            session_ref_total_chars=_env_int(
+                "AGENT_SESSION_REF_TOTAL_CHARS", cls.session_ref_total_chars, minimum=1
             ),
             asset_signing_key=asset_signing_key,
             asset_url_ttl=_env_int(

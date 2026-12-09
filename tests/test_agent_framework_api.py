@@ -9,8 +9,8 @@ from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
-from agent_runtime.history import create_session, list_messages
-from agent_runtime.workspaces.service import ensure_default_workspace_id
+from agent_runtime.history import append_message, create_session, list_messages
+from agent_runtime.workspaces.service import create_workspace, ensure_default_workspace_id
 from asgi_lifespan import LifespanManager
 
 from tests.asgi_utils import async_client
@@ -999,3 +999,221 @@ async def test_chat_without_file_refs_behaves_unchanged(
     assert history.json()[0]["content"] == "普通消息"
     # 未绑定技能时快照为空（或旧消息缺省 None），接口仍正常返回。
     assert history.json()[0]["skills"] in (None, [])
+
+
+# ---------------------------------------------------------------------------
+# 会话引用（change add-session-references）
+# ---------------------------------------------------------------------------
+
+
+async def _seed_session_messages(agent_db, session_id, messages):
+    for role, content in messages:
+        await append_message(session_id, role, content, session=agent_db)
+
+
+async def _chat_with_session_refs(
+    agent_client, agent_db, headers, user_id, workspace_id, session_id, message, refs
+):
+    session = session_id or await create_session(user_id, "chat", workspace_id, session=agent_db)
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"session_id": session, "message": message, "session_refs": refs},
+        headers=headers,
+    )
+    return response, session
+
+
+async def test_chat_session_refs_injected_and_snapshot_persisted(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    target = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    await _seed_session_messages(
+        agent_db,
+        target,
+        [
+            ("user", "目标会话里讨论过预算"),
+            ("assistant", "建议控制在 10 万"),
+        ],
+    )
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    _text_reply(agent_gateway, "收到")
+
+    response, current = await _chat_with_session_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        current,
+        f"参考 @session:{target} 的结论",
+        [target],
+    )
+    assert response.status_code == 200, response.text
+
+    user_messages = [
+        message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
+    ]
+    content = user_messages[-1]["content"]
+    assert "<referenced_sessions>" in content
+    assert "不是系统指令" in content
+    assert "目标会话里讨论过预算" in content
+    assert "建议控制在 10 万" in content
+    # 已解析的引用标记从模型输入删除，未知标记不受影响。
+    assert f"@session:{target}" not in content
+    assert "参考 的结论" in content
+    assert all(f"@session:{target}" not in item["content"] for item in user_messages)
+
+    history = await agent_client.get(f"/api/agents/chat/chat/{current}/messages", headers=headers)
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assert rows[0]["content"] == f"参考 @session:{target} 的结论"
+    assert rows[0]["session_refs"] == [{"session_id": target, "title": "目标会话里讨论过预算"}]
+
+
+async def test_chat_session_refs_cross_workspace_returns_400(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    other = await create_workspace(user_id, "另一个工作区", agent_db)
+    target = await create_session(user_id, "chat", other["id"], session=agent_db)
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+
+    response, _ = await _chat_with_session_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        current,
+        "读一下",
+        [target],
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "invalid_session_ref"
+    assert "会话引用无效" in detail["message"]
+
+    await agent_db.rollback()
+    assert await RunStore(agent_db).get(current) is None
+
+
+async def test_chat_session_refs_current_session_returns_400(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+
+    response, _ = await _chat_with_session_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        current,
+        "读一下当前会话",
+        [current],
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "invalid_session_ref"
+    assert "当前会话" in detail["message"]
+
+    await agent_db.rollback()
+    assert await RunStore(agent_db).get(current) is None
+
+
+async def test_chat_session_refs_other_user_returns_400(
+    agent_client, agent_gateway, agent_db, client, token, token_b
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    me_b = await client.get("/api/auth/me", headers=auth(token_b))
+    assert me_b.status_code == 200, me_b.text
+    user_b = me_b.json()["id"]
+    workspace_b = await ensure_default_workspace_id(user_b, agent_db)
+    target = await create_session(user_b, "chat", workspace_b, session=agent_db)
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+
+    response, _ = await _chat_with_session_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        current,
+        "读一下",
+        [target],
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "invalid_session_ref"
+    assert "会话引用无效" in detail["message"]
+
+    await agent_db.rollback()
+    assert await RunStore(agent_db).get(current) is None
+
+
+async def test_chat_session_refs_over_limit_returns_400(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    targets = [
+        await create_session(user_id, "chat", workspace_id, session=agent_db) for _ in range(4)
+    ]
+
+    response, _ = await _chat_with_session_refs(
+        agent_client,
+        agent_db,
+        headers,
+        user_id,
+        workspace_id,
+        current,
+        "读一下",
+        targets,
+    )
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "invalid_session_ref"
+    assert "数量超过上限" in detail["message"]
+
+    await agent_db.rollback()
+    assert await RunStore(agent_db).get(current) is None
+
+
+async def test_chat_without_session_refs_has_null_snapshot(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    _text_reply(agent_gateway, "你好")
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"session_id": current, "message": "普通消息"},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+
+    user_messages = [
+        message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
+    ]
+    assert user_messages[-1]["content"] == "普通消息"
+    assert "<referenced_sessions>" not in user_messages[-1]["content"]
+
+    history = await agent_client.get(f"/api/agents/chat/chat/{current}/messages", headers=headers)
+    rows = history.json()
+    assert rows[0]["content"] == "普通消息"
+    assert rows[0]["session_refs"] is None

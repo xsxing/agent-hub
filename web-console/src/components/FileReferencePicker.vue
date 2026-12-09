@@ -13,9 +13,13 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   workspaceId: { type: String, default: "" },
   query: { type: String, default: "" },
+  // 当前工作区所有会话（含 agent 与标题），用于「会话」tab。
+  sessions: { type: Array, default: () => [] },
+  currentSessionId: { type: String, default: "" },
 });
 
-const emit = defineEmits(["select", "close"]);
+const emit = defineEmits(["select", "select-session", "close"]);
+const tab = ref("files");
 
 const entries = ref([]);
 const currentPath = ref("");
@@ -96,12 +100,12 @@ async function load(path) {
 }
 
 watch(
-  () => [props.open, props.workspaceId],
-  ([open]) => {
-    // 关闭时让在途请求作废；再次打开重新从根目录加载。
+  () => [props.open, props.workspaceId, tab.value],
+  ([open, , currentTab]) => {
+    // 关闭或切到会话 tab 时让在途文件请求作废；文件 tab 重新打开时从根目录加载。
     requestToken += 1;
     loading.value = false;
-    if (!open) return;
+    if (!open || currentTab !== "files") return;
     entries.value = [];
     currentPath.value = "";
     error.value = "";
@@ -150,6 +154,49 @@ function pick(entry) {
   if (!entry || entry.isDir) return;
   emit("select", entry.path);
 }
+
+function agentLabel(agent) {
+  if (agent === "chat") return "聊天";
+  if (agent === "resume") return "简历";
+  return agent || "助手";
+}
+
+function agentClass(agent) {
+  if (agent === "chat") return "chat";
+  if (agent === "resume") return "resume";
+  return "agent";
+}
+
+function formatTime(value) {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const availableSessions = computed(() =>
+  (Array.isArray(props.sessions) ? props.sessions : []).filter(
+    (session) =>
+      session && session.sessionId !== props.currentSessionId
+  )
+);
+
+const filteredSessions = computed(() => {
+  const query = normalizedQuery.value;
+  if (!query) return availableSessions.value;
+  return availableSessions.value.filter((session) => {
+    const title = String(session.title || "").toLowerCase();
+    const agent = agentLabel(session.agent).toLowerCase();
+    const rawAgent = String(session.agent || "").toLowerCase();
+    return title.includes(query) || agent.includes(query) || rawAgent.includes(query);
+  });
+});
+
+function pickSession(session) {
+  if (!session) return;
+  emit("select-session", session);
+}
 </script>
 
 <template>
@@ -157,10 +204,10 @@ function pick(entry) {
     v-if="open"
     class="file-picker"
     role="dialog"
-    aria-label="文件引用"
+    aria-label="引用选择器"
   >
     <header class="picker-head">
-      <nav class="breadcrumb" aria-label="目录路径">
+      <nav v-if="tab === 'files'" class="breadcrumb" aria-label="目录路径">
         <button type="button" @mousedown.prevent @click="navigate('')">
           根目录
         </button>
@@ -175,10 +222,11 @@ function pick(entry) {
           </button>
         </template>
       </nav>
+      <span v-else class="picker-title">引用会话</span>
       <button
         type="button"
         class="picker-close"
-        aria-label="关闭文件选择器"
+        aria-label="关闭引用选择器"
         @mousedown.prevent
         @click="emit('close')"
       >
@@ -186,53 +234,112 @@ function pick(entry) {
       </button>
     </header>
 
-    <div class="picker-body">
-      <div v-if="!workspaceId" class="picker-hint">
-        当前没有工作区，无法引用文件。
-      </div>
-      <div v-else-if="loading" class="picker-hint">文件加载中…</div>
-      <div v-else-if="error" class="picker-error" role="alert">
-        <span>{{ error }}</span>
-        <button type="button" class="retry" @click="reload">重试</button>
-      </div>
-      <div v-else-if="entries.length === 0" class="picker-hint">
-        此目录为空。
-      </div>
-      <div v-else-if="filteredEntries.length === 0" class="picker-hint">
-        没有匹配的文件。
-      </div>
-      <ul v-else class="picker-list">
-        <li
-          v-for="entry in filteredEntries"
-          :key="entry.path"
-          class="picker-item"
-        >
-          <button
-            v-if="entry.isDir"
-            type="button"
-            class="picker-row dir"
-            @mousedown.prevent
-            @click="navigate(entry.path)"
-          >
-            <span class="kind">目录</span>
-            <span class="name">{{ entry.name }}</span>
-            <span class="go">进入</span>
-          </button>
-          <button
-            v-else
-            type="button"
-            class="picker-row"
-            @mousedown.prevent
-            @click="pick(entry)"
-          >
-            <span class="kind">文件</span>
-            <span class="name">{{ entry.name }}</span>
-          </button>
-        </li>
-      </ul>
+    <div class="picker-tabs" role="tablist" aria-label="引用类型">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="tab === 'files'"
+        :class="{ active: tab === 'files' }"
+        @mousedown.prevent
+        @click="tab = 'files'"
+      >
+        文件
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="tab === 'sessions'"
+        :class="{ active: tab === 'sessions' }"
+        @mousedown.prevent
+        @click="tab = 'sessions'"
+      >
+        会话
+      </button>
     </div>
 
-    <footer class="picker-foot">
+    <div class="picker-body">
+      <template v-if="tab === 'files'">
+        <div v-if="!workspaceId" class="picker-hint">
+          当前没有工作区，无法引用文件。
+        </div>
+        <div v-else-if="loading" class="picker-hint">文件加载中…</div>
+        <div v-else-if="error" class="picker-error" role="alert">
+          <span>{{ error }}</span>
+          <button type="button" class="retry" @click="reload">重试</button>
+        </div>
+        <div v-else-if="entries.length === 0" class="picker-hint">
+          此目录为空。
+        </div>
+        <div v-else-if="filteredEntries.length === 0" class="picker-hint">
+          没有匹配的文件。
+        </div>
+        <ul v-else class="picker-list">
+          <li
+            v-for="entry in filteredEntries"
+            :key="entry.path"
+            class="picker-item"
+          >
+            <button
+              v-if="entry.isDir"
+              type="button"
+              class="picker-row dir"
+              @mousedown.prevent
+              @click="navigate(entry.path)"
+            >
+              <span class="kind">目录</span>
+              <span class="name">{{ entry.name }}</span>
+              <span class="go">进入</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="picker-row"
+              @mousedown.prevent
+              @click="pick(entry)"
+            >
+              <span class="kind">文件</span>
+              <span class="name">{{ entry.name }}</span>
+            </button>
+          </li>
+        </ul>
+      </template>
+
+      <template v-else>
+        <div v-if="!workspaceId" class="picker-hint">
+          当前没有工作区，无法引用会话。
+        </div>
+        <div v-else-if="availableSessions.length === 0" class="picker-hint">
+          暂无可引用的会话。
+        </div>
+        <div v-else-if="filteredSessions.length === 0" class="picker-hint">
+          没有匹配的会话。
+        </div>
+        <ul v-else class="picker-list">
+          <li
+            v-for="session in filteredSessions"
+            :key="session.sessionId"
+            class="picker-item"
+          >
+            <button
+              type="button"
+              class="picker-row session"
+              @mousedown.prevent
+              @click="pickSession(session)"
+            >
+              <span class="kind" :class="agentClass(session.agent)">
+                {{ agentLabel(session.agent) }}
+              </span>
+              <span class="name">{{ session.title }}</span>
+              <span class="go">
+                {{ formatTime(session.updatedAt || session.createdAt) }}
+              </span>
+            </button>
+          </li>
+        </ul>
+      </template>
+    </div>
+
+    <footer v-if="tab === 'files'" class="picker-foot">
       <span class="count">
         {{ filteredEntries.length }} 项
         <template v-if="normalizedQuery">
@@ -250,8 +357,11 @@ function pick(entry) {
         上一级
       </button>
     </footer>
+    <footer v-else class="picker-foot">
+      <span class="count">{{ filteredSessions.length }} 项</span>
+    </footer>
 
-    <div v-if="truncated" class="picker-truncated">
+    <div v-if="tab === 'files' && truncated" class="picker-truncated">
       当前目录条目过多，仅显示部分内容。
     </div>
   </div>
@@ -325,6 +435,36 @@ function pick(entry) {
 
 .picker-close:hover {
   color: #3370ff;
+}
+
+.picker-title {
+  color: #5b6472;
+  font-size: 12px;
+}
+
+.picker-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid #eef0f3;
+  background: #fafbfc;
+}
+
+.picker-tabs button {
+  flex: 1;
+  padding: 4px 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #8a919f;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.picker-tabs button.active {
+  border-bottom-color: #3370ff;
+  color: #1f2329;
+  font-weight: 600;
 }
 
 .picker-body {
@@ -404,6 +544,21 @@ function pick(entry) {
 .picker-row.dir .kind {
   background: #eef2ff;
   color: #4338ca;
+}
+
+.picker-row .kind.chat {
+  background: #eef2ff;
+  color: #4338ca;
+}
+
+.picker-row .kind.resume {
+  background: #ecfdf3;
+  color: #027a48;
+}
+
+.picker-row .kind.agent {
+  background: #fef3c7;
+  color: #92400e;
 }
 
 .picker-row .name {
