@@ -51,11 +51,22 @@ export function deleteKbDocument(kbId, documentId) {
   );
 }
 
-/** POST /api/knowledge/search → { chunks: [...] }（按相似度降序） */
-export function searchKnowledge({ kbIds, query, topK = 5 } = {}) {
+/**
+ * POST /api/knowledge/search → { query, chunks: [...], retrieval: {...} }
+ * `chunks` 按最终排序分降序，每个片段带 `score`（0-1），并可能带可空的
+ * `vector_score` / `lexical_score` / `rerank_score`；
+ * `retrieval` 为 `{mode, rerank, score_kind, exhaustive, candidates}`。
+ * `candidate_limit` 为每腿候选数（1-100，默认 20）。
+ */
+export function searchKnowledge({ kbIds, query, topK = 5, candidateLimit = 20 } = {}) {
   return request("/api/knowledge/search", {
     method: "POST",
-    body: { kb_ids: kbIds, query, top_k: topK },
+    body: {
+      kb_ids: kbIds,
+      query,
+      top_k: topK,
+      candidate_limit: candidateLimit,
+    },
   });
 }
 

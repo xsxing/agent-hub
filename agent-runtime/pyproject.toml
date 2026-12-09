@@ -30,6 +30,7 @@ dependencies = [
     "langmem>=0.0.30",
     "psycopg[binary]>=3.3.9",
     "cryptography==50.0.2",
+    "jieba==0.42.1",
 ]
 
 [build-system]

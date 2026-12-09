@@ -48,7 +48,9 @@ def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None =
     return value
 
 
-def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+def _env_float(
+    name: str, default: float, *, minimum: float = 0.0, maximum: float | None = None
+) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -58,6 +60,8 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
         raise ConfigError(f"{name} 必须是数字，收到 {raw!r}") from None
     if value < minimum:
         raise ConfigError(f"{name} 必须 >= {minimum}，收到 {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{name} 必须 <= {maximum}，收到 {value}")
     return value
 
 
@@ -123,6 +127,22 @@ class Settings:
     kb_search_top_k: int = 5
     kb_search_min_score: float = 0.2
 
+    # 混合检索：向量腿 + 全文腿的候选数与 RRF、候选配额与穷举重排阈值
+    kb_hybrid_enabled: bool = True
+    kb_hybrid_candidates: int = 20
+    kb_rrf_k: int = 60
+    kb_query_top_tokens: int = 32
+    kb_max_chunks_per_document: int = 3
+    kb_max_chunks_per_heading: int = 2
+    kb_exhaustive_rerank_max_chunks: int = 0
+
+    # 可选重排服务：tei / infinity；base_url 为空表示不重排
+    rerank_provider: str = "tei"
+    rerank_base_url: str = ""
+    rerank_model: str = "BAAI/bge-reranker-v2-m3"
+    rerank_timeout: int = 15
+    rerank_min_score: float = 0.0
+
     # 异步入库任务
     kb_batch_max_files: int = 10
     kb_batch_max_bytes: int = 20 * 1024 * 1024
@@ -168,6 +188,12 @@ class Settings:
             raise ConfigError(
                 "AGENT_WEB_SEARCH_PROVIDER 只能是 auto/deepseek/tavily，"
                 f"收到 {web_search_provider!r}"
+            )
+
+        rerank_provider = _env_str("AGENT_RERANK_PROVIDER", cls.rerank_provider).strip().lower()
+        if rerank_provider not in ("tei", "infinity"):
+            raise ConfigError(
+                f"AGENT_RERANK_PROVIDER 只能是 tei/infinity，收到 {rerank_provider!r}"
             )
         web_search_count = _env_int(
             "AGENT_WEB_SEARCH_COUNT",
@@ -263,6 +289,45 @@ class Settings:
             kb_chunk_overlap=_env_int("AGENT_KB_CHUNK_OVERLAP", cls.kb_chunk_overlap, minimum=0),
             kb_search_top_k=_env_int("AGENT_KB_SEARCH_TOP_K", cls.kb_search_top_k),
             kb_search_min_score=_env_float("AGENT_KB_SEARCH_MIN_SCORE", cls.kb_search_min_score),
+            kb_hybrid_enabled=_env_bool("AGENT_KB_HYBRID_ENABLED", cls.kb_hybrid_enabled),
+            kb_hybrid_candidates=_env_int(
+                "AGENT_KB_HYBRID_CANDIDATES",
+                cls.kb_hybrid_candidates,
+                minimum=1,
+                maximum=100,
+            ),
+            kb_rrf_k=_env_int("AGENT_KB_RRF_K", cls.kb_rrf_k, minimum=1),
+            kb_query_top_tokens=_env_int(
+                "AGENT_KB_QUERY_TOP_TOKENS",
+                cls.kb_query_top_tokens,
+                minimum=1,
+                maximum=64,
+            ),
+            kb_max_chunks_per_document=_env_int(
+                "AGENT_KB_MAX_CHUNKS_PER_DOCUMENT",
+                cls.kb_max_chunks_per_document,
+                minimum=0,
+            ),
+            kb_max_chunks_per_heading=_env_int(
+                "AGENT_KB_MAX_CHUNKS_PER_HEADING",
+                cls.kb_max_chunks_per_heading,
+                minimum=0,
+            ),
+            kb_exhaustive_rerank_max_chunks=_env_int(
+                "AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS",
+                cls.kb_exhaustive_rerank_max_chunks,
+                minimum=0,
+            ),
+            rerank_provider=rerank_provider,
+            rerank_base_url=_env_str("AGENT_RERANK_BASE_URL", cls.rerank_base_url),
+            rerank_model=_env_str("AGENT_RERANK_MODEL", cls.rerank_model),
+            rerank_timeout=_env_int("AGENT_RERANK_TIMEOUT", cls.rerank_timeout, minimum=1),
+            rerank_min_score=_env_float(
+                "AGENT_RERANK_MIN_SCORE",
+                cls.rerank_min_score,
+                minimum=0.0,
+                maximum=1.0,
+            ),
             kb_batch_max_files=_env_int("AGENT_KB_BATCH_MAX_FILES", cls.kb_batch_max_files),
             kb_batch_max_bytes=_env_int("AGENT_KB_BATCH_MAX_BYTES", cls.kb_batch_max_bytes),
             kb_worker_poll_seconds=_env_int(

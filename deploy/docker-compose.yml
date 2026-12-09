@@ -53,7 +53,17 @@ services:
         condition: service_healthy
     restart: "no"
 
-  # 一次性服务：把Agent Runtime的库迁移到 head，成功结束后 agent-runtime 才启动
+  # 一次性服务：把Agent Runtime的库迁移到 head，成功结束后 agent-runtime 才启动。
+  #
+  # ⚠ 破坏性升级（add-kb-hybrid-rerank）：本迁移会 TRUNCATE kb_chunks / kb_documents /
+  # kb_jobs（清空知识库文档、切块与入库任务，保留 knowledge_bases 与
+  # session_knowledge_bases），并给 kb_chunks 增加 search_text / tokenizer_version 列与
+  # GIN/btree 索引。升级顺序必须是：
+  #   1) 先停旧的 agent-runtime 与 kb-worker，避免旧 worker 在迁移窗口写入没有新列内容的切块；
+  #   2) 再运行本迁移；
+  #   3) 最后启动新服务，并重新上传知识库文档（旧文档不会自动回填）。
+  # 仅适用于测试数据可清空的环境；需要保留真实数据时不要执行。全新测试环境也可以直接
+  # `docker compose down -v` 后重新启动。
   migrate-agent-runtime:
     image: agent-hub-agent-runtime:local
     build:
@@ -181,6 +191,23 @@ services:
       AGENT_EMBEDDING_DIM: ${AGENT_EMBEDDING_DIM:-1024}
       AGENT_EMBEDDING_TIMEOUT: ${AGENT_EMBEDDING_TIMEOUT:-180}
       AGENT_EMBEDDING_BATCH_SIZE: ${AGENT_EMBEDDING_BATCH_SIZE:-32}
+      # 混合检索（jieba 词法腿 + 向量腿 + RRF）与可选重排。混合检索默认开启；
+      # 重排地址为空时跳过重排。详见 docs/operations.md 与
+      # openspec/changes/add-kb-hybrid-rerank/。
+      AGENT_KB_HYBRID_ENABLED: ${AGENT_KB_HYBRID_ENABLED:-true}
+      AGENT_KB_HYBRID_CANDIDATES: ${AGENT_KB_HYBRID_CANDIDATES:-20}
+      AGENT_KB_RRF_K: ${AGENT_KB_RRF_K:-60}
+      AGENT_KB_QUERY_TOP_TOKENS: ${AGENT_KB_QUERY_TOP_TOKENS:-32}
+      AGENT_KB_MAX_CHUNKS_PER_DOCUMENT: ${AGENT_KB_MAX_CHUNKS_PER_DOCUMENT:-3}
+      AGENT_KB_MAX_CHUNKS_PER_HEADING: ${AGENT_KB_MAX_CHUNKS_PER_HEADING:-2}
+      AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS: ${AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS:-0}
+      # 重排服务（docker-compose.embedding.yml 的 rerank，容器内 http://rerank:80）；
+      # 为空 = 不重排，检索仍返回混合召回结果。
+      AGENT_RERANK_PROVIDER: ${AGENT_RERANK_PROVIDER:-tei}
+      AGENT_RERANK_BASE_URL: ${AGENT_RERANK_BASE_URL:-}
+      AGENT_RERANK_MODEL: ${AGENT_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      AGENT_RERANK_TIMEOUT: ${AGENT_RERANK_TIMEOUT:-15}
+      AGENT_RERANK_MIN_SCORE: ${AGENT_RERANK_MIN_SCORE:-0.0}
       AGENT_KB_MAX_DOCUMENT_BYTES: ${AGENT_KB_MAX_DOCUMENT_BYTES:-20971520}
       AGENT_KB_MAX_CHUNKS: ${AGENT_KB_MAX_CHUNKS:-5000}
       AGENT_KB_PDF_MAX_PAGES: ${AGENT_KB_PDF_MAX_PAGES:-500}
@@ -235,6 +262,23 @@ services:
       AGENT_EMBEDDING_DIM: ${AGENT_EMBEDDING_DIM:-1024}
       AGENT_EMBEDDING_TIMEOUT: ${AGENT_EMBEDDING_TIMEOUT:-180}
       AGENT_EMBEDDING_BATCH_SIZE: ${AGENT_EMBEDDING_BATCH_SIZE:-32}
+      # 混合检索（jieba 词法腿 + 向量腿 + RRF）与可选重排。混合检索默认开启；
+      # 重排地址为空时跳过重排。详见 docs/operations.md 与
+      # openspec/changes/add-kb-hybrid-rerank/。
+      AGENT_KB_HYBRID_ENABLED: ${AGENT_KB_HYBRID_ENABLED:-true}
+      AGENT_KB_HYBRID_CANDIDATES: ${AGENT_KB_HYBRID_CANDIDATES:-20}
+      AGENT_KB_RRF_K: ${AGENT_KB_RRF_K:-60}
+      AGENT_KB_QUERY_TOP_TOKENS: ${AGENT_KB_QUERY_TOP_TOKENS:-32}
+      AGENT_KB_MAX_CHUNKS_PER_DOCUMENT: ${AGENT_KB_MAX_CHUNKS_PER_DOCUMENT:-3}
+      AGENT_KB_MAX_CHUNKS_PER_HEADING: ${AGENT_KB_MAX_CHUNKS_PER_HEADING:-2}
+      AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS: ${AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS:-0}
+      # 重排服务（docker-compose.embedding.yml 的 rerank，容器内 http://rerank:80）；
+      # 为空 = 不重排，检索仍返回混合召回结果。
+      AGENT_RERANK_PROVIDER: ${AGENT_RERANK_PROVIDER:-tei}
+      AGENT_RERANK_BASE_URL: ${AGENT_RERANK_BASE_URL:-}
+      AGENT_RERANK_MODEL: ${AGENT_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      AGENT_RERANK_TIMEOUT: ${AGENT_RERANK_TIMEOUT:-15}
+      AGENT_RERANK_MIN_SCORE: ${AGENT_RERANK_MIN_SCORE:-0.0}
       AGENT_KB_MAX_DOCUMENT_BYTES: ${AGENT_KB_MAX_DOCUMENT_BYTES:-20971520}
       AGENT_KB_MAX_CHUNKS: ${AGENT_KB_MAX_CHUNKS:-5000}
       AGENT_KB_PDF_MAX_PAGES: ${AGENT_KB_PDF_MAX_PAGES:-500}

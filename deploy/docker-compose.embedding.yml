@@ -1,10 +1,11 @@
-# 可选：BGE-M3 embedding 服务（NVIDIA GPU）
+# 可选：BGE-M3 embedding 服务 + BGE reranker 服务（NVIDIA GPU）
 #
 # 用法（在 deploy/ 下，与主 compose 叠加）：
 #   docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d
 #
-# 平台不依赖该服务：没有 GPU、没有启动 embedding、或服务不可达时，
-# agent / 技能主流程照常启动；知识库接口在请求时返回 503。
+# 平台不依赖这些服务：没有 GPU、没有启动 embedding/rerank、或服务不可达时，
+# agent / 技能主流程照常启动；知识库 embedding 接口在请求时返回 503，
+# 重排不可用则降级为融合检索结果。
 #
 # 前置条件：宿主机已安装 NVIDIA 驱动与 NVIDIA Container Toolkit，
 # 且 `docker run --gpus all ... nvidia-smi` 可用。
@@ -29,6 +30,27 @@ services:
               count: all
               capabilities: [gpu]
 
+  # 交叉编码器重排（Hugging Face TEI，可选）。
+  # 仅当 agent-runtime / kb-worker 的 AGENT_RERANK_BASE_URL 指向本服务时启用，
+  # 容器内地址为 http://rerank:80；不发布宿主机端口，只供 compose 网络内调用。
+  rerank:
+    # 固定小版本，避免 :latest 漂移；1.8 提供 /rerank 端点与 NVIDIA GPU 镜像。
+    # 升级前先确认目标版本仍支持 BAAI/bge-reranker-v2-m3。
+    image: ghcr.io/huggingface/text-embeddings-inference:1.8
+    restart: unless-stopped
+    command: ["--model-id", "BAAI/bge-reranker-v2-m3"]
+    volumes:
+      # 模型缓存：首次启动从 Hugging Face 拉取并写入此处，之后复用
+      - rerank-cache:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
 volumes:
   ollama:
     name: ollama
+  rerank-cache:

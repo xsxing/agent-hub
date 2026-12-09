@@ -6,6 +6,7 @@ from typing import NoReturn
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..extensions import get_session
@@ -20,6 +21,9 @@ from .jobs import (
     retry_job,
 )
 from .jobs import get_job as get_job_payload
+from .lexical import TOKENIZER_VERSION
+from .models import KbChunk
+from .rerank import get_reranker
 from .service import (
     create_kb,
     delete_kb,
@@ -60,6 +64,7 @@ class SearchBody(BaseModel):
     kb_ids: list[str]
     query: str
     top_k: StrictInt | None = Field(default=None, ge=1, le=10)
+    candidate_limit: StrictInt | None = Field(default=None, ge=1, le=100)
 
     @field_validator("query")
     @classmethod
@@ -90,7 +95,7 @@ class UpdateKbBody(BaseModel):
 
 
 @router.get("/status")
-async def knowledge_status(request: Request):
+async def knowledge_status(request: Request, session: AsyncSession = Depends(get_session)):
     settings = _settings(request)
     try:
         provider = _provider(request)
@@ -99,11 +104,35 @@ async def knowledge_status(request: Request):
         provider = None
         detail: dict = exc.detail if isinstance(exc.detail, dict) else {}
         error = detail.get("message")
+
+    # best-effort：词法索引统计失败不影响 embedding 状态接口。
+    lexical_index: dict = {
+        "tokenizer_version": TOKENIZER_VERSION,
+        "stale_chunks": None,
+    }
+    try:
+        stale = (
+            await session.execute(
+                select(func.count())
+                .select_from(KbChunk)
+                .where(KbChunk.tokenizer_version != TOKENIZER_VERSION)
+            )
+        ).scalar_one()
+        lexical_index["stale_chunks"] = int(stale)
+    except Exception:
+        # 统计失败（含连接问题）时尽力回滚，但绝不把状态接口变成 5xx。
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        lexical_index["error"] = "unavailable"
+
     return {
         "configured": provider is not None,
         "model": settings.embedding_model,
         "dim": settings.embedding_dim,
         "error": error,
+        "lexical_index": lexical_index,
     }
 
 
@@ -121,11 +150,20 @@ async def search_knowledge_endpoint(
     kbs = await resolve_readable_kb_ids(session, body.kb_ids, user)
     ids = [kb.id for kb in kbs]
 
+    settings = _settings(request)
     provider = _provider(request)
-    chunks = await retrieval.search(
-        session, body.query, ids, _settings(request), provider, top_k=body.top_k
+    reranker = get_reranker(request.app.config, settings)
+    chunks, retrieval_meta = await retrieval.search(
+        session,
+        body.query,
+        ids,
+        settings,
+        provider,
+        top_k=body.top_k,
+        candidate_limit=body.candidate_limit,
+        reranker=reranker,
     )
-    return {"query": body.query, "chunks": chunks}
+    return {"query": body.query, "chunks": chunks, "retrieval": retrieval_meta}
 
 
 @router.get("/bases")

@@ -10,6 +10,7 @@ from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation
 from agent_runtime.framework.tools import RestMcpProxySource
 from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
+from agent_runtime.knowledge.rerank import RerankUnavailable
 
 from tests.conftest import login, register
 from tests.test_knowledge_parsers import pdf_bytes, xlsx_bytes
@@ -107,6 +108,21 @@ def _tool_names(tools) -> set[str]:
     return {item["function"]["name"] for item in (tools or [])}
 
 
+class FakeReranker:
+    """测试用重排器：固定分数或抛 ``RerankUnavailable``。"""
+
+    def __init__(self, *, value: float = 0.8, error: Exception | None = None):
+        self.value = value
+        self.error = error
+        self.calls = 0
+
+    async def rerank(self, query: str, documents: list[str]) -> list[float]:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return [self.value for _ in documents]
+
+
 async def test_chat_injects_knowledge_prompt_and_tool(
     agent_client, agent_gateway, keyword_embedding, token
 ):
@@ -165,6 +181,7 @@ async def test_search_tool_returns_citations(agent_client, agent_gateway, keywor
     assert tool_messages
     assert "[1]" in tool_messages[-1]["content"]
     assert "退款" in tool_messages[-1]["content"]
+    assert "相关度" in tool_messages[-1]["content"]
 
     events = (
         await agent_client.get(
@@ -175,6 +192,98 @@ async def test_search_tool_returns_citations(agent_client, agent_gateway, keywor
     tool_result = next(event for event in events if event["kind"] == "tool_result")
     assert tool_result["meta"]["chunks"]
     assert tool_result["meta"]["chunks"][0]["filename"] == "refund.md"
+    assert tool_result["meta"]["retrieval"]["mode"] in {
+        "hybrid",
+        "hybrid_rerank",
+        "vector",
+        "vector_rerank",
+    }
+
+
+async def test_search_tool_returns_chunks_when_rerank_unavailable(
+    agent_client, agent_app, agent_gateway, keyword_embedding, token
+):
+    kb = await create_kb(agent_client, token)
+    await upload(agent_client, token, kb["id"])
+    agent_app.config["RERANK_PROVIDER"] = FakeReranker(
+        error=RerankUnavailable("重排服务不可用或超时，已返回融合检索结果")
+    )
+    agent_gateway.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "退款"},
+                    "id": "call-rerank-down",
+                }
+            ],
+        )
+    )
+    agent_gateway.script.append(("降级后继续", []))
+    response = await agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "查退款政策", "kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+
+    tool_messages = [
+        message for message in agent_gateway.seen[1]["messages"] if message.get("role") == "tool"
+    ]
+    assert tool_messages
+    assert "[1]" in tool_messages[-1]["content"]
+    assert "相关度" in tool_messages[-1]["content"]
+    assert "未配置" not in tool_messages[-1]["content"]
+
+    events = (
+        await agent_client.get(
+            f"/api/agents/general/chat/{response.json()['session_id']}/events",
+            headers=auth(token),
+        )
+    ).json()
+    tool_result = next(event for event in events if event["kind"] == "tool_result")
+    assert tool_result["meta"]["retrieval"]["rerank"] == "unavailable"
+    assert tool_result["meta"]["retrieval"]["mode"] == "hybrid"
+
+
+async def test_search_tool_returns_no_content_when_rerank_filters_all(
+    agent_client, agent_app, agent_gateway, keyword_embedding, token, monkeypatch
+):
+    kb = await create_kb(agent_client, token)
+    await upload(agent_client, token, kb["id"])
+    agent_app.config["RERANK_PROVIDER"] = FakeReranker(value=0.1)
+    # 工具上下文持有创建应用时的 Settings；用 replace 覆盖 rerank_min_score。
+    monkeypatch.setattr(
+        "agent_runtime.knowledge.tool._settings",
+        lambda ctx: replace(Settings(), rerank_min_score=0.9),
+    )
+    agent_gateway.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "退款"},
+                    "id": "call-filtered",
+                }
+            ],
+        )
+    )
+    agent_gateway.script.append(("没有内容", []))
+    response = await agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "查退款政策", "kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+
+    tool_messages = [
+        message for message in agent_gateway.seen[1]["messages"] if message.get("role") == "tool"
+    ]
+    assert tool_messages
+    assert "没有找到相关内容" in tool_messages[-1]["content"]
+    assert "0.9" not in tool_messages[-1]["content"]
 
 
 async def test_chat_rejects_knowledge_for_unsupported_agent(agent_client, token):

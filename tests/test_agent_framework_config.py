@@ -30,6 +30,20 @@ def _clear(monkeypatch):
         "AGENT_KB_SHEET_MAX_COLS",
         "AGENT_KB_MAX_SHEETS",
         "AGENT_KB_DOCX_MAX_BLOCKS",
+        "AGENT_KB_SEARCH_TOP_K",
+        "AGENT_KB_SEARCH_MIN_SCORE",
+        "AGENT_KB_HYBRID_ENABLED",
+        "AGENT_KB_HYBRID_CANDIDATES",
+        "AGENT_KB_RRF_K",
+        "AGENT_KB_QUERY_TOP_TOKENS",
+        "AGENT_KB_MAX_CHUNKS_PER_DOCUMENT",
+        "AGENT_KB_MAX_CHUNKS_PER_HEADING",
+        "AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS",
+        "AGENT_RERANK_PROVIDER",
+        "AGENT_RERANK_BASE_URL",
+        "AGENT_RERANK_MODEL",
+        "AGENT_RERANK_TIMEOUT",
+        "AGENT_RERANK_MIN_SCORE",
         "AGENT_KB_BATCH_MAX_FILES",
         "AGENT_KB_BATCH_MAX_BYTES",
         "AGENT_KB_WORKER_POLL_SECONDS",
@@ -78,6 +92,18 @@ def test_defaults(monkeypatch):
     assert settings.kb_sheet_max_cols == 50
     assert settings.kb_max_sheets == 50
     assert settings.kb_docx_max_blocks == 20000
+    assert settings.kb_hybrid_enabled is True
+    assert settings.kb_hybrid_candidates == 20
+    assert settings.kb_rrf_k == 60
+    assert settings.kb_query_top_tokens == 32
+    assert settings.kb_max_chunks_per_document == 3
+    assert settings.kb_max_chunks_per_heading == 2
+    assert settings.kb_exhaustive_rerank_max_chunks == 0
+    assert settings.rerank_provider == "tei"
+    assert settings.rerank_base_url == ""
+    assert settings.rerank_model == "BAAI/bge-reranker-v2-m3"
+    assert settings.rerank_timeout == 15
+    assert settings.rerank_min_score == 0.0
     assert settings.kb_batch_max_files == 10
     assert settings.kb_batch_max_bytes == 20 * 1024 * 1024
     assert settings.kb_worker_poll_seconds == 2
@@ -320,3 +346,80 @@ def test_web_search_count_upper_bounds(monkeypatch):
 
     monkeypatch.setenv("AGENT_WEB_SEARCH_COUNT", "10")
     assert Settings.from_env().web_search_count == 10
+
+
+def test_kb_hybrid_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_KB_HYBRID_ENABLED", "false")
+    monkeypatch.setenv("AGENT_KB_HYBRID_CANDIDATES", "50")
+    monkeypatch.setenv("AGENT_KB_RRF_K", "30")
+    monkeypatch.setenv("AGENT_KB_QUERY_TOP_TOKENS", "16")
+    monkeypatch.setenv("AGENT_KB_MAX_CHUNKS_PER_DOCUMENT", "0")
+    monkeypatch.setenv("AGENT_KB_MAX_CHUNKS_PER_HEADING", "1")
+    monkeypatch.setenv("AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS", "200")
+    monkeypatch.setenv("AGENT_RERANK_PROVIDER", "infinity")
+    monkeypatch.setenv("AGENT_RERANK_BASE_URL", "http://infinity:7997")
+    monkeypatch.setenv("AGENT_RERANK_MODEL", "custom/model")
+    monkeypatch.setenv("AGENT_RERANK_TIMEOUT", "5")
+    monkeypatch.setenv("AGENT_RERANK_MIN_SCORE", "0.35")
+    settings = Settings.from_env()
+    assert settings.kb_hybrid_enabled is False
+    assert settings.kb_hybrid_candidates == 50
+    assert settings.kb_rrf_k == 30
+    assert settings.kb_query_top_tokens == 16
+    assert settings.kb_max_chunks_per_document == 0
+    assert settings.kb_max_chunks_per_heading == 1
+    assert settings.kb_exhaustive_rerank_max_chunks == 200
+    assert settings.rerank_provider == "infinity"
+    assert settings.rerank_base_url == "http://infinity:7997"
+    assert settings.rerank_model == "custom/model"
+    assert settings.rerank_timeout == 5
+    assert settings.rerank_min_score == 0.35
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("AGENT_KB_HYBRID_CANDIDATES", "0"),
+        ("AGENT_KB_HYBRID_CANDIDATES", "101"),
+        ("AGENT_KB_RRF_K", "0"),
+        ("AGENT_KB_QUERY_TOP_TOKENS", "0"),
+        ("AGENT_KB_QUERY_TOP_TOKENS", "65"),
+        ("AGENT_KB_MAX_CHUNKS_PER_DOCUMENT", "-1"),
+        ("AGENT_KB_MAX_CHUNKS_PER_HEADING", "-1"),
+        ("AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS", "-1"),
+        ("AGENT_RERANK_TIMEOUT", "0"),
+        ("AGENT_RERANK_MIN_SCORE", "-0.1"),
+        ("AGENT_RERANK_MIN_SCORE", "1.1"),
+    ],
+)
+def test_kb_hybrid_settings_reject_out_of_range(monkeypatch, name, value):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env()
+
+
+def test_kb_hybrid_settings_upper_bounds(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_KB_HYBRID_CANDIDATES", "100")
+    monkeypatch.setenv("AGENT_KB_QUERY_TOP_TOKENS", "64")
+    monkeypatch.setenv("AGENT_RERANK_MIN_SCORE", "1.0")
+    settings = Settings.from_env()
+    assert settings.kb_hybrid_candidates == 100
+    assert settings.kb_query_top_tokens == 64
+    assert settings.rerank_min_score == 1.0
+
+
+def test_invalid_rerank_provider(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_RERANK_PROVIDER", "cohere")
+    with pytest.raises(ConfigError, match="AGENT_RERANK_PROVIDER"):
+        Settings.from_env()
+
+
+def test_invalid_kb_hybrid_boolean(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_KB_HYBRID_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_KB_HYBRID_ENABLED"):
+        Settings.from_env()

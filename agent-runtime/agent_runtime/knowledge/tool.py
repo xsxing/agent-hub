@@ -19,6 +19,7 @@ from ..framework.models import Observation, ToolSpec
 from ..framework.tools import ToolContext
 from .embeddings import get_provider
 from .models import KnowledgeBase
+from .rerank import get_reranker
 from .retrieval import format_citations, search
 from .service import KnowledgeError
 
@@ -92,9 +93,10 @@ class KnowledgeToolSource:
 
         settings = _settings(ctx)
         provider = get_provider(ctx.app_config, settings)
+        reranker = get_reranker(ctx.app_config, settings)
         async with _session_scope(ctx) as session:
             try:
-                chunks = await search(
+                chunks, retrieval = await search(
                     session,
                     query,
                     list(kb_ids),
@@ -102,6 +104,7 @@ class KnowledgeToolSource:
                     provider,
                     top_k=arguments.get("top_k"),
                     kb_id=kb_id,
+                    reranker=reranker,
                 )
             except KnowledgeError as exc:
                 return Observation(ok=False, text=str(exc))
@@ -111,5 +114,5 @@ class KnowledgeToolSource:
             ok=True,
             text=format_citations(chunks),
             data={"chunks": chunks},
-            meta={"chunks": chunks},
+            meta={"chunks": chunks, "retrieval": retrieval},
         )

@@ -14,6 +14,7 @@ from starlette.concurrency import run_in_threadpool
 from ..framework.config import Settings
 from .chunking import ChunkingError, chunk_text
 from .embeddings import EmbeddingProvider, EmbeddingUnavailable
+from .lexical import TOKENIZER_VERSION, tokenize_for_index
 from .models import KbChunk, KbDocument, KnowledgeBase
 from .parsers import content_type_for, extract_document, validate_file_type
 from .service import KnowledgeError
@@ -161,6 +162,8 @@ async def process_document(
                         content=chunk.content,
                         char_count=len(chunk.content),
                         heading_path=chunk.heading_path,
+                        search_text=tokenize_for_index(f"{chunk.heading_path}\n{chunk.content}"),
+                        tokenizer_version=TOKENIZER_VERSION,
                         chunk_metadata={
                             "filename": doc.filename,
                             "heading_path": chunk.heading_path,

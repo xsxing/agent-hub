@@ -230,23 +230,37 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 - 错误码：`unsupported_file_type`、`legacy_format`、`no_text`、`parse_failed`、`chunk_limit`、
   `payload_too_large`；失败文档保留 `failed` 状态与可读原因，不留部分切块。
 - 检索：会话绑定 `kb_ids` → system prompt 增加知识库目录 → `search_knowledge(query, top_k?, kb_id?)`
-  用余弦距离取 top-k，返回 `[n] 《文件名》§标题（片段，相似度）`，并把结构化片段写入
-  `ToolResultEvent.meta.chunks`。
+  使用混合召回：jieba 分词（`heading_path` + 正文）构建 PostgreSQL 全文腿，pgvector 余弦构建
+  向量腿，两腿各取 `candidate_limit`（默认 `AGENT_KB_HYBRID_CANDIDATES`=20，请求可覆盖为 1-100，
+  小于 `top_k` 时按 `top_k`）后按 RRF（`AGENT_KB_RRF_K`，默认 60）融合去重；融合后按每文档/
+  每标题软配额（默认 3/2）与内容 hash 去重，再按需送自托管 TEI/Infinity 交叉编码器重排。返回
+  `[n] 《文件名》§标题（片段，相关度）`，并把结构化片段写入 `ToolResultEvent.meta.chunks`，
+  `meta.retrieval` 携带 `mode` / `rerank` / `score_kind` / `exhaustive` / `candidates`。
+  `AGENT_RERANK_PROVIDER` 选择 `tei`（默认）或 `infinity`，同一模型下排序效果一致；
+  可选 `AGENT_RERANK_BASE_URL` 为空时跳过重排（`rerank=disabled`）；重排不可达/超时降级为
+  融合结果（`rerank=unavailable`）；`AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS` >0 且重排可用时，
+  `ready` 切块总数不超过阈值的知识库走全量重排（`exhaustive=true`）。
 - 会话能力：`chat` / `resume` 与 `general` 都开启知识库。发送时携带 `kb_ids`，或通过
   `PATCH /api/agents/<name>/chat/<sid>/resources` 更新，会话恢复时从 `GET` 同一路径读回；
   未绑定知识库时不注入知识库目录或 `search_knowledge`，行为与改动前一致。
   `search_knowledge` 只能检索当前会话绑定的知识库，模型参数不能扩大范围。
-- 直接检索：`POST /api/knowledge/search` 接收 `{kb_ids, query, top_k?}`（`kb_ids` 为非空字符串
-  数组并去重，`query` 非空，`top_k` 1-10，默认 `AGENT_KB_SEARCH_TOP_K`），复用同一检索与
-  相似度阈值，返回 `{chunks}`；每个片段含 `chunk_id`、`kb_id`、`document_id`、`filename`、
-  `seq`、`heading_path`、`content`、`score`，按相似度降序；无命中返回 200 + 空数组。
+- 直接检索：`POST /api/knowledge/search` 接收 `{kb_ids, query, top_k?, candidate_limit?}`（`kb_ids`
+  为非空字符串数组并去重，`query` 非空，`top_k` 1-10 默认 `AGENT_KB_SEARCH_TOP_K`，
+  `candidate_limit` 1-100 默认 `AGENT_KB_HYBRID_CANDIDATES`，小于 `top_k` 时按 `top_k`），
+  与 `search_knowledge` 复用同一混合检索管线，返回 `{chunks, retrieval}`；每个片段含 `chunk_id`、
+  `kb_id`、`document_id`、`filename`、`seq`、`heading_path`、`content`、`score`（最终排序分 0-1），
+  以及可空的阶段分 `vector_score` / `lexical_score` / `rerank_score`，按 `score` 降序；无命中
+  返回 200 + 空数组。`retrieval.score_kind` 说明 `score` 是重排分（`rerank`）、固定分母归一化
+  RRF 排序分（`rrf`，单腿 rank-1 不超过 0.5）还是余弦相似度（`cosine`）。
 - 权限：私有库仅 owner 可读写；共享库由管理员创建/发布，所有登录用户可读、可绑定。
   直接检索按 `can_read` 校验（管理员可检索任意用户的私有库）；聊天/简历会话绑定按
   `can_bind` 校验（只能绑定自己的或已发布的共享库），跨用户私有库返回 400
   `knowledge_not_available`，不泄漏库是否存在。
-- **embedding 是可选依赖**：平台启动不连接、不探测、不阻塞；未配置/不可达时同步接口与直接检索
-  返回 503（`embedding_not_configured` / `embedding_unavailable`），异步任务置 failed 并记录原因；
-  会话内 `search_knowledge` 返回可读错误，普通对话与简历工具照常继续。
+- **embedding 是可选依赖，重排是可选增强**：平台启动不连接、不探测、不阻塞；embedding 未配置/
+  不可达时同步接口与直接检索返回 503（`embedding_not_configured` / `embedding_unavailable`），
+  异步任务置 failed 并记录原因；重排未配置时跳过、不可达/超时时降级为融合结果并继续返回 200
+  （`retrieval.rerank=unavailable`）。会话内 `search_knowledge` 只在 embedding 不可用时返回
+  可读错误，普通对话与简历工具照常继续。
 - 任务中心：`/knowledge/tasks` 支持状态/知识库/文件名筛选、limit/offset 分页、进度/错误/尝试次数、
   3s 轮询（页面隐藏暂停）、单条/批量重试/取消和跳转知识库。
 - 数据库镜像使用 `pgvector/pgvector:pg17`；可选 embedding 服务见 `deploy/docker-compose.embedding.yml`。

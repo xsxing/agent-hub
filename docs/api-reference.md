@@ -155,8 +155,10 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/knowledge/jobs/<job_id>/retry` | 失败/取消任务重试；其他状态 409 |
 | POST | `/api/knowledge/jobs/<job_id>/cancel` | queued 直接取消；running 置取消标记，由 worker 清理切块；终态 409 |
 | POST | `/api/knowledge/bases/<id>/publish` | 管理员发布共享 |
-| POST | `/api/knowledge/search` | 直接检索可读知识库：`{kb_ids, query, top_k?}`（`kb_ids` 非空，`top_k` 1-10，默认 `AGENT_KB_SEARCH_TOP_K`）；按相似度返回 `{chunks}`（含 `filename`、`heading_path`、`content`、`score` 等）；需 `can_read` 权限；embedding 未配置/不可用返回 503 |
-| GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求） |
+| POST | `/api/knowledge/search` | 直接检索可读知识库：`{kb_ids, query, top_k?, candidate_limit?}`（`kb_ids` 非空字符串数组并去重，`query` 非空，`top_k` 1-10 默认 `AGENT_KB_SEARCH_TOP_K`，`candidate_limit` 1-100 默认 `AGENT_KB_HYBRID_CANDIDATES`，小于 `top_k` 时按 `top_k`）。混合召回（jieba 词法腿 + 向量腿 → RRF → 配额/内容去重 → 可选重排）返回 `{chunks, retrieval}`；片段含 `chunk_id`、`kb_id`、`document_id`、`filename`、`seq`、`heading_path`、`content`、`score`（最终排序分 0-1）与可空的阶段分 `vector_score` / `lexical_score` / `rerank_score`，按 `score` 降序；`retrieval` 为 `{mode, rerank, score_kind, exhaustive, candidates}`。需 `can_read` 权限；embedding 未配置/不可用返回 503；重排不可用时降级为 200 + 融合结果 |
+| GET | `/api/knowledge/status` | embedding 是否已配置（不发起网络请求）；best-effort 返回 `lexical_index {tokenizer_version, stale_chunks}`（`stale_chunks` 为分词器版本落后的切块数；统计失败时标记不可用，不返回 5xx） |
+
+检索元信息说明：`retrieval.mode` 为 `hybrid_rerank` / `hybrid` / `vector_rerank` / `vector`；`retrieval.rerank` 为 `applied` / `disabled` / `unavailable`；`retrieval.score_kind` 为 `rerank` / `rrf` / `cosine`，分别表示 `score` 是重排分、固定分母归一化的 RRF 排序分（单腿 rank-1 不超过 0.5）还是余弦相似度；`exhaustive=true` 表示小库全量重排；`candidates` 为参与融合/重排的候选数。各阶段分数字段未进入该阶段时为 `null`。
 
 出错时的约定：未带令牌或令牌失效返回 401；连不上 Hub Server 或 Hub Server 返回协议错误返回 502；工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
 

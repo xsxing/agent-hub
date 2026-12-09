@@ -1,0 +1,45 @@
+# 可选：Infinity 交叉编码器重排服务（TEI 的替代，支持 arm64/CPU）
+#
+# 用法（在 deploy/ 下）：
+#   docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
+# 在 deploy/.env 设置：
+#   AGENT_RERANK_PROVIDER=infinity
+#   AGENT_RERANK_BASE_URL=http://infinity:7997
+#
+# 同一模型（默认 BAAI/bge-reranker-v2-m3）下，Infinity 与 TEI 的排序效果一致；
+# 差异主要在延迟/吞吐。若还需 embedding（Ollama），可再叠加
+# docker-compose.embedding.yml；该文件里的 TEI rerank 服务不会被使用，可
+# `docker compose stop rerank`。
+#
+# 模型缓存：把宿主机的 HF cache 目录（HF_HOME，含 hub/）bind mount 到容器 /models；
+# 默认 ./hf-cache，可用 HF_CACHE_DIR 覆盖。离线预置只需让该目录包含模型，例如
+# HF_CACHE_DIR=/path/to/.cache/huggingface。
+
+services:
+  infinity:
+    image: michaelf34/infinity:0.0.80
+    restart: unless-stopped
+    command:
+      - "v2"
+      - "--model-id"
+      - "${AGENT_RERANK_MODEL:-BAAI/bge-reranker-v2-m3}"
+      - "--port"
+      - "7997"
+      - "--batch-size"
+      - "${INFINITY_BATCH_SIZE:-8}"
+      - "--device"
+      - "${INFINITY_DEVICE:-cpu}"
+    environment:
+      HF_HOME: /models
+      HF_HUB_DISABLE_XET: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-./hf-cache}:/models
+    # 不发布宿主机端口，仅在 compose 网络内通过 http://infinity:7997 访问。
+    # GPU 部署：设置 INFINITY_DEVICE=cuda，并按需取消下面的资源预留注释。
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]

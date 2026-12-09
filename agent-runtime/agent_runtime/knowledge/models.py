@@ -114,6 +114,9 @@ class KbChunk(Base):
     chunk_metadata: Mapped[dict] = mapped_column(
         "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+    # 全文腿：标题路径 + 正文的 jieba token（空格连接）与写入时的分词器版本
+    search_text: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    tokenizer_version: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     embedding: Mapped[list[float]] = mapped_column(Vector(KB_VECTOR_DIM), nullable=False)
 
     __table_args__ = (
@@ -125,6 +128,12 @@ class KbChunk(Base):
             postgresql_using="hnsw",
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
+        Index(
+            "ix_kb_chunks_search_tsv",
+            text("to_tsvector('simple', search_text)"),
+            postgresql_using="gin",
+        ),
+        Index("ix_kb_chunks_tokenizer_version", "tokenizer_version"),
     )
 
 

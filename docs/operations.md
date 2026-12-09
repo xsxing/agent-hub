@@ -219,6 +219,18 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_EMBEDDING_DIM` | Agent Runtime | `1024` | BGE-M3 向量维度 |
 | `AGENT_EMBEDDING_TIMEOUT` | Agent Runtime | `180` | 单次 embedding 超时（秒；首次冷启动可能几十秒） |
 | `AGENT_EMBEDDING_BATCH_SIZE` | Agent Runtime | `32` | 入库时每批文本数 |
+| `AGENT_KB_HYBRID_ENABLED` | Agent Runtime / kb-worker | `true` | 混合检索总开关；`false` 时仅用向量腿召回（重排若已配置仍生效），用于回滚/排障 |
+| `AGENT_KB_HYBRID_CANDIDATES` | Agent Runtime / kb-worker | `20` | 每腿候选数默认值（1-100）；请求 `candidate_limit` 可覆盖，小于 `top_k` 时按 `top_k` |
+| `AGENT_KB_RRF_K` | Agent Runtime / kb-worker | `60` | RRF 常数（≥1），越大越弱化名次差异 |
+| `AGENT_KB_QUERY_TOP_TOKENS` | Agent Runtime / kb-worker | `32` | 查询侧 jieba IDF 选词上限（1-64），超出时只保留权重最高的词 |
+| `AGENT_KB_MAX_CHUNKS_PER_DOCUMENT` | Agent Runtime / kb-worker | `3` | 融合后每文档候选软配额；`0` = 不限 |
+| `AGENT_KB_MAX_CHUNKS_PER_HEADING` | Agent Runtime / kb-worker | `2` | 融合后每标题候选软配额；`0` = 不限 |
+| `AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS` | Agent Runtime / kb-worker | `0` | 小库穷举重排阈值；`0` = 关闭。>0 且已配置重排时，选中库 `ready` 切块总数不超过该值则跳过 top-N 召回、全部重排 |
+| `AGENT_RERANK_PROVIDER` | Agent Runtime / kb-worker | `tei` | 重排服务类型：`tei` 或 `infinity`；同一模型下排序效果一致 |
+| `AGENT_RERANK_BASE_URL` | Agent Runtime / kb-worker | 空 | 重排服务地址（TEI `http://rerank:80` / Infinity `http://infinity:7997`）；空 = 不重排 |
+| `AGENT_RERANK_MODEL` | Agent Runtime / kb-worker | `BAAI/bge-reranker-v2-m3` | TEI/Infinity `/rerank` 使用的模型名，需与服务启动参数一致 |
+| `AGENT_RERANK_TIMEOUT` | Agent Runtime / kb-worker | `15` | 单次重排超时（秒，≥1）；超时/异常降级为融合结果 |
+| `AGENT_RERANK_MIN_SCORE` | Agent Runtime / kb-worker | `0.0` | 重排最低分（0-1，`0` = 不过滤）；全部低于阈值时返回 200 + 空片段。BGE-M3 对无关查询的重排分可能接近 0，若希望无关查询返回空结果，建议设为 `0.05` 左右 |
 | `AGENT_MAX_SESSION_KBS` | Agent Runtime | `5` | 单会话最多绑定知识库数 |
 | `AGENT_KB_CHUNK_CHARS` | Agent Runtime | `800` | 切块字符数 |
 | `AGENT_KB_CHUNK_OVERLAP` | Agent Runtime | `120` | 硬切重叠字符数 |
@@ -266,6 +278,35 @@ uv run python scripts/cleanup_agent_data.py
 - **旧目录不迁移、不读取**：本变更**不迁移**旧按会话目录 `<root>/<user_id>/<session_id>/`，新版本也没有兼容路径；升级后这些旧文件不会出现在任何工作区。仓库**不存在**旧文件迁移脚本。确认不再需要后，由运维手动备份/删除旧目录（清理脚本不会删除仍存在的用户工作区）。
 - **回滚**：回滚应用并执行 Alembic downgrade（删除 `sessions.workspace_id` 与 `workspaces`）；旧按会话目录从未被改动，回滚后仍按旧路径存在。新工作区目录可保留，或由清理脚本回收孤儿目录。
 
+## 升级：混合检索版本（破坏性清空知识库内容）
+
+升级到带混合检索/重排的版本时，`migrate-agent-runtime` 的 Alembic 迁移会：
+
+- `TRUNCATE kb_chunks, kb_documents, kb_jobs RESTART IDENTITY`：清空知识库文档、切块与入库任务；
+- 保留 `knowledge_bases` 与 `session_knowledge_bases`（库定义与绑定关系不丢）；
+- 给 `kb_chunks` 增加 `search_text` / `tokenizer_version` 列与全文 GIN / btree 索引。
+
+迁移**不回填旧数据**，升级后旧文档不会出现在检索结果中。必须按以下顺序操作：
+
+```bash
+cd deploy
+# 1) 先停旧服务，避免旧 worker 在迁移窗口写入缺列的切块
+docker compose stop agent-runtime kb-worker
+# 2) 运行迁移（db 已启动时只跑一次性服务；未启动会自动拉起 db）
+docker compose run --rm migrate-agent-runtime
+# 3) 启动新服务（需要 embedding/rerank 时带第二个 -f）
+docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d --build
+```
+
+启动后在页面重新上传知识库文档；`GET /api/knowledge/status` 的
+`lexical_index.stale_chunks` 应为 0（见下文「全文索引版本与状态」）。
+
+- **全新测试环境替代方案**：不需要保留任何数据时，可 `docker compose down -v`
+  删除数据库与工作区卷，再重新启动；效果等同于清空后重建。
+- **回滚**：设置 `AGENT_KB_HYBRID_ENABLED=false` 并清空 `AGENT_RERANK_BASE_URL`
+  即可退回仅向量检索；需要删除新列时执行 Alembic downgrade。已清空的数据需重新上传。
+- 只有测试数据可清空时适用；有真实数据的环境不要执行该迁移。
+
 ## 可选：BGE-M3 embedding（NVIDIA GPU）
 
 知识库/RAG 使用独立的 BGE-M3 embedding 服务。它是**可选依赖**：平台启动不连接、不探测、不阻塞；没有 GPU 或服务不可达时，同步接口返回 503、异步入库任务置 failed，Agent Runtime / 技能照常工作。
@@ -303,6 +344,82 @@ docker compose exec ollama sh -c \
 - 容器内地址：`http://ollama:11434/v1`；`AGENT_EMBEDDING_MODEL=bge-m3`、`AGENT_EMBEDDING_DIM=1024`。
 - 首次请求会加载模型（约几十秒），之后为毫秒级；知识库客户端需要给首次调用留足超时。
 
+### 可选：交叉编码器重排（TEI / Infinity）
+
+重排是质量增强而非必需依赖。未配置 `AGENT_RERANK_BASE_URL` 时跳过重排
+（`retrieval.rerank=disabled`）；服务不可达或超时仍返回 200，降级为融合结果
+（`retrieval.rerank=unavailable`），不影响检索可用性。
+
+`docker-compose.embedding.yml` 同时定义 `rerank` 服务：TEI 镜像固定为
+`ghcr.io/huggingface/text-embeddings-inference:1.8`（小版本固定，避免 `latest` 漂移），
+模型 `BAAI/bge-reranker-v2-m3`，使用 `rerank-cache` 命名卷缓存模型，不发布宿主机端口，
+仅在 compose 网络内通过 `http://rerank:80` 访问。
+
+```bash
+cd deploy
+# 与 embedding 一起启动 rerank（TEI 容器内监听 80）
+docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d
+# 在 deploy/.env 写入 AGENT_RERANK_BASE_URL=http://rerank:80 后重建/重启两个后端
+# 不清空数据卷，可只重启服务：
+docker compose -f docker-compose.yml -f docker-compose.embedding.yml up -d
+```
+
+- **模型准备**：TEI 首次启动会从 Hugging Face 拉取模型到 `rerank-cache` 命名卷，
+  需要一次外网访问；受限网络下可预先在有网环境准备好模型卷或改用本地挂载。拉取失败
+  时重排服务不可用，检索只降级重排，不阻断启动。
+  离线预置时，把 Hugging Face cache 的 `hub/` 内容复制进 TEI 的 `/data` 缓存
+  （TEI 默认 `--huggingface-hub-cache=/data`）：
+
+      docker run --rm -v rerank-cache:/data \
+        -v /path/to/.cache/huggingface/hub:/src alpine \
+        sh -c 'cp -a /src/. /data/'
+- **验证**：`docker compose logs -f rerank` 出现模型加载完成后，检索响应的
+  `retrieval.rerank` 应为 `applied`。
+- **CPU 备选**：无 GPU 时把镜像换成 CPU 变体
+  `ghcr.io/huggingface/text-embeddings-inference:cpu-1.8`（保留 `--model-id`，
+  删除 `deploy.resources` 中的 GPU 预留）；CPU 重排是秒级延迟，建议保持较小的
+  `candidate_limit`，并保持小库穷举阈值 `AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS=0`。
+- `AGENT_RERANK_MIN_SCORE` 默认 `0.0`（不过滤）；确认模型分数量纲后再调高，全部低于
+  阈值时检索返回 200 + 空片段。
+- 可选开启小库穷举：把 `AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS` 设为切块阈值，选中库的
+  `ready` 切块总数不超过阈值时跳过 top-N 召回、全部切块参与配额与重排；耗时随切块数
+  增长，建议只在 GPU 且知识库较小时开启。
+
+#### Infinity 替代（arm64 / CPU 可用）
+
+Infinity 是 TEI 的替代服务；使用同一个 `BAAI/bge-reranker-v2-m3` 时排序效果一致，
+差异主要在延迟/吞吐。它提供 arm64 镜像，CPU 也能运行。
+
+```bash
+cd deploy
+docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
+# deploy/.env:
+#   AGENT_RERANK_PROVIDER=infinity
+#   AGENT_RERANK_BASE_URL=http://infinity:7997
+```
+
+- 镜像 `michaelf34/infinity:0.0.80`，容器内监听 7997，不发布宿主机端口。
+- 模型缓存：`HF_CACHE_DIR` 指向宿主机 HF cache（HF_HOME，含 `hub/`），bind mount 到
+  容器 `/models`；默认 `./hf-cache`。例如已有 `~/.cache/huggingface` 时设置
+  `HF_CACHE_DIR=/home/agent/.cache/huggingface`，不需要复制到 Docker 卷。
+- CPU 实测 20 个候选约 1.2s；GPU 可设 `INFINITY_DEVICE=cuda` 并取消 overlay 里的
+  GPU 资源预留注释。`INFINITY_BATCH_SIZE` 默认 8。
+- 同时叠加 `docker-compose.embedding.yml` 时，TEI 的 `rerank` 容器也会启动但不会被
+  使用，可执行 `docker compose stop rerank`。
+
+### 全文索引版本与状态
+
+`GET /api/knowledge/status` 除 embedding 配置外，还会 best-effort 返回：
+
+```json
+{"lexical_index": {"tokenizer_version": "jieba-v1", "stale_chunks": 0}}
+```
+
+- `tokenizer_version` 是当前分词器版本；只有版本一致的切块参与词法腿。
+- `stale_chunks` 是 `tokenizer_version` 落后于当前值的切块数。升级分词器版本后旧切块
+  自动退出词法检索（向量腿仍可用），**重新上传文档**即可清除 stale 切块。
+- 统计失败时 `lexical_index` 标记为不可用，但接口仍返回 embedding 状态，不返回 5xx。
+
 ## 模型缓存观测
 
 `GET /api/agents/<name>/chat/<sid>/usage` 汇总每个会话的缓存命中/未命中/写入 token、
@@ -329,5 +446,5 @@ docker compose exec ollama sh -c \
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型（替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
 - 图片仅支持受信任引用：工作区图片用 `![说明](workspace:/相对路径)`、作品图用 `![说明](asset://<id>)`，由前端解析为短期签名 URL；外部图片 URL、data URI、表单、样式等标签仍会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。简历照片由工作台上传，不通过聊天正文设置。
-- 知识库检索是纯向量 top-k（pgvector 余弦相似度，`top_k` 1-10），没有 rerank、混合检索或 OCR；片段质量取决于切块和 BGE-M3，且只返回 `ready` 文档。embedding 不可用时直接检索返回 503，聊天/简历的 `search_knowledge` 会报错并降级为不检索。
+- 知识库检索默认使用混合召回（jieba 词法腿 + pgvector 向量腿 → RRF → 候选配额/去重），可选自托管 TEI 或 Infinity 交叉编码器重排；仍**没有 OCR**、没有外部 BM25/全文引擎（词法腿用 PostgreSQL `ts_rank_cd` + jieba 通用 IDF，领域术语可能不如专用 BM25 词典），也没有查询改写或检索评测集。小库穷举重排默认关闭（阈值 `0`），开启后耗时随切块数增长；重排未配置时不重排（`retrieval.rerank=disabled`），不可达/超时时降级为融合结果（HTTP 200，`rerank=unavailable`），不阻断检索。embedding 仍是硬依赖：不可用时直接检索返回 503，聊天/简历的 `search_knowledge` 会报错并降级为不检索。片段质量取决于切块与 embedding 模型，且只返回 `ready` 文档。
 - 聊天/简历的知识库与技能绑定是会话级的：`/skill` 只把技能加入当前会话选择（一次一个），多技能请用多选面板；`/` 只在输入开头解析，未知 `/xxx` 按普通文本发送。

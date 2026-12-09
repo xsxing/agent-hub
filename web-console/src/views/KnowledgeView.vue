@@ -4,6 +4,12 @@ import { computed, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { useAuthStore } from "../stores/auth";
 import {
+  exhaustiveLabel,
+  formatScore,
+  retrievalModeLabel,
+  scoreLabel,
+} from "../knowledgeDisplay";
+import {
   createKnowledgeBase,
   deleteKbDocument,
   deleteKnowledgeBase,
@@ -38,9 +44,11 @@ const taskNotice = ref("");
 // 详情抽屉内的直接检索
 const searchQuery = ref("");
 const searchTopK = ref(5);
+const searchCandidateLimit = ref(20);
 const searching = ref(false);
 const searchError = ref("");
 const searchChunks = ref([]);
+const searchRetrieval = ref(null);
 const searchPerformed = ref(false);
 
 const mine = computed(() => kbs.value.filter((kb) => kb.owned));
@@ -96,9 +104,11 @@ function resetSearch() {
   searchRequestId += 1;
   searchQuery.value = "";
   searchTopK.value = 5;
+  searchCandidateLimit.value = 20;
   searching.value = false;
   searchError.value = "";
   searchChunks.value = [];
+  searchRetrieval.value = null;
   searchPerformed.value = false;
 }
 
@@ -134,11 +144,6 @@ function searchErrorText(error) {
   return error && error.message ? error.message : "检索失败，请稍后重试";
 }
 
-function formatScore(score) {
-  const value = Number(score);
-  return Number.isFinite(value) ? value.toFixed(3) : "—";
-}
-
 async function runSearch() {
   if (!detail.value || searching.value) return;
   const query = searchQuery.value.trim();
@@ -151,19 +156,27 @@ async function runSearch() {
     searchError.value = "top_k 需为 1-10 之间的整数";
     return;
   }
+  const candidateLimit = Number(searchCandidateLimit.value);
+  if (!Number.isInteger(candidateLimit) || candidateLimit < 1 || candidateLimit > 100) {
+    searchError.value = "候选数需为 1-100 之间的整数";
+    return;
+  }
   const requestId = ++searchRequestId;
   searching.value = true;
   searchError.value = "";
   searchChunks.value = [];
+  searchRetrieval.value = null;
   searchPerformed.value = false;
   try {
     const data = await searchKnowledge({
       kbIds: [detail.value.id],
       query,
       topK,
+      candidateLimit,
     });
     if (requestId !== searchRequestId) return;
     searchChunks.value = data && Array.isArray(data.chunks) ? data.chunks : [];
+    searchRetrieval.value = data && data.retrieval ? data.retrieval : null;
     searchPerformed.value = true;
   } catch (error) {
     if (requestId !== searchRequestId) return;
@@ -406,7 +419,7 @@ onMounted(async () => {
 
           <section class="search-section">
             <h3>检索片段</h3>
-            <form class="search-row" @submit.prevent="runSearch">
+            <form class="search-row" novalidate @submit.prevent="runSearch">
               <input
                 v-model="searchQuery"
                 type="text"
@@ -425,6 +438,17 @@ onMounted(async () => {
                   :disabled="searching"
                 />
               </label>
+              <label class="topk">
+                <span>候选数</span>
+                <input
+                  v-model.number="searchCandidateLimit"
+                  type="number"
+                  min="1"
+                  max="100"
+                  step="1"
+                  :disabled="searching"
+                />
+              </label>
               <button
                 type="submit"
                 class="btn btn-primary"
@@ -435,13 +459,31 @@ onMounted(async () => {
             </form>
             <div v-if="searchError" class="error-bar" role="alert">{{ searchError }}</div>
             <div v-else-if="searching" class="hint">正在检索…</div>
-            <div
-              v-else-if="searchPerformed && searchChunks.length === 0"
-              class="hint"
-            >
-              没有找到相关片段。
-            </div>
-            <template v-else-if="searchChunks.length">
+            <template v-else-if="searchPerformed">
+              <div v-if="searchRetrieval" class="retrieval-meta">
+                <span class="badge mode">
+                  {{ retrievalModeLabel(searchRetrieval.mode) }}
+                </span>
+                <span
+                  v-if="Number.isInteger(searchRetrieval.candidates)"
+                  class="retrieval-count"
+                >
+                  候选数 {{ searchRetrieval.candidates }}
+                </span>
+                <span v-if="exhaustiveLabel(searchRetrieval.exhaustive)" class="badge exhaustive">
+                  {{ exhaustiveLabel(searchRetrieval.exhaustive) }}
+                </span>
+              </div>
+              <div
+                v-if="searchRetrieval && searchRetrieval.rerank === 'unavailable'"
+                class="warn-bar"
+                role="status"
+              >
+                重排服务暂不可用，已返回融合检索结果
+              </div>
+              <div v-if="searchChunks.length === 0" class="hint">
+                没有找到相关片段。
+              </div>
               <article
                 v-for="chunk in searchChunks"
                 :key="chunk.chunk_id"
@@ -449,7 +491,10 @@ onMounted(async () => {
               >
                 <div class="chunk-head">
                   <strong>{{ chunk.filename }}</strong>
-                  <span class="badge score">相似度 {{ formatScore(chunk.score) }}</span>
+                  <span class="badge score">
+                    {{ scoreLabel(searchRetrieval && searchRetrieval.score_kind) }}
+                    {{ formatScore(chunk.score) }}
+                  </span>
                 </div>
                 <div v-if="chunk.heading_path" class="chunk-heading">
                   {{ chunk.heading_path }}
@@ -764,6 +809,7 @@ input {
 
 .search-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
@@ -811,6 +857,26 @@ input {
   background: #eef2ff;
   color: #4f46e5;
   flex-shrink: 0;
+}
+
+.badge.mode {
+  background: #f3f4f6;
+  color: #374151;
+}
+
+.badge.exhaustive {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.retrieval-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  color: #6b7280;
+  font-size: 12px;
 }
 
 .chunk-heading {
