@@ -818,6 +818,7 @@ def create_app(
                 "content": row["content"],
                 "reasoning": row.get("reasoning"),
                 "skills": row.get("skills"),
+                "suggested_actions": row.get("suggested_actions"),
                 "created_at": row["created_at"].isoformat(),
             }
             for row in rows
@@ -1216,25 +1217,26 @@ def create_app(
             .limit(1)
         )
 
-    async def _attach_suggested_actions(
+    async def _suggested_actions_for(
         *,
         agent: Any,
         result: Any,
         user_message: str | None,
         gateway: Any,
         config: LLMConfig,
-        payload: dict[str, Any],
-    ) -> None:
-        """按 ``suggestion_mode`` 写入建议动作；增强信息失败不影响主回复。"""
+    ) -> list[dict] | None:
+        """按 ``suggestion_mode`` 计算建议动作；增强信息失败不影响主回复。
+
+        返回 ``None`` 表示 payload 不出现该字段（推荐关闭）；非 completed
+        返回空数组供实时响应使用，调用方不得把它持久化到 assistant 消息。
+        """
         if agent.suggestion_mode == "none":
-            return
-        if result.stop_reason in ("error", "cancelled", "loop_cap"):
-            payload["suggested_actions"] = []
-            return
+            return None
+        if result.stop_reason != "completed":
+            return []
         if agent.suggestion_mode == "resume":
-            payload["suggested_actions"] = suggest_actions(result.reply, result.executed_tools)
-            return
-        payload["suggested_actions"] = await generate_topic_suggestions(
+            return suggest_actions(result.reply, result.executed_tools)
+        return await generate_topic_suggestions(
             gateway=gateway,
             config=config,
             user_message=user_message,
@@ -1825,12 +1827,22 @@ def create_app(
             config=config,
         )
         reasoning = _redacted_reasoning(result)
+        # 先算建议动作，再与 assistant 消息一起落库；payload 复用同一份列表，
+        # 保证实时响应与历史完全一致且不重复调用推荐模型。
+        suggested_actions = await _suggested_actions_for(
+            agent=agent,
+            result=result,
+            user_message=body.message,
+            gateway=gateway,
+            config=config,
+        )
         await append_message(
             session_id,
             "assistant",
             result.reply,
             session=session,
             reasoning=reasoning or None,
+            suggested_actions=(suggested_actions if result.stop_reason == "completed" else None),
         )
         if result.stop_reason not in ("error", "cancelled"):
             await _maybe_generate_session_title(
@@ -1850,14 +1862,8 @@ def create_app(
             "reply": result.reply,
             "reasoning": reasoning,
         }
-        await _attach_suggested_actions(
-            agent=agent,
-            result=result,
-            user_message=body.message,
-            gateway=gateway,
-            config=config,
-            payload=payload,
-        )
+        if suggested_actions is not None:
+            payload["suggested_actions"] = suggested_actions
 
         if result.stop_reason not in ("error", "cancelled"):
             try:
@@ -2072,6 +2078,14 @@ def create_app(
             config=config,
         )
         reasoning = _redacted_reasoning(result)
+        # 与普通轮次一致：先算建议动作，再写 assistant 消息；payload 复用结果。
+        suggested_actions = await _suggested_actions_for(
+            agent=agent,
+            result=result,
+            user_message=await _last_user_content(session, session_id),
+            gateway=gateway,
+            config=config,
+        )
         if result.reply:
             await append_message(
                 session_id,
@@ -2079,6 +2093,9 @@ def create_app(
                 result.reply,
                 session=session,
                 reasoning=reasoning or None,
+                suggested_actions=(
+                    suggested_actions if result.stop_reason == "completed" else None
+                ),
             )
             if result.stop_reason not in ("error", "cancelled"):
                 await _maybe_generate_session_title(
@@ -2097,14 +2114,8 @@ def create_app(
             "reply": result.reply,
             "reasoning": reasoning,
         }
-        await _attach_suggested_actions(
-            agent=agent,
-            result=result,
-            user_message=await _last_user_content(session, session_id),
-            gateway=gateway,
-            config=config,
-            payload=payload,
-        )
+        if suggested_actions is not None:
+            payload["suggested_actions"] = suggested_actions
 
         if result.stop_reason not in ("error", "cancelled"):
             try:

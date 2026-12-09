@@ -130,6 +130,9 @@ class Message(Base):
     # 用户消息发送时的本轮技能快照 [{id, name, title}]；旧消息为 NULL，
     # 只用于历史展示，不参与技能绑定或模型上下文。
     skills: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
+    # 助手消息该轮的建议动作 [{action, label, message}]；旧消息、用户消息与
+    # 非 completed 的助手消息为 NULL，只用于历史恢复，不参与模型上下文。
+    suggested_actions: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -143,6 +146,7 @@ class Message(Base):
             "content": self.content,
             "reasoning": self.reasoning,
             "skills": self.skills,
+            "suggested_actions": self.suggested_actions,
             "created_at": self.created_at,
         }
 

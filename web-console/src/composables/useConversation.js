@@ -152,16 +152,33 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         const skills = normalizeSkillSnapshot(m && m.skills);
         pendingText = content;
         pendingSkills = skills;
-        return { role, content, reasoning, skills, created_at: m && m.created_at };
+        return {
+          role,
+          content,
+          reasoning,
+          skills,
+          suggestedActions: [],
+          created_at: m && m.created_at,
+        };
       }
       return {
         role,
         content,
         reasoning,
         turnSkills: resolveTurnSkills(pendingText, pendingSkills),
+        suggestedActions: normalizeActions(m && m.suggested_actions),
         created_at: m && m.created_at,
       };
     });
+  }
+
+  /** 历史/checkpoint 恢复：只展示最近一条 assistant 消息的建议动作。 */
+  function restoreSuggestedActionsFromMessages() {
+    const last = messages.value[messages.value.length - 1];
+    suggestedActions.value =
+      last && last.role === "assistant"
+        ? normalizeActions(last.suggestedActions)
+        : [];
   }
 
   // —— 统一 run 结果处理 ——
@@ -226,8 +243,10 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             (lastUser && lastUser.content) || "",
             (lastUser && lastUser.skills) || []
           );
+      const resolvedSuggestions = normalizeActions(data.suggested_actions);
       if (assistantMessage) {
         assistantMessage.turnSkills = resolvedTurnSkills;
+        assistantMessage.suggestedActions = resolvedSuggestions;
       }
       // done/同步结果携带完整思考内容；字段缺失时保留流式已收到的部分
       const finalReasoning =
@@ -245,6 +264,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             content: data.reply,
             reasoning: finalReasoning || "",
             turnSkills: resolvedTurnSkills,
+            suggestedActions: resolvedSuggestions,
           });
         }
       } else if (assistantMessage) {
@@ -255,7 +275,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           removeMessage(assistantMessage);
         }
       }
-      suggestedActions.value = normalizeActions(data.suggested_actions);
+      suggestedActions.value = resolvedSuggestions;
       return "completed";
     }
     // 后端已统一返回 status，这里不再兼容旧 {session_id, reply} 形状。
@@ -520,6 +540,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       const history = await fetchMessages(sid);
       if (gen !== generation) return; // 期间被清空/切换：丢弃迟到结果
       if (Array.isArray(history)) messages.value = mapHistory(history);
+      restoreSuggestedActionsFromMessages();
       // 页面刷新后恢复待审批卡片，并加载 checkpoint / 上下文
       await Promise.all([
         loadPendingApprovals(true),
@@ -938,6 +959,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         const history = await fetchMessages(sid);
         if (gen !== generation) return;
         if (Array.isArray(history)) messages.value = mapHistory(history);
+        restoreSuggestedActionsFromMessages();
       } catch {
         if (gen !== generation) return;
         messages.value = [];

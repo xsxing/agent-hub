@@ -23,7 +23,7 @@ vi.mock("../api/agent", () => ({
 }));
 
 import { ApiError } from "../api";
-import { cancelAgentRun } from "../api/agent";
+import { cancelAgentRun, restoreCheckpoint } from "../api/agent";
 import { useConversation } from "./useConversation";
 
 function tick() {
@@ -173,6 +173,92 @@ describe("useConversation 流式状态迁移", () => {
     await conversation.sendUserMessage("hi");
 
     expect(conversation.messages.value[1].turnSkills).toEqual([]);
+  });
+
+  it("历史恢复最近一条 assistant 的建议动作", async () => {
+    const suggestions = [{ action: "a1", label: "继续", message: "继续" }];
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "answer", suggested_actions: suggestions },
+    ]);
+    const { conversation } = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.suggestedActions.value).toEqual(suggestions);
+    expect(conversation.messages.value[1].suggestedActions).toEqual(suggestions);
+  });
+
+  it("历史最后一条是用户消息时不显示建议动作", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: "answer",
+        suggested_actions: [{ action: "a1", label: "继续", message: "继续" }],
+      },
+      { role: "user", content: "新消息" },
+    ]);
+    const { conversation } = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.suggestedActions.value).toEqual([]);
+  });
+
+  it("历史建议动作形状不符时不显示", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: "answer",
+        suggested_actions: [{ label: "缺 message" }, { action: "a2", label: "有效", message: "有效" }],
+      },
+    ]);
+    const { conversation } = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.suggestedActions.value).toEqual([
+      { action: "a2", label: "有效", message: "有效" },
+    ]);
+  });
+
+  it("checkpoint 回退后恢复建议动作", async () => {
+    const suggestions = [{ action: "a1", label: "继续", message: "继续" }];
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "answer", suggested_actions: suggestions },
+    ]);
+    restoreCheckpoint.mockResolvedValue({});
+    const { conversation } = makeConversation({ fetchMessages });
+    await conversation.loadSession("s-1");
+
+    await conversation.restoreCheckpoint("cp-1");
+
+    expect(conversation.suggestedActions.value).toEqual(suggestions);
+  });
+
+  it("实时完成把建议动作挂到 assistant 消息", async () => {
+    const suggestions = [{ action: "a1", label: "继续", message: "继续" }];
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+          suggested_actions: suggestions,
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value[1].suggestedActions).toEqual(suggestions);
+    expect(conversation.suggestedActions.value).toEqual(suggestions);
   });
 
   it("tool_status start 暴露 activeTool，end 后清除", async () => {

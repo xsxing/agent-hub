@@ -191,6 +191,126 @@ async def test_resume_generic_endpoint_suggested_actions(
     actions = [item["action"] for item in body["suggested_actions"]]
     assert actions == ["cover_letter", "tailor_company"]
 
+    # 实时响应与持久化一致：历史返回同一份规则建议。
+    history = await agent_client.get(f"/api/agents/resume/chat/{sid}/messages", headers=auth(token))
+    assert history.status_code == 200, history.text
+    assistant_rows = [row for row in history.json() if row["role"] == "assistant"]
+    assert assistant_rows[-1]["suggested_actions"] == body["suggested_actions"]
+
+
+async def test_sync_chat_persists_suggested_actions(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    actions = [
+        {
+            "action": "topic_1",
+            "label": "展开讲讲",
+            "message": "请展开讲讲 RAG 的检索流程。",
+        }
+    ]
+    calls = []
+
+    async def fake_generate(**kwargs):
+        calls.append(kwargs)
+        return actions
+
+    monkeypatch.setattr("agent_runtime.app.generate_topic_suggestions", fake_generate)
+    _text_reply(agent_gateway, "RAG 是检索增强生成。")
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "什么是 RAG？"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["suggested_actions"] == actions
+    # 只生成一次：同一份列表用于响应和持久化。
+    assert len(calls) == 1
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assert rows[0]["suggested_actions"] is None
+    assert rows[-1]["role"] == "assistant"
+    assert rows[-1]["suggested_actions"] == body["suggested_actions"]
+
+
+async def test_sync_chat_persists_empty_suggested_actions(agent_client, agent_gateway, token):
+    _text_reply(agent_gateway, "普通回复。")
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["suggested_actions"] == []
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assert rows[0]["suggested_actions"] is None
+    assert rows[-1]["suggested_actions"] == []
+
+
+async def test_cancelled_run_persists_null_suggested_actions(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    async def always_cancelled(self, run_id):
+        return True
+
+    monkeypatch.setattr(RunStore, "is_cancelled", always_cancelled)
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat", json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # 实时响应保持现有形状：非 completed 仍带空数组。
+    assert body["suggested_actions"] == []
+
+    history = await agent_client.get(
+        f"/api/agents/chat/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assistant = next(row for row in reversed(rows) if row["role"] == "assistant")
+    # 取消的运行不持久化建议动作。
+    assert assistant["suggested_actions"] is None
+
+
+async def test_error_run_persists_null_suggested_actions(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_rest_source(monkeypatch, [])
+    # parent 交接给 executor 后，executor 的模型调用因脚本耗尽失败；编排层把
+    # 失败转成 stop_reason=error 的可读回复，应用层仍会写入 assistant 消息。
+    agent_gateway.add(
+        "",
+        [{"name": "handoff", "arguments": {"agent": "executor", "reason": "执行"}, "id": "h1"}],
+    )
+    agent_gateway.add("已交接。")
+
+    response = await agent_client.post(
+        "/api/agents/planning/chat", json={"message": "请交接"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["reply"].startswith("交接给 executor 后执行失败")
+    # 实时响应保持现有形状：非 completed 仍带空数组。
+    assert body["suggested_actions"] == []
+
+    history = await agent_client.get(
+        f"/api/agents/planning/chat/{body['session_id']}/messages", headers=auth(token)
+    )
+    assert history.status_code == 200, history.text
+    rows = history.json()
+    assistant = next(row for row in reversed(rows) if row["role"] == "assistant")
+    # 错误运行不持久化建议动作。
+    assert assistant["suggested_actions"] is None
+
 
 async def test_general_agent_can_call_tool_and_denies_destructive(
     agent_client, agent_gateway, token, monkeypatch
