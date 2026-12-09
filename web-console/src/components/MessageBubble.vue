@@ -6,6 +6,7 @@ import { computed } from "vue";
 import MarkdownView from "./MarkdownView.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import UserMessageText from "./UserMessageText.vue";
+import LoadedSkills from "./LoadedSkills.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
@@ -13,8 +14,10 @@ const props = defineProps({
   reasoning: { type: String, default: "" },
   streaming: { type: Boolean, default: false },
   workspaceId: { type: String, default: "" },
-  // 用户消息开头命中这些 `/name` 时渲染为技能调用 chip。
+  // 用户消息中命中这些 `/name` 时渲染为技能调用 chip。
   skillNames: { type: Array, default: () => [] },
+  // 该轮回答前显示的技能（由 useConversation 从用户消息快照/显式调用推导）。
+  turnSkills: { type: Array, default: () => [] },
 });
 
 const isUser = computed(() => props.role === "user");
@@ -29,6 +32,8 @@ const hasContent = computed(
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
       <!-- user：纯文本（插值，无注入风险）+ @文件引用 chip -->
       <UserMessageText v-if="isUser" :text="content" :skill-names="skillNames" />
+      <!-- assistant：该轮技能标识在思考过程与正文上方 -->
+      <LoadedSkills v-if="!isUser" :skills="turnSkills" compact />
       <!-- assistant：可折叠思考过程（有 reasoning 时才渲染）在正文上方 -->
       <ThinkingBlock
         v-if="!isUser"

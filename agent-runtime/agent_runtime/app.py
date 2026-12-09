@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -191,19 +192,31 @@ def _session_title(content: str | None) -> str:
     return text[:SESSION_TITLE_LENGTH]
 
 
+# 斜杠 token：`/` 前必须是字符串开头或空白，后接小写 kebab-case 技能名。
+# 只剥离精确命中本轮已绑定技能名的 token；URL/路径、`/a/b` 与未知 `/xxx`
+# 原样保留；技能名后的标点（中英文）不属于 token，保留在正文中。
+_SKILL_TOKEN_RE = re.compile(r"(?<!\S)/([a-z0-9-]+)(?![A-Za-z0-9_/-])")
+
+
 def _strip_skill_invocation(content: str, skill_names: set[str]) -> str:
-    """历史用户消息展示可以保留 `/skill-name`，模型上下文只接收正文。"""
+    """从正文中剥离任意位置、命中本轮技能名的 `/skill-name` 标记。
+
+    历史用户消息展示保留原始调用；模型上下文与快照派生只使用剥离后的正文。
+    未知斜杠与 URL/路径不受影响，删除标记后折叠多余空格但保留换行。
+    """
     if not content or not skill_names:
         return content
-    stripped = content.lstrip()
-    if not stripped.startswith("/"):
+
+    def _replace(match: re.Match[str]) -> str:
+        return "" if match.group(1) in skill_names else match.group(0)
+
+    stripped = _SKILL_TOKEN_RE.sub(_replace, content)
+    if stripped == content:
         return content
-    parts = stripped.split(None, 1)
-    if len(parts) != 2:
-        return content
-    if parts[0][1:] not in skill_names:
-        return content
-    return parts[1]
+    # 标记移除后可能留下连续空格/行首尾空白；只整理空白，不改变其余正文。
+    cleaned = re.sub(r"[ \t]{2,}", " ", stripped)
+    cleaned = re.sub(r"(?m)^[ \t]+|[ \t]+$", "", cleaned)
+    return cleaned.strip()
 
 
 def _redacted_reasoning(result: Any) -> str:
@@ -804,6 +817,7 @@ def create_app(
                 "role": row["role"],
                 "content": row["content"],
                 "reasoning": row.get("reasoning"),
+                "skills": row.get("skills"),
                 "created_at": row["created_at"].isoformat(),
             }
             for row in rows
@@ -1574,7 +1588,13 @@ def create_app(
         agent = apply_knowledge(agent, bound_kbs, settings)
         agent = apply_skills(agent, bound_skills, settings)
         bound_skill_ids = [skill.id for skill in bound_skills]
+        bound_skill_names = {skill.name for skill in bound_skills}
         bound_kb_ids = [kb.id for kb in bound_kbs]
+        # 本轮技能快照只随用户消息落库，供历史按轮重建技能标识；
+        # 不参与 skill 绑定、权限或模型可见范围。
+        skill_snapshot = [
+            {"id": skill.id, "name": skill.name, "title": skill.title} for skill in bound_skills
+        ]
 
         # 联网搜索依赖生效模型 provider 与搜索 Key；必须在构建 messages 之前
         # 决定是否追加工具与 system prompt。
@@ -1583,7 +1603,9 @@ def create_app(
 
         # 文件引用：读取工作区文本文件并注入本轮模型上下文。必须在创建 run
         # 之前解析，非法引用返回 400 且不留下运行记录。
-        model_message = body.message
+        # 当前轮正文同样剥离任意位置命中本轮技能名的标记；文件引用内容
+        # 追加在剥离之后，避免把引用文件里的斜杠文本误当成技能调用。
+        model_message = _strip_skill_invocation(body.message, bound_skill_names)
         if body.file_refs:
             _workspace_row, workspace_base = await _workspace_base(
                 session, session_row.workspace_id, user
@@ -1601,12 +1623,11 @@ def create_app(
                 _http_error(400, "invalid_file_ref", str(exc))
             rendered = render_file_references(refs)
             if rendered:
-                model_message = f"{body.message}\n\n{rendered}"
+                model_message = f"{model_message}\n\n{rendered}"
 
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾。
         # 展示层保留 `/skill-name`，模型历史仍用剥离后的正文。
         history_rows = await list_messages(session_id, session=session)
-        bound_skill_names = {skill.name for skill in bound_skills}
         history_for_model = [
             {
                 **row,
@@ -1629,7 +1650,11 @@ def create_app(
         # 会话历史展示用户原始输入（含 `/skill-name` 调用）；模型上下文仍用
         # 剥离后的 model_message，避免把斜杠命令当成普通指令。
         await append_message(
-            session_id, "user", body.display_message or body.message, session=session
+            session_id,
+            "user",
+            body.display_message or body.message,
+            session=session,
+            skills=skill_snapshot,
         )
         messages = build_agent_messages(
             history_for_model, model_message, agent.system_prompt, agent.history_limit

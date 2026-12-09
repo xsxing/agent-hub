@@ -104,10 +104,13 @@ async def append_message(
     session: AsyncSession | None = None,
     *,
     reasoning: str | None = None,
+    skills: list[dict] | None = None,
 ) -> None:
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。
 
     ``reasoning`` 是助手消息的思考内容（无思考时为 None），只随助手消息写入。
+    ``skills`` 是用户消息的本轮技能快照 ``[{id, name, title}]``；不传则写 NULL，
+    旧消息与不关心快照的调用方保持兼容。
     同时刷新 ``sessions.updated_at``：工作区会话列表按最近活动排序。
     """
     if role not in ROLES:
@@ -119,6 +122,7 @@ async def append_message(
                 role=role,
                 content=content,
                 reasoning=reasoning,
+                skills=skills,
             )
         )
         await db.execute(

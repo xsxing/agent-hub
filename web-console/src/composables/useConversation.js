@@ -24,6 +24,7 @@ import {
   listCheckpoints as listAgentCheckpoints,
   restoreCheckpoint as restoreAgentCheckpoint,
 } from "../api/agent";
+import { normalizeSkillSnapshot, resolveTurnSkills } from "../turnSkills";
 
 /**
  * @param {object} options
@@ -139,13 +140,28 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   }
 
   function mapHistory(history) {
-    return (Array.isArray(history) ? history : []).map((m) => ({
-      role: m && m.role === "assistant" ? "assistant" : "user",
-      content: typeof (m && m.content) === "string" ? m.content : "",
+    let pendingText = "";
+    let pendingSkills = [];
+    return (Array.isArray(history) ? history : []).map((m) => {
+      const role = m && m.role === "assistant" ? "assistant" : "user";
+      const content = typeof (m && m.content) === "string" ? m.content : "";
       // reasoning 可能为 null/缺失（旧消息或非推理模型）：统一映射为空串
-      reasoning: typeof (m && m.reasoning) === "string" ? m.reasoning : "",
-      created_at: m && m.created_at,
-    }));
+      const reasoning =
+        typeof (m && m.reasoning) === "string" ? m.reasoning : "";
+      if (role === "user") {
+        const skills = normalizeSkillSnapshot(m && m.skills);
+        pendingText = content;
+        pendingSkills = skills;
+        return { role, content, reasoning, skills, created_at: m && m.created_at };
+      }
+      return {
+        role,
+        content,
+        reasoning,
+        turnSkills: resolveTurnSkills(pendingText, pendingSkills),
+        created_at: m && m.created_at,
+      };
+    });
   }
 
   // —— 统一 run 结果处理 ——
@@ -168,15 +184,25 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     };
   }
 
+  /** 找出最近一条用户消息（用于审批恢复/同步路径计算本轮技能）。 */
+  function lastUserMessage() {
+    for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+      const message = messages.value[i];
+      if (message && message.role === "user") return message;
+    }
+    return null;
+  }
+
   /**
    * 应用一次统一的 run 结果。
    * @param {object} data
-   * @param {{assistantMessage?: object}} [options]
+   * @param {{assistantMessage?: object, turnSkills?: Array<object>}} [options]
    *   流式分支传入已存在的助手占位消息：completed 时用 reply 覆盖其内容
-   *   （而不是再 push 一条，避免出现重复气泡）。
+   *   （而不是再 push 一条，避免出现重复气泡）。`turnSkills` 缺省时从最近一条
+   *   用户消息的快照与显式调用推导。
    * @returns {"completed"|"requires_approval"}
    */
-  function applyRunResult(data, { assistantMessage } = {}) {
+  function applyRunResult(data, { assistantMessage, turnSkills } = {}) {
     if (!data || typeof data !== "object") {
       throw new Error("响应格式异常");
     }
@@ -193,6 +219,16 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
     if (status === "completed") {
       pendingApproval.value = null;
+      const lastUser = lastUserMessage();
+      const resolvedTurnSkills = Array.isArray(turnSkills)
+        ? turnSkills
+        : resolveTurnSkills(
+            (lastUser && lastUser.content) || "",
+            (lastUser && lastUser.skills) || []
+          );
+      if (assistantMessage) {
+        assistantMessage.turnSkills = resolvedTurnSkills;
+      }
       // done/同步结果携带完整思考内容；字段缺失时保留流式已收到的部分
       const finalReasoning =
         typeof data.reasoning === "string" ? data.reasoning : null;
@@ -208,6 +244,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             role: "assistant",
             content: data.reply,
             reasoning: finalReasoning || "",
+            turnSkills: resolvedTurnSkills,
           });
         }
       } else if (assistantMessage) {
@@ -614,18 +651,19 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * `displayText` 只影响界面气泡与落库展示（例如保留 `/skill-name`），
    * 请求仍发送剥离命令后的 `text`。
    */
-  async function sendUserMessage(text, { displayText } = {}) {
+  async function sendUserMessage(text, { displayText, skills } = {}) {
     const trimmed = text.trim();
     if (!trimmed || busy.value) return;
     const display =
       typeof displayText === "string" && displayText.trim()
         ? displayText.trim()
         : trimmed;
+    const snapshot = normalizeSkillSnapshot(skills);
     if (typeof stream === "function") {
-      await sendUserMessageStreaming(trimmed, display);
+      await sendUserMessageStreaming(trimmed, display, snapshot);
       return;
     }
-    await sendUserMessageSync(trimmed, display);
+    await sendUserMessageSync(trimmed, display, snapshot);
   }
 
   /**
@@ -635,17 +673,20 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * - approval / done / error 终止并按既有 run 结果语义收尾；
    * - 首个文本前 404 且存在本地 session 时清空并重试一次（不带 session_id）。
    */
-  async function sendUserMessageStreaming(trimmed, display = trimmed) {
+  async function sendUserMessageStreaming(trimmed, display = trimmed, skills = []) {
     let gen = generation;
+    const snapshot = normalizeSkillSnapshot(skills);
+    const turnSkills = resolveTurnSkills(display, snapshot);
     errorMessage.value = "";
     suggestedActions.value = [];
     activeTool.value = null;
     sending.value = true;
-    messages.value.push({ role: "user", content: display });
+    messages.value.push({ role: "user", content: display, skills: snapshot });
     let assistant = {
       role: "assistant",
       content: "",
       reasoning: "",
+      turnSkills,
       streaming: true,
     };
     messages.value.push(assistant);
@@ -681,9 +722,10 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             role: "assistant",
             content: "",
             reasoning: "",
+            turnSkills,
             streaming: true,
           };
-          messages.value.push({ role: "user", content: display });
+          messages.value.push({ role: "user", content: display, skills: snapshot });
           messages.value.push(assistant);
           record = beginStream();
           terminal = await consumeStream("", trimmed, assistant, record, gen);
@@ -762,11 +804,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   }
 
   /** 同步发送（未注入 stream 时的既有路径）。 */
-  async function sendUserMessageSync(trimmed, display = trimmed) {
+  async function sendUserMessageSync(trimmed, display = trimmed, skills = []) {
     let gen = generation;
+    const snapshot = normalizeSkillSnapshot(skills);
     errorMessage.value = "";
     sending.value = true;
-    messages.value.push({ role: "user", content: display });
+    messages.value.push({ role: "user", content: display, skills: snapshot });
     try {
       let data;
       try {
@@ -777,7 +820,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         // 存储的会话已失效：清 key、清界面，重试一次（不带 session_id）。
         clear();
         gen = generation;
-        messages.value.push({ role: "user", content: display });
+        messages.value.push({ role: "user", content: display, skills: snapshot });
         data = await send("", trimmed);
       }
       if (gen !== generation) return; // 迟到的响应：丢弃，不写界面与存储

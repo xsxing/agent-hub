@@ -1,8 +1,9 @@
 // useSkillCommand：把 skillCommand.js 的纯函数接到 Vue 的 ref/computed 上。
 //
-// 纯逻辑（前缀识别、技能匹配、剥离、未知回退、空正文）全部在 ../skillCommand.js；
-// 这里只负责响应式包装，并提供两个页面接入时常用的动作：
-// - selectSkill(skill)：自动补全选中后，把技能写入会话选择，并把草稿改成 `/name `；
+// 纯逻辑（任意位置识别、多技能匹配、剥离、未知回退、空正文）全部在
+// ../skillCommand.js；这里只负责响应式包装，并提供两个页面接入时常用的动作：
+// - selectSkill(skill)：自动补全选中后，把技能写入会话选择，并把末尾 `/query`
+//   替换成 `/name `（保留前面的文本）；
 // - consume()：发送前调用，解析当前草稿，命中技能时写入会话选择；返回解析结果。
 //
 // 用法（AgentChat.vue / ResumeView.vue）：
@@ -37,6 +38,7 @@ import {
   NEEDS_TEXT_HINT,
   getSkillMenuState,
   parseSkillCommand,
+  replaceTrailingSkillToken,
 } from "../skillCommand";
 
 /**
@@ -76,7 +78,8 @@ export function useSkillCommand({ draft, skills, onAddSkill } = {}) {
   }
 
   /**
-   * 自动补全选中：写入会话选择，并把草稿写成 `/name `（等待用户输入正文）。
+   * 自动补全选中：写入会话选择，并把末尾 `/query` 替换为 `/name `
+   *（保留消息前面的文本），等待用户输入正文。
    * @param {{id: string, name: string}} skill
    */
   function selectSkill(skill) {
@@ -84,20 +87,25 @@ export function useSkillCommand({ draft, skills, onAddSkill } = {}) {
     if (typeof onAddSkill === "function") onAddSkill(skill.id);
     // 只有传入的是 ref 时才回写草稿；普通字符串由调用方自行处理
     if (draft && typeof draft === "object" && "value" in draft) {
-      draft.value = `/${skill.name} `;
+      draft.value = replaceTrailingSkillToken(text.value, skill.name);
     }
-    return parseSkillCommand(`/${skill.name} `, skillList.value);
+    return parseSkillCommand(
+      draft && typeof draft === "object" && "value" in draft
+        ? draft.value
+        : `/${skill.name} `,
+      skillList.value
+    );
   }
 
   /**
-   * 发送前消费当前草稿：命中技能时写入会话选择，返回解析结果。
+   * 发送前消费当前草稿：命中技能时把所有命中技能写入会话选择，返回解析结果。
    * 调用方先检查 `needsText`——为 true 时展示 needsTextHint 且不要发送。
    * @param {string} [message] 可选覆盖当前草稿
    */
   function consume(message) {
     const result = resolveMessage(message);
     if (result.matched && typeof onAddSkill === "function") {
-      onAddSkill(result.skillId);
+      for (const skillId of result.skillIds) onAddSkill(skillId);
     }
     return result;
   }

@@ -39,4 +39,17 @@ describe("LoadedSkills", () => {
 
     expect(wrapper.find('[role="status"]').exists()).toBe(false);
   });
+
+  it("renders the compact variant for per-turn display", () => {
+    const wrapper = mount(LoadedSkills, {
+      props: {
+        skills: [{ id: "s-1", name: "backend-interviewer", title: "后端面试官" }],
+        compact: true,
+      },
+    });
+
+    expect(wrapper.get(".loaded-skills").classes()).toContain("compact");
+    expect(wrapper.text()).toContain("后端面试官");
+    expect(wrapper.text()).toContain("/backend-interviewer");
+  });
 });

@@ -127,6 +127,9 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     # 助手消息的思考内容；旧消息与无思考模型为 NULL。
     reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 用户消息发送时的本轮技能快照 [{id, name, title}]；旧消息为 NULL，
+    # 只用于历史展示，不参与技能绑定或模型上下文。
+    skills: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -139,6 +142,7 @@ class Message(Base):
             "role": self.role,
             "content": self.content,
             "reasoning": self.reasoning,
+            "skills": self.skills,
             "created_at": self.created_at,
         }
 

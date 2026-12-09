@@ -123,6 +123,44 @@ describe("MessageBubble", () => {
     expect(panelDisplay(wrapper)).not.toBe("none");
   });
 
+  it("renders turnSkills before the assistant answer", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "answer",
+      turnSkills: [
+        { id: "s1", name: "refund-policy", title: "退款政策" },
+        { id: "s2", name: "backend-interviewer", title: "后端面试官" },
+      ],
+    });
+
+    const html = wrapper.html();
+    expect(wrapper.find(".loaded-skills").exists()).toBe(true);
+    expect(html.indexOf("loaded-skills")).toBeLessThan(html.indexOf("markdown-stub"));
+    expect(wrapper.text()).toContain("退款政策");
+    expect(wrapper.text()).toContain("/refund-policy");
+    expect(wrapper.text()).toContain("/backend-interviewer");
+  });
+
+  it("does not render turnSkills for user messages", () => {
+    const wrapper = mountBubble({
+      role: "user",
+      content: "hi",
+      turnSkills: [{ id: "s1", name: "refund-policy", title: "退款政策" }],
+    });
+
+    expect(wrapper.find(".loaded-skills").exists()).toBe(false);
+  });
+
+  it("does not render an empty turnSkills strip", () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "answer",
+      turnSkills: [],
+    });
+
+    expect(wrapper.find(".loaded-skills").exists()).toBe(false);
+  });
+
   it("ignores reasoning for user messages", () => {
     const wrapper = mountBubble({
       role: "user",

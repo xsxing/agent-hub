@@ -93,6 +93,88 @@ describe("useConversation 流式状态迁移", () => {
     });
   });
 
+  it("实时发送携带技能快照，并按显式调用生成 turnSkills", async () => {
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+    const A = { id: "s1", name: "refund-policy", title: "退款政策" };
+    const B = { id: "s2", name: "backend-interviewer", title: "后端面试官" };
+
+    await conversation.sendUserMessage("/refund-policy 怎么退款", {
+      skills: [A, B],
+    });
+
+    expect(conversation.messages.value[0].skills).toEqual([A, B]);
+    expect(conversation.messages.value[1].turnSkills).toEqual([A]);
+  });
+
+  it("实时发送没有显式技能时使用完整快照", async () => {
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+    const A = { id: "s1", name: "refund-policy", title: "退款政策" };
+    const B = { id: "s2", name: "backend-interviewer", title: "后端面试官" };
+
+    await conversation.sendUserMessage("普通消息", { skills: [A, B] });
+
+    expect(conversation.messages.value[1].turnSkills).toEqual([A, B]);
+  });
+
+  it("历史恢复按用户消息快照与显式调用恢复 turnSkills", async () => {
+    const A = { id: "s1", name: "refund-policy", title: "退款政策" };
+    const B = { id: "s2", name: "backend-interviewer", title: "后端面试官" };
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { role: "user", content: "普通消息", skills: [A, B] },
+      { role: "assistant", content: "回答 1" },
+      { role: "user", content: "请用 /backend-interviewer 出题", skills: [A, B] },
+      { role: "assistant", content: "回答 2" },
+    ]);
+    const { conversation } = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value[0].skills).toEqual([A, B]);
+    expect(conversation.messages.value[1].turnSkills).toEqual([A, B]);
+    expect(conversation.messages.value[3].turnSkills).toEqual([B]);
+  });
+
+  it("没有技能快照时 turnSkills 为空", async () => {
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      },
+    ]);
+    const { conversation } = makeConversation({ stream });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.messages.value[1].turnSkills).toEqual([]);
+  });
+
   it("tool_status start 暴露 activeTool，end 后清除", async () => {
     let release;
     const stream = vi.fn(async (sid, message, { onEvent }) => {

@@ -692,15 +692,35 @@ async def test_chat_invalid_file_refs_return_400_without_starting_run(
 def test_strip_skill_invocation_keeps_unknown_slash_text():
     from agent_runtime.app import _strip_skill_invocation
 
+    names = {"backend-interviewer", "refund-policy"}
+
+    # 开头、中间、末尾都能剥离，且不留下双空格。
+    assert _strip_skill_invocation("/backend-interviewer 设计一道题", names) == "设计一道题"
     assert (
-        _strip_skill_invocation("/backend-interviewer 设计一道题", {"backend-interviewer"})
-        == "设计一道题"
+        _strip_skill_invocation("请用 /backend-interviewer 设计一道题", names) == "请用 设计一道题"
     )
+    assert _strip_skill_invocation("设计一道题 /backend-interviewer", names) == "设计一道题"
+    # 多个技能标记（含重复）全部剥离。
     assert (
-        _strip_skill_invocation("/etc/passwd 是什么", {"backend-interviewer"})
-        == "/etc/passwd 是什么"
+        _strip_skill_invocation("/refund-policy 请用 /backend-interviewer 再 /refund-policy", names)
+        == "请用 再"
     )
-    assert _strip_skill_invocation("普通消息", {"backend-interviewer"}) == "普通消息"
+    # 纯技能无正文时返回空串。
+    assert _strip_skill_invocation("/backend-interviewer", names) == ""
+    # 未知斜杠原样保留；URL/路径不因包含 `/` 被误判。
+    assert _strip_skill_invocation("/not-a-skill 你好", names) == "/not-a-skill 你好"
+    assert _strip_skill_invocation("/etc/passwd 是什么", names) == "/etc/passwd 是什么"
+    assert (
+        _strip_skill_invocation("https://example.com/backend-interviewer", names)
+        == "https://example.com/backend-interviewer"
+    )
+    # 技能标记后的中英文标点保留，只剥离技能名本身。
+    assert (
+        _strip_skill_invocation("请用 /backend-interviewer，设计一道题", names)
+        == "请用 ，设计一道题"
+    )
+    assert _strip_skill_invocation("设计一道题 /backend-interviewer.", names) == "设计一道题 ."
+    assert _strip_skill_invocation("普通消息", names) == "普通消息"
 
 
 async def test_chat_display_message_keeps_skill_command_in_history_but_not_model_input(
@@ -709,16 +729,40 @@ async def test_chat_display_message_keeps_skill_command_in_history_but_not_model
     headers, user_id, workspace_id = await _setup_user_workspace(
         agent_client, agent_db, client, token
     )
-    _text_reply(agent_gateway, "好的")
+    skill_response = await agent_client.post(
+        "/api/skills",
+        files={
+            "file": (
+                "SKILL.md",
+                (
+                    "---\n"
+                    "name: refund-policy\n"
+                    "title: 退款政策\n"
+                    "description: 退款\n"
+                    "when_to_use: 用户询问退款\n"
+                    "---\n\n"
+                    "先检索退款政策。\n"
+                ).encode(),
+            )
+        },
+        headers=headers,
+    )
+    assert skill_response.status_code == 201, skill_response.text
+    skill = skill_response.json()
 
     session_id = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    bind = await agent_client.patch(
+        f"/api/agents/chat/chat/{session_id}/resources",
+        json={"skill_ids": [skill["id"]]},
+        headers=headers,
+    )
+    assert bind.status_code == 200, bind.text
+
+    _text_reply(agent_gateway, "好的")
+    raw = "请用 /refund-policy 解释怎么退款，再说明一次 /refund-policy"
     response = await agent_client.post(
         "/api/agents/chat/chat",
-        json={
-            "session_id": session_id,
-            "message": "怎么退款",
-            "display_message": "/refund-policy 怎么退款",
-        },
+        json={"session_id": session_id, "message": raw, "display_message": raw},
         headers=headers,
     )
     assert response.status_code == 200, response.text
@@ -726,13 +770,18 @@ async def test_chat_display_message_keeps_skill_command_in_history_but_not_model
     user_messages = [
         message for message in agent_gateway.seen[-1]["messages"] if message["role"] == "user"
     ]
-    assert user_messages[-1]["content"] == "怎么退款"
+    # 模型输入剥离任意位置的技能标记，且不留下双空格。
+    assert user_messages[-1]["content"] == "请用 解释怎么退款，再说明一次"
+    assert all("/refund-policy" not in message["content"] for message in user_messages)
 
     history = await agent_client.get(
         f"/api/agents/chat/chat/{session_id}/messages", headers=headers
     )
     assert history.status_code == 200, history.text
-    assert history.json()[0]["content"] == "/refund-policy 怎么退款"
+    first = history.json()[0]
+    # 历史保留用户原始调用文本，并返回本轮绑定技能快照。
+    assert first["content"] == raw
+    assert first["skills"] == [{"id": skill["id"], "name": "refund-policy", "title": "退款政策"}]
 
 
 async def test_chat_model_history_strips_skill_command_from_prior_turns(
@@ -828,3 +877,5 @@ async def test_chat_without_file_refs_behaves_unchanged(
         f"/api/agents/chat/chat/{session_id}/messages", headers=headers
     )
     assert history.json()[0]["content"] == "普通消息"
+    # 未绑定技能时快照为空（或旧消息缺省 None），接口仍正常返回。
+    assert history.json()[0]["skills"] in (None, [])

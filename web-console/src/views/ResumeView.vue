@@ -22,7 +22,6 @@ import SuggestedActions from "../components/SuggestedActions.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
-import LoadedSkills from "../components/LoadedSkills.vue";
 import UsagePanel from "../components/UsagePanel.vue";
 import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
@@ -718,22 +717,23 @@ function submit() {
   draft.value = "";
   sendResumeMessage(result.message, {
     displayText: pendingDisplayMessage.value,
+    skills: selectedSkills.value,
   });
 }
 
 /** 点击建议动作按钮：message 走同一条发送路径，按钮随发送消失 */
 function onSuggested(action) {
   if (busy.value || !action || !action.message) return;
-  sendResumeMessage(action.message);
+  sendResumeMessage(action.message, { skills: selectedSkills.value });
 }
 
 /**
  * 发送包装：复用共享发送逻辑，成功结束后刷新左栏列表——
  * "对话让它保存 → 左栏出现"不刷新页面即可成立。
  */
-async function sendResumeMessage(text, { displayText } = {}) {
+async function sendResumeMessage(text, { displayText, skills } = {}) {
   try {
-    await sendUserMessage(text, { displayText });
+    await sendUserMessage(text, { displayText, skills });
   } finally {
     pendingFileRefs.value = [];
     pendingDisplayMessage.value = "";
@@ -785,7 +785,7 @@ async function openResumeItem(item) {
     pendingPhotoAssetId.value = "";
     // 首条消息与用户手动输入走完全相同的路径（乐观气泡 → 发送 → 回复）
     const first = `这是我的简历《${detail.title}》，以下是内容，请基于它继续优化：\n\n${detail.content}`;
-    await sendUserMessage(first);
+    await sendUserMessage(first, { skills: selectedSkills.value });
   } catch (error) {
     openError.value = error && error.message ? error.message : "简历打开失败";
   } finally {
@@ -964,7 +964,6 @@ onMounted(() => {
       <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
       <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
 
-      <LoadedSkills :skills="selectedSkills" />
       <ContextPanel :context="context" :loading="contextLoading" />
       <UsagePanel
         :usage="usage"
@@ -997,6 +996,7 @@ onMounted(() => {
           :streaming="!!m.streaming"
           :workspace-id="workspaceStore.selectedWorkspaceId"
           :skill-names="skillNames"
+          :turn-skills="m.turnSkills"
         />
         <ApprovalCard
           v-if="pendingApproval"

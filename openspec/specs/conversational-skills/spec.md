@@ -52,27 +52,37 @@
 
 ### Requirement: 输入框 / 技能触发
 
-聊天页和简历页的输入框 SHALL 支持在开头输入 `/` 触发可用技能列表；选中后 MUST 把技能加入当前会话选择，并在发送时剥离 `/skill-name` 前缀、携带对应 `skill_ids`。
+聊天页和简历页的输入框 SHALL 支持在消息任意位置输入 `/` 触发可用技能列表；选中后 MUST 把技能加入当前会话选择。发送时 MUST 识别消息中所有匹配可用技能的 `/skill-name` 标记、把它们从模型输入中剥离，并携带对应的 `skill_ids`；未知 `/xxx` MUST 按普通文本保留。
 
 #### Scenario: 斜杠唤起技能
-- **WHEN** 用户在空输入框输入 `/`
+
+- **WHEN** 用户在输入框任意位置输入 `/`（开头、中间或末尾）
 - **THEN** 页面显示可用技能列表，并可继续输入以过滤
 
 #### Scenario: 选中技能后发送
+
 - **WHEN** 用户选择 `/refund-policy` 并输入“怎么退款”
 - **THEN** 请求的 `message` 为“怎么退款”，`skill_ids` 包含该技能，会话选择中显示该技能
 
+#### Scenario: 消息中间或末尾调用
+
+- **WHEN** 用户发送“请用 /refund-policy 解释”或“请解释一下 /refund-policy”
+- **THEN** 该技能被加入会话选择，请求的模型消息不含 `/refund-policy`，用户消息仍保留原始调用
+
 #### Scenario: 未知斜杠命令
+
 - **WHEN** 用户输入 `/not-a-skill 你好`
 - **THEN** 页面按普通文本发送 `/not-a-skill 你好`，不绑定任何技能
 
 #### Scenario: 只有技能没有正文
+
 - **WHEN** 输入框只有 `/refund-policy` 且没有其他文本
 - **THEN** 页面提示“请在技能后输入问题”，不发送请求
 
 #### Scenario: 多个技能
-- **WHEN** 用户通过多选面板选择多个技能
-- **THEN** 请求携带全部 `skill_ids`，`/` 只用于快速添加其中一个
+
+- **WHEN** 用户通过多选面板选择多个技能，或在一条消息中写入多个技能标记
+- **THEN** 请求携带全部命中技能的 `skill_ids`，模型消息剥离全部命中标记
 
 ### Requirement: 技能不可用时的降级
 
@@ -88,38 +98,76 @@
 
 ### Requirement: 已加载技能的可见标识
 
-`/agents/chat` 与 `/resume` SHALL 在会话绑定技能时显示明确的「已加载技能」标识，至少包含技能标题与 `/skill-name`。标识 MUST 随技能选择实时更新，并在会话恢复时根据已保存的 `skill_ids` 重建；没有绑定技能时 MUST NOT 渲染。标识 MUST NOT 阻塞输入、消息渲染或技能选择面板。
+`/agents/chat` 与 `/resume` MUST 在每条 assistant 回答前显示该轮使用的技能，MUST NOT 在页面顶部显示会话级「已加载技能」条；每条标识 MUST 至少包含技能标题与 `/skill-name`。若该轮用户消息在任意位置显式调用了 `/skill-name`，标识 MUST 只显示这些显式技能；否则 MUST 显示该轮发送时绑定的全部技能快照。没有技能时 MUST NOT 渲染。历史消息 MUST 根据持久化的每轮技能快照重建标识；没有快照的旧消息 MUST NOT 渲染每轮标识。标识 MUST NOT 阻塞输入、消息渲染或技能选择面板。
 
 #### Scenario: 选择技能后显示
 
-- **WHEN** 用户在聊天或简历页选择「后端面试官」技能
-- **THEN** 对话区域显示「已加载技能：后端面试官 `/backend-interviewer`」
+- **WHEN** 用户在聊天或简历页选择「后端面试官」技能并发送一条消息
+- **THEN** 该轮回答前显示「已加载技能：后端面试官 `/backend-interviewer`」
 
 #### Scenario: 恢复会话绑定
 
 - **WHEN** 用户重新打开一个已绑定技能的会话
-- **THEN** 页面从会话资源读回技能并显示相同的已加载技能标识
+- **THEN** 页面从会话资源恢复技能选择，历史回答按各自快照显示，新回答使用恢复后的绑定
+
+#### Scenario: 多轮不同技能
+
+- **WHEN** 用户第一轮调用技能 A、第二轮调用技能 B
+- **THEN** 第一轮的回答前显示 A，第二轮的回答前显示 B，两个标识互不覆盖
+
+#### Scenario: 显式调用优先
+
+- **WHEN** 会话同时绑定了技能 A 与 B，但该轮用户消息显式调用了 A
+- **THEN** 该轮回答前只显示 A
+
+#### Scenario: 无显式调用时显示绑定快照
+
+- **WHEN** 用户通过技能面板绑定多个技能后发送一条不含 `/skill-name` 的消息
+- **THEN** 该轮回答前显示该轮绑定的全部技能
+
+#### Scenario: 刷新后按轮恢复
+
+- **WHEN** 用户刷新页面并重新打开包含多轮技能调用的会话
+- **THEN** 每条历史回答前仍显示各自轮次的技能标识
+
+#### Scenario: 旧消息没有快照
+
+- **WHEN** 会话包含本变更之前的旧消息
+- **THEN** 旧回答前不显示每轮技能标识，旧消息本身与用户技能 chip 仍正常展示
 
 #### Scenario: 多个技能
 
-- **WHEN** 会话绑定了多个技能
-- **THEN** 标识逐个显示每个技能的标题与 `/skill-name`
+- **WHEN** 某一轮绑定了多个技能
+- **THEN** 该轮标识逐个显示每个技能的标题与 `/skill-name`
 
 #### Scenario: 未绑定技能
 
-- **WHEN** 会话没有绑定任何技能
-- **THEN** 页面不渲染已加载技能标识，原有布局不变
+- **WHEN** 某一轮没有绑定或调用任何技能
+- **THEN** 该轮回答前不渲染技能标识，原有布局不变
 
 ### Requirement: 技能调用在用户消息中可见
 
-聊天页和简历页 SHALL 在用户通过 `/skill-name` 发送消息时，把原始斜杠调用保留在用户消息气泡与会话历史中；请求的 `message` MUST 仍是剥离命令后的正文，模型上下文 MUST NOT 因展示需要收到该斜杠命令。
+聊天页和简历页 SHALL 在用户通过 `/skill-name` 发送消息时，把原始斜杠调用保留在用户消息气泡与会话历史中；用户消息中任意位置命中可用技能的 `/skill-name` MUST 渲染为技能调用 chip。请求的模型消息 MUST 仍是剥离所有命中技能标记后的正文，模型上下文 MUST NOT 因展示需要收到这些斜杠标记。
 
 #### Scenario: 斜杠调用可见
 
-- **WHEN** 用户输入 `/backend-interviewer 设计一道后端面试题` 并发送
-- **THEN** 用户消息气泡显示 `/backend-interviewer` 技能调用 chip
-- **AND** 刷新会话或恢复历史后仍显示该调用
-- **AND** 模型收到的用户消息正文不含 `/backend-interviewer`
+- **WHEN** 用户发送 `/backend-interviewer 设计一道后端面试题`
+- **THEN** 用户消息中对应位置的 `/backend-interviewer` 显示为技能调用 chip
+
+#### Scenario: 中间或末尾调用可见
+
+- **WHEN** 用户发送 `请用 /backend-interviewer 设计一道题` 或 `设计一道题 /backend-interviewer`
+- **THEN** 用户消息中中间或末尾的 `/backend-interviewer` 显示为技能调用 chip
+
+#### Scenario: 多个调用可见
+
+- **WHEN** 用户消息中包含多个命中技能的 `/skill-name`
+- **THEN** 每个命中标记都渲染为技能调用 chip
+
+#### Scenario: 刷新历史仍可见
+
+- **WHEN** 用户刷新会话或恢复历史
+- **THEN** 用户消息中的技能调用 chip 仍显示在原来的位置
 
 #### Scenario: 未使用斜杠
 
@@ -128,5 +176,5 @@
 
 #### Scenario: 未知斜杠命令
 
-- **WHEN** 用户输入 `/not-a-skill 你好`
-- **THEN** 页面按普通文本发送和展示，不绑定技能
+- **WHEN** 用户输入 `/not-a-skill 你好` 或消息中间出现未知 `/xxx`
+- **THEN** 页面按普通文本展示和发送，不绑定技能

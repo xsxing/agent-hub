@@ -5,13 +5,21 @@ import { computed } from "vue";
 
 const props = defineProps({
   skills: { type: Array, default: () => [] },
+  // 紧凑变体：用于每条 assistant 回答前的每轮技能标识。
+  compact: { type: Boolean, default: false },
 });
 
 const list = computed(() => (Array.isArray(props.skills) ? props.skills : []));
 </script>
 
 <template>
-  <div v-if="list.length" class="loaded-skills" role="status" aria-label="已加载技能">
+  <div
+    v-if="list.length"
+    class="loaded-skills"
+    :class="{ compact }"
+    role="status"
+    aria-label="已加载技能"
+  >
     <span class="loaded-skills-label">已加载技能</span>
     <span
       v-for="skill in list"
@@ -63,5 +71,22 @@ const list = computed(() => (Array.isArray(props.skills) ? props.skills : []));
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
   color: #5b6472;
+}
+
+/* 每条回答前的紧凑标识：更小的外边距/字号，避免压过正文。 */
+.loaded-skills.compact {
+  width: fit-content;
+  margin-bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+
+.loaded-skills.compact .loaded-skill-chip {
+  padding: 0 6px;
+}
+
+.loaded-skills.compact .loaded-skill-name {
+  font-size: 10.5px;
 }
 </style>

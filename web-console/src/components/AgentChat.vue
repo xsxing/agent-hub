@@ -11,7 +11,6 @@ import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
 import ContextPanel from "./ContextPanel.vue";
-import LoadedSkills from "./LoadedSkills.vue";
 import UsagePanel from "./UsagePanel.vue";
 import SkillCommandMenu from "./SkillCommandMenu.vue";
 import FileReferencePicker from "./FileReferencePicker.vue";
@@ -342,7 +341,7 @@ function onKeydown(event) {
 /** 点击话题推荐：与手工输入走同一条发送路径，发送后刷新会话列表。 */
 async function onSuggested(action) {
   if (busy.value || !action || !action.message) return;
-  await sendUserMessage(action.message);
+  await sendUserMessage(action.message, { skills: selectedSkills.value });
   refreshSessions();
 }
 
@@ -371,6 +370,7 @@ async function submit() {
   try {
     await sendUserMessage(result.message, {
       displayText: pendingDisplayMessage.value,
+      skills: selectedSkills.value,
     });
   } finally {
     pendingFileRefs.value = [];
@@ -434,8 +434,6 @@ async function submit() {
       </div>
     </header>
 
-    <LoadedSkills :skills="selectedSkills" />
-
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
     <div v-if="webSearchError" class="error-bar" role="alert">{{ webSearchError }}</div>
     <div v-if="webSearchProviderError" class="error-bar" role="alert">{{ webSearchProviderError }}</div>
@@ -474,6 +472,7 @@ async function submit() {
         :streaming="!!m.streaming"
         :workspace-id="workspaceStore.selectedWorkspaceId"
         :skill-names="skillNames"
+        :turn-skills="m.turnSkills"
       />
       <ApprovalCard
         v-if="pendingApproval"
