@@ -452,6 +452,6 @@ docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
 - `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS` 定期运行 `scripts/cleanup_agent_data.py`；清理不会删除仍存在的用户工作区目录。
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型（替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
-- 图片仅支持受信任引用：工作区图片用 `![说明](workspace:/相对路径)`、作品图用 `![说明](asset://<id>)`，由前端解析为短期签名 URL；外部图片 URL、data URI、表单、样式等标签仍会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。简历照片由工作台上传，不通过聊天正文设置。
+- 图片仅支持受信任引用：工作区图片用 `![说明](workspace:/相对路径)`、作品图用 `![说明](asset://<id>)`，由前端解析为短期签名 URL；外部图片 URL、data URI、表单、样式等标签仍会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。简历图片通过预览中的插入点上传并写成 `asset://` 引用，保存后进入 Markdown 正文。
 - 知识库检索默认使用混合召回（jieba 词法腿 + pgvector 向量腿 → RRF → 候选配额/去重），可选自托管 TEI 或 Infinity 交叉编码器重排；仍**没有 OCR**、没有外部 BM25/全文引擎（词法腿用 PostgreSQL `ts_rank_cd` + jieba 通用 IDF，领域术语可能不如专用 BM25 词典），也没有查询改写或检索评测集。小库穷举重排默认关闭（阈值 `0`），开启后耗时随切块数增长；重排未配置时不重排（`retrieval.rerank=disabled`），不可达/超时时降级为融合结果（HTTP 200，`rerank=unavailable`），不阻断检索。embedding 仍是硬依赖：不可用时直接检索返回 503，聊天/简历的 `search_knowledge` 会报错并降级为不检索。片段质量取决于切块与 embedding 模型，且只返回 `ready` 文档。
 - 聊天/简历的知识库与技能绑定是会话级的：`/skill` 只把技能加入当前会话选择（一次一个），多技能请用多选面板；`/` 只在输入开头解析，未知 `/xxx` 按普通文本发送。

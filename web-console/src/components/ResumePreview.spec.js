@@ -1,12 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { flushPromises, mount } from "@vue/test-utils";
+import { mount } from "@vue/test-utils";
 
 vi.mock("../api/assets", () => ({ signAssetRefs: vi.fn() }));
 vi.mock("../stores/auth", () => ({
   useAuthStore: () => ({ user: { id: 7 } }),
 }));
 
-import { signAssetRefs } from "../api/assets";
 import MarkdownView from "./MarkdownView.vue";
 import ResumePreview from "./ResumePreview.vue";
 
@@ -15,34 +14,37 @@ beforeEach(() => {
 });
 
 describe("ResumePreview", () => {
-  it("renders the photo from a signed asset URL and uses assetsOnly Markdown", async () => {
-    signAssetRefs.mockResolvedValue({
-      items: [
-        {
-          ref: "asset://photo-1",
-          url: "/api/assets/photo-token",
-          expires_at: new Date(Date.now() + 60_000).toISOString(),
-        },
-      ],
-    });
-
+  it("renders one MarkdownView per top-level section", () => {
     const wrapper = mount(ResumePreview, {
-      props: { markdown: "# 简历", photoAssetId: "photo-1" },
+      props: { markdown: "# 张三\n\n联系方式\n\n## 经历\n\n项目 A" },
     });
-    await flushPromises();
 
-    expect(signAssetRefs).toHaveBeenCalledWith(undefined, ["asset://photo-1"]);
-    const photo = wrapper.find("img.preview-photo-img");
-    expect(photo.exists()).toBe(true);
-    expect(photo.attributes("src")).toBe("/api/assets/photo-token");
-
-    const markdown = wrapper.findComponent(MarkdownView);
-    expect(markdown.props("assetsOnly")).toBe(true);
+    expect(wrapper.findAllComponents(MarkdownView)).toHaveLength(2);
+    expect(wrapper.get(".btn-copy").text()).toBe("复制");
   });
 
-  it("shows no photo image when photoAssetId is empty", () => {
-    const wrapper = mount(ResumePreview, { props: { markdown: "# 简历" } });
-    expect(wrapper.find("img.preview-photo-img").exists()).toBe(false);
-    expect(signAssetRefs).not.toHaveBeenCalled();
+  it("renders insertion anchors before each section and at the end", async () => {
+    const markdown = "# 张三\n\n## 经历\n\n项目 A";
+    const wrapper = mount(ResumePreview, {
+      props: { markdown, insertMode: true },
+    });
+
+    const anchors = wrapper.findAll(".insert-anchor");
+    expect(anchors).toHaveLength(3);
+
+    await anchors[1].trigger("click");
+    expect(wrapper.emitted("insert-image")[0]).toEqual([
+      markdown.indexOf("## 经历"),
+    ]);
+
+    await anchors[2].trigger("click");
+    expect(wrapper.emitted("insert-image")[1]).toEqual([markdown.length]);
+  });
+
+  it("does not render anchors outside insertion mode", () => {
+    const wrapper = mount(ResumePreview, {
+      props: { markdown: "# 张三" },
+    });
+    expect(wrapper.find(".insert-anchor").exists()).toBe(false);
   });
 });

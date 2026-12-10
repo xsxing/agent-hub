@@ -16,7 +16,6 @@ from . import orders, resumes  # noqa: F401  导入即注册工具
 from .admin import router as admin_router
 from .auth import router as auth_router
 from .extensions import DEFAULT_DATABASE_URL, build_engine
-from .internal import router as internal_router
 from .mcp_app import MCPBearerAuth, create_mcp_bundle
 from .model_config_admin import router as model_config_router
 from .settings import configure_jwt_secret
@@ -92,8 +91,6 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(admin_router)
     app.include_router(model_config_router)
-    # 内部接口前缀不是 /api，gateway 不会暴露给外部客户端
-    app.include_router(internal_router)
 
     # MCP 传输路由（/mcp、/sse、/messages/）直接追加到 FastAPI 路由表。
     app.router.routes.extend(mcp.routes)

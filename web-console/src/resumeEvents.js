@@ -1,4 +1,4 @@
-// 简历照片关联用的事件分页工具（纯函数，无 DOM / Vue 依赖）。
+// 简历事件分页工具（纯函数，无 DOM / Vue 依赖）。
 //
 // 后端 /api/agents/<agent>/chat/<sid>/events 按 id 升序返回，limit 最大 500。
 // 一次只取一页会把长会话里的旧 save_resume 当成当前 run 的结果，进而把

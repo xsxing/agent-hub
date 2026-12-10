@@ -46,7 +46,6 @@ from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
 from .approvals.store import ApprovalStore
 from .approvals.tokens import decrypt_token, encrypt_token
 from .assets.api import build_assets_router
-from .assets.service import get_asset
 from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
@@ -549,10 +548,10 @@ class ResourcesBody(BaseModel):
     web_search_provider: str | None = None
 
 
-class AssetIdBody(BaseModel):
+class ResumeContentBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    asset_id: str
+    content: str
 
 
 class ModelConfigBody(BaseModel):
@@ -3702,6 +3701,32 @@ def create_app(
             request.app.state.http_client,
         )
 
+    @app.patch("/api/resume/{resume_id}")
+    async def resume_update_content(
+        resume_id: int,
+        body: ResumeContentBody,
+        request: Request,
+        user: dict = Depends(get_current_user),
+    ):
+        # 复用现有 MCP 工具：先取标题，再按标题整体保存正文。
+        current = await _forward(
+            "get_resume",
+            {"resume_id": resume_id},
+            request.state.token,
+            request.app.state.http_client,
+        )
+        if not current.get("success"):
+            return current
+        title = ((current.get("data") or {}).get("title") or "").strip()
+        if not title:
+            _http_error(500, "resume_invalid", "简历缺少标题，无法保存正文")
+        return await _forward(
+            "save_resume",
+            {"title": title, "content": body.content},
+            request.state.token,
+            request.app.state.http_client,
+        )
+
     @app.delete("/api/resume/{resume_id}")
     async def resume_delete(
         resume_id: int,
@@ -3714,33 +3739,6 @@ def create_app(
             request.state.token,
             request.app.state.http_client,
         )
-
-    @app.post("/api/resume/{resume_id}/photo")
-    async def resume_set_photo(
-        resume_id: int,
-        body: AssetIdBody,
-        request: Request,
-        user: dict = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session),
-    ):
-        # 非空 asset_id 必须属于当前用户；空字符串表示清空，无需校验资产。
-        if body.asset_id and await get_asset(session, body.asset_id, user_id=user["id"]) is None:
-            _http_error(404, "not_found", "资产不存在")
-
-        try:
-            response = await request.app.state.http_client.patch(
-                f"{request.app.config['HUB_SERVER_URL']}/internal/resumes/{resume_id}/photo",
-                headers={"Authorization": f"Bearer {request.state.token}"},
-                json={"asset_id": body.asset_id},
-            )
-        except httpx.HTTPError:
-            # Hub 不可达/超时：与其它转发失败一致，映射为 502。
-            _http_error(502, "hub_unavailable", "保存简历照片失败")
-        if response.status_code == 404:
-            _http_error(404, "not_found", "简历不存在")
-        if not response.is_success:
-            _http_error(502, "hub_unavailable", "保存简历照片失败")
-        return response.json()
 
     app.include_router(
         skills_router,

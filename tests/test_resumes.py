@@ -69,7 +69,6 @@ async def test_save_resume_idempotent_by_title(client):
         "user_id",
         "title",
         "content",
-        "photo_asset_id",
         "created_at",
         "updated_at",
     }

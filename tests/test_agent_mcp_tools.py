@@ -188,6 +188,37 @@ async def test_resume_rest_endpoints(agent_client_with_p2, second_server, token)
     assert "不存在" in gone.json()["error"]
 
 
+async def test_resume_rest_patch_content(agent_client_with_p2, second_server, token):
+    ok, saved = await call_mcp_tool(
+        "save_resume",
+        {"title": "可更新简历", "content": "# 旧内容"},
+        token,
+        second_server,
+    )
+    assert ok is True
+    resume_id = saved["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+    new_content = "# 新内容\n\n![图片](asset://demo)"
+
+    response = await agent_client_with_p2.patch(
+        f"/api/resume/{resume_id}", json={"content": new_content}, headers=headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True
+    assert body["data"]["content"] == new_content
+
+    got = await agent_client_with_p2.get(f"/api/resume/{resume_id}", headers=headers)
+    assert got.status_code == 200
+    assert got.json()["data"]["content"] == new_content
+
+    missing = await agent_client_with_p2.patch(
+        "/api/resume/999999", json={"content": "x"}, headers=headers
+    )
+    assert missing.status_code == 200
+    assert missing.json()["success"] is False
+
+
 async def test_resume_rest_delete_missing(agent_client_with_p2, token):
     response = await agent_client_with_p2.delete(
         "/api/resume/99999", headers={"Authorization": f"Bearer {token}"}
