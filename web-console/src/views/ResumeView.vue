@@ -11,11 +11,8 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
-import SessionModelControls from "../components/SessionModelControls.vue";
-import SkillPicker from "../components/SkillPicker.vue";
-import KnowledgePicker from "../components/KnowledgePicker.vue";
-import WebSearchToggle from "../components/WebSearchToggle.vue";
-import WebSearchProviderSelect from "../components/WebSearchProviderSelect.vue";
+import ChatControlsBar from "../components/ChatControlsBar.vue";
+import ResumeList from "../components/ResumeList.vue";
 import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import FileReferencePicker from "../components/FileReferencePicker.vue";
 import SuggestedActions from "../components/SuggestedActions.vue";
@@ -864,14 +861,6 @@ function deleteDisabled(item) {
   return busy.value || !!deletingId.value;
 }
 
-function fmtDate(value) {
-  if (!value) return "";
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return String(value);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 onMounted(() => {
   // 工作区壳层负责从 ?workspace=&session= 恢复会话（含 workspace_id 校验）
   initializeWorkspace();
@@ -913,40 +902,19 @@ onMounted(() => {
     <!-- 左栏：简历列表 -->
     <aside class="col-list">
       <header class="col-head">
-        <h2>我的简历</h2>
+        <h2>我的简历 ({{ resumes.length }})</h2>
       </header>
 
-      <div v-if="listLoading" class="hint">加载中…</div>
-      <div v-else-if="resumeListError" class="hint error-text">{{ resumeListError }}</div>
-      <div v-else-if="resumes.length === 0" class="hint">还没有简历。在右侧对话中让 AI 保存简历后，这里会出现列表。</div>
-
-      <ul v-else class="resume-items">
-        <li
-          v-for="item in resumes"
-          :key="item.id"
-          class="resume-item"
-          :class="{ active: openResume && openResume.id === item.id }"
-        >
-          <button
-            type="button"
-            class="resume-open"
-            :disabled="busy"
-            @click="openResumeItem(item)"
-          >
-            <span class="resume-title">{{ item.title }}</span>
-            <span class="resume-date">{{ fmtDate(item.updated_at || item.created_at) }}</span>
-          </button>
-          <button
-            type="button"
-            class="resume-delete"
-            :disabled="deleteDisabled(item)"
-            :title="deletingId === item.id ? '删除中…' : '删除'"
-            @click="confirmDelete(item)"
-          >
-            {{ deletingId === item.id ? "…" : "删" }}
-          </button>
-        </li>
-      </ul>
+      <ResumeList
+        :resumes="resumes"
+        :loading="listLoading"
+        :error="resumeListError"
+        :open-resume-id="openResume ? openResume.id : ''"
+        :busy="busy"
+        :deleting-id="deletingId"
+        @open="openResumeItem"
+        @delete="confirmDelete"
+      />
     </aside>
 
     <!-- 中栏：对话 -->
@@ -956,47 +924,34 @@ onMounted(() => {
           对话
           <span v-if="openResume" class="open-tag">《{{ openResume.title }}》</span>
         </h2>
-        <div class="chat-head-actions">
-          <SessionModelControls kind="resume" :session-id="sessionId" :disabled="busy" />
-          <SkillPicker
-            v-model="selectedSkillIds"
-            :skills="skills"
-            :disabled="busy"
-            :error="skillError"
-          />
-          <KnowledgePicker
-            v-model="selectedKbIds"
-            :knowledge-bases="knowledgeBases"
-            :disabled="busy"
-            :error="kbError"
-          />
-          <WebSearchToggle
-            v-if="webSearchEnabled"
-            :model-value="webSearch"
-            :disabled="busy"
-            :saving="webSearchSaving"
-            :hint="webSearchError"
-            @update:model-value="onWebSearchToggle"
-          />
-          <WebSearchProviderSelect
-            v-if="webSearchEnabled && webSearchProviders.length > 1"
-            :model-value="webSearchProvider"
-            :providers="webSearchProviders"
-            :default-provider="webSearchDefaultProvider"
-            :disabled="busy"
-            :saving="webSearchProviderSaving"
-            :hint="webSearchProviderError"
-            @update:model-value="onWebSearchProviderChange"
-          />
-          <button
-            type="button"
-            class="btn btn-secondary btn-new"
-            :disabled="busy"
-            @click="toggleCheckpoints"
-          >
-            检查点
-          </button>
-        </div>
+        <ChatControlsBar
+          kind="resume"
+          agent="resume"
+          :session-id="sessionId"
+          :disabled="busy"
+          :skills="skills"
+          :selected-skill-ids="selectedSkillIds"
+          :skill-error="skillError"
+          :knowledge-bases="knowledgeBases"
+          :selected-kb-ids="selectedKbIds"
+          :kb-error="kbError"
+          :web-search-enabled="webSearchEnabled"
+          :web-search="webSearch"
+          :web-search-saving="webSearchSaving"
+          :web-search-error="webSearchError"
+          :web-search-providers="webSearchProviders"
+          :web-search-provider="webSearchProvider"
+          :web-search-default-provider="webSearchDefaultProvider"
+          :web-search-provider-saving="webSearchProviderSaving"
+          :web-search-provider-error="webSearchProviderError"
+          :skills-enabled="true"
+          :knowledge-enabled="true"
+          @update:selected-skill-ids="selectedSkillIds = $event"
+          @update:selected-kb-ids="selectedKbIds = $event"
+          @update:web-search="onWebSearchToggle"
+          @update:web-search-provider="onWebSearchProviderChange"
+          @open-history="toggleCheckpoints"
+        />
       </header>
 
       <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
@@ -1248,7 +1203,7 @@ onMounted(() => {
   flex: 1;
   height: 100%;
   display: grid;
-  grid-template-columns: 230px minmax(0, 1fr) 36%;
+  grid-template-columns: 200px minmax(0, 1fr) minmax(300px, 28%);
   min-width: 0;
 }
 
@@ -1333,12 +1288,6 @@ onMounted(() => {
   white-space: nowrap;
 }
 
-.btn-new {
-  padding: 5px 12px;
-  font-size: 13px;
-  flex-shrink: 0;
-}
-
 .open-tag {
   font-weight: 400;
   color: #6b7280;
@@ -1356,99 +1305,15 @@ onMounted(() => {
   color: #b42318;
 }
 
-/* 简历列表 */
-.resume-items {
-  list-style: none;
-  margin: 0;
-  padding: 8px;
-  overflow-y: auto;
-  flex: 1;
-}
-
-.resume-item {
-  display: flex;
-  align-items: stretch;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.resume-item.active .resume-open {
-  border-color: #3370ff;
-  background: #f0f5ff;
-}
-
-.resume-open {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #fff;
-  text-align: left;
-  transition: border-color 0.15s ease;
-}
-
-.resume-open:hover:not(:disabled) {
-  border-color: #3370ff;
-}
-
-.resume-open:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.resume-title {
-  font-size: 14px;
-  color: #1f2329;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.resume-date {
-  font-size: 12px;
-  color: #8a919f;
-}
-
-.resume-delete {
-  flex-shrink: 0;
-  width: 32px;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  background: #fff;
-  color: #b42318;
-  font-size: 12px;
-  transition: border-color 0.15s ease;
-}
-
-.resume-delete:hover:not(:disabled) {
-  border-color: #b42318;
-  background: #fdf0f1;
-}
-
-.resume-delete:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
 /* 中栏对话（与统一对话页相同的结构） */
 .chat-title {
-  justify-content: space-between;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
   border-bottom: 1px solid #e5e7eb;
 }
 
-.chat-head-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
+.chat-title > h2 {
   min-width: 0;
 }
 
@@ -1606,20 +1471,6 @@ onMounted(() => {
     border-right: none;
     border-bottom: 1px solid #e5e7eb;
     max-height: 220px;
-  }
-
-  .resume-items {
-    display: flex;
-    gap: 8px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding: 8px 12px;
-  }
-
-  .resume-item {
-    flex-shrink: 0;
-    width: 180px;
-    margin-bottom: 0;
   }
 
   .col-chat {

@@ -150,10 +150,10 @@ function onEffortSelect(event) {
       <select
         :value="model"
         :disabled="locked"
-        :title="lockedHint"
+        :title="lockedHint || `全局模型：${globalModelLabel}`"
         @change="onModelSelect"
       >
-        <option value="">全局（{{ globalModelLabel }}）</option>
+        <option value="">全局</option>
         <option v-for="option in modelOptions" :key="option.id" :value="option.id">
           {{ option.label }}
         </option>
@@ -164,10 +164,10 @@ function onEffortSelect(event) {
       <select
         :value="effort"
         :disabled="locked"
-        :title="lockedHint"
+        :title="lockedHint || globalEffortLabel"
         @change="onEffortSelect"
       >
-        <option value="">{{ globalEffortLabel }}</option>
+        <option value="">默认</option>
         <option v-for="level in effortLevels" :key="level" :value="level">{{ level }}</option>
       </select>
     </label>

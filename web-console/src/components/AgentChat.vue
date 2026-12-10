@@ -3,11 +3,7 @@
 // 由 AgentView 以 :key="agent" 渲染，切换 agent 时整体重建，避免串会话。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import MessageBubble from "./MessageBubble.vue";
-import SessionModelControls from "./SessionModelControls.vue";
-import SkillPicker from "./SkillPicker.vue";
-import KnowledgePicker from "./KnowledgePicker.vue";
-import WebSearchToggle from "./WebSearchToggle.vue";
-import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
+import ChatControlsBar from "./ChatControlsBar.vue";
 import ApprovalCard from "./ApprovalCard.vue";
 import ActionStep from "./ActionStep.vue";
 import CheckpointPanel from "./CheckpointPanel.vue";
@@ -422,54 +418,34 @@ async function submit() {
   <main class="agent-chat">
     <header class="chat-head">
       <h2>{{ sessionTitle || title || agent }}</h2>
-      <div class="head-actions">
-        <SessionModelControls
-          kind="agent"
-          :agent="agent"
-          :session-id="sessionId"
-          :disabled="busy"
-        />
-        <SkillPicker
-          v-if="skillsEnabled"
-          v-model="selectedSkillIds"
-          :skills="skills"
-          :disabled="busy"
-          :error="skillError"
-        />
-        <KnowledgePicker
-          v-if="knowledgeEnabled"
-          v-model="selectedKbIds"
-          :knowledge-bases="knowledgeBases"
-          :disabled="busy"
-          :error="kbError"
-        />
-        <WebSearchToggle
-          v-if="webSearchEnabled"
-          :model-value="webSearch"
-          :disabled="busy"
-          :saving="webSearchSaving"
-          :hint="webSearchError"
-          @update:model-value="onWebSearchToggle"
-        />
-        <WebSearchProviderSelect
-          v-if="webSearchEnabled && webSearchProviders.length > 1"
-          :model-value="webSearchProvider"
-          :providers="webSearchProviders"
-          :default-provider="webSearchDefaultProvider"
-          :disabled="busy"
-          :saving="webSearchProviderSaving"
-          :hint="webSearchProviderError"
-          @update:model-value="onWebSearchProviderChange"
-        />
-        <button
-          type="button"
-          class="btn btn-secondary btn-new"
-          :disabled="busy"
-          @click="toggleCheckpoints"
-        >
-          检查点
-        </button>
-      </div>
+      <ChatControlsBar
+        kind="agent"
+        :agent="agent"
+        :session-id="sessionId"
+        :disabled="busy"
+        :skills="skills"
+        :selected-skill-ids="selectedSkillIds"
+        :skill-error="skillError"
+        :knowledge-bases="knowledgeBases"
+        :selected-kb-ids="selectedKbIds"
+        :kb-error="kbError"
+        :web-search-enabled="webSearchEnabled"
+        :web-search="webSearch"
+        :web-search-saving="webSearchSaving"
+        :web-search-error="webSearchError"
+        :web-search-providers="webSearchProviders"
+        :web-search-provider="webSearchProvider"
+        :web-search-default-provider="webSearchDefaultProvider"
+        :web-search-provider-saving="webSearchProviderSaving"
+        :web-search-provider-error="webSearchProviderError"
+        :skills-enabled="skillsEnabled"
+        :knowledge-enabled="knowledgeEnabled"
+        @update:selected-skill-ids="selectedSkillIds = $event"
+        @update:selected-kb-ids="selectedKbIds = $event"
+        @update:web-search="onWebSearchToggle"
+        @update:web-search-provider="onWebSearchProviderChange"
+        @open-history="toggleCheckpoints"
+      />
     </header>
 
     <div v-if="sessionError" class="error-bar" role="alert">{{ sessionError }}</div>
@@ -630,27 +606,15 @@ async function submit() {
 
 .chat-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
   padding: 10px 0;
 }
 
-.chat-head h2 {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.head-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.btn-new {
-  padding: 5px 12px;
-  font-size: 13px;
+.chat-head > h2 {
+  min-width: 0;
 }
 
 .chat-list {
