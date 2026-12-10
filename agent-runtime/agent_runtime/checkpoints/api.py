@@ -1,6 +1,6 @@
-"""Checkpoint 列表、手动创建与回退 REST API。
+"""Checkpoint 列表与回退 REST API。
 
-图 fork 与简历恢复由 ``app.state.create_manual_checkpoint`` /
+产品级 checkpoint 由运行过程自动创建；回退时的图 fork 与简历恢复由
 ``app.state.restore_checkpoint`` 注入。
 """
 
@@ -35,12 +35,6 @@ async def _require_session(
     return user
 
 
-class CreateCheckpointBody(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    label: str | None = None
-
-
 class RestoreBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -52,6 +46,7 @@ def _public(row: dict) -> dict:
         "id": row["id"],
         "kind": row["kind"],
         "label": row["label"],
+        "stage": (row.get("state") or {}).get("stage"),
         "created_at": row["created_at"],
         "message_id": row["message_id"],
         "event_id": row["event_id"],
@@ -69,27 +64,6 @@ async def list_checkpoints(
     await _require_session(session, session_id, agent, request)
     rows = await CheckpointStore(session).list(session_id)
     return [_public(row) for row in rows]
-
-
-@router.post("", status_code=201)
-async def create_checkpoint(
-    agent: str,
-    session_id: str,
-    request: Request,
-    body: CreateCheckpointBody = Body(default=CreateCheckpointBody()),
-    session: AsyncSession = Depends(get_session),
-):
-    user = await _require_session(session, session_id, agent, request)
-    handler = getattr(request.app.state, "create_manual_checkpoint", None)
-    if handler is None:
-        _error(503, "checkpoint_unavailable", "checkpoint 服务尚未配置")
-    return await handler(
-        agent=agent,
-        session_id=session_id,
-        label=body.label,
-        user=user,
-        token=request.state.token,
-    )
 
 
 @router.post("/{checkpoint_id}/restore")

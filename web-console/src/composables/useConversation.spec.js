@@ -11,10 +11,9 @@ vi.mock("../api/agent", () => ({
   listApprovals: vi.fn().mockResolvedValue([]),
   listCheckpoints: vi.fn().mockResolvedValue([]),
   restoreCheckpoint: vi.fn(),
-  createCheckpoint: vi.fn(),
 }));
 
-import { decideApproval, getAgentUsage } from "../api/agent";
+import { decideApproval, getAgentUsage, listCheckpoints } from "../api/agent";
 import { useConversation } from "./useConversation";
 
 function makeConversation(overrides = {}) {
@@ -91,7 +90,11 @@ describe("useConversation.displayMessage", () => {
       session_id: "s-1",
       reply: "ok",
     });
-    const conversation = makeConversation({ send });
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "/refund-policy 怎么退款" },
+      { id: 2, role: "assistant", content: "ok" },
+    ]);
+    const conversation = makeConversation({ send, fetchMessages });
 
     await conversation.sendUserMessage("怎么退款", {
       displayText: "/refund-policy 怎么退款",
@@ -126,6 +129,28 @@ describe("useConversation.reasoning", () => {
     expect(conversation.messages.value[2].reasoning).toBe("");
   });
 
+  it("maps tool approval result messages without treating them as user messages", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "保存" },
+      { id: 2, role: "tool", content: "审批 save_resume：已批准" },
+      { id: 3, role: "assistant", content: "已保存。" },
+    ]);
+    const conversation = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value.map((m) => m.role)).toEqual([
+      "user",
+      "tool",
+      "assistant",
+    ]);
+    expect(conversation.messages.value[1]).toMatchObject({
+      id: 2,
+      role: "tool",
+      content: "审批 save_resume：已批准",
+    });
+  });
+
   it("stores reasoning from a synchronous completed run", async () => {
     const send = vi.fn().mockResolvedValue({
       status: "completed",
@@ -133,7 +158,11 @@ describe("useConversation.reasoning", () => {
       reply: "答案",
       reasoning: "同步思考",
     });
-    const conversation = makeConversation({ send });
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "hi" },
+      { id: 2, role: "assistant", content: "答案", reasoning: "同步思考" },
+    ]);
+    const conversation = makeConversation({ send, fetchMessages });
 
     await conversation.sendUserMessage("hi");
 
@@ -153,11 +182,148 @@ describe("useConversation.reasoning", () => {
       session_id: "s-1",
       reply: "答案",
     });
-    const conversation = makeConversation({ send });
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "hi" },
+      { id: 2, role: "assistant", content: "答案" },
+    ]);
+    const conversation = makeConversation({ send, fetchMessages });
 
     await conversation.sendUserMessage("hi");
 
     expect(conversation.messages.value[1].reasoning).toBe("");
+  });
+});
+
+describe("useConversation.checkpoints", () => {
+  it("preserves the stage returned by the API and keeps server order", async () => {
+    listCheckpoints.mockResolvedValue([
+      {
+        id: "cp-new",
+        kind: "auto",
+        stage: "tool_result",
+        label: "工具 list_resumes 后",
+        created_at: "2026-12-10T09:00:00",
+        restorable: true,
+      },
+      {
+        id: "cp-old",
+        kind: "auto",
+        stage: "turn_end",
+        label: "本轮结束",
+        created_at: "2026-12-10T08:00:00",
+        restorable: true,
+      },
+    ]);
+    const conversation = makeConversation();
+    conversation.sessionId.value = "s-1";
+
+    await conversation.loadCheckpoints();
+
+    expect(conversation.checkpoints.value.map((cp) => cp.id)).toEqual([
+      "cp-new",
+      "cp-old",
+    ]);
+    expect(conversation.checkpoints.value.map((cp) => cp.stage)).toEqual([
+      "tool_result",
+      "turn_end",
+    ]);
+  });
+
+  it("defaults a missing stage to an empty string", async () => {
+    listCheckpoints.mockResolvedValue([
+      { id: "cp-1", kind: "manual", label: "手动标记" },
+    ]);
+    const conversation = makeConversation();
+    conversation.sessionId.value = "s-1";
+
+    await conversation.loadCheckpoints();
+
+    expect(conversation.checkpoints.value[0].stage).toBe("");
+  });
+
+  it("no longer exposes manual checkpoint creation", () => {
+    const conversation = makeConversation();
+
+    expect(conversation).not.toHaveProperty("createCheckpoint");
+    expect(conversation).not.toHaveProperty("checkpointCreating");
+  });
+});
+
+describe("useConversation.messageIds", () => {
+  it("preserves server message ids when mapping history", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 10, role: "user", content: "u" },
+      { id: 11, role: "assistant", content: "a" },
+      { role: "user", content: "no-id" },
+    ]);
+    const conversation = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value.map((m) => m.id)).toEqual([
+      10,
+      11,
+      null,
+    ]);
+  });
+
+  it("reloads messages after a completed run so optimistic messages get server ids", async () => {
+    const stream = streamEvents([
+      {
+        event: "done",
+        data: {
+          status: "completed",
+          session_id: "s-1",
+          run_id: "run-1",
+          reply: "ok",
+        },
+      },
+    ]);
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 101, role: "user", content: "hi" },
+      { id: 102, role: "assistant", content: "ok" },
+    ]);
+    const conversation = makeConversation({ stream, fetchMessages });
+
+    await conversation.sendUserMessage("hi");
+
+    await vi.waitFor(() => {
+      expect(fetchMessages).toHaveBeenCalledWith("s-1");
+      expect(conversation.messages.value.map((m) => m.id)).toEqual([101, 102]);
+    });
+  });
+
+  it("does not reload messages on requires_approval so partial assistant content is kept", async () => {
+    const stream = streamEvents([
+      { event: "delta", data: { text: "部分回复" } },
+      {
+        event: "approval",
+        data: {
+          status: "requires_approval",
+          session_id: "s-1",
+          run_id: "run-1",
+          approval: { id: "a-1", tool: "save_resume" },
+        },
+      },
+    ]);
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "hi" },
+      { id: 2, role: "assistant", content: "whatever" },
+    ]);
+    const conversation = makeConversation({ stream, fetchMessages });
+    listCheckpoints.mockClear();
+
+    await conversation.sendUserMessage("hi");
+    await Promise.resolve();
+
+    expect(fetchMessages).not.toHaveBeenCalled();
+    expect(listCheckpoints).toHaveBeenCalledWith("resume", "s-1");
+    expect(conversation.messages.value).toHaveLength(2);
+    expect(conversation.messages.value[1]).toMatchObject({
+      role: "assistant",
+      content: "部分回复",
+    });
+    expect(conversation.messages.value[1].streaming).toBeUndefined();
   });
 });
 

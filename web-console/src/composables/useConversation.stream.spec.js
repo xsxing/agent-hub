@@ -13,7 +13,6 @@ vi.mock("../api", () => ({
 
 vi.mock("../api/agent", () => ({
   cancelAgentRun: vi.fn().mockResolvedValue({ cancelled: true }),
-  createCheckpoint: vi.fn(),
   decideApproval: vi.fn(),
   getAgentContext: vi.fn().mockResolvedValue({}),
   getAgentUsage: vi.fn().mockResolvedValue({}),
@@ -42,7 +41,9 @@ function makeConversation(overrides = {}) {
   const conversation = useConversation({
     agent: "chat",
     send: vi.fn(),
-    fetchMessages: vi.fn().mockResolvedValue([]),
+    // 未提供历史时完成后的 reloadMessages 保留流式写入的消息；
+    // 需要验证服务端回填的用例显式传入 fetchMessages。
+    fetchMessages: vi.fn().mockResolvedValue(undefined),
     stream,
     ...overrides,
   });

@@ -16,7 +16,6 @@ import { computed, ref } from "vue";
 import { ApiError } from "../api";
 import {
   cancelAgentRun,
-  createCheckpoint as createAgentCheckpoint,
   decideApproval,
   getAgentContext,
   getAgentUsage,
@@ -60,7 +59,6 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
   // checkpoint 时间线
   const checkpoints = ref([]);
   const checkpointsLoading = ref(false);
-  const checkpointCreating = ref(false);
   const restoringCheckpointId = ref("");
 
   // 上下文占用 / 摘要（压缩由服务端自动执行，前端只读取状态）
@@ -104,7 +102,6 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     pendingApproval.value = null;
     checkpoints.value = [];
     checkpointsLoading.value = false;
-    checkpointCreating.value = false;
     restoringCheckpointId.value = "";
     context.value = null;
     contextLoading.value = false;
@@ -163,16 +160,28 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     let pendingText = "";
     let pendingSkills = [];
     return (Array.isArray(history) ? history : []).map((m) => {
-      const role = m && m.role === "assistant" ? "assistant" : "user";
+      const rawRole = m && m.role;
+      const role =
+        rawRole === "assistant" ? "assistant" : rawRole === "tool" ? "tool" : "user";
       const content = typeof (m && m.content) === "string" ? m.content : "";
       // reasoning 可能为 null/缺失（旧消息或非推理模型）：统一映射为空串
       const reasoning =
         typeof (m && m.reasoning) === "string" ? m.reasoning : "";
+      if (role === "tool") {
+        // 审批结果等工具侧提示：在对话流中单独展示，不当作 user/assistant 气泡。
+        return {
+          id: m && m.id != null ? m.id : null,
+          role,
+          content,
+          created_at: m && m.created_at,
+        };
+      }
       if (role === "user") {
         const skills = normalizeSkillSnapshot(m && m.skills);
         pendingText = content;
         pendingSkills = skills;
         return {
+          id: m && m.id != null ? m.id : null,
           role,
           content,
           reasoning,
@@ -183,6 +192,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         };
       }
       return {
+        id: m && m.id != null ? m.id : null,
         role,
         content,
         reasoning,
@@ -200,6 +210,26 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       last && last.role === "assistant"
         ? normalizeActions(last.suggestedActions)
         : [];
+  }
+
+  /**
+   * 重新拉取当前会话消息，把服务端 id 回填到消息上（乐观插入的消息本来没有 id，
+   * checkpoint 需要按 message_id 内联分组）。失败时保留现有消息，界面照常可用。
+   * 不重置流/代次：仅用代次与会话 id 丢弃迟到结果。
+   */
+  async function reloadMessages() {
+    const sid = sessionId.value;
+    if (!sid) return;
+    const gen = generation;
+    try {
+      const history = await fetchMessages(sid);
+      if (gen !== generation || sid !== sessionId.value) return;
+      if (!Array.isArray(history)) return;
+      messages.value = mapHistory(history);
+      restoreSuggestedActionsFromMessages();
+    } catch {
+      // 刷新失败不覆盖已有消息；completed 的回复已经写入界面
+    }
   }
 
   // —— 统一 run 结果处理 ——
@@ -323,7 +353,10 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         return {
           id: String(id),
           kind: kind === "manual" ? "manual" : "auto",
+          stage: typeof item.stage === "string" ? item.stage : "",
           label: typeof item.label === "string" ? item.label : "",
+          // 所属消息 id：对话流内联分组用；缺失时为 null。
+          message_id: num(item.message_id ?? item.messageId),
           created_at: item.created_at || item.created || "",
           restorable:
             item.restorable !== false && item.can_restore !== false,
@@ -513,8 +546,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     if (status === "completed") {
       loadCheckpoints();
       loadUsage();
+      // 乐观消息回填服务端 id，checkpoint 才能按 message_id 内联分组。
+      reloadMessages();
+    } else if (status === "requires_approval") {
+      // 审批中断会新增 before_approval checkpoint，需要刷新内联标记；
+      // usage 保留流式快照，消息不重拉，避免覆盖部分 assistant 内容。
+      loadCheckpoints();
     }
-    // requires_approval 保留流式 usage 事件写入的实时快照，不重新拉取。
     loadContext();
   }
 
@@ -976,25 +1014,6 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
   }
 
-  /** 手动创建 checkpoint（label 可空） */
-  async function createCheckpoint(label = "") {
-    const sid = sessionId.value;
-    if (!sid || !agent || checkpointCreating.value) return;
-    const gen = generation;
-    checkpointCreating.value = true;
-    errorMessage.value = "";
-    try {
-      await createAgentCheckpoint(agent, sid, label);
-      if (gen !== generation) return;
-      await loadCheckpoints({ silent: false });
-    } catch (error) {
-      if (gen !== generation) return;
-      errorMessage.value = errorText(error, "创建检查点失败");
-    } finally {
-      if (gen === generation) checkpointCreating.value = false;
-    }
-  }
-
   /**
    * 回退到指定 checkpoint。成功后回退会截断消息与审批，
    * 因此重新拉取历史并刷新 checkpoint / 上下文。
@@ -1051,7 +1070,6 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     activeTool,
     checkpoints,
     checkpointsLoading,
-    checkpointCreating,
     restoringCheckpointId,
     context,
     contextLoading,
@@ -1066,7 +1084,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     loadCheckpoints,
     loadContext,
     loadUsage,
-    createCheckpoint,
+    reloadMessages,
     restoreCheckpoint,
   };
 }

@@ -129,6 +129,7 @@ async def test_generic_chat_endpoint_persists_messages_and_events(
         ("user", "你好"),
         ("assistant", "通用回复"),
     ]
+    assert [row["id"] for row in messages.json()] == sorted(row["id"] for row in messages.json())
 
     events = await agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token))
     kinds = [event["kind"] for event in events.json()]

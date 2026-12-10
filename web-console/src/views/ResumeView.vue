@@ -20,6 +20,7 @@ import SkillCommandMenu from "../components/SkillCommandMenu.vue";
 import FileReferencePicker from "../components/FileReferencePicker.vue";
 import SuggestedActions from "../components/SuggestedActions.vue";
 import ApprovalCard from "../components/ApprovalCard.vue";
+import ActionStep from "../components/ActionStep.vue";
 import CheckpointPanel from "../components/CheckpointPanel.vue";
 import ContextPanel from "../components/ContextPanel.vue";
 import UsagePanel from "../components/UsagePanel.vue";
@@ -31,6 +32,12 @@ import SessionRenameDialog from "../components/SessionRenameDialog.vue";
 import { useConversation } from "../composables/useConversation";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
+import {
+  matchApprovalCheckpoint,
+  parseApprovalMessage,
+  toolStepsForMessage,
+  trailingToolSteps,
+} from "../checkpointSteps";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
 import { extractSessionRefs } from "../fileMention";
@@ -137,8 +144,6 @@ const {
   pendingApproval,
   activeTool,
   checkpoints,
-  checkpointsLoading,
-  checkpointCreating,
   restoringCheckpointId,
   context,
   contextLoading,
@@ -150,7 +155,6 @@ const {
   startNew: clearConversation,
   sendApprovalDecision,
   loadCheckpoints,
-  createCheckpoint,
   restoreCheckpoint,
 } = conversation;
 
@@ -295,6 +299,28 @@ function onRenameWorkspace({ id, name }) {
 }
 
 const showCheckpoints = ref(false);
+
+// 无法归属到具体消息的工具步骤（如审批暂停时历史尚未重载）渲染在消息流末尾。
+const trailingSteps = computed(() =>
+  trailingToolSteps(
+    checkpoints.value,
+    messages.value.map((m) => m && m.id).filter((id) => id != null)
+  )
+);
+
+/** 审批结果消息 → ActionStep 数据；不是审批消息返回 null。 */
+function approvalStepFor(message) {
+  const parsed = parseApprovalMessage(message && message.content);
+  if (!parsed) return null;
+  const checkpoint = matchApprovalCheckpoint(message, checkpoints.value);
+  return { ...parsed, checkpointId: checkpoint ? checkpoint.id : "" };
+}
+
+/** 工具步骤标题：去掉 checkpoint label 的「工具 」前缀。 */
+function toolStepTitle(checkpoint) {
+  const text = ((checkpoint && checkpoint.label) || "").trim();
+  return text.startsWith("工具 ") ? text.slice("工具 ".length).trim() : text;
+}
 
 function onApprovalDecide({ decision, reason }) {
   sendApprovalDecision(decision, reason);
@@ -983,33 +1009,54 @@ onMounted(() => {
         :loading="usageLoading"
         :error="usageError"
       />
-      <CheckpointPanel
-        v-if="showCheckpoints"
-        :checkpoints="checkpoints"
-        :loading="checkpointsLoading"
-        :creating="checkpointCreating"
-        :restoring-id="restoringCheckpointId"
-        @create="createCheckpoint"
-        @restore="restoreCheckpoint"
-        @close="showCheckpoints = false"
-      />
-
       <div ref="listEl" class="chat-list">
         <div v-if="loading" class="hint">正在加载历史会话…</div>
         <div v-else-if="messages.length === 0" class="hint">
           从左侧选择一份简历继续优化，或直接粘贴简历素材让 AI 生成 Markdown。
         </div>
-        <MessageBubble
-          v-for="(m, i) in messages"
-          :key="i"
-          :role="m.role"
-          :content="m.content"
-          :reasoning="m.reasoning"
-          :streaming="!!m.streaming"
-          :workspace-id="workspaceStore.selectedWorkspaceId"
-          :skill-names="skillNames"
-          :session-refs="m.sessionRefs"
-          :turn-skills="m.turnSkills"
+        <template v-for="(m, i) in messages" :key="m.id ?? i">
+          <template v-if="m.role === 'tool'">
+            <ActionStep
+              v-if="approvalStepFor(m)"
+              kind="approval"
+              :title="approvalStepFor(m).title"
+              :status="approvalStepFor(m).status"
+              :reason="approvalStepFor(m).reason"
+              :checkpoint-id="approvalStepFor(m).checkpointId"
+              :restoring="restoringCheckpointId === approvalStepFor(m).checkpointId"
+              @restore="restoreCheckpoint"
+            />
+            <div v-else class="tool-note">{{ m.content }}</div>
+          </template>
+          <MessageBubble
+            v-else
+            :role="m.role"
+            :content="m.content"
+            :reasoning="m.reasoning"
+            :streaming="!!m.streaming"
+            :workspace-id="workspaceStore.selectedWorkspaceId"
+            :skill-names="skillNames"
+            :session-refs="m.sessionRefs"
+            :turn-skills="m.turnSkills"
+          />
+          <ActionStep
+            v-for="cp in toolStepsForMessage(checkpoints, m.id)"
+            :key="cp.id"
+            kind="tool"
+            :title="toolStepTitle(cp)"
+            :checkpoint-id="cp.id"
+            :restoring="restoringCheckpointId === cp.id"
+            @restore="restoreCheckpoint"
+          />
+        </template>
+        <ActionStep
+          v-for="cp in trailingSteps"
+          :key="cp.id"
+          kind="tool"
+          :title="toolStepTitle(cp)"
+          :checkpoint-id="cp.id"
+          :restoring="restoringCheckpointId === cp.id"
+          @restore="restoreCheckpoint"
         />
         <ApprovalCard
           v-if="pendingApproval"
@@ -1077,6 +1124,25 @@ onMounted(() => {
           {{ sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
         </button>
       </footer>
+
+      <aside v-if="showCheckpoints" class="cp-drawer">
+        <header class="cp-drawer-head">
+          <h3>历史 / 回退</h3>
+          <button
+            type="button"
+            class="cp-drawer-close"
+            aria-label="关闭历史抽屉"
+            @click="toggleCheckpoints"
+          >
+            ×
+          </button>
+        </header>
+        <CheckpointPanel
+          :checkpoints="checkpoints"
+          :restoring-id="restoringCheckpointId"
+          @restore="restoreCheckpoint"
+        />
+      </aside>
     </section>
 
     <!-- 右栏：Markdown 预览 + 照片关联 -->
@@ -1391,6 +1457,73 @@ onMounted(() => {
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0 16px;
+}
+
+.tool-note {
+  width: fit-content;
+  margin: 4px auto;
+  padding: 3px 10px;
+  border: 1px solid #e5e7eb;
+  border-radius: 999px;
+  background: #f8f9fb;
+  color: #5b6472;
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.cp-drawer {
+  position: fixed;
+  top: 72px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 40;
+  width: min(340px, calc(100vw - 32px));
+  overflow-y: auto;
+  padding: 14px;
+  border: 1px solid #e5e7eb;
+  border-left: 3px solid #dbe4ff;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.16);
+}
+
+.cp-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cp-drawer-head h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: #1f2329;
+}
+
+.cp-drawer-close {
+  width: 26px;
+  height: 26px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #fff;
+  color: #5b6472;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cp-drawer-close:hover {
+  border-color: #3370ff;
+  color: #3370ff;
+}
+
+.cp-drawer :deep(.cp-groups) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .error-bar {

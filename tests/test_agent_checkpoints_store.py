@@ -3,6 +3,7 @@
 import asyncio
 
 from agent_runtime.checkpoints import CheckpointStore
+from agent_runtime.checkpoints.api import _public
 from agent_runtime.models import (
     AgentApproval,
     AgentCheckpoint,
@@ -12,6 +13,34 @@ from agent_runtime.models import (
     SessionSummary,
 )
 from sqlalchemy import select
+
+
+def test_public_checkpoint_exposes_stage():
+    row = {
+        "id": "cp-1",
+        "kind": "auto",
+        "label": "工具 list_resumes 后",
+        "created_at": None,
+        "message_id": 3,
+        "event_id": 8,
+        "state": {"stage": "tool_result"},
+    }
+
+    assert _public(row)["stage"] == "tool_result"
+
+
+def test_public_checkpoint_stage_is_empty_for_legacy_rows():
+    row = {
+        "id": "cp-old",
+        "kind": "auto",
+        "label": None,
+        "created_at": None,
+        "message_id": 1,
+        "event_id": 2,
+        "state": {},
+    }
+
+    assert _public(row)["stage"] is None
 
 
 async def _make_session(db, session_id: str = "s-cp") -> None:

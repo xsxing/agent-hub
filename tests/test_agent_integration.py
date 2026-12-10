@@ -156,6 +156,7 @@ async def test_full_flow_register_chat_save_resume(
     rows = history.json()
     assert [(row["role"], row["content"]) for row in rows] == [
         ("user", "帮我把这份简历存起来"),
+        ("tool", "审批 save_resume：已批准"),
         ("assistant", "已保存，可在左侧列表查看。"),
     ]
 

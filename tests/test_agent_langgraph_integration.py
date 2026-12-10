@@ -93,6 +93,77 @@ async def test_chat_unified_response_and_auto_checkpoint(agent_client, agent_gat
     assert rows[0]["message_id"] > 0
 
 
+async def test_tool_result_creates_intra_turn_checkpoint(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add(
+        "",
+        [{"name": "list_resumes", "arguments": {}, "id": "call-1"}],
+    )
+    agent_gateway.add("目前没有简历。")
+
+    body = await _chat(agent_client, token, "列出我的简历", agent="resume")
+    assert body["status"] == "completed"
+
+    checkpoints = await agent_client.get(
+        f"/api/agents/resume/chat/{body['session_id']}/checkpoints",
+        headers=auth(token),
+    )
+    assert checkpoints.status_code == 200
+    rows = checkpoints.json()
+    stages = [row["stage"] for row in rows]
+    assert "tool_result" in stages
+    assert "turn_end" in stages
+    tool_row = next(row for row in rows if row["stage"] == "tool_result")
+    assert tool_row["label"] == "工具 list_resumes"
+
+
+async def test_restore_to_tool_checkpoint_truncates_and_continues(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_resume_tool(monkeypatch)
+    agent_gateway.add("", [{"name": "list_resumes", "arguments": {}, "id": "call-1"}])
+    agent_gateway.add("第一轮结果")
+    first = await _chat(agent_client, token, "列出我的简历", agent="resume")
+    session_id = first["session_id"]
+
+    checkpoints = (
+        await agent_client.get(
+            f"/api/agents/resume/chat/{session_id}/checkpoints", headers=auth(token)
+        )
+    ).json()
+    tool_checkpoint = next(row for row in checkpoints if row["stage"] == "tool_result")
+
+    agent_gateway.add("第二轮结果")
+    second = await _chat(agent_client, token, "继续", session_id, agent="resume")
+    assert second["status"] == "completed"
+
+    restored = await agent_client.post(
+        f"/api/agents/resume/chat/{session_id}/checkpoints/{tool_checkpoint['id']}/restore",
+        json={"confirm": True},
+        headers=auth(token),
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["status"] == "restored"
+    assert restored.json()["deleted"]["messages"] >= 2
+
+    messages = (
+        await agent_client.get(
+            f"/api/agents/resume/chat/{session_id}/messages", headers=auth(token)
+        )
+    ).json()
+    assert [(row["role"], row["content"]) for row in messages] == [
+        ("user", "列出我的简历"),
+        ("assistant", "已回退到检查点「工具 list_resumes」。可以继续对话。"),
+    ]
+
+    agent_gateway.add("回退后回复")
+    follow = await _chat(agent_client, token, "回退后继续", session_id, agent="resume")
+    assert follow["status"] == "completed"
+    assert follow["reply"] == "回退后回复"
+
+
 async def test_approval_approve_blocks_session_and_records_checkpoint(
     agent_client, agent_gateway, token, monkeypatch
 ):
@@ -115,6 +186,12 @@ async def test_approval_approve_blocks_session_and_records_checkpoint(
     assert "content" in body["approval"]["arguments_summary"]
     session_id = body["session_id"]
 
+    checkpoints = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/checkpoints", headers=auth(token)
+    )
+    assert checkpoints.status_code == 200
+    assert any(row["stage"] == "before_approval" for row in checkpoints.json())
+
     # 等待审批的 run 仍占用会话互斥。
     busy = await agent_client.post(
         "/api/agents/resume/chat",
@@ -136,11 +213,19 @@ async def test_approval_approve_blocks_session_and_records_checkpoint(
     )
     assert approvals.json() == []
 
+    checkpoints = await agent_client.get(
+        f"/api/agents/resume/chat/{session_id}/checkpoints", headers=auth(token)
+    )
+    stages = [row["stage"] for row in checkpoints.json()]
+    assert "before_approval" in stages
+    assert "turn_end" in stages
+
     messages = await agent_client.get(
         f"/api/agents/resume/chat/{session_id}/messages", headers=auth(token)
     )
     assert [(row["role"], row["content"]) for row in messages.json()] == [
         ("user", "保存简历"),
+        ("tool", "审批 save_resume：已批准"),
         ("assistant", "已保存。"),
     ]
 
@@ -228,6 +313,18 @@ async def test_approval_reject_continues_without_running_tool(
     assert completed["reply"] == "好的，不保存。"
     assert calls == []
 
+    messages = (
+        await agent_client.get(
+            f"/api/agents/resume/chat/{body['session_id']}/messages",
+            headers=auth(token),
+        )
+    ).json()
+    assert [(row["role"], row["content"]) for row in messages] == [
+        ("user", "保存"),
+        ("tool", "审批 save_resume：已拒绝"),
+        ("assistant", "好的，不保存。"),
+    ]
+
 
 async def test_approval_can_interrupt_multiple_times(
     agent_client, agent_gateway, token, monkeypatch
@@ -310,29 +407,34 @@ async def test_cancel_waiting_approval_releases_session(
     assert follow_up["reply"] == "继续。"
 
 
-async def test_checkpoint_manual_and_restore(
-    agent_client, agent_app, agent_db, agent_gateway, token
-):
+async def test_checkpoint_auto_and_restore(agent_client, agent_app, agent_db, agent_gateway, token):
     agent_gateway.add("第一轮")
     first = await _chat(agent_client, token, "第一轮")
     session_id = first["session_id"]
 
-    manual = await agent_client.post(
+    listed = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/checkpoints", headers=auth(token)
+    )
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()
+    assert rows and rows[0]["kind"] == "auto"
+    assert rows[0]["stage"] == "turn_end"
+    assert rows[0]["label"] == "本轮结束"
+    auto_body = rows[0]
+
+    removed = await agent_client.post(
         f"/api/agents/chat/chat/{session_id}/checkpoints",
-        json={"label": "第一轮之后"},
+        json={"label": "不应创建"},
         headers=auth(token),
     )
-    assert manual.status_code == 201, manual.text
-    manual_body = manual.json()
-    assert manual_body["kind"] == "manual"
-    assert manual_body["label"] == "第一轮之后"
+    assert removed.status_code == 405
 
     agent_gateway.add("第二轮")
     second = await _chat(agent_client, token, "第二轮", session_id)
     assert second["status"] == "completed"
 
     restored = await agent_client.post(
-        f"/api/agents/chat/chat/{session_id}/checkpoints/{manual_body['id']}/restore",
+        f"/api/agents/chat/chat/{session_id}/checkpoints/{auto_body['id']}/restore",
         json={"confirm": True},
         headers=auth(token),
     )
@@ -720,6 +822,14 @@ async def test_chat_triggers_automatic_context_compression(
         await agent_client.get(f"/api/agents/chat/chat/{session_id}/events", headers=auth(token))
     ).json()
     assert "context_compressed" in [event["kind"] for event in events]
+
+    checkpoints = await agent_client.get(
+        f"/api/agents/chat/chat/{session_id}/checkpoints", headers=auth(token)
+    )
+    stages = [row["stage"] for row in checkpoints.json()]
+    assert "before_compression" in stages
+    assert "turn_end" in stages
+
     summary = await get_active_summary(agent_db, session_id)
     assert summary is not None
     assert summary["version"] >= 1

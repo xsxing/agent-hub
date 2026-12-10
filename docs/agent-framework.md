@@ -502,7 +502,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - 审批：写/破坏性工具通过 `interrupt()` 暂停，聊天返回 `status=requires_approval`，
   `POST .../approvals/<id>` 用 `Command(resume=...)` 恢复；超时默认 600s，
   超时后按拒绝恢复图并继续（令牌加密保存，决策/超时后清除）。
-- Checkpoint：成功 run 自动创建，支持手动创建与回退；回退截断后续消息/事件，
+- Checkpoint：自动创建——每次工具调用后、上下文压缩前、审批暂停前与每轮成功结束时记录；支持回退，回退截断后续消息/事件，
   并从目标 LangGraph checkpoint 复制完整图状态到新 thread 继续。
 - Memory：用户级 LangGraph Store，成功 run 后后台提炼，`/api/memories` 管理，注入受 token 预算限制。
 - 会话标题：首轮成功运行后（初始完成或审批完成路径）使用当前生效模型，根据首条用户消息与助手回复

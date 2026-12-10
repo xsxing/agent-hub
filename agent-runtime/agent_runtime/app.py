@@ -883,6 +883,7 @@ def create_app(
         rows = await list_messages(session_id, session=session)
         return [
             {
+                "id": row["id"],
                 "role": row["role"],
                 "content": row["content"],
                 "reasoning": row.get("reasoning"),
@@ -1054,13 +1055,15 @@ def create_app(
         kind: str,
         run_id: str | None = None,
         label: str | None = None,
+        stage: str | None = None,
         skill_ids: list[str] | None = None,
         kb_ids: list[str] | None = None,
+        langgraph_thread_id: str | None = None,
     ) -> dict[str, Any]:
         row = await session.get(ChatSession, session_id)
         if row is None:
             _http_error(404, "not_found", "会话不存在")
-        thread_id = row.langgraph_thread_id
+        thread_id = langgraph_thread_id or row.langgraph_thread_id
         message_id, event_id = await _latest_ids(session, session_id)
         if skill_ids is None or kb_ids is None:
             bound_skills = await get_bound_skills(session, session_id, user, settings)
@@ -1077,6 +1080,8 @@ def create_app(
             kb_ids=kb_ids,
             session_row=row,
         )
+        if stage:
+            state["stage"] = stage
         created = await CheckpointStore(session).create(
             session_id=session_id,
             kind=kind,
@@ -1099,6 +1104,39 @@ def create_app(
             )
         )
         return created
+
+    async def _create_auto_checkpoint(
+        *,
+        agent,
+        session_id: str,
+        user: dict,
+        token: str,
+        stage: str,
+        label: str,
+        run_id: str | None = None,
+        skill_ids: list[str] | None = None,
+        kb_ids: list[str] | None = None,
+        langgraph_thread_id: str | None = None,
+    ) -> None:
+        """独立会话创建自动 checkpoint；失败不阻断运行。"""
+        try:
+            async with app.state.sessionmaker() as cp_session:
+                await _create_checkpoint(
+                    agent=agent,
+                    session=cp_session,
+                    session_id=session_id,
+                    user=user,
+                    token=token,
+                    kind="auto",
+                    run_id=run_id,
+                    label=label,
+                    stage=stage,
+                    skill_ids=skill_ids,
+                    kb_ids=kb_ids,
+                    langgraph_thread_id=langgraph_thread_id,
+                )
+        except Exception as exc:  # noqa: BLE001 - checkpoint 失败不影响主流程
+            logger.warning("创建自动 checkpoint 失败 stage=%s (%s)", stage, type(exc).__name__)
 
     def _schedule_memory_ingest(
         *,
@@ -1363,6 +1401,11 @@ def create_app(
         config: LLMConfig,
         backend: dict | None,
         extension_sink,
+        agent,
+        token: str,
+        run_id: str,
+        skill_ids: list[str] | None,
+        kb_ids: list[str] | None,
     ):
         """prepare_context 节点钩子：memory 注入 + 读取摘要 + 压缩。
 
@@ -1417,6 +1460,21 @@ def create_app(
                 last_estimated_tokens=state.get("context_tokens"),
             )
             stats = result.stats
+
+            if stats.compressed:
+                # 压缩结果尚未写回图状态，也尚未保存新摘要/事件：
+                # 此时创建的是压缩前的产品级快照。
+                await _create_auto_checkpoint(
+                    agent=agent,
+                    session_id=session_id,
+                    user=user,
+                    token=token,
+                    stage="before_compression",
+                    label="上下文压缩前",
+                    run_id=run_id,
+                    skill_ids=skill_ids,
+                    kb_ids=kb_ids,
+                )
 
             if result.messages is working:
                 if working != messages:
@@ -1812,6 +1870,18 @@ def create_app(
             await event_store.append(event)
             if event_forward is not None:
                 await event_forward(event)
+            if getattr(event, "kind", None) == "tool_result":
+                await _create_auto_checkpoint(
+                    agent=agent,
+                    session_id=session_id,
+                    user=user,
+                    token=token,
+                    stage="tool_result",
+                    label=f"工具 {event.tool_name}",
+                    run_id=run_id,
+                    skill_ids=bound_skill_ids,
+                    kb_ids=bound_kb_ids,
+                )
 
         async def extension_sink(event: dict[str, Any]) -> None:
             converted = _extension_event(event)
@@ -1832,6 +1902,11 @@ def create_app(
                 config=config,
                 backend=backend,
                 extension_sink=extension_sink,
+                agent=agent,
+                token=token,
+                run_id=run_id,
+                skill_ids=bound_skill_ids,
+                kb_ids=bound_kb_ids,
             )
             ctx = ToolContext(
                 token=token,
@@ -1899,6 +1974,18 @@ def create_app(
                 arguments={"summary": exc.arguments_summary or {}},
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),
+            )
+            await _create_auto_checkpoint(
+                agent=agent,
+                session_id=session_id,
+                user=user,
+                token=token,
+                stage="before_approval",
+                label=f"审批 {exc.tool or '工具'}",
+                run_id=run_id,
+                skill_ids=bound_skill_ids,
+                kb_ids=bound_kb_ids,
+                langgraph_thread_id=paused_thread,
             )
             await extension_sink(
                 {
@@ -1987,6 +2074,8 @@ def create_app(
                         token=token,
                         kind="auto",
                         run_id=run_id,
+                        label="本轮结束",
+                        stage="turn_end",
                         skill_ids=bound_skill_ids,
                         kb_ids=bound_kb_ids,
                     )
@@ -2075,6 +2164,18 @@ def create_app(
 
         async def sink(event):
             await event_store.append(event)
+            if getattr(event, "kind", None) == "tool_result":
+                await _create_auto_checkpoint(
+                    agent=agent,
+                    session_id=session_id,
+                    user=user,
+                    token=token,
+                    stage="tool_result",
+                    label=f"工具 {event.tool_name}",
+                    run_id=run_id,
+                    skill_ids=skill_ids,
+                    kb_ids=kb_ids,
+                )
 
         async def extension_sink(event: dict[str, Any]) -> None:
             converted = _extension_event(event)
@@ -2098,6 +2199,11 @@ def create_app(
                 config=config,
                 backend=backend,
                 extension_sink=extension_sink,
+                agent=agent,
+                token=token,
+                run_id=run_id,
+                skill_ids=skill_ids,
+                kb_ids=kb_ids,
             )
             ctx = ToolContext(
                 token=token,
@@ -2156,6 +2262,18 @@ def create_app(
                 arguments={"summary": exc.arguments_summary or {}},
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),
+            )
+            await _create_auto_checkpoint(
+                agent=agent,
+                session_id=session_id,
+                user=user,
+                token=token,
+                stage="before_approval",
+                label=f"审批 {exc.tool or '工具'}",
+                run_id=run_id,
+                skill_ids=skill_ids,
+                kb_ids=kb_ids,
+                langgraph_thread_id=paused_thread,
             )
             await extension_sink(
                 {
@@ -2239,6 +2357,8 @@ def create_app(
                         token=token,
                         kind="auto",
                         run_id=run_id,
+                        label="本轮结束",
+                        stage="turn_end",
                         skill_ids=skill_ids,
                         kb_ids=kb_ids,
                     )
@@ -2354,6 +2474,12 @@ def create_app(
                     "approval_unavailable",
                     "审批恢复所需的会话上下文已失效，请重新发起对话",
                 )
+            decision_label = "已批准" if decision == "approve" else "已拒绝"
+            note = f"审批 {decided['tool']}：{decision_label}"
+            if reason and reason.strip():
+                note += f"（原因：{reason.strip()}）"
+            await append_message(session_id, "tool", note, session=session)
+
             resume_value: dict[str, Any] = {"decision": decision}
             if reason:
                 resume_value["reason"] = reason
@@ -2407,38 +2533,6 @@ def create_app(
                 await ApprovalStore(session).clear_token(row["id"])
             except Exception:  # noqa: BLE001 - sweeper 不能因单个恢复失败退出
                 logger.exception("结束超时审批运行失败 approval_id=%s", row.get("id"))
-
-    async def _create_manual_checkpoint(
-        *,
-        agent: str,
-        session_id: str,
-        label: str | None,
-        user: dict,
-        token: str,
-    ) -> dict[str, Any]:
-        async with app.state.sessionmaker() as session:
-            session_row = await session.get(ChatSession, session_id)
-            if (
-                session_row is None
-                or session_row.user_id != user["id"]
-                or session_row.kind != agent
-            ):
-                _http_error(404, "not_found", "会话不存在")
-            spec = get_agent(agent)
-            if spec is None:
-                _http_error(404, "not_found", "agent 不存在")
-            if not session_row.langgraph_thread_id:
-                session_row.langgraph_thread_id = str(uuid.uuid4())
-                await session.commit()
-            return await _create_checkpoint(
-                agent=spec,
-                session=session,
-                session_id=session_id,
-                user=user,
-                token=token,
-                kind="manual",
-                label=label,
-            )
 
     async def _resume_ids_created_after(
         session: AsyncSession,
@@ -2691,7 +2785,6 @@ def create_app(
 
     app.state.decide_approval = _decide_approval
     app.state.expire_approval = _expire_approval
-    app.state.create_manual_checkpoint = _create_manual_checkpoint
     app.state.restore_checkpoint = _restore_checkpoint
     app.state.get_context_state = _get_context_state
 

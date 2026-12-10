@@ -179,7 +179,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/缓存/耗时聚合；含缓存命中/未命中/写入 token、命中率与重置原因汇总 |
-| GET / POST | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表 / 手动创建（`{label?}`） |
+| GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间与是否可回退 |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
 | POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve\|reject, reason?}`，恢复图并返回统一 run 结果 |

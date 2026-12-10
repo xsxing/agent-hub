@@ -1,18 +1,71 @@
 <script setup>
-// Checkpoint 时间线：手动创建、列表展示、回退二次确认（design.md D2/D7）。
-import { ref } from "vue";
+// 内联 checkpoint 分组：按所属消息嵌在对话流里，按工具/审批/压缩/轮末分行展示，
+// 每行独立展开与回退二次确认（design.md D7/D8）。
+import { computed, ref } from "vue";
 
-defineProps({
+const props = defineProps({
   checkpoints: { type: Array, default: () => [] },
-  loading: { type: Boolean, default: false },
-  creating: { type: Boolean, default: false },
   restoringId: { type: String, default: "" },
 });
 
-const emit = defineEmits(["create", "restore", "close"]);
+const emit = defineEmits(["restore"]);
 
-const label = ref("");
+const expanded = ref({});
 const confirmingId = ref("");
+
+const CATEGORY_ORDER = [
+  "tool_result",
+  "before_approval",
+  "before_compression",
+  "turn_end",
+];
+const CATEGORY_LABELS = {
+  tool_result: "工具",
+  before_approval: "审批",
+  before_compression: "压缩",
+  turn_end: "轮末",
+};
+
+function labelDetail(label, prefix) {
+  const text = (label || "").trim();
+  if (!text) return "";
+  return text.startsWith(prefix) ? text.slice(prefix.length).trim() : text;
+}
+
+function groupTitle(key, items) {
+  if (key === "tool_result" || key === "before_approval") {
+    const prefix = CATEGORY_LABELS[key];
+    const names = [
+      ...new Set(items.map((cp) => labelDetail(cp.label, prefix)).filter(Boolean)),
+    ];
+    return `${prefix} · ${names.join(", ")}`;
+  }
+  if (key === "before_compression") return "上下文压缩";
+  if (key === "turn_end") return "本轮结束";
+  return (items[0] && items[0].label) || key;
+}
+
+// 同一消息下按类别分行；工具和审批不再合并成一行。
+const categoryGroups = computed(() => {
+  const groups = new Map();
+  for (const cp of props.checkpoints) {
+    const key =
+      cp && typeof cp.stage === "string" && cp.stage ? cp.stage : "other";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(cp);
+  }
+  const keys = [
+    ...CATEGORY_ORDER,
+    ...[...groups.keys()].filter((key) => !CATEGORY_ORDER.includes(key)),
+  ];
+  return keys
+    .filter((key) => groups.has(key))
+    .map((key) => ({
+      key,
+      title: groupTitle(key, groups.get(key)),
+      checkpoints: groups.get(key),
+    }));
+});
 
 function formatTime(value) {
   if (!value) return "";
@@ -22,9 +75,8 @@ function formatTime(value) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function onCreate() {
-  emit("create", label.value);
-  label.value = "";
+function toggleGroup(key) {
+  expanded.value = { ...expanded.value, [key]: !expanded.value[key] };
 }
 
 function startConfirm(cp) {
@@ -42,128 +94,114 @@ function confirmRestore(cp) {
 </script>
 
 <template>
-  <section class="cp-panel">
-    <header class="cp-head">
-      <h3>检查点</h3>
-      <button type="button" class="link-btn" @click="emit('close')">收起</button>
-    </header>
-
-    <div class="create-row">
-      <input
-        v-model="label"
-        type="text"
-        maxlength="120"
-        placeholder="标记名称（可选）"
-        :disabled="creating"
-        @keydown.enter.prevent="onCreate"
-      />
+  <section v-if="checkpoints.length" class="cp-groups">
+    <div v-for="group in categoryGroups" :key="group.key" class="cp-group">
       <button
         type="button"
-        class="btn btn-secondary btn-sm"
-        :disabled="creating || !label.trim()"
-        @click="onCreate"
+        class="cp-toggle"
+        :aria-expanded="!!expanded[group.key]"
+        @click="toggleGroup(group.key)"
       >
-        {{ creating ? "创建中…" : "创建检查点" }}
+        <span
+          class="cp-chevron"
+          :class="{ open: expanded[group.key] }"
+          aria-hidden="true"
+          >›</span
+        >
+        <span class="cp-toggle-label">{{ group.title }}</span>
       </button>
+
+      <ul v-if="expanded[group.key]" class="cp-list">
+        <li v-for="cp in group.checkpoints" :key="cp.id" class="cp-item">
+          <div class="cp-main">
+            <span class="cp-badge" :class="cp.kind">
+              {{ cp.kind === "manual" ? "手动" : "自动" }}
+            </span>
+            <span class="cp-label">{{ cp.label || "未命名检查点" }}</span>
+            <span class="cp-time">{{ formatTime(cp.created_at) }}</span>
+          </div>
+
+          <div v-if="confirmingId === cp.id" class="cp-confirm">
+            <span class="warn">确认回退？该点之后的消息与审批将被删除。</span>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              :disabled="!!restoringId"
+              @click="confirmRestore(cp)"
+            >
+              {{ restoringId === cp.id ? "回退中…" : "确认回退" }}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" @click="cancelConfirm">
+              取消
+            </button>
+          </div>
+          <div v-else class="cp-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="!cp.restorable || !!restoringId"
+              :title="cp.restorable ? '' : '该检查点不可回退'"
+              @click="startConfirm(cp)"
+            >
+              回退
+            </button>
+          </div>
+        </li>
+      </ul>
     </div>
-
-    <div v-if="loading" class="hint">检查点加载中…</div>
-    <div v-else-if="checkpoints.length === 0" class="hint">暂无检查点，成功完成一轮对话后会自动创建。</div>
-
-    <ul v-else class="cp-list">
-      <li v-for="cp in checkpoints" :key="cp.id" class="cp-item">
-        <div class="cp-main">
-          <span class="cp-badge" :class="cp.kind">
-            {{ cp.kind === "manual" ? "手动" : "自动" }}
-          </span>
-          <span class="cp-label">{{ cp.label || "未命名检查点" }}</span>
-          <span class="cp-time">{{ formatTime(cp.created_at) }}</span>
-        </div>
-
-        <div v-if="confirmingId === cp.id" class="cp-confirm">
-          <span class="warn">确认回退？该点之后的消息与审批将被删除。</span>
-          <button
-            type="button"
-            class="btn btn-danger btn-sm"
-            :disabled="!!restoringId"
-            @click="confirmRestore(cp)"
-          >
-            {{ restoringId === cp.id ? "回退中…" : "确认回退" }}
-          </button>
-          <button type="button" class="btn btn-secondary btn-sm" @click="cancelConfirm">
-            取消
-          </button>
-        </div>
-        <div v-else class="cp-actions">
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="!cp.restorable || !!restoringId"
-            :title="cp.restorable ? '' : '该检查点不可回退'"
-            @click="startConfirm(cp)"
-          >
-            回退
-          </button>
-        </div>
-      </li>
-    </ul>
   </section>
 </template>
 
 <style scoped>
-.cp-panel {
-  margin-bottom: 8px;
-  padding: 10px 12px;
+.cp-groups {
+  margin: 6px 0;
+  padding: 2px 10px;
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #fff;
-  max-height: 280px;
-  overflow-y: auto;
 }
 
-.cp-head {
+.cp-group {
+  padding: 5px 0;
+}
+
+.cp-group + .cp-group {
+  border-top: 1px solid #f0f1f3;
+}
+
+.cp-toggle {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.cp-head h3 {
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.link-btn {
+  gap: 4px;
+  width: 100%;
+  padding: 0;
   border: none;
   background: none;
   color: #5b6472;
-  font-size: 13px;
-  padding: 0;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
 }
 
-.link-btn:hover {
+.cp-toggle:hover {
   color: #3370ff;
 }
 
-.create-row {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 8px;
+.cp-chevron {
+  display: inline-block;
+  font-size: 14px;
+  line-height: 1;
+  transition: transform 0.15s ease;
 }
 
-.create-row input {
-  flex: 1;
-  min-width: 0;
-  padding: 6px 10px;
-  border: 1px solid #d0d3d9;
-  border-radius: 6px;
-  background: #fff;
-  font-size: 13px;
-  outline: none;
+.cp-chevron.open {
+  transform: rotate(90deg);
 }
 
-.create-row input:focus {
-  border-color: #3370ff;
+.cp-toggle-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .btn-sm {
@@ -182,15 +220,9 @@ function confirmRestore(cp) {
   background: #b42318;
 }
 
-.hint {
-  color: #8a919f;
-  font-size: 13px;
-  padding: 6px 0;
-}
-
 .cp-list {
   list-style: none;
-  margin: 0;
+  margin: 6px 0 0;
   padding: 0;
 }
 
@@ -234,15 +266,9 @@ function confirmRestore(cp) {
 }
 
 .cp-time {
-  font-size: 12px;
-  color: #8a919f;
+  color: #98a2b3;
+  font-size: 11px;
   flex-shrink: 0;
-}
-
-.cp-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 4px;
 }
 
 .cp-confirm {
@@ -250,13 +276,18 @@ function confirmRestore(cp) {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 5px;
+  margin-top: 6px;
+  font-size: 12px;
 }
 
-.cp-confirm .warn {
-  flex: 1;
-  min-width: 160px;
-  font-size: 12px;
+.cp-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.warn {
   color: #b42318;
+  font-size: 12px;
 }
 </style>

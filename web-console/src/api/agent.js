@@ -359,19 +359,9 @@ export function decideApproval(agent, sessionId, approvalId, decision, reason = 
   );
 }
 
-/** GET .../checkpoints → [{id, kind:"auto"|"manual", label, created_at, restorable}] */
+/** GET .../checkpoints → [{id, kind:"auto"|"manual", stage, label, created_at, restorable}] */
 export function listCheckpoints(agent, sessionId) {
   return request(`${chatSessionPath(agent, sessionId)}/checkpoints`);
-}
-
-/** POST .../checkpoints body `{label?}` → 新建的手动 checkpoint */
-export function createCheckpoint(agent, sessionId, label = "") {
-  const body = {};
-  if (typeof label === "string" && label.trim()) body.label = label.trim();
-  return request(`${chatSessionPath(agent, sessionId)}/checkpoints`, {
-    method: "POST",
-    body,
-  });
 }
 
 /**
