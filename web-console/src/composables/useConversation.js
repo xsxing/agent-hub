@@ -398,13 +398,6 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       promptTokens: num(raw.prompt_tokens ?? raw.promptTokens),
       completionTokens: num(raw.completion_tokens ?? raw.completionTokens),
       totalTokens: num(raw.total_tokens ?? raw.totalTokens),
-      cost: num(raw.cost),
-      costBasis:
-        typeof raw.cost_basis === "string"
-          ? raw.cost_basis
-          : typeof raw.costBasis === "string"
-            ? raw.costBasis
-            : null,
       latencyMs: num(raw.latency_ms ?? raw.latencyMs),
       llmCalls: num(raw.llm_calls ?? raw.llmCalls),
       runs: num(raw.runs),
@@ -469,7 +462,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
   }
 
-  async function loadUsage({ silent = true } = {}) {
+  async function loadUsage() {
     const sid = sessionId.value;
     if (!sid || !agent) {
       usage.value = null;
@@ -478,7 +471,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
     const gen = generation;
     usageLoading.value = true;
-    if (!silent) usageError.value = "";
+    usageError.value = "";
     try {
       const data = await getAgentUsage(agent, sid);
       if (gen !== generation || sid !== sessionId.value) return;
@@ -486,7 +479,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       usageError.value = "";
     } catch (error) {
       if (gen !== generation || sid !== sessionId.value) return;
-      if (!silent) usageError.value = errorText(error, "用量加载失败");
+      usageError.value = errorText(error, "用量加载失败");
     } finally {
       if (gen === generation) usageLoading.value = false;
     }
@@ -517,9 +510,12 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
 
   /** 一次成功 run 之后刷新可能变化的旁路状态（失败静默） */
   function refreshAfterRun(status) {
-    if (status === "completed") loadCheckpoints();
+    if (status === "completed") {
+      loadCheckpoints();
+      loadUsage();
+    }
+    // requires_approval 保留流式 usage 事件写入的实时快照，不重新拉取。
     loadContext();
-    loadUsage();
   }
 
   /**
@@ -671,6 +667,11 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
               sessionId.value = data.session_id;
             }
             break;
+          case "usage": {
+            const next = normalizeUsage(data);
+            if (next) usage.value = next;
+            break;
+          }
           case "approval":
             terminal = { type: "approval", data };
             break;

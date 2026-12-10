@@ -178,7 +178,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
-| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/成本/耗时聚合；含缓存命中/未命中/写入 token、命中率、成本口径与重置原因汇总 |
+| GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/缓存/耗时聚合；含缓存命中/未命中/写入 token、命中率与重置原因汇总 |
 | GET / POST | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表 / 手动创建（`{label?}`） |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
@@ -209,7 +209,6 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | `prompt_tokens` / `completion_tokens` / `total_tokens` | 输入/输出/总 token |
 | `cache_hit_tokens` / `cache_miss_tokens` / `cache_write_tokens` | 供应商上报的缓存命中/未命中/写入 token；未上报时为 0 |
 | `cache_hit_rate` | 命中率：`hit/(hit+miss)`；缺少 miss 时用 `hit/prompt_tokens`；都不可计算时省略 |
-| `cost` / `cost_basis` | 成本与口径：`cache_aware`（已按缓存价）或 `upper_bound`（未计缓存优惠的上限估算） |
 | `latency_ms` / `llm_calls` / `runs` | 耗时、模型调用次数、运行数 |
 | `cache_reset_reasons` | 缓存重置原因计数：`compression` / `memory_changed` / `prefix_changed` / `model_changed` / `provider_changed` |
 

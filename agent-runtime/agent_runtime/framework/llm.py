@@ -43,8 +43,6 @@ class LLMResponse:
     reasoning: str = ""
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] | None = None
-    cost: float | None = None
-    cost_basis: str | None = None
     latency_ms: float | None = None
 
 
@@ -54,7 +52,7 @@ class LLMStreamEvent:
 
     ``reasoning`` 非空表示思考内容增量，``text`` 非空表示正文增量；
     ``response`` 非空表示流结束，携带聚合后的完整响应
-    （content / reasoning / tool_calls / usage / cost / latency_ms）。
+    （content / reasoning / tool_calls / usage / latency_ms）。
     """
 
     text: str = ""
@@ -345,7 +343,7 @@ def _usage_int(value: Any) -> int | None:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -541,8 +539,6 @@ async def _consume_completion_stream(
     classify: Callable[[BaseException], str],
     api_key: str,
     prefix: str,
-    cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
-    cache_cost_fn: Callable[[str, dict[str, int] | None], float | None] | None = None,
 ) -> AsyncIterator[LLMStreamEvent]:
     """消费流式 chunk：先产出思考增量、再产出文本增量，结束后产出完整响应。"""
     accumulator = _StreamToolCallAccumulator()
@@ -576,108 +572,14 @@ async def _consume_completion_stream(
 
     tool_calls = accumulator.finalize()
     latency_ms = (time.monotonic() - started) * 1000.0
-    cost = None
-    if cost_fn is not None:
-        try:
-            cost = cost_fn(model, usage)
-        except Exception:
-            cost = None
-    cache_aware_cost = None
-    if cache_cost_fn is not None:
-        try:
-            cache_aware_cost = cache_cost_fn(model, usage)
-        except Exception:
-            cache_aware_cost = None
-    if cache_aware_cost is not None:
-        cost = cache_aware_cost
     yield LLMStreamEvent(
         response=LLMResponse(
             content="".join(parts),
             reasoning="".join(reasoning_parts),
             tool_calls=tool_calls,
             usage=usage,
-            cost=cost,
-            cost_basis=_cost_basis(usage, cache_aware_cost),
             latency_ms=latency_ms,
         )
-    )
-
-
-def _cost_basis(usage: dict[str, int] | None, cache_aware_cost: float | None) -> str | None:
-    """返回成本口径：无缓存 token 为 None；能按缓存价计算为 cache_aware。
-
-    有缓存 token 但拿不到缓存价格时，沿用非缓存价格估算并标为 upper_bound。
-    """
-    if not _has_cache_usage(usage):
-        return None
-    return "cache_aware" if cache_aware_cost is not None else "upper_bound"
-
-
-def _model_cost_info(litellm: Any, model: str) -> dict[str, Any] | None:
-    """从 litellm 的模型定价表中查找模型信息；先精确匹配再退回去掉前缀的名字。"""
-    costs = getattr(litellm, "model_cost", None)
-    if not isinstance(costs, dict):
-        return None
-    keys = [model]
-    if "/" in model:
-        keys.append(model.split("/", 1)[1])
-    for key in keys:
-        info = costs.get(key)
-        if isinstance(info, dict):
-            return info
-    return None
-
-
-def _litellm_cache_aware_cost(
-    litellm: Any, model: str, usage: dict[str, int] | None
-) -> float | None:
-    """按 litellm 定价中的缓存价计算成本；缺少必要价格时返回 None。
-
-    假设 ``cache_hit_tokens`` 是 ``prompt_tokens`` 的子集（OpenAI / DeepSeek
-    语义），``cache_write_tokens`` 按额外写入计费。
-    """
-    if not usage:
-        return None
-    hit = usage.get("cache_hit_tokens")
-    write = usage.get("cache_write_tokens")
-    if hit is None and write is None:
-        return None
-    prompt = usage.get("prompt_tokens")
-    if prompt is None:
-        return None
-    pricing = _model_cost_info(litellm, model)
-    if pricing is None:
-        return None
-    input_price = pricing.get("input_cost_per_token")
-    output_price = pricing.get("output_cost_per_token")
-    if input_price is None or output_price is None:
-        return None
-    read_price = pricing.get("cache_read_input_token_cost")
-    write_price = pricing.get("cache_creation_input_token_cost")
-    if hit and read_price is None:
-        return None
-    if write and write_price is None:
-        return None
-    completion = usage.get("completion_tokens") or 0
-    uncached_prompt = max(prompt - (hit or 0), 0)
-    cost = uncached_prompt * input_price + completion * output_price
-    if hit:
-        assert read_price is not None
-        cost += hit * read_price
-    if write:
-        assert write_price is not None
-        cost += write * write_price
-    return cost
-
-
-def _litellm_stream_cost(litellm: Any, model: str, usage: dict[str, int] | None) -> float | None:
-    """按流结束时的 token 用量估算成本；信息不足或失败返回 None。"""
-    if not usage:
-        return None
-    return litellm.completion_cost(
-        model=model,
-        prompt_tokens=usage.get("prompt_tokens") or 0,
-        completion_tokens=usage.get("completion_tokens") or 0,
     )
 
 
@@ -686,7 +588,7 @@ class LitellmGateway:
 
     - deepseek -> ``deepseek/<model>``；
     - glm / custom -> ``openai/<model>`` + ``api_base=<config.base_url>``；
-    - 统一解析工具调用、用量、成本与耗时，并把异常归类为 auth/network/api。
+    - 统一解析工具调用、用量与耗时，并把异常归类为 auth/network/api。
     """
 
     async def chat(
@@ -717,22 +619,11 @@ class LitellmGateway:
 
         content, tool_calls, reasoning = _parse_completion(response)
         usage = _extract_usage(response)
-        cache_aware_cost = _litellm_cache_aware_cost(litellm, model, usage)
-        if cache_aware_cost is not None:
-            cost = cache_aware_cost
-        else:
-            try:
-                cost = litellm.completion_cost(response)
-            except Exception:
-                # 供应商未提供价格信息或响应结构不可识别时，只记 token 与耗时。
-                cost = None
         return LLMResponse(
             content=content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
-            cost=cost,
-            cost_basis=_cost_basis(usage, cache_aware_cost),
             latency_ms=latency_ms,
         )
 
@@ -771,8 +662,6 @@ class LitellmGateway:
             classify=classify,
             api_key=config.api_key,
             prefix="模型流式调用失败",
-            cost_fn=lambda m, u: _litellm_stream_cost(litellm, m, u),
-            cache_cost_fn=lambda m, u: _litellm_cache_aware_cost(litellm, m, u),
         ):
             yield event
 
@@ -817,8 +706,6 @@ class OpenAICompatibleGateway:
             reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
-            cost=None,
-            cost_basis=_cost_basis(usage, None),
             latency_ms=latency_ms,
         )
 

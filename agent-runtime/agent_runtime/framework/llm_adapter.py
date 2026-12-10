@@ -4,7 +4,7 @@
 
 - 图不直接依赖 litellm/OpenAI SDK，只通过 ``LLMGateway.chat`` 发起调用；
 - ``LLMGatewayError(kind=auth|network|api)`` 原样抛出，应用层错误映射不变；
-- 网关的 usage/cost/latency 写入 ``AIMessage.response_metadata``，供图节点
+- 网关的 usage/latency 写入 ``AIMessage.response_metadata``，供图节点
   聚合指标与上下文校准使用；``usage_metadata`` 同时按 LangChain 约定填充。
 """
 
@@ -129,8 +129,6 @@ def ai_message_from_response(response: LLMResponse, config: LLMConfig) -> AIMess
         "provider": config.provider,
         "model": config.model,
         "gateway_usage": usage or None,
-        "gateway_cost": response.cost,
-        "gateway_cost_basis": response.cost_basis,
         "gateway_latency_ms": response.latency_ms,
     }
     reasoning = response.reasoning or ""

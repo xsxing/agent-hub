@@ -481,8 +481,6 @@ async def test_usage_endpoint_reports_cache_metrics(agent_client, agent_gateway,
                 "cache_hit_tokens": 40,
                 "cache_miss_tokens": 60,
             },
-            cost=0.01,
-            cost_basis="cache_aware",
             latency_ms=1.0,
         )
     )
@@ -499,7 +497,8 @@ async def test_usage_endpoint_reports_cache_metrics(agent_client, agent_gateway,
     assert body["cache_miss_tokens"] == 60
     assert body["cache_write_tokens"] == 0
     assert body["cache_hit_rate"] == pytest.approx(0.4)
-    assert body["cost_basis"] == "cache_aware"
+    assert "cost" not in body
+    assert "cost_basis" not in body
     assert body["cache_reset_reasons"] == {}
 
 
@@ -571,6 +570,7 @@ async def test_run_metrics_omit_cache_keys_when_not_reported(
         "cache_hit_tokens",
         "cache_miss_tokens",
         "cache_write_tokens",
+        "cost",
         "cost_basis",
     ):
         assert key not in metrics

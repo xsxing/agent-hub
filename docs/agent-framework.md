@@ -319,7 +319,7 @@ Markdown 标题提取，取不到用 URL。
 
 - **事件形状**：`LLMStreamEvent(text=..., response=None)` 表示一段文本增量，按到达顺序产出；
   最后一个事件为 `LLMStreamEvent(response=LLMResponse(...))`，携带聚合后的完整正文、
-  `tool_calls`、`usage`、`cost`、`cost_basis` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
+  `tool_calls`、`usage` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
   聚合，不产生文本事件；结束时若参数拼接不是合法 JSON 对象，按 API 错误处理。
 - **供应商回退**：DeepSeek 走 `deepseek/<model>`，GLM / 自定义供应商走
   `openai/<model>` + `api_base`，与同步调用的映射一致。流式请求优先带
@@ -345,13 +345,15 @@ Markdown 标题提取，取不到用 URL。
 - **供应商能力**：DeepSeek 与已确认的 OpenAI 兼容模型为自动前缀缓存，不发送缓存
   参数；GLM / 自定义默认 `unknown`，只记录其实际上报的字段。Anthropic 等需显式
   创建缓存的供应商本次不启用。
-- **用量与诊断**：`GET .../usage` 返回缓存命中/未命中/写入 token、命中率、成本口径
-  （`cache_aware` / `upper_bound`）与重置原因计数。运行开始时计算一次稳定前缀摘要，
+- **用量与诊断**：`GET .../usage` 返回缓存命中/未命中/写入 token、命中率与重置原因计数，
+  不含任何计费数据。流式运行期间每次模型调用后还会通过 `usage` SSE 事件推送最新用量；该
+  事件仅用于传输，不写入事件记录。运行开始时计算一次稳定前缀摘要，
   与上一次终态运行比较，识别 `memory_changed` / `prefix_changed` / `model_changed` /
   `provider_changed`；压缩记录 `compression`。
 - **前端展示**：`/agents/chat` 与 `/resume` 的「用量」面板展示同一份会话聚合；默认摘要
-  显示输入/输出 token、成本与缓存命中率，展开后显示缓存 token、成本口径、耗时、调用次数、
-  运行数与重置原因。供应商未上报缓存时显示「未上报」，不伪造 0%。
+  显示输入/输出 token 与缓存命中率，展开后显示缓存 token、耗时、调用次数、运行数与重置
+  原因。面板无需刷新入口，随会话加载、运行完成、审批决策、checkpoint 恢复及流式模型调用
+  自动更新。供应商未上报缓存时显示「未上报」，不伪造 0%。
 
 ### 3.10 思考过程展示
 

@@ -184,7 +184,7 @@ class RunStore:
         }
 
     async def usage(self, session_id: str) -> dict:
-        """聚合会话所有运行的 token/成本/耗时（缺失字段按 0 处理）。
+        """聚合会话所有运行的 token/缓存/耗时（缺失字段按 0 处理）。
 
         缓存 token 先累加再计算命中率，避免把各运行比例做平均；缺少
         ``cache_miss_tokens`` 时回退到 ``hit / prompt_tokens``，两者都不可
@@ -197,7 +197,6 @@ class RunStore:
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
-            "cost": 0.0,
             "latency_ms": 0.0,
             "llm_calls": 0,
             "runs": len(rows),
@@ -210,7 +209,6 @@ class RunStore:
             "cache_miss_tokens": False,
             "cache_write_tokens": False,
         }
-        cost_basis: str | None = None
         reset_reasons: dict[str, int] = {}
         for row in rows:
             metrics = row.metrics or {}
@@ -218,20 +216,14 @@ class RunStore:
                 value = metrics.get(key)
                 if isinstance(value, (int, float)):
                     totals[key] += value
-            for key in ("cost", "latency_ms"):
-                value = metrics.get(key)
-                if isinstance(value, (int, float)):
-                    totals[key] += value
+            value = metrics.get("latency_ms")
+            if isinstance(value, (int, float)):
+                totals["latency_ms"] += value
             for key in cache_seen:
                 value = metrics.get(key)
                 if isinstance(value, int):
                     totals[key] += value
                     cache_seen[key] = True
-            basis = metrics.get("cost_basis")
-            if basis == "upper_bound":
-                cost_basis = "upper_bound"
-            elif basis == "cache_aware" and cost_basis != "upper_bound":
-                cost_basis = "cache_aware"
             reasons = metrics.get("cache_reset_reasons")
             if isinstance(reasons, list):
                 for reason in reasons:
@@ -244,7 +236,6 @@ class RunStore:
             totals["cache_hit_rate"] = hit / (hit + miss)
         elif cache_seen["cache_hit_tokens"] and totals["prompt_tokens"] > 0:
             totals["cache_hit_rate"] = hit / totals["prompt_tokens"]
-        totals["cost_basis"] = cost_basis
         totals["cache_reset_reasons"] = reset_reasons
         return totals
 

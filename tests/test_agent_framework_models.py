@@ -174,24 +174,27 @@ def test_agent_result_serialization():
     assert AgentResult.model_validate(data).stop_reason == "completed"
 
 
+def test_usage_has_no_money_fields():
+    data = Usage(prompt_tokens=1).model_dump()
+    assert "cost" not in data
+    assert "cost_basis" not in data
+
+
 def test_usage_cache_fields_default_to_none():
     usage = Usage()
     assert usage.cache_hit_tokens is None
     assert usage.cache_miss_tokens is None
     assert usage.cache_write_tokens is None
-    assert usage.cost_basis is None
 
     filled = Usage(
         prompt_tokens=100,
         cache_hit_tokens=60,
         cache_miss_tokens=40,
         cache_write_tokens=10,
-        cost_basis="cache_aware",
     )
     assert filled.cache_hit_tokens == 60
     assert filled.cache_miss_tokens == 40
     assert filled.cache_write_tokens == 10
-    assert filled.cost_basis == "cache_aware"
     assert filled.model_dump()["cache_hit_tokens"] == 60
 
 
@@ -387,7 +390,6 @@ def _stream_script():
         content="第一段第二段",
         tool_calls=[{"name": "add", "arguments": {"a": 1}, "id": "call_1"}],
         usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-        cost=0.01,
         latency_ms=12.0,
     )
 
@@ -439,4 +441,5 @@ async def test_chat_model_astream_empty_final_chunk_carries_metadata():
         "output_tokens": 2,
         "total_tokens": 5,
     }
-    assert final.response_metadata["gateway_cost"] == 0.01
+    assert "gateway_cost" not in final.response_metadata
+    assert "gateway_cost_basis" not in final.response_metadata

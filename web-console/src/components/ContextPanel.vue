@@ -80,24 +80,36 @@ const summaryEntries = computed(() => {
 
 const hasSummary = computed(() => summaryEntries.value.length > 0);
 
+function clampRatio(value) {
+  return Math.min(Math.max(value, 0), 1);
+}
+
 const ratio = computed(() => {
   const ctx = props.context;
   if (!ctx) return null;
+  // 百分比与上方文本保持同一口径：优先按模型上下文窗口计算。
+  if (ctx.usedTokens != null && ctx.contextWindow) {
+    return clampRatio(ctx.usedTokens / ctx.contextWindow);
+  }
+  if (ctx.usedTokens != null && ctx.thresholdTokens) {
+    return clampRatio(ctx.usedTokens / ctx.thresholdTokens);
+  }
   if (typeof ctx.ratio === "number" && Number.isFinite(ctx.ratio)) {
-    return Math.min(Math.max(ctx.ratio, 0), 1);
-  }
-  if (ctx.contextWindow && ctx.usedTokens != null) {
-    return Math.min(Math.max(ctx.usedTokens / ctx.contextWindow, 0), 1);
-  }
-  if (ctx.thresholdTokens && ctx.usedTokens != null) {
-    return Math.min(Math.max(ctx.usedTokens / ctx.thresholdTokens, 0), 1);
+    return clampRatio(ctx.ratio);
   }
   return null;
 });
 
-const percent = computed(() =>
-  ratio.value == null ? null : Math.round(ratio.value * 100)
+const percent = computed(() => (ratio.value == null ? null : ratio.value * 100));
+const roundedPercent = computed(() =>
+  percent.value == null ? null : Math.round(percent.value)
 );
+// 有占用但不足 1% 时显示 <1%，避免把“少量占用”误读成 0%。
+const percentText = computed(() => {
+  if (percent.value == null) return null;
+  if (percent.value > 0 && percent.value < 1) return "<1";
+  return String(roundedPercent.value);
+});
 
 const level = computed(() => {
   if (percent.value == null) return "ok";
@@ -128,7 +140,7 @@ const usageText = computed(() => {
       <span v-if="loading" class="ctx-muted">加载中…</span>
       <span v-else class="ctx-usage">
         {{ usageText }}
-        <span v-if="percent != null" class="ctx-percent" :class="level">（{{ percent }}%）</span>
+        <span v-if="percentText != null" class="ctx-percent" :class="level">（{{ percentText }}%）</span>
       </span>
       <button
         v-if="hasSummary"
@@ -140,7 +152,7 @@ const usageText = computed(() => {
       </button>
     </div>
 
-    <div v-if="ratio != null" class="ctx-bar" role="progressbar" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100">
+    <div v-if="ratio != null" class="ctx-bar" role="progressbar" :aria-valuenow="roundedPercent" aria-valuemin="0" aria-valuemax="100">
       <div class="ctx-fill" :class="level" :style="{ width: percent + '%' }"></div>
     </div>
 

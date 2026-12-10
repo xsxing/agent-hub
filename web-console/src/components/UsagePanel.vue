@@ -1,5 +1,5 @@
 <script setup>
-// 会话用量与缓存面板：token / 成本 / 缓存命中率 / 重置原因。
+// 会话用量与缓存面板：token / 缓存命中率 / 重置原因。
 // 只展示服务端 /usage 聚合结果；缓存未上报时显示“未上报”，不伪造 0%。
 import { computed, ref } from "vue";
 
@@ -10,7 +10,6 @@ const props = defineProps({
   error: { type: String, default: "" },
 });
 
-const emit = defineEmits(["refresh"]);
 const expanded = ref(false);
 
 const RESET_LABELS = {
@@ -21,20 +20,9 @@ const RESET_LABELS = {
   provider_changed: "供应商切换",
 };
 
-const COST_BASIS_LABELS = {
-  cache_aware: "已按缓存价",
-  upper_bound: "未计缓存优惠（上限估算）",
-};
-
 function formatTokens(value) {
   if (value == null || !Number.isFinite(value)) return "—";
   return value.toLocaleString();
-}
-
-function formatCost(value) {
-  if (value == null || !Number.isFinite(value)) return "—";
-  if (value > 0 && value < 0.0001) return `$${value.toExponential(2)}`;
-  return `$${value.toFixed(4)}`;
 }
 
 function formatLatency(value) {
@@ -64,14 +52,7 @@ const summaryText = computed(() => {
   return [
     `输入 ${formatTokens(props.usage.promptTokens)}`,
     `输出 ${formatTokens(props.usage.completionTokens)}`,
-    `成本 ${formatCost(props.usage.cost)}`,
   ].join(" · ");
-});
-
-const costBasisText = computed(() => {
-  const basis = props.usage?.costBasis;
-  if (!basis) return "";
-  return COST_BASIS_LABELS[basis] || basis;
 });
 
 const resetReasons = computed(() =>
@@ -102,14 +83,6 @@ const resetReasons = computed(() =>
       </template>
       <span v-else-if="hasUsage" class="usage-muted">暂无用量</span>
       <span v-if="error" class="usage-error" role="alert">{{ error }}</span>
-      <button
-        type="button"
-        class="link-btn usage-refresh"
-        :disabled="loading"
-        @click="emit('refresh')"
-      >
-        刷新
-      </button>
     </div>
 
     <div
@@ -137,11 +110,6 @@ const resetReasons = computed(() =>
           命中 {{ formatTokens(usage.cacheHitTokens) }} · 未命中
           {{ formatTokens(usage.cacheMissTokens) }} · 写入
           {{ formatTokens(usage.cacheWriteTokens) }}
-        </dd>
-        <dt>成本</dt>
-        <dd>
-          {{ formatCost(usage.cost) }}
-          <span v-if="costBasisText" class="usage-note">{{ costBasisText }}</span>
         </dd>
         <dt>耗时</dt>
         <dd>{{ formatLatency(usage.latencyMs) }}</dd>
@@ -220,10 +188,6 @@ const resetReasons = computed(() =>
   color: #b42318;
 }
 
-.usage-refresh {
-  margin-left: auto;
-}
-
 .link-btn {
   border: none;
   background: none;
@@ -276,10 +240,6 @@ const resetReasons = computed(() =>
   margin: 0;
   color: #374151;
   word-break: break-word;
-}
-
-.usage-note {
-  color: #8a919f;
 }
 
 .usage-resets {

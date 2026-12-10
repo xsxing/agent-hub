@@ -145,7 +145,6 @@ const {
   usage,
   usageLoading,
   usageError,
-  loadUsage,
   sendUserMessage,
   cancelStream,
   startNew: clearConversation,
@@ -983,7 +982,6 @@ onMounted(() => {
         :usage="usage"
         :loading="usageLoading"
         :error="usageError"
-        @refresh="loadUsage({ silent: false })"
       />
       <CheckpointPanel
         v-if="showCheckpoints"

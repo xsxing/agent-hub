@@ -58,6 +58,10 @@ TokenSink = Callable[[str, str], Awaitable[None] | None]
 # 应用层把增量转成 SSE `reasoning` 事件；编排场景下子 agent 共用同一 sink。
 ReasoningSink = Callable[[str, str], Awaitable[None] | None]
 
+# 单次模型调用的用量增量回调：``(usage_delta, agent_name)``。应用层把增量
+# 累加到会话用量并转成 SSE `usage` 事件；编排场景下子 agent 共用同一个 sink。
+UsageSink = Callable[[Usage, str], Awaitable[None] | None]
+
 # 审批/压缩/memory 的事件扩展点：通过 ctx.extra["event_extension_sink"] 注入。
 # 这些事件暂不进入 agent_events（Event 判别联合），后续能力落地时再持久化。
 EXTENSION_APPROVAL_REQUESTED = "approval_requested"
@@ -143,6 +147,7 @@ class _GraphRuntime:
     parent_run_id: str | None
     token_sink: TokenSink | None = None
     reasoning_sink: ReasoningSink | None = None
+    usage_sink: UsageSink | None = None
     events: list[Event] = field(default_factory=list)
     extension_sink: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     resolved: ResolvedTools | None = None
@@ -195,7 +200,7 @@ def _dict_to_message(row: dict[str, Any]) -> BaseMessage:
             arguments = function.get("arguments") or "{}"
             try:
                 parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 parsed = {}
             tool_calls.append(
                 {
@@ -290,26 +295,10 @@ def summarize_arguments(arguments: Any, *, limit: int = 200) -> dict[str, Any]:
         else:
             try:
                 text = json.dumps(value, ensure_ascii=False, default=str)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 text = str(value)
             summary[name] = text if len(text) <= limit else text[: limit - 3] + "..."
     return summary
-
-
-#: 成本口径合并优先级：``upper_bound`` 表示至少一次调用未计缓存优惠，
-#: 因此优先于 ``cache_aware``。
-_COST_BASIS_PRECEDENCE = {"cache_aware": 1, "upper_bound": 2}
-
-
-def _merge_cost_basis(current: Any, incoming: Any) -> str | None:
-    """按优先级合并成本口径；无法识别时保留已有值。"""
-    if incoming not in _COST_BASIS_PRECEDENCE:
-        return current if current in _COST_BASIS_PRECEDENCE else None
-    if current not in _COST_BASIS_PRECEDENCE:
-        return incoming
-    if _COST_BASIS_PRECEDENCE[incoming] > _COST_BASIS_PRECEDENCE[current]:
-        return incoming
-    return current
 
 
 def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
@@ -325,20 +314,35 @@ def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
             value = usage.get(name)
             if isinstance(value, int):
                 metrics[name] = (metrics.get(name) or 0) + value
-    cost = metadata.get("gateway_cost")
-    if cost is not None:
-        metrics["cost"] = (metrics.get("cost") or 0.0) + float(cost)
     latency = metadata.get("gateway_latency_ms")
     if latency is not None:
         metrics["latency_ms"] = (metrics.get("latency_ms") or 0.0) + float(latency)
-    basis = metadata.get("gateway_cost_basis")
-    if basis is not None:
-        merged = _merge_cost_basis(metrics.get("cost_basis"), basis)
-        if merged is None:
-            metrics.pop("cost_basis", None)
-        else:
-            metrics["cost_basis"] = merged
     metrics["llm_calls"] = int(metrics.get("llm_calls") or 0) + 1
+
+
+def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
+    """计算单次模型调用相对上一次累计值的用量增量。"""
+
+    def delta_int(key: str) -> int | None:
+        if key not in current:
+            return None
+        return int(current.get(key) or 0) - int(previous.get(key) or 0)
+
+    def delta_float(key: str) -> float | None:
+        if key not in current:
+            return None
+        return float(current.get(key) or 0.0) - float(previous.get(key) or 0.0)
+
+    return Usage(
+        prompt_tokens=delta_int("prompt_tokens"),
+        completion_tokens=delta_int("completion_tokens"),
+        total_tokens=delta_int("total_tokens"),
+        latency_ms=delta_float("latency_ms"),
+        llm_calls=int(current.get("llm_calls") or 0) - int(previous.get("llm_calls") or 0),
+        cache_hit_tokens=delta_int("cache_hit_tokens"),
+        cache_miss_tokens=delta_int("cache_miss_tokens"),
+        cache_write_tokens=delta_int("cache_write_tokens"),
+    )
 
 
 def _usage_from_state(state: AgentGraphState) -> Usage:
@@ -347,13 +351,11 @@ def _usage_from_state(state: AgentGraphState) -> Usage:
         prompt_tokens=metrics.get("prompt_tokens"),
         completion_tokens=metrics.get("completion_tokens"),
         total_tokens=metrics.get("total_tokens"),
-        cost=metrics.get("cost"),
         latency_ms=metrics.get("latency_ms"),
         llm_calls=int(metrics.get("llm_calls") or 0),
         cache_hit_tokens=metrics.get("cache_hit_tokens"),
         cache_miss_tokens=metrics.get("cache_miss_tokens"),
         cache_write_tokens=metrics.get("cache_write_tokens"),
-        cost_basis=metrics.get("cost_basis"),
     )
 
 
@@ -492,8 +494,13 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     usage_metadata=accumulated.usage_metadata,
                     response_metadata=dict(accumulated.response_metadata or {}),
                 )
-        metrics = dict(state.get("metrics") or {})
+        previous_metrics = dict(state.get("metrics") or {})
+        metrics = dict(previous_metrics)
         _accumulate_message(metrics, message)
+        if runtime.usage_sink is not None:
+            await _maybe_await(
+                runtime.usage_sink(_usage_delta(previous_metrics, metrics), runtime.agent.name)
+            )
         content = message_text(message)
         last_text = content or state.get("last_text", "")
         # 思考内容与正文严格分离：只累计模型元数据中的 reasoning，不混入 reply。
@@ -757,6 +764,7 @@ def _make_runtime(
     parent_run_id: str | None,
     token_sink: TokenSink | None = None,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> _GraphRuntime:
     extra = ctx.extra or {}
     return _GraphRuntime(
@@ -770,6 +778,7 @@ def _make_runtime(
         parent_run_id=parent_run_id,
         token_sink=token_sink,
         reasoning_sink=reasoning_sink,
+        usage_sink=usage_sink,
         extension_sink=extra.get("event_extension_sink"),
     )
 
@@ -883,6 +892,7 @@ async def run(
     input_state: dict[str, Any] | None = None,
     token_sink: TokenSink | None = None,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> AgentResult:
     """异步执行一次 agent 运行。
 
@@ -907,6 +917,7 @@ async def run(
         parent_run_id=parent_run_id,
         token_sink=token_sink,
         reasoning_sink=reasoning_sink,
+        usage_sink=usage_sink,
     )
     try:
         last = messages[-1] if messages else None

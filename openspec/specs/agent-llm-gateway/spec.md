@@ -76,12 +76,12 @@
 
 ### Requirement: 用量指标
 
-网关 SHALL 记录每次调用的输入/输出 token、供应商上报的缓存命中/未命中/写入 token、估算成本与耗时；取不到成本时 MUST 至少记录 token 与耗时；指标 MUST 可随运行结束写入持久化，并可按会话聚合查询缓存命中率。
+网关 SHALL 记录每次调用的输入/输出 token、供应商上报的缓存命中/未命中/写入 token 与耗时；指标 MUST 可随运行结束写入持久化，并可按会话聚合查询缓存命中率。网关 MUST NOT 计算、估算或返回金额。
 
 #### Scenario: 正常返回用量
 
 - **WHEN** 供应商响应包含 usage
-- **THEN** 运行结束记录 token、缓存 token（供应商提供时）、成本（可获取时）与耗时，`GET /api/agents/<name>/chat/<sid>/usage` 能返回聚合结果
+- **THEN** 运行结束记录 token、缓存 token（供应商提供时）与耗时，`GET /api/agents/<name>/chat/<sid>/usage` 能返回聚合结果，且不包含金额字段
 
 #### Scenario: 供应商返回缓存用量
 
@@ -100,8 +100,8 @@
 
 #### Scenario: 缓存成本口径
 
-- **WHEN** 供应商提供缓存 token 且定价信息包含缓存价格
-- **THEN** 记录的成本按缓存价格计算；无法获取缓存价格时，记录的成本标注为未计缓存优惠的上限估算
+- **WHEN** 供应商提供缓存 token 或定价信息发生变化
+- **THEN** 系统不计算也不返回成本，只记录 token、缓存 token 与耗时
 
 ### Requirement: 网关可替换
 
@@ -128,7 +128,7 @@
 
 ### Requirement: 流式工具调用与用量聚合
 
-流式响应 MUST 把分片的工具调用聚合为与同步响应相同的 `tool_calls` 结构（id、name、arguments 对象）；`arguments` 分片拼接后不是合法 JSON 对象时 MUST 按 API 错误处理。usage（含供应商上报的缓存命中/未命中/写入 token）、成本与耗时 MUST 在流结束后按可用信息记录；供应商未提供 usage 时 MUST 至少记录耗时。
+流式响应 MUST 把分片的工具调用聚合为与同步响应相同的 `tool_calls` 结构（id、name、arguments 对象）；`arguments` 分片拼接后不是合法 JSON 对象时 MUST 按 API 错误处理。usage（含供应商上报的缓存命中/未命中/写入 token）与耗时 MUST 在流结束后按可用信息记录；供应商未提供 usage 时 MUST 至少记录耗时。
 
 #### Scenario: 工具调用分片
 

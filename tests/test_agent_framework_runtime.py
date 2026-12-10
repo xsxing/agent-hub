@@ -328,7 +328,6 @@ async def test_runtime_aggregates_metrics():
             return LLMResponse(
                 content="ok",
                 usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-                cost=0.002,
                 latency_ms=12.5,
             )
 
@@ -336,9 +335,59 @@ async def test_runtime_aggregates_metrics():
     assert result.metrics.prompt_tokens == 10
     assert result.metrics.completion_tokens == 5
     assert result.metrics.total_tokens == 15
-    assert result.metrics.cost == pytest.approx(0.002)
     assert result.metrics.latency_ms == pytest.approx(12.5)
     assert result.metrics.llm_calls == 1
+
+
+async def test_runtime_usage_sink_reports_per_call_delta():
+    class UsageGateway:
+        def __init__(self):
+            self.responses = [
+                LLMResponse(
+                    content="",
+                    tool_calls=[{"name": "echo", "arguments": {}, "id": "c1"}],
+                    usage={
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                    latency_ms=5.0,
+                ),
+                LLMResponse(
+                    content="ok",
+                    usage={
+                        "prompt_tokens": 20,
+                        "completion_tokens": 2,
+                        "total_tokens": 22,
+                    },
+                    latency_ms=7.0,
+                ),
+            ]
+
+        async def chat(self, messages, tools, config):
+            return self.responses.pop(0)
+
+    deltas = []
+
+    async def sink(delta, agent_name):
+        deltas.append((delta, agent_name))
+
+    result = await run(
+        make_agent([RecordingSource()]),
+        messages(),
+        UsageGateway(),
+        CONFIG,
+        CTX,
+        usage_sink=sink,
+    )
+
+    assert result.metrics.prompt_tokens == 30
+    assert [d.prompt_tokens for d, _ in deltas] == [10, 20]
+    assert [d.completion_tokens for d, _ in deltas] == [5, 2]
+    assert [d.total_tokens for d, _ in deltas] == [15, 22]
+    assert [d.llm_calls for d, _ in deltas] == [1, 1]
+    assert [d.latency_ms for d, _ in deltas] == [5.0, 7.0]
+    assert {name for _, name in deltas} == {"test"}
 
 
 def _message(metadata: dict) -> AIMessage:
@@ -359,7 +408,6 @@ def test_accumulate_message_sums_cache_fields():
                     "cache_miss_tokens": 6,
                     "cache_write_tokens": 2,
                 },
-                "gateway_cost": 0.1,
                 "gateway_latency_ms": 5.0,
             }
         ),
@@ -382,7 +430,6 @@ def test_accumulate_message_sums_cache_fields():
     assert metrics["cache_hit_tokens"] == 7
     assert metrics["cache_miss_tokens"] == 6
     assert metrics["cache_write_tokens"] == 2
-    assert metrics["cost"] == pytest.approx(0.1)
     assert metrics["latency_ms"] == pytest.approx(5.0)
     assert metrics["llm_calls"] == 2
 
@@ -396,29 +443,9 @@ def test_accumulate_message_omits_cache_keys_when_not_reported():
     assert "cache_hit_tokens" not in metrics
     assert "cache_miss_tokens" not in metrics
     assert "cache_write_tokens" not in metrics
-    assert "cost_basis" not in metrics
 
 
-def test_accumulate_message_cost_basis_upper_bound_wins():
-    metrics: dict = {}
-    _accumulate_message(
-        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "cache_aware"})
-    )
-    assert metrics["cost_basis"] == "cache_aware"
-
-    _accumulate_message(
-        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "upper_bound"})
-    )
-    assert metrics["cost_basis"] == "upper_bound"
-
-    # upper_bound 一旦出现，后续 cache_aware 不降级
-    _accumulate_message(
-        metrics, _message({"gateway_usage": {}, "gateway_cost_basis": "cache_aware"})
-    )
-    assert metrics["cost_basis"] == "upper_bound"
-
-
-def test_usage_from_state_includes_cache_fields_and_cost_basis():
+def test_usage_from_state_includes_cache_fields():
     usage = _usage_from_state(
         {
             "metrics": {
@@ -426,7 +453,6 @@ def test_usage_from_state_includes_cache_fields_and_cost_basis():
                 "cache_hit_tokens": 4,
                 "cache_miss_tokens": 6,
                 "cache_write_tokens": 2,
-                "cost_basis": "upper_bound",
                 "llm_calls": 1,
             }
         }
@@ -434,13 +460,11 @@ def test_usage_from_state_includes_cache_fields_and_cost_basis():
     assert usage.cache_hit_tokens == 4
     assert usage.cache_miss_tokens == 6
     assert usage.cache_write_tokens == 2
-    assert usage.cost_basis == "upper_bound"
 
     empty = _usage_from_state({})
     assert empty.cache_hit_tokens is None
     assert empty.cache_miss_tokens is None
     assert empty.cache_write_tokens is None
-    assert empty.cost_basis is None
 
 
 def _graph_runtime(run_id: str = "r1") -> _GraphRuntime:

@@ -18,7 +18,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .agent import AgentInterrupted, ReasoningSink, TokenSink
+from .agent import AgentInterrupted, ReasoningSink, TokenSink, UsageSink
 from .agent import resume as resume_agent
 from .agent import run as run_agent
 from .llm import LLMConfig, LLMGateway
@@ -105,24 +105,15 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
             return None
         return (x or 0) + (y or 0)
 
-    if a.cost_basis == "upper_bound" or b.cost_basis == "upper_bound":
-        cost_basis = "upper_bound"
-    elif a.cost_basis == "cache_aware" or b.cost_basis == "cache_aware":
-        cost_basis = "cache_aware"
-    else:
-        cost_basis = None
-
     return Usage(
         prompt_tokens=add(a.prompt_tokens, b.prompt_tokens),
         completion_tokens=add(a.completion_tokens, b.completion_tokens),
         total_tokens=add(a.total_tokens, b.total_tokens),
-        cost=add(a.cost, b.cost),
         latency_ms=add(a.latency_ms, b.latency_ms),
         llm_calls=a.llm_calls + b.llm_calls,
         cache_hit_tokens=add(a.cache_hit_tokens, b.cache_hit_tokens),
         cache_miss_tokens=add(a.cache_miss_tokens, b.cache_miss_tokens),
         cache_write_tokens=add(a.cache_write_tokens, b.cache_write_tokens),
-        cost_basis=cost_basis,
     )
 
 
@@ -195,6 +186,7 @@ async def run_orchestrated(
     input_state: dict[str, Any] | None = None,
     token_sink: TokenSink | None = None,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> AgentResult:
     """异步运行一个带 delegate/handoff 能力的 agent。"""
     run_id = run_id or str(uuid.uuid4())
@@ -281,6 +273,7 @@ async def run_orchestrated(
                 thread_id=next_thread(target, depth),
                 token_sink=token_sink,
                 reasoning_sink=reasoning_sink,
+                usage_sink=usage_sink,
             )
         except AgentInterrupted:
             raise
@@ -347,6 +340,7 @@ async def run_orchestrated(
             input_state=input_state,
             token_sink=token_sink,
             reasoning_sink=reasoning_sink,
+            usage_sink=usage_sink,
         )
         budget["llm_calls"] += parent.metrics.llm_calls
         combined_parent = combined(parent)
@@ -390,6 +384,7 @@ async def run_orchestrated(
                 thread_id=next_thread(target, budget["depth"] + 1),
                 token_sink=token_sink,
                 reasoning_sink=reasoning_sink,
+                usage_sink=usage_sink,
             )
         except AgentInterrupted:
             raise

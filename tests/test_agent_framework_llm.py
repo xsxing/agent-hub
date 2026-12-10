@@ -55,18 +55,6 @@ def _usage_with(**fields):
     return types.SimpleNamespace(**usage)
 
 
-def _pricing(**overrides):
-    """构造 litellm model_cost 条目，默认包含缓存读价格。"""
-    info = {
-        "input_cost_per_token": 1e-6,
-        "output_cost_per_token": 2e-6,
-        "cache_read_input_token_cost": 1e-7,
-        "cache_creation_input_token_cost": 0.0,
-    }
-    info.update(overrides)
-    return info
-
-
 def _config(
     provider="deepseek",
     *,
@@ -139,7 +127,6 @@ async def test_litellm_provider_mapping(
         return _response("ok")
 
     monkeypatch.setattr(litellm, "acompletion", fake_completion)
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.01)
 
     cfg = _config(provider, base_url=base_url, model=model)
     result = await LitellmGateway().chat([{"role": "user", "content": "hi"}], None, cfg)
@@ -162,7 +149,6 @@ async def test_litellm_model_already_prefixed_is_not_doubled(monkeypatch):
         "acompletion",
         _record(seen),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(provider="glm", base_url="https://glm.example/v4", model="openai/glm-4.6")
     await LitellmGateway().chat([], None, cfg)
@@ -181,7 +167,6 @@ async def test_litellm_sends_effort_when_supported(monkeypatch):
         "acompletion",
         _record(seen),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(reasoning_effort="high", supports_effort=True)
     await LitellmGateway().chat([], None, cfg)
@@ -203,7 +188,6 @@ async def test_litellm_omits_effort_when_not_applicable(monkeypatch, effort, sup
         "acompletion",
         _record(seen),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(reasoning_effort=effort, supports_effort=supports_effort)
     await LitellmGateway().chat([], None, cfg)
@@ -217,7 +201,6 @@ async def test_litellm_passes_tools_and_tool_choice(monkeypatch):
         "acompletion",
         _record(seen),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     tools = [{"type": "function", "function": {"name": "add", "parameters": {}}}]
     await LitellmGateway().chat([], tools, _config())
@@ -232,7 +215,6 @@ async def test_litellm_omits_tools_when_empty(monkeypatch):
         "acompletion",
         _record(seen),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     await LitellmGateway().chat([], [], _config())
     assert "tools" not in seen
@@ -255,7 +237,6 @@ async def test_litellm_parses_tool_calls(monkeypatch):
             )
         ),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.content == "我先查一下"
@@ -270,7 +251,6 @@ async def test_litellm_invalid_tool_arguments_raises_api_error(monkeypatch):
         "acompletion",
         _const(_response(tool_calls=[_tool_call("call_2", "add", "{not json}")])),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     with pytest.raises(LLMGatewayError) as info:
         await LitellmGateway().chat([], None, _config())
@@ -282,7 +262,6 @@ async def test_litellm_empty_choices_raises_api_error(monkeypatch):
     response = _response("")
     response.choices = []
     monkeypatch.setattr(litellm, "acompletion", _const(response))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     with pytest.raises(LLMGatewayError) as info:
         await LitellmGateway().chat([], None, _config())
@@ -294,9 +273,8 @@ async def test_litellm_empty_choices_raises_api_error(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-async def test_litellm_reports_usage_cost_and_latency(monkeypatch):
+async def test_litellm_reports_usage_and_latency(monkeypatch):
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0123)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage == {
@@ -304,26 +282,24 @@ async def test_litellm_reports_usage_cost_and_latency(monkeypatch):
         "completion_tokens": 5,
         "total_tokens": 15,
     }
-    assert result.cost == 0.0123
     assert result.latency_ms is not None and result.latency_ms >= 0
 
 
-async def test_litellm_cost_failure_is_none_but_usage_kept(monkeypatch):
+async def test_gateway_does_not_compute_cost(monkeypatch):
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
 
     def boom(*args, **kwargs):
-        raise ValueError("no pricing info")
+        raise AssertionError("不应调用成本计算")
 
     monkeypatch.setattr(litellm, "completion_cost", boom)
 
     result = await LitellmGateway().chat([], None, _config())
-    assert result.cost is None
-    assert result.usage["total_tokens"] == 15
+    assert not hasattr(result, "cost")
+    assert not hasattr(result, "cost_basis")
 
 
 async def test_litellm_missing_usage_is_none(monkeypatch):
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok")))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage is None
@@ -349,7 +325,6 @@ async def test_litellm_extracts_deepseek_cache_usage(monkeypatch):
             )
         ),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage == {
@@ -373,7 +348,6 @@ async def test_litellm_extracts_openai_nested_cached_tokens(monkeypatch):
             )
         ),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage["cache_hit_tokens"] == 300
@@ -390,7 +364,6 @@ async def test_litellm_extracts_top_level_cached_tokens_from_dict_usage(monkeypa
         "cached_tokens": 250,
     }
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=usage)))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage["cache_hit_tokens"] == 250
@@ -412,7 +385,6 @@ async def test_litellm_extracts_cache_read_and_creation_tokens(monkeypatch):
             )
         ),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert result.usage["cache_hit_tokens"] == 120
@@ -423,7 +395,6 @@ async def test_litellm_extracts_cache_read_and_creation_tokens(monkeypatch):
 async def test_litellm_omits_absent_cache_fields(monkeypatch):
     """供应商未上报缓存用量时不输出任何 cache_* 键，也不补零。"""
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
     assert set(result.usage) == {"prompt_tokens", "completion_tokens", "total_tokens"}
@@ -436,7 +407,6 @@ async def test_cache_usage_sync_and_stream_parity(monkeypatch):
         prompt_cache_miss_tokens=900,
     )
     monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=usage)))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
     sync_result = await LitellmGateway().chat([], None, _config())
 
     stale = _usage_with(prompt_cache_hit_tokens=10, prompt_cache_miss_tokens=90)
@@ -493,153 +463,10 @@ async def test_gateway_never_sends_cache_params(monkeypatch, provider, model, ba
     """无论能力分类为何，请求参数都不包含 cache_control 等缓存键。"""
     seen = {}
     monkeypatch.setattr(litellm, "acompletion", _record(seen))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     cfg = _config(provider, base_url=base_url, model=model)
     await LitellmGateway().chat([], None, cfg)
     assert [key for key in seen if "cache" in key.lower()] == []
-
-
-# ---------------------------------------------------------------------------
-# 成本口径：cache_aware / upper_bound / 不可得
-# ---------------------------------------------------------------------------
-
-
-async def test_cost_basis_cache_aware(monkeypatch):
-    """定价含缓存读价格时按缓存价计算并标记 cache_aware。"""
-    monkeypatch.setitem(litellm.model_cost, "deepseek/deepseek-chat", _pricing())
-    monkeypatch.setattr(
-        litellm,
-        "acompletion",
-        _const(
-            _response(
-                "ok",
-                usage=_usage_with(
-                    prompt_tokens=1000,
-                    completion_tokens=100,
-                    total_tokens=1100,
-                    prompt_cache_hit_tokens=400,
-                    prompt_cache_miss_tokens=600,
-                ),
-            )
-        ),
-    )
-    # 非缓存估算故意返回一个明显不同的值，证明走的是缓存价路径。
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 9.9)
-
-    result = await LitellmGateway().chat([], None, _config())
-    assert result.cost_basis == "cache_aware"
-    assert result.cost == pytest.approx(0.00084)
-
-
-async def test_cost_basis_upper_bound_when_cache_price_missing(monkeypatch):
-    """缺少缓存价格时沿用原成本估算并标记 upper_bound。"""
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "deepseek/deepseek-chat",
-        _pricing(cache_read_input_token_cost=None),
-    )
-    monkeypatch.setattr(
-        litellm,
-        "acompletion",
-        _const(
-            _response(
-                "ok",
-                usage=_usage_with(
-                    prompt_cache_hit_tokens=400,
-                    prompt_cache_miss_tokens=600,
-                ),
-            )
-        ),
-    )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.42)
-
-    result = await LitellmGateway().chat([], None, _config())
-    assert result.cost == 0.42
-    assert result.cost_basis == "upper_bound"
-
-
-async def test_cost_basis_none_without_cache_usage(monkeypatch):
-    """没有缓存 token 时 cost_basis 为 None。"""
-    monkeypatch.setattr(litellm, "acompletion", _const(_response("ok", usage=_usage())))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.1)
-
-    result = await LitellmGateway().chat([], None, _config())
-    assert result.cost == 0.1
-    assert result.cost_basis is None
-
-
-async def test_cost_basis_upper_bound_when_cost_unavailable(monkeypatch):
-    """有缓存 token 但定价与成本都不可得时，cost 为 None、口径仍为 upper_bound。"""
-    cfg = _config(model="cache-test-model")  # 不在 litellm.model_cost 中
-
-    def boom(*args, **kwargs):
-        raise ValueError("no pricing info")
-
-    monkeypatch.setattr(
-        litellm,
-        "acompletion",
-        _const(
-            _response(
-                "ok",
-                usage=_usage_with(
-                    prompt_cache_hit_tokens=100,
-                    prompt_cache_miss_tokens=900,
-                ),
-            )
-        ),
-    )
-    monkeypatch.setattr(litellm, "completion_cost", boom)
-
-    result = await LitellmGateway().chat([], None, cfg)
-    assert result.cost is None
-    assert result.cost_basis == "upper_bound"
-
-
-async def test_stream_cost_basis_cache_aware(monkeypatch):
-    """流式路径同样按缓存价计算成本并标记 cache_aware。"""
-    monkeypatch.setitem(litellm.model_cost, "deepseek/deepseek-chat", _pricing())
-    usage = _usage_with(
-        prompt_tokens=1000,
-        completion_tokens=100,
-        total_tokens=1100,
-        prompt_cache_hit_tokens=400,
-        prompt_cache_miss_tokens=600,
-    )
-    _install_litellm_stream(
-        monkeypatch,
-        [_stream_factory([_text_chunk("ok"), _usage_chunk(usage)])],
-    )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 9.9)
-
-    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
-    response = events[-1].response
-    assert response.usage["cache_hit_tokens"] == 400
-    assert response.cost_basis == "cache_aware"
-    assert response.cost == pytest.approx(0.00084)
-
-
-async def test_stream_cost_basis_upper_bound(monkeypatch):
-    """流式路径缺少缓存价格时，保留原成本估算并标记 upper_bound。"""
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "deepseek/deepseek-chat",
-        _pricing(cache_read_input_token_cost=None),
-    )
-    usage = _usage_with(
-        prompt_cache_hit_tokens=400,
-        prompt_cache_miss_tokens=600,
-    )
-    _install_litellm_stream(
-        monkeypatch,
-        [_stream_factory([_text_chunk("ok"), _usage_chunk(usage)])],
-    )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.42)
-
-    events = await _collect(LitellmGateway().stream_chat([], None, _config()))
-    response = events[-1].response
-    assert response.cost == 0.42
-    assert response.cost_basis == "upper_bound"
 
 
 # ---------------------------------------------------------------------------
@@ -790,7 +617,6 @@ async def test_openai_gateway_reports_usage_and_latency(monkeypatch):
         "completion_tokens": 5,
         "total_tokens": 15,
     }
-    assert result.cost is None
     assert result.latency_ms is not None and result.latency_ms >= 0
 
 
@@ -842,7 +668,6 @@ async def test_openai_gateway_error_message_does_not_leak_api_key(monkeypatch):
 async def test_both_gateways_share_response_shape(monkeypatch):
     """两个实现返回同一 LLMResponse 类型，便于运行时无感切换。"""
     monkeypatch.setattr(litellm, "acompletion", _const(_response("a", usage=_usage())))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
     _install_fake_openai(monkeypatch, response=_response("b", usage=_usage()))
 
     litellm_result = await LitellmGateway().chat([], None, _config())
@@ -947,7 +772,6 @@ async def test_fake_gateway_streams_text_chunks_then_final_response():
         content="abcdefghij",
         tool_calls=[{"name": "add", "arguments": {"a": 1}, "id": "c1"}],
         usage={"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
-        cost=0.01,
         latency_ms=12.0,
     )
     gateway = FakeGateway([response])
@@ -996,7 +820,6 @@ async def test_litellm_stream_yields_text_and_final_response(monkeypatch):
         monkeypatch,
         [_stream_factory([_text_chunk("你好"), _text_chunk("，世界"), _usage_chunk(_usage())])],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.02)
 
     events = await _collect(
         LitellmGateway().stream_chat([{"role": "user", "content": "hi"}], None, _config())
@@ -1012,7 +835,6 @@ async def test_litellm_stream_yields_text_and_final_response(monkeypatch):
         "completion_tokens": 5,
         "total_tokens": 15,
     }
-    assert response.cost == 0.02
     assert response.latency_ms is not None and response.latency_ms >= 0
     assert calls[0]["stream"] is True
     assert calls[0]["stream_options"] == {"include_usage": True}
@@ -1032,7 +854,6 @@ async def test_litellm_stream_aggregates_tool_call_chunks(monkeypatch):
             )
         ],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
     response = events[-1].response
@@ -1058,7 +879,6 @@ async def test_litellm_stream_invalid_tool_arguments_raises_api_error(monkeypatc
             )
         ],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     with pytest.raises(LLMGatewayError) as info:
         await _collect(LitellmGateway().stream_chat([], None, _config()))
@@ -1068,14 +888,12 @@ async def test_litellm_stream_invalid_tool_arguments_raises_api_error(monkeypatc
 
 async def test_litellm_stream_without_usage_still_records_latency(monkeypatch):
     calls = _install_litellm_stream(monkeypatch, [_stream_factory([_text_chunk("hi")])])
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
     response = events[-1].response
 
     assert response.content == "hi"
     assert response.usage is None
-    assert response.cost is None
     assert response.latency_ms is not None and response.latency_ms >= 0
     assert len(calls) == 1
 
@@ -1088,7 +906,6 @@ async def test_litellm_stream_retries_without_stream_options_on_api_error(monkey
             _stream_factory([_text_chunk("ok"), _usage_chunk(_usage())]),
         ],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
 
@@ -1157,7 +974,6 @@ async def test_openai_gateway_stream_yields_text_and_final_response(monkeypatch)
         "completion_tokens": 5,
         "total_tokens": 15,
     }
-    assert response.cost is None
     assert response.latency_ms is not None and response.latency_ms >= 0
     assert calls[0]["model"] == "glm-4.6"
     assert calls[0]["stream"] is True
@@ -1334,7 +1150,6 @@ async def test_litellm_chat_extracts_reasoning_separately(monkeypatch, field):
     response = _response("正文")
     setattr(response.choices[0].message, field, "思考内容")
     monkeypatch.setattr(litellm, "acompletion", _const(response))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
 
@@ -1349,7 +1164,6 @@ async def test_litellm_chat_extracts_reasoning_from_model_extra(monkeypatch, fie
     response = _response("正文")
     response.choices[0].message.model_extra = {field: "思考内容"}
     monkeypatch.setattr(litellm, "acompletion", _const(response))
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
 
@@ -1364,7 +1178,6 @@ async def test_litellm_chat_without_reasoning_keeps_empty_string(monkeypatch):
         "acompletion",
         _const(_response("ok", tool_calls=[_tool_call("c1", "add", "{}")])),
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda *a, **k: 0.0)
 
     result = await LitellmGateway().chat([], None, _config())
 
@@ -1405,7 +1218,6 @@ async def test_litellm_stream_yields_reasoning_before_text_and_full_final(monkey
             )
         ],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
 
@@ -1425,7 +1237,6 @@ async def test_litellm_stream_separates_reasoning_and_text_in_same_delta(monkeyp
         monkeypatch,
         [_stream_factory([_reasoning_chunk("思考", content="正文")])],
     )
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
 
@@ -1440,7 +1251,6 @@ async def test_litellm_stream_separates_reasoning_and_text_in_same_delta(monkeyp
 async def test_litellm_stream_without_reasoning_stays_empty(monkeypatch):
     """没有思考字段时所有事件的 reasoning 为空，原有文本流行为不变。"""
     _install_litellm_stream(monkeypatch, [_stream_factory([_text_chunk("你好")])])
-    monkeypatch.setattr(litellm, "completion_cost", lambda **kwargs: 0.0)
 
     events = await _collect(LitellmGateway().stream_chat([], None, _config()))
 

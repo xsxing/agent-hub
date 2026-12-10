@@ -31,25 +31,22 @@ def agent(name, prompt="p"):
     return AgentSpec(name=name, title=name, system_prompt=prompt)
 
 
-def test_add_usage_includes_cache_fields_and_cost_basis():
+def test_add_usage_includes_cache_fields():
     first = Usage(
         prompt_tokens=10,
         cache_hit_tokens=4,
         cache_miss_tokens=6,
         cache_write_tokens=1,
-        cost_basis="cache_aware",
     )
     second = Usage(
         prompt_tokens=5,
         cache_hit_tokens=1,
         cache_miss_tokens=4,
-        cost_basis="upper_bound",
     )
     total = _add_usage(first, second)
     assert total.cache_hit_tokens == 5
     assert total.cache_miss_tokens == 10
     assert total.cache_write_tokens == 1
-    assert total.cost_basis == "upper_bound"
 
 
 def test_merge_diagnostics_keeps_primary_prefix_and_merges_reasons():
@@ -365,3 +362,52 @@ async def test_orchestrated_propagates_reasoning_sink_to_parent_and_child():
 
     # 父/子 agent 共用同一 sink，但 agent_name 由各自运行时补齐。
     assert seen == [("父想", "planner"), ("子想", "executor")]
+
+
+async def test_orchestrated_propagates_usage_sink_to_parent_and_child():
+    planner = agent("planner")
+    executor = agent("executor")
+    registry = {"planner": planner, "executor": executor}
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "delegate",
+                        "arguments": {"agent": "executor", "task": "做"},
+                        "id": "d1",
+                    }
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+                latency_ms=1.0,
+            ),
+            LLMResponse(
+                content="执行结果",
+                usage={"prompt_tokens": 20, "completion_tokens": 2, "total_tokens": 22},
+                latency_ms=2.0,
+            ),
+            LLMResponse(
+                content="计划完成",
+                usage={"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                latency_ms=3.0,
+            ),
+        ]
+    )
+    seen = []
+
+    async def sink(delta, agent_name):
+        seen.append((delta.prompt_tokens, agent_name))
+
+    await run_orchestrated(
+        planner,
+        messages(),
+        gateway,
+        CONFIG,
+        CTX,
+        registry,
+        run_id="run-usage",
+        usage_sink=sink,
+    )
+
+    assert seen == [(10, "planner"), (20, "executor"), (5, "planner")]

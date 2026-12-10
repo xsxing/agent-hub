@@ -162,7 +162,6 @@ const {
   usage,
   usageLoading,
   usageError,
-  loadUsage,
   sendUserMessage,
   cancelStream,
   sendApprovalDecision,
@@ -456,7 +455,6 @@ async function submit() {
       :usage="usage"
       :loading="usageLoading"
       :error="usageError"
-      @refresh="loadUsage({ silent: false })"
     />
     <CheckpointPanel
       v-if="showCheckpoints"

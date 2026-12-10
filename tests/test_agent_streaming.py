@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway
+from agent_runtime.framework.llm import FakeGateway, LLMResponse
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
@@ -124,6 +124,101 @@ async def test_stream_tool_status(agent_client, agent_gateway, token, monkeypatc
     assert ("list_resumes", "start", None) in statuses
     assert ("list_resumes", "end", True) in statuses
     assert any(name == "done" for name, _ in events)
+
+
+async def test_stream_emits_usage_event_without_money_fields(agent_client, agent_gateway, token):
+    agent_gateway.script.append(
+        LLMResponse(
+            content="回复",
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cache_hit_tokens": 4,
+                "cache_miss_tokens": 6,
+            },
+            latency_ms=1.0,
+        )
+    )
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat/stream", json={"message": "你好"}, headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+
+    events = parse_sse(response.text)
+    usage_events = [data for name, data in events if name == "usage"]
+    assert len(usage_events) == 1
+    usage = usage_events[0]
+    assert usage["prompt_tokens"] == 10
+    assert usage["completion_tokens"] == 5
+    assert usage["total_tokens"] == 15
+    assert usage["cache_hit_tokens"] == 4
+    assert usage["cache_miss_tokens"] == 6
+    assert usage["runs"] == 1
+    assert "cost" not in usage
+    assert "cost_basis" not in usage
+
+    sid = next(data["session_id"] for name, data in events if name == "done")
+    replay = await agent_client.get(f"/api/agents/chat/chat/{sid}/events", headers=auth(token))
+    assert replay.status_code == 200
+    assert all(event["kind"] != "usage" for event in replay.json())
+
+
+async def test_stream_usage_event_accumulates_baseline_and_tool_rounds(
+    agent_client, agent_gateway, token, monkeypatch
+):
+    _patch_rest_source(
+        monkeypatch,
+        [ToolSpec(name="list_resumes", description="列出简历")],
+        Observation(ok=True, text='[{"title":"旧简历"}]', data=[{"title": "旧简历"}]),
+    )
+    agent_gateway.script.append(
+        LLMResponse(
+            content="第一轮",
+            usage={"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            latency_ms=1.0,
+        )
+    )
+    first = await agent_client.post(
+        "/api/agents/general/chat", json={"message": "第一轮"}, headers=auth(token)
+    )
+    sid = first.json()["session_id"]
+
+    agent_gateway.script.append(
+        LLMResponse(
+            content="",
+            tool_calls=[{"name": "list_resumes", "arguments": {}, "id": "c1"}],
+            usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            latency_ms=2.0,
+        )
+    )
+    agent_gateway.script.append(
+        LLMResponse(
+            content="第二轮",
+            usage={"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23},
+            latency_ms=3.0,
+        )
+    )
+
+    response = await agent_client.post(
+        "/api/agents/general/chat/stream",
+        json={"message": "第二轮", "session_id": sid},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+
+    events = parse_sse(response.text)
+    usage_events = [data for name, data in events if name == "usage"]
+    assert [(item["prompt_tokens"], item["completion_tokens"]) for item in usage_events] == [
+        (15, 3),
+        (35, 6),
+    ]
+    assert all(item["runs"] == 2 for item in usage_events)
+    assert all("cost" not in item and "cost_basis" not in item for item in usage_events)
+
+    replay = await agent_client.get(f"/api/agents/general/chat/{sid}/events", headers=auth(token))
+    assert all(event["kind"] != "usage" for event in replay.json())
 
 
 async def test_stream_approval_event(agent_client, agent_gateway, token, monkeypatch):

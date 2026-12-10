@@ -138,7 +138,6 @@ async def test_run_store_lifecycle_and_recreate(agent_db):
         prompt_tokens=3,
         completion_tokens=4,
         total_tokens=7,
-        cost=0.001,
         latency_ms=12.5,
         llm_calls=1,
     )
@@ -152,7 +151,6 @@ async def test_run_store_lifecycle_and_recreate(agent_db):
 
     current = await store.get(sid)
     assert current["status"] == "completed"
-    assert current["metrics"]["cost"] == pytest.approx(0.001)
 
     new_run_id = await store.start(sid, "chat")
     assert new_run_id != run_id
@@ -252,7 +250,6 @@ async def test_run_store_usage_aggregates_cache_tokens_before_rate(agent_db):
             "cache_hit_tokens": 900,
             "cache_miss_tokens": 100,
             "cache_write_tokens": 50,
-            "cost_basis": "cache_aware",
             "cache_reset_reasons": ["compression", "memory_changed"],
         },
         started_at=base,
@@ -265,7 +262,6 @@ async def test_run_store_usage_aggregates_cache_tokens_before_rate(agent_db):
             "cache_hit_tokens": 0,
             "cache_miss_tokens": 10,
             "cache_write_tokens": 5,
-            "cost_basis": "upper_bound",
             "cache_reset_reasons": ["compression"],
         },
         started_at=base + dt.timedelta(seconds=1),
@@ -278,7 +274,6 @@ async def test_run_store_usage_aggregates_cache_tokens_before_rate(agent_db):
     assert usage["cache_write_tokens"] == 55
     assert usage["cache_hit_rate"] == pytest.approx(900 / 1010)
     assert usage["cache_hit_rate"] != pytest.approx(0.45)  # 不是 (0.9 + 0.0) / 2
-    assert usage["cost_basis"] == "upper_bound"
     assert usage["cache_reset_reasons"] == {"compression": 2, "memory_changed": 1}
 
 
@@ -297,7 +292,7 @@ async def test_run_store_usage_falls_back_to_hit_over_prompt(agent_db):
     assert usage["cache_hit_tokens"] == 50
     assert usage["cache_miss_tokens"] == 0
     assert usage["cache_hit_rate"] == pytest.approx(0.25)
-    assert usage["cost_basis"] is None
+    assert "cost_basis" not in usage
     assert usage["cache_reset_reasons"] == {}
 
 

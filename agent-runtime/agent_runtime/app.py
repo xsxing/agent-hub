@@ -70,7 +70,7 @@ from .extensions import (
     get_session,
 )
 from .file_refs import FileReferenceError, render_file_references, resolve_file_references
-from .framework.agent import AgentInterrupted, TokenSink
+from .framework.agent import AgentInterrupted, TokenSink, UsageSink
 from .framework.agent import build_messages as build_agent_messages
 from .framework.agent import resume as resume_agent_runtime
 from .framework.agent import run as run_agent_runtime
@@ -83,8 +83,9 @@ from .framework.models import (
     ContextCompressedEvent,
     MemoryUpdatedEvent,
     ToolBinding,
+    Usage,
 )
-from .framework.orchestration import resume_orchestrated, run_orchestrated
+from .framework.orchestration import _add_usage, resume_orchestrated, run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.tools import ToolContext, resolve_tools
 from .framework.workspace import (
@@ -430,6 +431,28 @@ def _sse_event(name: str, payload: dict[str, Any]) -> str:
     """
     data = json.dumps(jsonable_encoder(payload), ensure_ascii=False)
     return f"event: {name}\ndata: {data}\n\n"
+
+
+def _usage_snapshot(baseline: dict[str, Any], live: Usage) -> dict[str, Any]:
+    """把已完成运行的基线与本次运行的实时增量合并成会话累计快照。"""
+    snapshot = dict(baseline)
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens", "latency_ms"):
+        value = getattr(live, key)
+        if value is not None:
+            snapshot[key] = (snapshot.get(key) or 0) + value
+    snapshot["llm_calls"] = (snapshot.get("llm_calls") or 0) + live.llm_calls
+    for key in ("cache_hit_tokens", "cache_miss_tokens", "cache_write_tokens"):
+        value = getattr(live, key)
+        if value is not None:
+            snapshot[key] = (snapshot.get(key) or 0) + value
+    hit = snapshot.get("cache_hit_tokens") or 0
+    miss = snapshot.get("cache_miss_tokens") or 0
+    if hit + miss > 0:
+        snapshot["cache_hit_rate"] = hit / (hit + miss)
+    # 历史指标可能残留金额键，快照始终不对外暴露。
+    snapshot.pop("cost", None)
+    snapshot.pop("cost_basis", None)
+    return snapshot
 
 
 def _cache_reset_reasons(
@@ -1484,7 +1507,6 @@ def create_app(
             "cache_hit_tokens",
             "cache_miss_tokens",
             "cache_write_tokens",
-            "cost_basis",
         ):
             if metrics.get(key) is None:
                 metrics.pop(key, None)
@@ -1505,6 +1527,7 @@ def create_app(
         *,
         token_sink: TokenSink | None = None,
         reasoning_sink: Callable[[str, str], Awaitable[None] | None] | None = None,
+        usage_sink: UsageSink | None = None,
         event_forward: Any | None = None,
         session_ready: Callable[[str], Awaitable[None]] | None = None,
         run_ready: Callable[[str, str], Awaitable[None]] | None = None,
@@ -1846,6 +1869,7 @@ def create_app(
                     input_state=input_state,
                     token_sink=token_sink,
                     reasoning_sink=reasoning_sink,
+                    usage_sink=usage_sink,
                 )
             else:
                 result = await run_agent_runtime(
@@ -1862,6 +1886,7 @@ def create_app(
                     input_state=input_state,
                     token_sink=token_sink,
                     reasoning_sink=reasoning_sink,
+                    usage_sink=usage_sink,
                 )
         except AgentInterrupted as exc:
             # 等待审批：run 保持 running（会话继续互斥），不写 assistant 消息。
@@ -3062,6 +3087,8 @@ def create_app(
         """独立 DB 会话执行运行，把 token 增量与工具状态转成 SSE。"""
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         seen: dict[str, str] = {}
+        baseline_box: dict[str, Any] = {}
+        live = Usage()
         if body.session_id:
             seen["session_id"] = body.session_id
 
@@ -3070,6 +3097,12 @@ def create_app(
 
         async def run_ready(session_id: str, run_id: str) -> None:
             seen.setdefault("session_id", session_id)
+            try:
+                async with app.state.sessionmaker() as usage_session:
+                    baseline_box["usage"] = await RunStore(usage_session).usage(session_id)
+            except Exception:  # noqa: BLE001 - 基线失败不阻断流式运行
+                logger.exception("读取用量基线失败")
+                baseline_box["usage"] = {}
             await queue.put(("meta", {"run_id": run_id, "session_id": session_id}))
 
         async def token_sink(text: str, agent: str) -> None:
@@ -3077,6 +3110,13 @@ def create_app(
 
         async def reasoning_sink(text: str, agent: str) -> None:
             await queue.put(("reasoning", {"agent": agent, "text": text}))
+
+        async def usage_sink(delta: Usage, agent: str) -> None:
+            nonlocal live
+            live = _add_usage(live, delta)
+            snapshot = _usage_snapshot(baseline_box.get("usage") or {}, live)
+            snapshot.setdefault("session_id", seen.get("session_id", ""))
+            await queue.put(("usage", snapshot))
 
         async def event_forward(event: Any) -> None:
             session_id = getattr(event, "session_id", None)
@@ -3118,6 +3158,7 @@ def create_app(
                         stream_session,
                         token_sink=token_sink,
                         reasoning_sink=reasoning_sink,
+                        usage_sink=usage_sink,
                         event_forward=event_forward,
                         session_ready=session_ready,
                         run_ready=run_ready,

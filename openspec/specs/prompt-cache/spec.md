@@ -150,9 +150,9 @@ memory 与结构化摘要 MUST 作为稳定前缀之后的逻辑层，位于历�
 - **WHEN** 连续两个运行使用相同稳定前缀且 `cache_hit_tokens` 为 0
 - **THEN** 用量查询返回的缓存字段与重置原因可用于判断是供应商能力、前缀变化还是供应商未命中
 
-### Requirement: 缓存命中率与成本
+### Requirement: 缓存命中率
 
-会话用量查询 MUST 返回缓存命中、未命中与写入 token 的汇总，以及缓存命中率。命中率 MUST 按 `hit / (hit + miss)` 计算；缺少未命中 token 时按 `hit / prompt_tokens` 计算；两者都不可用时 MUST 不返回命中率。成本 SHOULD 在可获取缓存价格时按缓存价计算，否则 MUST 把成本标注为未计缓存优惠的上限估算。
+会话用量查询 MUST 返回缓存命中、未命中与写入 token 的汇总，以及缓存命中率。命中率 MUST 按 `hit / (hit + miss)` 计算；缺少未命中 token 时按 `hit / prompt_tokens` 计算；两者都不可用时 MUST 不返回命中率。会话用量查询 MUST NOT 返回金额或成本口径。
 
 #### Scenario: 计算命中率
 
@@ -174,7 +174,7 @@ memory 与结构化摘要 MUST 作为稳定前缀之后的逻辑层，位于历�
 - **WHEN** 会话没有任何缓存 token 或 prompt token
 - **THEN** 用量查询不返回命中率字段，其余用量字段正常返回
 
-#### Scenario: 缓存成本口径
+#### Scenario: 不返回成本
 
-- **WHEN** 供应商或定价信息包含缓存命中价格
-- **THEN** 成本按缓存命中价格计算；无法获取缓存价格时，响应把成本标注为未计缓存优惠的上限估算
+- **WHEN** 会话用量查询返回缓存 token 与命中率
+- **THEN** 响应不包含 `cost` 或 `cost_basis` 字段
