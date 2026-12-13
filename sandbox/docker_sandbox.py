@@ -460,7 +460,7 @@ class DockerSandboxManager:
         outcome = _call_with_deadline(run, timeout + TERMINAL_TIMEOUT_GRACE_SECONDS + 3)
         if outcome is None:
             # 容器内 timeout 未能结束（Docker/exec 卡死）：直接杀掉容器，
-            # 会话工作区仍在卷里，下次调用会按需重建。
+            # 工作区仍在卷里，下次调用会按需重建。
             self._kill_current(container)
             return _observation(
                 False,
@@ -475,7 +475,7 @@ class DockerSandboxManager:
 
         try:
             exit_code, output = outcome
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return _observation(False, "terminal 执行结果异常")
         if isinstance(output, tuple):
             stdout_raw, stderr_raw = output
@@ -542,7 +542,7 @@ class DockerSandboxManager:
             )
         try:
             result = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except UnicodeDecodeError, json.JSONDecodeError:
             return _observation(False, "工具执行失败：返回内容不是合法 JSON")
         if not isinstance(result, dict):
             return _observation(False, "工具执行失败：返回格式非法")
@@ -578,7 +578,7 @@ class DockerSandboxManager:
         try:
             try:
                 raw.settimeout(timeout)
-            except (AttributeError, OSError):
+            except AttributeError, OSError:
                 pass
             try:
                 _socket_sendall(sock, payload)
@@ -586,7 +586,7 @@ class DockerSandboxManager:
                 pass  # helper 提前退出时写 stdin 可能失败，仍尝试读取结果
             try:
                 raw.shutdown(socket_module.SHUT_WR)
-            except (AttributeError, OSError):
+            except AttributeError, OSError:
                 pass
             stdout, stderr = _read_demux_frames(sock)
         finally:
@@ -598,11 +598,11 @@ class DockerSandboxManager:
                     response.close()
                 else:
                     sock.close()
-            except (AttributeError, OSError, ValueError):
+            except AttributeError, OSError, ValueError:
                 pass
             try:
                 sock.close()
-            except (AttributeError, OSError, ValueError):
+            except AttributeError, OSError, ValueError:
                 pass
         info = api.exec_inspect(exec_id)
         return info.get("ExitCode"), stdout, stderr
@@ -728,13 +728,13 @@ class DockerSandboxManager:
     def _remove_container(self, container: Any) -> None:
         try:
             container.stop(timeout=1)
-        except (NotFound, DockerException, AttributeError):
+        except NotFound, DockerException, AttributeError:
             pass
         except Exception:  # noqa: BLE001
             pass
         try:
             container.remove(force=True)
-        except (NotFound, DockerException, AttributeError):
+        except NotFound, DockerException, AttributeError:
             pass
         except Exception:  # noqa: BLE001
             pass
@@ -795,13 +795,13 @@ class DockerSandboxManager:
             result = helper.wait(timeout=30)
             status = result.get("StatusCode") if isinstance(result, dict) else result
             if status != 0:
-                raise SandboxError("无法创建会话工作目录")
+                raise SandboxError("无法创建工作区目录")
         except SandboxError:
             raise
         except NotFound as exc:
             raise SandboxError("sandbox 镜像或工作区卷不存在") from exc
         except DockerException as exc:
-            raise SandboxError("无法创建会话工作目录（Docker API 错误）") from exc
+            raise SandboxError("无法创建工作区目录（Docker API 错误）") from exc
         finally:
             if helper is not None:
                 try:

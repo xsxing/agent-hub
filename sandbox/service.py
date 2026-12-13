@@ -6,7 +6,7 @@
     POST /v1/tools/{tool}      -> {"ok": bool, "text": str, "data": any|null}
     Header: X-Sandbox-Token: <SANDBOX_TOKEN>
 
-- 缺少/错误的令牌返回 401，工具名或会话参数非法返回 400，错误体统一为
+- 缺少/错误的令牌返回 401，工具名或请求参数非法返回 400，错误体统一为
   ``{"detail": {"code": "...", "message": "..."}}``；
 - 请求体结构/类型不合法由 FastAPI 返回默认 422（``{"detail": [...]}``），不自定义处理器；
 - 工具级失败（命令非零退出、路径逃逸、配额、超时、Docker 错误）返回 200 + ok=false；

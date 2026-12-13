@@ -7,7 +7,7 @@
 #
 # 端口约定：只有 gateway（8080）和 db（127.0.0.1:5432）向宿主机发布端口；
 # 三个后端服务和 sandbox 只在 compose 网络内通过服务名互通（容器内都是 8000）。
-# 安全边界：只有 sandbox 服务挂载 /var/run/docker.sock（用于创建按会话隔离的容器，
+# 安全边界：只有 sandbox 服务挂载 /var/run/docker.sock（用于创建按工作区隔离的容器，
 # 是高权限接口）；agent-runtime 不持有 Docker socket，sandbox 不发布宿主机端口。
 
 # Compose 项目名：容器/网络/数据卷统一用 agent-hub 前缀
@@ -120,8 +120,8 @@ services:
     restart: unless-stopped
 
   # 工作区沙箱：Terminal/FileEditor/Glob/Grep 的执行服务。
-  # 按 (user_id, session_id) 创建/复用隔离容器（--network none、只读根、非 root、
-  # cap-drop、资源限制），只挂当前会话的 workspace 子目录。
+  # 按 (user_id, workspace_id) 创建/复用隔离容器（--network none、只读根、非 root、
+  # cap-drop、资源限制），只挂当前工作区的 workspace 子目录。
   # 只有本服务挂 Docker socket；不发布宿主机端口，只监听 compose 网络，要求内部令牌。
   # 注意：挂载 docker.sock 等于把宿主机 Docker 控制权交给本服务，只应在受信任的宿主机部署。
   sandbox:

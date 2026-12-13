@@ -1,14 +1,14 @@
-"""会话工作区：目录隔离、路径安全、配额，以及本地/sandbox 工作区工具源。
+"""工作区：目录隔离、路径安全、配额，以及本地/sandbox 工作区工具源。
 
 安全边界（对应 design D1 与 specs/agent-workspace/spec.md）：
 - 工作区是唯一隔离单元：``<root>/<user_id>/workspaces/<workspace_id>``；同一
   工作区的所有会话共享目录，按需创建并 chmod 0700；
-- 所有相对路径在 ``Path.resolve()`` 后必须位于会话根内，绝对路径、``..``
+- 所有相对路径在 ``Path.resolve()`` 后必须位于工作区根内，绝对路径、``..``
   与指向根外的符号链接一律拒绝；
-- 单文件、单会话总字节数与文件数都有上限，超限写入在落盘前失败；
+- 单文件、单工作区总字节数与文件数都有上限，超限写入在落盘前失败；
 - 本模块的 ``WorkspaceToolSource`` 保留本地实现（路径/配额/终端），仅用于单元测试；
 - 生产启用工作区工具时，``build_workspace_source`` 返回 ``SandboxToolSource``，
-  由 sandbox 服务在会话隔离容器内执行（无网络、只读根、非 root、资源限制）；
+  由 sandbox 服务在工作区隔离容器内执行（无网络、只读根、非 root、资源限制）；
 - 默认关闭：只有 ``AGENT_WORKSPACE_TOOLS_ENABLED`` 打开且 agent 显式启用时才暴露工具。
 """
 
@@ -82,7 +82,7 @@ class WorkspacePathError(WorkspaceError, ValueError):
 
 
 class WorkspaceQuotaError(WorkspaceError, ValueError):
-    """文件大小、会话总量或文件数超过配额。"""
+    """文件大小、工作区总量或文件数超过配额。"""
 
 
 class WorkspaceConfigError(WorkspaceError):
@@ -343,7 +343,7 @@ class Workspace:
     def resolve(self, relative: str | Path) -> Path:
         """把工作区相对路径解析为真实路径并做越界校验。
 
-        拒绝：绝对路径、任何包含 ``..`` 的路径、解析后不在会话根内的路径、
+        拒绝：绝对路径、任何包含 ``..`` 的路径、解析后不在工作区根内的路径、
         以及指向根外的符号链接（``Path.resolve`` 会展开符号链接）。
         """
         path = _validate_relative(relative)
@@ -359,11 +359,11 @@ class Workspace:
         return candidate
 
     def contains(self, path: str | Path) -> bool:
-        """判断任意路径解析后是否位于本会话工作区内（不抛异常）。"""
+        """判断任意路径解析后是否位于本工作区内（不抛异常）。"""
         try:
             base = self._session_base()
             candidate = Path(path).resolve(strict=False)
-        except (OSError, WorkspaceError):
+        except OSError, WorkspaceError:
             return False
         return candidate == base or candidate.is_relative_to(base)
 
@@ -372,7 +372,7 @@ class Workspace:
         base = self._session_base()
         try:
             relative = Path(path).resolve(strict=False).relative_to(base)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             raise WorkspacePathError(f"路径不在当前工作区内: {path}") from None
         text = relative.as_posix()
         return text or "."
@@ -380,7 +380,7 @@ class Workspace:
     # -- 配额 -------------------------------------------------------------
 
     def usage(self) -> tuple[int, int]:
-        """统计会话已用字节数与普通文件数量（不跟随符号链接）。"""
+        """统计工作区已用字节数与普通文件数量（不跟随符号链接）。"""
         base = self._session_base()
         if not base.exists():
             return 0, 0
@@ -405,7 +405,7 @@ class Workspace:
         return total, count
 
     def _check_write_quota(self, target: Path, size: int) -> None:
-        """在落盘前检查单文件、会话总量与文件数配额。"""
+        """在落盘前检查单文件、工作区总量与文件数配额。"""
         max_file = max(1, int(self.settings.max_file_bytes))
         if size > max_file:
             raise WorkspaceQuotaError(f"文件超过单文件上限 {max_file} 字节（本次 {size} 字节）")
@@ -418,10 +418,12 @@ class Workspace:
         max_files = max(1, int(self.settings.max_workspace_files))
         if new_total > max_total:
             raise WorkspaceQuotaError(
-                f"会话总大小超过上限 {max_total} 字节（写入后 {new_total} 字节）"
+                f"工作区总大小超过上限 {max_total} 字节（写入后 {new_total} 字节）"
             )
         if new_count > max_files:
-            raise WorkspaceQuotaError(f"会话文件数超过上限 {max_files} 个（写入后 {new_count} 个）")
+            raise WorkspaceQuotaError(
+                f"工作区文件数超过上限 {max_files} 个（写入后 {new_count} 个）"
+            )
 
     # -- 文件便捷方法 -----------------------------------------------------
 
@@ -461,7 +463,7 @@ class Workspace:
             parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise WorkspaceError(f"无法创建父目录: {exc}") from exc
-        # 父目录也必须仍在会话根内（防止并发替换为符号链接）
+        # 父目录也必须仍在工作区根内（防止并发替换为符号链接）
         if not self.contains(parent):
             raise WorkspacePathError(f"路径越界，拒绝写入: {relative}")
 
@@ -521,7 +523,7 @@ class WorkspaceToolSource:
             ToolSpec(
                 name="terminal",
                 description=(
-                    "在会话工作区目录内执行 bash 命令。环境变量已白名单化，"
+                    "在工作区目录内执行 bash 命令。环境变量已白名单化，"
                     "命令有超时、输出截断与资源限制；不具备网络隔离。"
                 ),
                 parameters={
@@ -529,7 +531,7 @@ class WorkspaceToolSource:
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "要执行的 bash 命令，工作目录固定为会话工作区",
+                            "description": "要执行的 bash 命令，工作目录固定为工作区",
                         }
                     },
                     "required": ["command"],
@@ -541,7 +543,7 @@ class WorkspaceToolSource:
             ToolSpec(
                 name="file_editor",
                 description=(
-                    "查看、创建、替换或插入会话工作区内的 UTF-8 文本文件。"
+                    "查看、创建、替换或插入工作区内的 UTF-8 文本文件。"
                     "路径必须位于工作区内，写入受大小与文件数配额限制。"
                 ),
                 parameters={
@@ -584,7 +586,7 @@ class WorkspaceToolSource:
             ToolSpec(
                 name="glob",
                 description=(
-                    "在会话工作区内按 glob 模式查找文件，自动忽略 .git、"
+                    "在工作区内按 glob 模式查找文件，自动忽略 .git、"
                     "node_modules、__pycache__、.venv 等目录，最多返回 100 条。"
                 ),
                 parameters={
@@ -608,7 +610,7 @@ class WorkspaceToolSource:
             ToolSpec(
                 name="grep",
                 description=(
-                    "在会话工作区内按正则表达式搜索文本文件，跳过二进制与超限文件，"
+                    "在工作区内按正则表达式搜索文本文件，跳过二进制与超限文件，"
                     "自动忽略依赖/缓存目录，最多返回 100 条 path:line:content。"
                 ),
                 parameters={
@@ -641,12 +643,12 @@ class WorkspaceToolSource:
         """分派并执行工具；同步文件/子进程操作放到线程池，所有可预期错误转为错误观察。"""
         workspace = getattr(ctx, "workspace", None)
         if workspace is None:
-            return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
+            return Observation(ok=False, text="工作区工具不可用：当前请求未配置工作区")
         if not isinstance(arguments, dict):
             return Observation(ok=False, text="工具参数必须是 JSON 对象")
-        # 防止把 A 工作区/会话的工作区对象误用于 B 工作区/会话
+        # 防止把 A 工作区的工作区对象误用于 B 工作区
         if not _scope_matches(workspace, ctx):
-            return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
+            return Observation(ok=False, text="工作区与请求不匹配，已拒绝执行")
 
         handlers = {
             "terminal": self._terminal,
@@ -781,7 +783,7 @@ class WorkspaceToolSource:
         """尽力终止整个会话进程组，失败时退回终止单个进程。"""
         try:
             os.killpg(os.getpgid(process.pid), 9)
-        except (OSError, ProcessLookupError):
+        except OSError, ProcessLookupError:
             try:
                 process.kill()
             except OSError:
@@ -1027,7 +1029,7 @@ class WorkspaceToolSource:
         """起始路径本身落在被忽略目录中时，直接报告不搜索。"""
         try:
             relative = base.relative_to(workspace.resolve("."))
-        except (ValueError, WorkspaceError):
+        except ValueError, WorkspaceError:
             return True
         return any(part in IGNORED_DIRS for part in relative.parts)
 
@@ -1037,7 +1039,7 @@ class SandboxToolSource:
 
     对外暴露与 :class:`WorkspaceToolSource` 相同的四个工具、描述与参数，但
     执行统一转发到 ``POST {AGENT_WORKSPACE_SANDBOX_URL}/v1/tools/<tool>``，
-    由该会话的隔离容器处理。所有传输/HTTP/超时错误都转为
+    由该工作区的隔离容器处理。所有传输/HTTP/超时错误都转为
     ``Observation(ok=False)``，不会把异常抛给 agent 循环；错误文本与日志不
     包含内部令牌、命令文本或文件内容。
     """
@@ -1078,13 +1080,13 @@ class SandboxToolSource:
             return Observation(ok=False, text="工具参数必须是 JSON 对象")
         workspace = getattr(ctx, "workspace", None)
         if workspace is None:
-            return Observation(ok=False, text="工作区工具不可用：当前请求未配置会话工作区")
-        # 防止把 A 工作区/会话的工作区对象误用于 B 工作区/会话
+            return Observation(ok=False, text="工作区工具不可用：当前请求未配置工作区")
+        # 防止把 A 工作区的工作区对象误用于 B 工作区
         if not _scope_matches(workspace, ctx):
-            return Observation(ok=False, text="工作区与会话不匹配，已拒绝执行")
+            return Observation(ok=False, text="工作区与请求不匹配，已拒绝执行")
 
         try:
-            # 会话目录必须先存在：sandbox 的 volume-subpath 要求子目录已创建
+            # 工作区目录必须先存在：sandbox 的 volume-subpath 要求子目录已创建
             await run_in_threadpool(workspace.ensure)
         except WorkspaceError as exc:
             return Observation(ok=False, text=str(exc))
@@ -1114,7 +1116,7 @@ class SandboxToolSource:
         """POST 到 sandbox 内部 API，并把结果映射为 Observation。"""
         try:
             json.dumps(payload, ensure_ascii=False)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return Observation(ok=False, text="工具参数无法序列化为 JSON")
         headers = {
             "Content-Type": "application/json",

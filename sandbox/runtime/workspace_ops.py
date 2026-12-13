@@ -9,9 +9,9 @@
 结果以 JSON 写到 stdout：``{"ok": bool, "text": str, "data": any|null}``。
 
 安全边界：
-- 只在 ``/workspace``（该会话的 workspace 子目录挂载点）内操作；
+- 只在 ``/workspace``（该工作区的 workspace 子目录挂载点）内操作；
 - 拒绝绝对路径、包含 ``..`` 的路径、NUL 字符与解析后逃逸到根外的符号链接；
-- 单文件 / 会话总字节 / 文件数配额与 agent-runtime 保持一致；
+- 单文件 / 工作区总字节 / 文件数配额与 agent-runtime 保持一致；
 - 结果条数与输出字节有上限，超限时返回可读的截断提示。
 """
 
@@ -47,7 +47,7 @@ IGNORED_DIRS = frozenset(
     }
 )
 
-# 配额：单文件 1 MiB、会话总量 20 MiB、文件数 1000（agent-runtime Settings 默认值）
+# 配额：单文件 1 MiB、工作区总量 20 MiB、文件数 1000（agent-runtime Settings 默认值）
 MAX_FILE_BYTES = 1024 * 1024
 MAX_WORKSPACE_BYTES = 20 * 1024 * 1024
 MAX_WORKSPACE_FILES = 1000
@@ -66,7 +66,7 @@ class PathError(ToolError, ValueError):
 
 
 class QuotaError(ToolError, ValueError):
-    """文件大小、会话总量或文件数超过配额。"""
+    """文件大小、工作区总量或文件数超过配额。"""
 
 
 class ToolTimeout(Exception):
@@ -201,7 +201,7 @@ class HelperWorkspace:
     def display(self, path: str | Path) -> str:
         try:
             relative = Path(path).resolve(strict=False).relative_to(self.base)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             raise PathError(f"路径不在当前工作区内: {path}") from None
         return relative.as_posix() or "."
 
@@ -238,11 +238,11 @@ class HelperWorkspace:
         new_count = count - (1 if existed else 0) + 1
         if new_total > self._max_workspace_bytes:
             raise QuotaError(
-                f"会话总大小超过上限 {self._max_workspace_bytes} 字节（写入后 {new_total} 字节）"
+                f"工作区总大小超过上限 {self._max_workspace_bytes} 字节（写入后 {new_total} 字节）"
             )
         if new_count > self._max_workspace_files:
             raise QuotaError(
-                f"会话文件数超过上限 {self._max_workspace_files} 个（写入后 {new_count} 个）"
+                f"工作区文件数超过上限 {self._max_workspace_files} 个（写入后 {new_count} 个）"
             )
 
     def read_text(self, relative: str | Path) -> str:
@@ -597,7 +597,7 @@ def _install_alarm() -> None:
     try:
         signal.signal(signal.SIGALRM, _on_alarm)
         signal.alarm(_timeout_seconds())
-    except (AttributeError, OSError):  # pragma: no cover - 非 POSIX
+    except AttributeError, OSError:  # pragma: no cover - 非 POSIX
         pass
 
 
@@ -608,7 +608,7 @@ def _cancel_alarm() -> None:
         return
     try:
         signal.alarm(0)
-    except (AttributeError, OSError):  # pragma: no cover
+    except AttributeError, OSError:  # pragma: no cover
         pass
 
 
@@ -622,7 +622,7 @@ def main(argv: list[str] | None = None) -> int:
     raw = sys.stdin.buffer.read()
     try:
         arguments = json.loads(raw.decode("utf-8")) if raw else {}
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except UnicodeDecodeError, json.JSONDecodeError:
         _emit(_observation(False, "工具参数不是合法 JSON"))
         return 2
     if not isinstance(arguments, dict):

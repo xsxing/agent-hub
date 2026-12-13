@@ -1,5 +1,5 @@
 # Sandbox 镜像：既是 sandbox 编排服务（uvicorn sandbox.service:app），也是
-# 每个会话的 execution 容器（compose 服务的 image，会话容器复用同一镜像 + sleep）。
+# 每个工作区的 execution 容器（compose 服务的 image，工作区容器复用同一镜像 + sleep）。
 #
 # 构建上下文为仓库根（compose 里 build.context: ..），本目录下需有由
 # uv.lock 导出的 requirements.txt（scripts/requirements.sh 一键导出，随依赖一起提交）：
@@ -16,7 +16,7 @@ WORKDIR /app
 
 # execution 容器需要的 shell/命令行工具 + 用固定 uid 1000 运行（与 agent-runtime
 # 创建 workspace 目录的用户一致）。Dockerfile 不设 USER：编排服务需要读取
-# /var/run/docker.sock；会话容器的非 root 身份由运行时 --user 1000:1000 强制。
+# /var/run/docker.sock；工作区容器的非 root 身份由运行时 --user 1000:1000 强制。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash coreutils grep findutils passwd \
     && rm -rf /var/lib/apt/lists/* \

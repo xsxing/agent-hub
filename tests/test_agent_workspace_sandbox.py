@@ -3,7 +3,7 @@
 对应 ``add-workspace-sandbox`` 的 Agent Runtime 集成部分：
 - 启用工作区工具时只允许 ``SandboxToolSource``，缺少 URL 时启动/构造失败；
 - 四个工具的定义与本地 ``WorkspaceToolSource`` 完全一致；
-- 请求体 ``{user_id, session_id, arguments}``、``X-Sandbox-Token`` 头与
+- 请求体 ``{user_id, session_id, workspace_id, arguments}``、``X-Sandbox-Token`` 头与
   ``{ok, text, data}`` 响应映射；
 - 网络/HTTP/超时/格式错误都转为 ``Observation(ok=False)``，不抛异常。
 """
@@ -106,7 +106,7 @@ class _SandboxHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         try:
             body = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except UnicodeDecodeError, ValueError:
             body = None
         record = {
             "path": self.path,
@@ -271,7 +271,7 @@ async def test_execute_forwards_request_and_maps_response(
             "data": {"tool": record["path"].rsplit("/", 1)[-1]},
         },
     )
-    # 故意不提前 ensure：调用前应创建会话目录，供 volume-subpath 使用
+    # 故意不提前 ensure：调用前应创建工作区目录，供 volume-subpath 使用
     workspace = make_workspace(tmp_path, settings, ensure=False)
 
     observation = await source.execute(await get_spec(source, tool), arguments, make_ctx(workspace))
