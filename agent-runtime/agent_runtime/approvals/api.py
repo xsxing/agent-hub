@@ -31,7 +31,7 @@ def _error(status_code: int, code: str, message: str) -> NoReturn:
 def _arguments_summary(arguments: dict) -> str:
     try:
         text = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         text = str(arguments)
     return text if len(text) <= 240 else text[:237] + "..."
 
@@ -47,6 +47,10 @@ def _expires_at(requested_at: dt.datetime) -> dt.datetime:
 def _public_approval(row: dict) -> dict:
     arguments = row.get("arguments") or {}
     summary = arguments.get("summary", arguments) if isinstance(arguments, dict) else arguments
+    detail = arguments.get("detail") if isinstance(arguments, dict) else None
+    influenced = (
+        bool(arguments.get("influenced_by_untrusted")) if isinstance(arguments, dict) else False
+    )
     return {
         "id": row["id"],
         "status": row["status"],
@@ -54,6 +58,8 @@ def _public_approval(row: dict) -> dict:
         "arguments_summary": _arguments_summary(
             summary if isinstance(summary, dict) else {"value": summary}
         ),
+        "detail": detail,
+        "influenced_by_untrusted": influenced,
         "requested_at": row["requested_at"],
         "expires_at": _expires_at(row["requested_at"]),
     }

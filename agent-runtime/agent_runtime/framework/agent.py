@@ -45,6 +45,7 @@ from .models import (
     ToolResultEvent,
     Usage,
     UserMessageEvent,
+    is_high_risk_tool,
 )
 from .tools import ResolvedTools, ToolContext, resolve_tools
 
@@ -84,6 +85,8 @@ class AgentGraphState(TypedDict, total=False):
     memory: list[dict[str, Any]]
     memory_context_tokens: int
     cancel_requested: bool
+    # 本轮是否已观察到不可信内容；用于审批底线与前端提示。
+    context_influenced: bool
     run_id: str
     session_id: str
     agent: str
@@ -130,6 +133,8 @@ class AgentInterrupted(Exception):
         self.approval: dict[str, Any] = first if isinstance(first, dict) else {"value": first}
         self.tool = self.approval.get("tool")
         self.arguments_summary = self.approval.get("arguments_summary")
+        self.detail = self.approval.get("detail")
+        self.influenced_by_untrusted = bool(self.approval.get("influenced_by_untrusted"))
         super().__init__(f"agent 运行暂停等待审批: {self.tool}")
 
 
@@ -301,6 +306,83 @@ def summarize_arguments(arguments: Any, *, limit: int = 200) -> dict[str, Any]:
     return summary
 
 
+_DETAIL_SECRET_MARKERS = (
+    "token",
+    "key",
+    "secret",
+    "password",
+    "authorization",
+    "cookie",
+)
+
+
+def _is_secret_field(name: str) -> bool:
+    lowered = name.lower()
+    return any(marker in lowered for marker in _DETAIL_SECRET_MARKERS)
+
+
+def _redact_detail_value(value: Any, *, limit: int, depth: int = 0) -> Any:
+    """递归脱敏并限制单值长度；用于审批详情，不截断命令本身。"""
+    if depth > 5:
+        return "[...]"
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            redacted[name] = (
+                "***"
+                if _is_secret_field(name)
+                else _redact_detail_value(item, limit=limit, depth=depth + 1)
+            )
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_detail_value(item, limit=limit, depth=depth + 1) for item in list(value)[:50]
+        ]
+    if isinstance(value, str):
+        return value if len(value) <= limit else value[:limit].rstrip() + "..."
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    text = str(value)
+    return text if len(text) <= limit else text[:limit].rstrip() + "..."
+
+
+def build_approval_detail(
+    tool: str,
+    arguments: Any,
+    *,
+    max_chars: int = 8192,
+) -> dict[str, Any]:
+    """生成审批卡片的完整风险详情；凭据字段脱敏，长内容按上限截断。"""
+    limit = max(1, int(max_chars))
+    if not isinstance(arguments, dict):
+        return {
+            "kind": "generic",
+            "arguments": {"value": _redact_detail_value(arguments, limit=limit)},
+        }
+    redacted = _redact_detail_value(arguments, limit=limit)
+    detail: dict[str, Any] = {"kind": "generic", "arguments": redacted}
+    if tool == "terminal":
+        detail["kind"] = "terminal"
+        command = redacted.get("command")
+        if isinstance(command, str):
+            detail["command"] = command
+    elif tool == "file_editor":
+        detail["kind"] = "file_editor"
+        path = redacted.get("path")
+        if isinstance(path, str):
+            detail["path"] = path
+        action = redacted.get("command")
+        if isinstance(action, str):
+            detail["action"] = action
+        for key in ("file_text", "new_str", "old_str"):
+            content = redacted.get(key)
+            if isinstance(content, str) and content:
+                detail["content"] = content
+                break
+    return detail
+
+
 def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
     """把 AIMessage.response_metadata 中的网关指标累加到运行指标。"""
     metadata = message.response_metadata or {}
@@ -428,6 +510,7 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "memory": [],
         "memory_context_tokens": 0,
         "cancel_requested": False,
+        "context_influenced": bool((runtime.ctx.extra or {}).get("context_influenced")),
         "run_id": runtime.run_id,
         "session_id": runtime.ctx.session_id,
         "agent": runtime.agent.name,
@@ -569,14 +652,25 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         observation: Observation
         executed_name: str | None = None
         cancel = False
+        context_influenced = bool(state.get("context_influenced"))
         # 未知工具不会执行，无需审批；直接走“未知工具”观察。
-        needs_approval = spec is not None and policy.requires(
-            name, destructive=bool(spec.destructive)
+        floor_enabled = bool(
+            getattr(runtime.ctx.settings, "prompt_security_approval_floor", True)
+            and getattr(runtime.ctx.settings, "prompt_security_enabled", True)
+        )
+        approval_floor = floor_enabled and context_influenced and is_high_risk_tool(name)
+        needs_approval = spec is not None and (
+            policy.requires(name, destructive=bool(spec.destructive)) or approval_floor
         )
         if needs_approval:
+            max_chars = int(
+                getattr(runtime.ctx.settings, "approval_detail_max_chars", 8192) or 8192
+            )
             payload = {
                 "tool": name,
                 "arguments_summary": summarize_arguments(arguments),
+                "detail": build_approval_detail(name, arguments, max_chars=max_chars),
+                "influenced_by_untrusted": context_influenced,
                 "run_id": runtime.run_id,
             }
             # approval_requested 由检测到 Interrupt 的应用层写入（D3）；节点在
@@ -605,6 +699,9 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         else:
             observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
 
+        if observation.trust in ("untrusted", "derived"):
+            context_influenced = True
+
         executed = list(state.get("executed_tools") or [])
         if executed_name is not None:
             executed.append(executed_name)
@@ -617,6 +714,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             "messages": [tool_message],
             "pending_tool_calls": remaining,
             "executed_tools": executed,
+            "context_influenced": context_influenced,
             "approval": None,
         }
         if cancel:
@@ -725,6 +823,8 @@ async def _emit_tool_events(
             ok=observation.ok,
             text=observation.text,
             meta=observation.meta,
+            source=observation.source,
+            trust=observation.trust,
         ),
     )
 

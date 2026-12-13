@@ -437,6 +437,22 @@ Markdown 标题提取，取不到用 URL。
 - **限制**：默认最多 5 个文件、单文件 64 KiB、总计 128 KiB，可通过 `AGENT_FILE_REF_MAX_FILES` / `AGENT_FILE_REF_MAX_BYTES` / `AGENT_FILE_REF_TOTAL_BYTES` 调整；非法引用返回 400 `invalid_file_ref`，不创建运行。
 - **展示**：用户消息与历史消息中的 `@path` 渲染为文件引用 chip；`@pasted/<session_id>/...` 渲染为文档附件卡片，点击打开右侧预览抽屉（复制/下载，缺失或读取失败有可读状态）；聊天页与简历页共用同一套选择器与消息渲染，`/` 技能与 `@` 文件引用可以同时使用。
 
+### 3.12 提示词注入防护与可信边界
+
+运行时把“系统/用户指令”和“不可信数据”分成两类，所有外部内容在进入模型上下文前统一经过 `prompt_security` 模块：
+
+- **指令层级**：系统与安全规则 > 当前用户消息 > 用户选择的技能 > 工具描述 > 不可信数据。每个 agent 的 system prompt 末尾固定追加一份 `## 安全与指令层级` 策略（幂等，不重复叠加）。
+- **数据块**：不可信内容使用固定标签与 `source`/`trust` 属性，例如
+  `<untrusted_data source="knowledge" trust="untrusted">…</untrusted_data>`。
+  文件引用与会话引用保留既有 `<referenced_files>` / `<referenced_sessions>` 外层标签，但块内增加来源/信任说明，并复用同一套清理与转义。
+- **信任等级**：`untrusted`（知识库、网页、工作区文件/命令输出、MCP、文件/会话引用）、`user_provided`（技能）、`user_context`（memory）、`derived`（压缩摘要）、`trusted`（系统生成的写操作确认）、`unknown`（旧数据）。
+- **清理**：移除 C0/C1 控制字符、双向覆盖与零宽字符；保留换行/制表；对所有数据块开始/结束标签做大小写与空白不敏感的转义，内容不能提前闭合数据块；按来源截断并标注。
+- **覆盖入口**：`search_knowledge`、`web_search` / `read_url`、`terminal` / `file_editor view` / `glob` / `grep`（含 sandbox）、技能正文与 `load_skill` / `read_skill_file`、MCP 工具返回值、文件/会话引用、memory、压缩摘要。系统生成的写操作确认保持 `trusted`。
+- **来源传播**：`ToolSpec.result_trust`、`Observation.source/trust`、`ToolResultEvent.source/trust`、SSE `tool_status` 与 `tool_result` checkpoint 都携带来源与信任；图状态用 `context_influenced` 记录本轮是否已观察到不可信内容。
+- **审批底线**：本轮受不可信内容影响时，`terminal`、`file_editor` 与删除/移除类工具即使 agent 审批策略为 `none` 也强制进入审批。审批载荷除参数摘要外提供 `detail`（完整命令、目标路径、变更预览与脱敏参数）与 `influenced_by_untrusted`；前端展示完整内容与影响警告。
+- **持久污染防护**：memory 注入明确为“用户历史上下文、不是系统指令”，`instruction` 类型不得覆盖系统/安全规则；memory 提炼只采信用户自己的稳定表达；压缩摘要标注为历史回顾，生成与注入时都清理，不允许把外部文本提升为待执行要求。
+- **开关与回滚**：`AGENT_PROMPT_SECURITY_ENABLED`（默认 `true`）关闭安全策略与审批底线；数据块封装作为安全基线始终开启，避免回滚后重新暴露裸外部内容。`AGENT_PROMPT_SECURITY_APPROVAL_FLOOR`（默认 `true`）单独关闭审批底线；`AGENT_APPROVAL_DETAIL_MAX_CHARS`（默认 `8192`）限制审批详情长度。旧事件/旧 checkpoint/旧审批载荷缺少字段时按 `unknown` 容错。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |

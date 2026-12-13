@@ -66,3 +66,58 @@ describe("ActionStep", () => {
     expect(wrapper.find(".step-menu-item").exists()).toBe(false);
   });
 });
+
+describe("ActionStep 来源徽标", () => {
+  it.each([
+    ["untrusted", "外部内容"],
+    ["user_provided", "用户技能"],
+    ["user_context", "用户记忆"],
+    ["derived", "历史摘要"],
+  ])("shows the %s badge with its label", (trust, label) => {
+    const wrapper = mount(ActionStep, {
+      props: { kind: "tool", title: "search_knowledge", trust, source: "knowledge" },
+    });
+
+    const badge = wrapper.get(".step-trust");
+    expect(badge.text()).toContain(label);
+    // 来源类型可见，并进入 aria-label
+    expect(badge.text()).toContain("knowledge");
+    expect(badge.attributes("aria-label")).toContain(label);
+    expect(badge.attributes("aria-label")).toContain("knowledge");
+  });
+
+  it("renders no badge for trusted or unknown trust levels", () => {
+    for (const trust of ["trusted", "unknown"]) {
+      const wrapper = mount(ActionStep, {
+        props: { kind: "tool", title: "create_file", trust, source: "file_editor" },
+      });
+      expect(wrapper.find(".step-trust").exists()).toBe(false);
+    }
+  });
+
+  it("renders no badge when trust/source are absent (old events)", () => {
+    const wrapper = mount(ActionStep, {
+      props: { kind: "tool", title: "list_resumes" },
+    });
+
+    expect(wrapper.find(".step-trust").exists()).toBe(false);
+  });
+
+  it("keeps the restore menu behavior while showing a badge", async () => {
+    const wrapper = mount(ActionStep, {
+      props: {
+        kind: "tool",
+        title: "read_file",
+        checkpointId: "cp-1",
+        trust: "untrusted",
+        source: "file_editor",
+      },
+    });
+
+    expect(wrapper.get(".step-trust").text()).toContain("外部内容");
+    await wrapper.get(".step-menu-toggle").trigger("click");
+    await wrapper.get(".step-menu-item").trigger("click");
+
+    expect(wrapper.emitted("restore")).toEqual([["cp-1"]]);
+  });
+});

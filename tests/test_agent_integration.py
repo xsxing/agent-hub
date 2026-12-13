@@ -4,6 +4,7 @@ import pytest
 from agent_runtime.app import create_app
 from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.presets.resume import SYSTEM_PROMPT as RESUME_SYSTEM_PROMPT
+from agent_runtime.prompt_security import SECURITY_POLICY_HEADING
 from asgi_lifespan import LifespanManager
 from tool_bridge.app import create_app as create_client_app
 
@@ -121,10 +122,10 @@ async def test_full_flow_register_chat_save_resume(
     assert decided_body["status"] == "completed"
     assert decided_body["reply"] == "已保存，可在左侧列表查看。"
 
-    assert agent_gateway.seen[2]["messages"][0] == {
-        "role": "system",
-        "content": RESUME_SYSTEM_PROMPT,
-    }
+    system_message = agent_gateway.seen[2]["messages"][0]
+    assert system_message["role"] == "system"
+    assert system_message["content"].startswith(RESUME_SYSTEM_PROMPT)
+    assert SECURITY_POLICY_HEADING in system_message["content"]
     tool_round = agent_gateway.seen[3]["messages"]
     assert tool_round[-1]["role"] == "tool"
     assert "张三的简历" in tool_round[-1]["content"]

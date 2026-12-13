@@ -186,6 +186,11 @@ class Settings:
     web_search_max_count: int = 10
     web_fetch_max_chars: int = 12000
 
+    # 提示词注入防护：总开关控制安全策略与审批底线；数据块封装始终开启。
+    prompt_security_enabled: bool = True
+    prompt_security_approval_floor: bool = True
+    approval_detail_max_chars: int = 8192
+
     @classmethod
     def from_env(cls) -> Settings:
         asset_signing_key = _env_str("AGENT_ASSET_SIGNING_KEY", cls.asset_signing_key)
@@ -401,5 +406,16 @@ class Settings:
             web_search_max_count=web_search_max_count,
             web_fetch_max_chars=_env_int(
                 "AGENT_WEB_FETCH_MAX_CHARS", cls.web_fetch_max_chars, minimum=1
+            ),
+            prompt_security_enabled=_env_bool(
+                "AGENT_PROMPT_SECURITY_ENABLED", cls.prompt_security_enabled
+            ),
+            prompt_security_approval_floor=_env_bool(
+                "AGENT_PROMPT_SECURITY_APPROVAL_FLOOR", cls.prompt_security_approval_floor
+            ),
+            approval_detail_max_chars=_env_int(
+                "AGENT_APPROVAL_DETAIL_MAX_CHARS",
+                cls.approval_detail_max_chars,
+                minimum=256,
             ),
         )

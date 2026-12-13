@@ -18,6 +18,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from ..prompt_security import apply_prompt_security
 from .agent import AgentInterrupted, ReasoningSink, TokenSink, UsageSink
 from .agent import resume as resume_agent
 from .agent import run as run_agent
@@ -231,8 +232,9 @@ async def run_orchestrated(
             return Observation(ok=False, text=f"delegate 深度超过上限（{max_depth}）")
         if budget["llm_calls"] >= max_total_calls:
             return Observation(ok=False, text="模型调用预算已用尽，无法继续 delegate")
+        secured_target = apply_prompt_security(target, parent_ctx.settings)
         child_messages = [
-            {"role": "system", "content": target.system_prompt},
+            {"role": "system", "content": secured_target.system_prompt},
             {"role": "user", "content": task},
         ]
         # 子 agent 也挂上同一个 delegation source：嵌套 delegate 才能被深度

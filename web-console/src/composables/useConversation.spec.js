@@ -261,11 +261,127 @@ describe("useConversation.checkpoints", () => {
     expect(conversation.checkpoints.value[0].stage).toBe("");
   });
 
+  it("preserves checkpoint state for trust/source badges and defaults missing to null", async () => {
+    listCheckpoints.mockResolvedValue([
+      {
+        id: "cp-state",
+        stage: "tool_result",
+        label: "工具 read_file",
+        state: {
+          tool: "read_file",
+          trust: "untrusted",
+          source: "file_editor",
+        },
+      },
+      {
+        id: "cp-old",
+        stage: "tool_result",
+        label: "工具 list_resumes",
+      },
+    ]);
+    const conversation = makeConversation();
+    conversation.sessionId.value = "s-1";
+
+    await conversation.loadCheckpoints();
+
+    expect(conversation.checkpoints.value[0].state).toEqual({
+      tool: "read_file",
+      trust: "untrusted",
+      source: "file_editor",
+    });
+    expect(conversation.checkpoints.value[1].state).toBeNull();
+  });
+
   it("no longer exposes manual checkpoint creation", () => {
     const conversation = makeConversation();
 
     expect(conversation).not.toHaveProperty("createCheckpoint");
     expect(conversation).not.toHaveProperty("checkpointCreating");
+  });
+});
+
+describe("useConversation.approvalDetails", () => {
+  it("keeps detail and influenced_by_untrusted from a new approval payload", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "requires_approval",
+      session_id: "s-1",
+      run_id: "run-1",
+      approval: {
+        id: "a-1",
+        tool: "terminal",
+        arguments_summary: "python ...",
+        detail: {
+          command: "python scripts/migrate.py --dry-run",
+          path: "scripts/migrate.py",
+          action: "create",
+          content: "line 1\nline 2",
+          arguments: { api_key: "***" },
+        },
+        influenced_by_untrusted: true,
+      },
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.pendingApproval.value).toMatchObject({
+      id: "a-1",
+      tool: "terminal",
+      arguments_summary: "python ...",
+      influenced_by_untrusted: true,
+      detail: {
+        command: "python scripts/migrate.py --dry-run",
+        path: "scripts/migrate.py",
+        action: "create",
+        content: "line 1\nline 2",
+        arguments: { api_key: "***" },
+      },
+    });
+  });
+
+  it("keeps old approval payloads safe with no detail and no warning", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "requires_approval",
+      session_id: "s-1",
+      run_id: "run-1",
+      approval: { id: "a-old", tool: "save_resume", arguments_summary: "{}" },
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.pendingApproval.value).toMatchObject({
+      id: "a-old",
+      influenced_by_untrusted: false,
+      detail: null,
+    });
+  });
+
+  it("supports the stored JSONB shape {summary, detail, influenced_by_untrusted}", async () => {
+    const send = vi.fn().mockResolvedValue({
+      status: "requires_approval",
+      session_id: "s-1",
+      run_id: "run-1",
+      approval: {
+        id: "a-record",
+        tool: "file_editor",
+        arguments: {
+          summary: "path=...",
+          detail: { path: "/workspace/a.txt", action: "str_replace" },
+          influenced_by_untrusted: true,
+        },
+      },
+    });
+    const conversation = makeConversation({ send });
+
+    await conversation.sendUserMessage("hi");
+
+    expect(conversation.pendingApproval.value).toMatchObject({
+      id: "a-record",
+      arguments_summary: "path=...",
+      influenced_by_untrusted: true,
+      detail: { path: "/workspace/a.txt", action: "str_replace" },
+    });
   });
 });
 

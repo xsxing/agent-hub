@@ -117,6 +117,8 @@ async def test_tool_result_creates_intra_turn_checkpoint(
     assert "turn_end" in stages
     tool_row = next(row for row in rows if row["stage"] == "tool_result")
     assert tool_row["label"] == "工具 list_resumes"
+    assert tool_row["trust"] == "untrusted"
+    assert tool_row["source"] == "resume"
 
 
 async def test_restore_to_tool_checkpoint_truncates_and_continues(

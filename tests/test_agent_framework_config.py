@@ -72,6 +72,9 @@ def _clear(monkeypatch):
         "AGENT_WEB_SEARCH_COUNT",
         "AGENT_WEB_SEARCH_MAX_COUNT",
         "AGENT_WEB_FETCH_MAX_CHARS",
+        "AGENT_PROMPT_SECURITY_ENABLED",
+        "AGENT_PROMPT_SECURITY_APPROVAL_FLOOR",
+        "AGENT_APPROVAL_DETAIL_MAX_CHARS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -138,6 +141,9 @@ def test_defaults(monkeypatch):
     assert settings.web_search_count == 5
     assert settings.web_search_max_count == 10
     assert settings.web_fetch_max_chars == 12000
+    assert settings.prompt_security_enabled is True
+    assert settings.prompt_security_approval_floor is True
+    assert settings.approval_detail_max_chars == 8192
 
 
 @pytest.mark.parametrize(
@@ -498,4 +504,29 @@ def test_invalid_kb_hybrid_boolean(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_KB_HYBRID_ENABLED", "maybe")
     with pytest.raises(ConfigError, match="AGENT_KB_HYBRID_ENABLED"):
+        Settings.from_env()
+
+
+def test_prompt_security_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_PROMPT_SECURITY_ENABLED", "false")
+    monkeypatch.setenv("AGENT_PROMPT_SECURITY_APPROVAL_FLOOR", "false")
+    monkeypatch.setenv("AGENT_APPROVAL_DETAIL_MAX_CHARS", "4096")
+    settings = Settings.from_env()
+    assert settings.prompt_security_enabled is False
+    assert settings.prompt_security_approval_floor is False
+    assert settings.approval_detail_max_chars == 4096
+
+
+def test_invalid_prompt_security_boolean(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_PROMPT_SECURITY_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_PROMPT_SECURITY_ENABLED"):
+        Settings.from_env()
+
+
+def test_approval_detail_max_chars_must_be_at_least_256(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_APPROVAL_DETAIL_MAX_CHARS", "255")
+    with pytest.raises(ConfigError, match="AGENT_APPROVAL_DETAIL_MAX_CHARS"):
         Settings.from_env()

@@ -333,6 +333,52 @@ describe("useConversation 流式状态迁移", () => {
     expect(conversation.activeTool.value).toBeNull();
   });
 
+  it("tool_status start 透传 trust/source；旧事件缺失时保持原形状", async () => {
+    let release;
+    const stream = vi.fn(async (sid, message, { onEvent }) => {
+      onEvent({
+        event: "tool_status",
+        data: {
+          agent: "chat",
+          tool: "search_knowledge",
+          phase: "start",
+          trust: "untrusted",
+          source: "knowledge",
+        },
+      });
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+      onEvent({
+        event: "tool_status",
+        data: { agent: "chat", tool: "search_knowledge", phase: "end", ok: true },
+      });
+      onEvent({
+        event: "done",
+        data: {
+          run_id: "run-1",
+          session_id: "s-1",
+          status: "completed",
+          reply: "ok",
+        },
+      });
+    });
+    const { conversation } = makeConversation({ stream });
+
+    const pending = conversation.sendUserMessage("hi");
+    await tick();
+    expect(conversation.activeTool.value).toEqual({
+      tool: "search_knowledge",
+      agent: "chat",
+      trust: "untrusted",
+      source: "knowledge",
+    });
+
+    release();
+    await pending;
+    expect(conversation.activeTool.value).toBeNull();
+  });
+
   it("approval 复用 normalizeApproval、移除空占位气泡且不显示为完成", async () => {
     const stream = streamEvents([
       {

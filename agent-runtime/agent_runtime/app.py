@@ -119,6 +119,7 @@ from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .models import Workspace as WorkspaceRow
+from .prompt_security import apply_prompt_security, strip_dangerous_controls
 from .session_refs import (
     SessionReferenceError,
     render_session_references,
@@ -331,12 +332,18 @@ def _approval_payload(row: dict[str, Any]) -> dict[str, Any]:
     arguments = row.get("arguments") or {}
     summary = arguments.get("summary", arguments) if isinstance(arguments, dict) else arguments
     requested_at = row.get("requested_at") or dt.datetime.now(dt.UTC)
+    detail = arguments.get("detail") if isinstance(arguments, dict) else None
+    influenced = (
+        bool(arguments.get("influenced_by_untrusted")) if isinstance(arguments, dict) else False
+    )
     return {
         "id": row["id"],
         "tool": row["tool"],
         "arguments_summary": _arguments_summary(
             summary if isinstance(summary, dict) else {"value": summary}
         ),
+        "detail": detail,
+        "influenced_by_untrusted": influenced,
         "expires_at": requested_at + dt.timedelta(seconds=_approval_timeout()),
     }
 
@@ -1088,6 +1095,7 @@ def create_app(
         skill_ids: list[str] | None = None,
         kb_ids: list[str] | None = None,
         langgraph_thread_id: str | None = None,
+        extra_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         row = await session.get(ChatSession, session_id)
         if row is None:
@@ -1111,6 +1119,8 @@ def create_app(
         )
         if stage:
             state["stage"] = stage
+        if extra_state:
+            state.update(extra_state)
         created = await CheckpointStore(session).create(
             session_id=session_id,
             kind=kind,
@@ -1146,6 +1156,7 @@ def create_app(
         skill_ids: list[str] | None = None,
         kb_ids: list[str] | None = None,
         langgraph_thread_id: str | None = None,
+        extra_state: dict[str, Any] | None = None,
     ) -> None:
         """独立会话创建自动 checkpoint；失败不阻断运行。"""
         try:
@@ -1163,6 +1174,7 @@ def create_app(
                     skill_ids=skill_ids,
                     kb_ids=kb_ids,
                     langgraph_thread_id=langgraph_thread_id,
+                    extra_state=extra_state,
                 )
         except Exception as exc:  # noqa: BLE001 - checkpoint 失败不影响主流程
             logger.warning("创建自动 checkpoint 失败 stage=%s (%s)", stage, type(exc).__name__)
@@ -1784,12 +1796,16 @@ def create_app(
         # 决定是否追加工具与 system prompt。
         gateway, config, backend = await _gateway_for(agent, override, token)
         agent, resolved_web_search = _apply_web_search(agent, session_row, config)
+        # 统一安全策略必须在所有动态提示词（工作区/知识库/技能/联网）之后追加。
+        agent = apply_prompt_security(agent, settings)
 
         # 文件引用：读取工作区文本文件并注入本轮模型上下文。必须在创建 run
         # 之前解析，非法引用返回 400 且不留下运行记录。
         # 当前轮正文同样剥离任意位置命中本轮技能名的标记；文件引用内容
         # 追加在剥离之后，避免把引用文件里的斜杠文本误当成技能调用。
-        model_message = _strip_skill_invocation(body.message, bound_skill_names)
+        model_message = _strip_skill_invocation(
+            strip_dangerous_controls(body.message), bound_skill_names
+        )
 
         # 会话引用：同样在创建 run 之前解析；非法/越权/当前会话/数量超限返回
         # 400 且不留下运行记录。模型消息先剥离已解析 id 的标记，再在文件引用
@@ -1915,6 +1931,7 @@ def create_app(
                 "session_id": session_id,
                 "agent": agent.name,
                 "cancel_requested": False,
+                "context_influenced": bool(body.file_refs or body.session_refs),
                 "phase": "loop",
                 "loop_iterations": 0,
                 "pending_tool_calls": [],
@@ -1947,6 +1964,11 @@ def create_app(
                     run_id=run_id,
                     skill_ids=bound_skill_ids,
                     kb_ids=bound_kb_ids,
+                    extra_state={
+                        "tool": event.tool_name,
+                        "trust": getattr(event, "trust", "unknown"),
+                        "source": getattr(event, "source", None),
+                    },
                 )
 
         async def extension_sink(event: dict[str, Any]) -> None:
@@ -1991,6 +2013,7 @@ def create_app(
                     "langgraph_thread_id": thread_id,
                     "prepare_context_hook": prepare_hook,
                     "event_extension_sink": extension_sink,
+                    "context_influenced": bool(body.file_refs or body.session_refs),
                 },
             )
             if resolved_web_search is not None:
@@ -2037,7 +2060,11 @@ def create_app(
                 run_id=run_id,
                 agent=agent.name,
                 tool=str(exc.tool or "unknown"),
-                arguments={"summary": exc.arguments_summary or {}},
+                arguments={
+                    "summary": exc.arguments_summary or {},
+                    "detail": exc.detail,
+                    "influenced_by_untrusted": exc.influenced_by_untrusted,
+                },
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),
             )
@@ -2241,6 +2268,11 @@ def create_app(
                     run_id=run_id,
                     skill_ids=skill_ids,
                     kb_ids=kb_ids,
+                    extra_state={
+                        "tool": event.tool_name,
+                        "trust": getattr(event, "trust", "unknown"),
+                        "source": getattr(event, "source", None),
+                    },
                 )
 
         async def extension_sink(event: dict[str, Any]) -> None:
@@ -2257,6 +2289,7 @@ def create_app(
         try:
             gateway, config, backend = await _gateway_for(agent, override, token)
             agent, resolved_web_search = _apply_web_search(agent, session_row, config)
+            agent = apply_prompt_security(agent, settings)
             prepare_hook = _make_prepare_hook(
                 session=session,
                 session_id=session_id,
@@ -2325,7 +2358,11 @@ def create_app(
                 run_id=run_id,
                 agent=agent.name,
                 tool=str(exc.tool or "unknown"),
-                arguments={"summary": exc.arguments_summary or {}},
+                arguments={
+                    "summary": exc.arguments_summary or {},
+                    "detail": exc.detail,
+                    "influenced_by_untrusted": exc.influenced_by_untrusted,
+                },
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),
             )
@@ -3422,6 +3459,8 @@ def create_app(
                             "tool": event.tool_name,
                             "phase": "end",
                             "ok": bool(event.ok),
+                            "source": getattr(event, "source", None),
+                            "trust": getattr(event, "trust", "unknown"),
                         },
                     )
                 )

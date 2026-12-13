@@ -17,6 +17,7 @@ from ..extensions import get_session_factory
 from ..framework.config import Settings
 from ..framework.models import Observation, ToolSpec
 from ..framework.tools import ToolContext
+from ..prompt_security import wrap_data
 from .embeddings import get_provider
 from .models import KnowledgeBase
 from .rerank import get_reranker
@@ -112,7 +113,13 @@ class KnowledgeToolSource:
             return Observation(ok=False, text="知识库中没有找到相关内容")
         return Observation(
             ok=True,
-            text=format_citations(chunks),
+            # 检索片段属于不可信数据，统一封装后再进入模型上下文；编号/文件名/相关度保持不变。
+            text=wrap_data(
+                format_citations(chunks),
+                source="knowledge",
+                trust="untrusted",
+                attrs={"count": len(chunks)},
+            ),
             data={"chunks": chunks},
             meta={"chunks": chunks, "retrieval": retrieval},
         )

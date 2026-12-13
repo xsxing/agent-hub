@@ -16,6 +16,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff"]
 ApprovalMode = Literal["destructive", "all", "none"]
 SuggestionMode = Literal["none", "resume", "ai"]
+# 工具结果的信任等级：unknown 用于旧数据/未声明来源，按不可信容错。
+TrustLevel = Literal[
+    "unknown",
+    "trusted",
+    "untrusted",
+    "user_provided",
+    "user_context",
+    "derived",
+]
 
 # 写操作工具名启发式：默认审批策略下，这些工具执行前需要用户确认。
 # 名字前缀覆盖常见 CRUD/工作区写入操作；显式 ``destructive`` 标记与
@@ -77,6 +86,22 @@ def is_write_tool(tool_name: str) -> bool:
     return name.startswith(_WRITE_TOOL_PREFIXES)
 
 
+_HIGH_RISK_TOOL_NAMES = frozenset({"terminal", "file_editor", "kill_process"})
+_HIGH_RISK_TOOL_PREFIXES = ("delete_", "remove_", "destroy_")
+
+
+def is_high_risk_tool(tool_name: str) -> bool:
+    """判断工具是否属于注入防护的强制审批底线。
+
+    与 :func:`is_write_tool` 独立：只有终端、文件编辑与删除类工具在
+    本轮受不可信内容影响时才强制审批，避免把所有写工具都升级。
+    """
+    name = (tool_name or "").strip().lower()
+    if not name:
+        return False
+    return name in _HIGH_RISK_TOOL_NAMES or name.startswith(_HIGH_RISK_TOOL_PREFIXES)
+
+
 EventKind = Literal[
     "user_message",
     "assistant_message",
@@ -116,6 +141,9 @@ class Observation(BaseModel):
     text: str
     data: Any | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
+    # 结果来源与信任等级；由 ToolSource 或 ResolvedTools 回填。
+    source: str | None = None
+    trust: TrustLevel = "unknown"
 
 
 class ToolSpec(BaseModel):
@@ -128,6 +156,8 @@ class ToolSpec(BaseModel):
     parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
     source: str = "unknown"
     destructive: bool = False
+    # 该工具输出的默认信任等级；fail-closed，未显式声明时按不可信处理。
+    result_trust: TrustLevel = "untrusted"
 
     def to_openai(self) -> dict[str, Any]:
         """转换为 OpenAI function calling 的工具定义。"""
@@ -293,6 +323,9 @@ class ToolResultEvent(_EventBase):
     ok: bool
     text: str
     meta: dict[str, Any] = Field(default_factory=dict)
+    # 来源与信任；旧事件缺失时按 unknown 处理。
+    source: str | None = None
+    trust: TrustLevel = "unknown"
 
 
 class ErrorEvent(_EventBase):

@@ -91,6 +91,14 @@ async def get_spec(source: Any, name: str) -> ToolSpec:
     return next(spec for spec in specs if spec.name == name)
 
 
+def unwrap_untrusted(text: str) -> str:
+    """去掉统一不可信数据块的开闭标签与固定说明，返回正文。"""
+    lines = text.splitlines()
+    assert lines[0].startswith("<untrusted_data "), lines[0]
+    assert lines[-1] == "</untrusted_data>", lines[-1]
+    return "\n".join(lines[2:-1])
+
+
 # ---------------------------------------------------------------------------
 # 假 sandbox HTTP 服务
 # ---------------------------------------------------------------------------
@@ -279,6 +287,13 @@ async def test_execute_forwards_request_and_maps_response(
     assert observation.ok is True
     assert observation.data == {"tool": tool}
     assert tool in observation.text
+    # 只读/命令结果按工具来源封装为不可信数据。
+    assert observation.source == tool
+    assert observation.trust == "untrusted"
+    assert observation.text.startswith(f'<untrusted_data source="{tool}" trust="untrusted"')
+    if tool == "file_editor":
+        assert 'path="a.txt"' in observation.text
+        assert unwrap_untrusted(observation.text).startswith("ran file_editor")
     assert workspace.path.is_dir()
 
     assert len(sandbox_server.requests) == 1
@@ -308,6 +323,45 @@ async def test_execute_maps_ok_false_without_raising(sandbox_server, tmp_path):
     assert observation.ok is False
     assert observation.text == "命令失败"
     assert observation.data is None
+    # 错误文本保持 sandbox 原文，不封装、不标记为可信。
+    assert observation.source is None
+    assert observation.trust == "unknown"
+    assert not observation.text.startswith("<untrusted_data")
+
+
+@pytest.mark.parametrize(
+    "command,arguments",
+    [
+        ("create", {"command": "create", "path": "a.txt", "file_text": "x"}),
+        (
+            "str_replace",
+            {"command": "str_replace", "path": "a.txt", "old_str": "x", "new_str": "y"},
+        ),
+        ("insert", {"command": "insert", "path": "a.txt", "insert_line": 0, "new_str": "y"}),
+    ],
+)
+async def test_execute_file_write_confirmation_is_trusted(
+    sandbox_server, tmp_path, command, arguments
+):
+    settings = sandbox_settings(sandbox_url(sandbox_server))
+    source = build_workspace_source(settings, True)
+    assert isinstance(source, SandboxToolSource)
+    sandbox_server.responder = lambda record: (
+        200,
+        {"ok": True, "text": f"已写入 a.txt（{command}）", "data": {"path": "a.txt"}},
+    )
+    workspace = make_workspace(tmp_path, settings)
+
+    observation = await source.execute(
+        await get_spec(source, "file_editor"), arguments, make_ctx(workspace)
+    )
+
+    assert observation.ok is True
+    assert observation.source == "file_editor"
+    assert observation.trust == "trusted"
+    assert not observation.text.startswith("<untrusted_data")
+    assert observation.text == f"已写入 a.txt（{command}）"
+    assert observation.data == {"path": "a.txt"}
 
 
 async def test_execute_does_not_require_network_for_specs():

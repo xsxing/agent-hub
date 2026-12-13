@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..extensions import get_session_factory
 from ..framework.models import Observation, ToolSpec
 from ..framework.tools import ToolContext
+from ..prompt_security import wrap_data
+from ..prompt_security.envelope import SKILL_NOTE
 from .models import Skill
 from .service import files_for, get_file
 
@@ -114,7 +116,19 @@ class SkillToolSource:
             suffix = f"\n\n附属资源：\n{listing}"
         else:
             suffix = "\n\n附属资源：无"
-        return Observation(ok=True, text=skill.body + suffix)
+        return Observation(
+            ok=True,
+            text=wrap_data(
+                skill.body + suffix,
+                tag="skill",
+                source="skill",
+                trust="user_provided",
+                attrs={"name": skill.name},
+                note=SKILL_NOTE,
+            ),
+            source="skill",
+            trust="user_provided",
+        )
 
     async def _read_file(self, arguments: dict[str, Any], ctx: ToolContext) -> Observation:
         skill, error = await self._find(ctx, arguments.get("skill"))
@@ -133,4 +147,16 @@ class SkillToolSource:
             text = row.content.decode("utf-8")
         except UnicodeDecodeError:
             return Observation(ok=False, text="该资源不是 UTF-8 文本，无法读取")
-        return Observation(ok=True, text=text)
+        return Observation(
+            ok=True,
+            text=wrap_data(
+                text,
+                tag="skill",
+                source="skill",
+                trust="user_provided",
+                attrs={"skill": skill.name, "path": path.strip()},
+                note=SKILL_NOTE,
+            ),
+            source="skill",
+            trust="user_provided",
+        )

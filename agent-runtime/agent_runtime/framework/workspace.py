@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - 非 POSIX 平台
     resource = None  # type: ignore[assignment]
 
 from .. import mcp_tools
+from ..prompt_security import wrap_data
 from .config import Settings
 from .models import Observation, ToolSpec
 from .tools import ToolContext
@@ -753,15 +754,18 @@ class WorkspaceToolSource:
             text += "\n" + body
         if truncated:
             text += f"\n[truncated] 输出超过 {output_limit} 字节，已截断"
+        # 命令输出是不可信数据：保留 exit code/超时/截断标记，但整体封装。
         return Observation(
             ok=ok,
-            text=text,
+            text=wrap_data(text, source="terminal", trust="untrusted"),
             data={
                 "command": command,
                 "exit_code": exit_code,
                 "timed_out": timed_out,
                 "truncated": truncated,
             },
+            source="terminal",
+            trust="untrusted",
         )
 
     @staticmethod
@@ -807,8 +811,15 @@ class WorkspaceToolSource:
             relative = workspace.display(workspace.resolve(path))
             return Observation(
                 ok=True,
-                text=f"{relative}\n{content}",
+                text=wrap_data(
+                    f"{relative}\n{content}",
+                    source="file_editor",
+                    trust="untrusted",
+                    attrs={"path": relative},
+                ),
                 data={"path": relative, "content": content},
+                source="file_editor",
+                trust="untrusted",
             )
 
         if command == "create":
@@ -818,10 +829,13 @@ class WorkspaceToolSource:
             target = workspace.write_text(path, file_text)
             relative = workspace.display(target)
             size = len(file_text.encode("utf-8"))
+            # 系统生成的写操作确认保持可信，不封装为不可信数据。
             return Observation(
                 ok=True,
                 text=f"已写入 {relative}（{size} 字节）",
                 data={"path": relative, "bytes": size},
+                source="file_editor",
+                trust="trusted",
             )
 
         if command == "str_replace":
@@ -848,6 +862,8 @@ class WorkspaceToolSource:
                 ok=True,
                 text=f"已替换 {relative} 中的片段（写入后 {size} 字节）",
                 data={"path": relative, "bytes": size},
+                source="file_editor",
+                trust="trusted",
             )
 
         # insert
@@ -881,6 +897,8 @@ class WorkspaceToolSource:
             ok=True,
             text=f"已在 {relative} 第 {insert_line} 行后插入内容（写入后 {size} 字节）",
             data={"path": relative, "bytes": size},
+            source="file_editor",
+            trust="trusted",
         )
 
     # -- glob -------------------------------------------------------------
@@ -899,7 +917,12 @@ class WorkspaceToolSource:
         if not base.exists():
             return Observation(ok=False, text=f"路径不存在: {start}")
         if self._is_ignored_base(workspace, base):
-            return Observation(ok=True, text="路径位于被忽略目录，未执行搜索")
+            return Observation(
+                ok=True,
+                text=wrap_data("路径位于被忽略目录，未执行搜索", source="glob", trust="untrusted"),
+                source="glob",
+                trust="untrusted",
+            )
 
         matches: list[str] = []
         truncated = False
@@ -911,14 +934,22 @@ class WorkspaceToolSource:
 
         lines = sorted(set(matches[:RESULT_LIMIT]))
         if not lines:
-            return Observation(ok=True, text="未找到匹配项", data={"matches": []})
+            return Observation(
+                ok=True,
+                text=wrap_data("未找到匹配项", source="glob", trust="untrusted"),
+                data={"matches": []},
+                source="glob",
+                trust="untrusted",
+            )
         text = "\n".join(lines)
         if truncated:
             text += f"\n[truncated] 结果超过 {RESULT_LIMIT} 条，已截断"
         return Observation(
             ok=True,
-            text=text,
+            text=wrap_data(text, source="glob", trust="untrusted"),
             data={"matches": lines, "truncated": truncated},
+            source="glob",
+            trust="untrusted",
         )
 
     # -- grep -------------------------------------------------------------
@@ -944,7 +975,12 @@ class WorkspaceToolSource:
         if not base.exists():
             return Observation(ok=False, text=f"路径不存在: {start}")
         if self._is_ignored_base(workspace, base):
-            return Observation(ok=True, text="路径位于被忽略目录，未执行搜索")
+            return Observation(
+                ok=True,
+                text=wrap_data("路径位于被忽略目录，未执行搜索", source="grep", trust="untrusted"),
+                source="grep",
+                trust="untrusted",
+            )
 
         max_file = max(1, int(workspace.settings.max_file_bytes))
         matches: list[str] = []
@@ -975,15 +1011,23 @@ class WorkspaceToolSource:
                 break
 
         if not matches:
-            return Observation(ok=True, text="未找到匹配项", data={"matches": []})
+            return Observation(
+                ok=True,
+                text=wrap_data("未找到匹配项", source="grep", trust="untrusted"),
+                data={"matches": []},
+                source="grep",
+                trust="untrusted",
+            )
         lines = matches[:RESULT_LIMIT]
         text = "\n".join(lines)
         if truncated:
             text += f"\n[truncated] 结果超过 {RESULT_LIMIT} 条，已截断"
         return Observation(
             ok=True,
-            text=text,
+            text=wrap_data(text, source="grep", trust="untrusted"),
             data={"matches": lines, "truncated": truncated},
+            source="grep",
+            trust="untrusted",
         )
 
     # -- 遍历辅助 ---------------------------------------------------------
@@ -1101,7 +1145,7 @@ class SandboxToolSource:
             "arguments": arguments,
         }
         try:
-            return await self._post(spec.name, payload)
+            observation = await self._post(spec.name, payload)
         except Exception as exc:  # noqa: BLE001 - 工具边界不允许把异常抛给运行时
             logger.warning(
                 "sandbox 工作区工具调用失败: tool=%s error=%s",
@@ -1109,6 +1153,51 @@ class SandboxToolSource:
                 type(exc).__name__,
             )
             return Observation(ok=False, text=f"sandbox 工具执行失败: {type(exc).__name__}")
+        return self._apply_result_boundary(spec.name, arguments, observation)
+
+    @staticmethod
+    def _apply_result_boundary(
+        tool: str, arguments: dict[str, Any], observation: Observation
+    ) -> Observation:
+        """按工具与 ``file_editor`` 命令标记 sandbox 返回结果的来源与信任。
+
+        - terminal / file_editor view / glob / grep：不可信数据块；
+        - file_editor create/str_replace/insert：系统生成的确认，保持可信且不封装；
+        - 错误结果：保留 sandbox 原始文本与 data，不封装。
+        """
+        if not observation.ok:
+            return observation
+
+        if tool == "file_editor":
+            command = arguments.get("command")
+            if command == "view":
+                path = arguments.get("path")
+                attrs = {"path": path} if isinstance(path, str) and path else None
+                return observation.model_copy(
+                    update={
+                        "text": wrap_data(
+                            observation.text,
+                            source="file_editor",
+                            trust="untrusted",
+                            attrs=attrs,
+                        ),
+                        "source": "file_editor",
+                        "trust": "untrusted",
+                    }
+                )
+            if command in ("create", "str_replace", "insert"):
+                return observation.model_copy(update={"source": "file_editor", "trust": "trusted"})
+            return observation
+
+        if tool in ("terminal", "glob", "grep"):
+            return observation.model_copy(
+                update={
+                    "text": wrap_data(observation.text, source=tool, trust="untrusted"),
+                    "source": tool,
+                    "trust": "untrusted",
+                }
+            )
+        return observation
 
     # -- HTTP -------------------------------------------------------------
 

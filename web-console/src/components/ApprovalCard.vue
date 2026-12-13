@@ -11,12 +11,51 @@ const props = defineProps({
 const emit = defineEmits(["decide"]);
 
 const reason = ref("");
+// 默认展开：受不可信内容影响时先让用户看到完整操作，可手动收起。
+const detailOpen = ref(true);
 
 const toolName = computed(() =>
   (props.approval && props.approval.tool) || "未知工具"
 );
 const summary = computed(() =>
   (props.approval && props.approval.arguments_summary) || ""
+);
+// 受不可信内容影响警告只认显式 true；旧载荷缺失该字段时不显示。
+const influenced = computed(
+  () => Boolean(props.approval && props.approval.influenced_by_untrusted === true)
+);
+const detail = computed(() => {
+  const value = props.approval && props.approval.detail;
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+});
+// 逐项展示完整命令 / 路径 / 操作 / 内容预览；空字段直接跳过。
+const detailFields = computed(() => {
+  const value = detail.value;
+  if (!value) return [];
+  const fields = [];
+  const push = (label, text) => {
+    if (typeof text === "string" && text) fields.push({ label, text });
+  };
+  push("完整命令", value.command);
+  push("目标路径", value.path);
+  push("操作类型", value.action);
+  push("内容预览", value.content);
+  return fields;
+});
+// 完整参数（后端已脱敏）；旧载荷可能只有 summary。
+const detailArguments = computed(() => {
+  const args = detail.value && detail.value.arguments;
+  if (!args) return "";
+  if (typeof args === "string") return args;
+  if (typeof args !== "object") return "";
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return "";
+  }
+});
+const hasDetail = computed(
+  () => detailFields.value.length > 0 || Boolean(detailArguments.value)
 );
 const expiresText = computed(() => formatTime(props.approval && props.approval.expires_at));
 
@@ -41,11 +80,49 @@ function decide(decision) {
       <strong class="tool">{{ toolName }}</strong>
     </header>
 
+    <div
+      v-if="influenced"
+      class="untrusted-warning"
+      role="alert"
+      aria-label="外部内容影响警告"
+    >
+      ⚠ 该操作可能受外部内容影响，请核对完整内容后再决定。
+    </div>
+
     <div v-if="summary" class="summary">
       <div class="summary-label">参数摘要</div>
       <pre class="summary-body">{{ summary }}</pre>
     </div>
     <div v-else class="summary-empty">该工具没有可展示的参数摘要。</div>
+
+    <div v-if="hasDetail" class="detail">
+      <button
+        type="button"
+        class="detail-toggle"
+        :aria-expanded="detailOpen"
+        aria-controls="approval-detail"
+        @click="detailOpen = !detailOpen"
+      >
+        {{ detailOpen ? "收起完整操作内容" : "查看完整操作内容" }}
+      </button>
+      <div
+        v-show="detailOpen"
+        id="approval-detail"
+        class="detail-body"
+        tabindex="0"
+        role="region"
+        aria-label="完整操作内容"
+      >
+        <div v-for="field in detailFields" :key="field.label" class="detail-field">
+          <div class="detail-label">{{ field.label }}</div>
+          <pre class="detail-value">{{ field.text }}</pre>
+        </div>
+        <div v-if="detailArguments" class="detail-field">
+          <div class="detail-label">完整参数（已脱敏）</div>
+          <pre class="detail-value">{{ detailArguments }}</pre>
+        </div>
+      </div>
+    </div>
 
     <div v-if="expiresText" class="expires">请在 {{ expiresText }} 前处理</div>
 
@@ -133,6 +210,77 @@ function decide(decision) {
 .summary-empty {
   font-size: 12px;
   color: #92400e;
+}
+
+.untrusted-warning {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: 1px solid #f04438;
+  border-radius: 8px;
+  background: #fef3f2;
+  color: #b42318;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.detail {
+  margin-top: 8px;
+}
+
+.detail-toggle {
+  padding: 4px 10px;
+  border: 1px solid #f5c26b;
+  border-radius: 6px;
+  background: #fff;
+  color: #92400e;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.detail-toggle:hover {
+  border-color: #d97706;
+  color: #b45309;
+}
+
+.detail-body {
+  margin-top: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid #f3d19e;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.detail-body:focus-visible {
+  outline: 2px solid #d97706;
+  outline-offset: 1px;
+}
+
+.detail-field + .detail-field {
+  margin-top: 8px;
+}
+
+.detail-label {
+  margin-bottom: 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #92400e;
+}
+
+.detail-value {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: #fffbeb;
+  color: #374151;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
 }
 
 .expires {

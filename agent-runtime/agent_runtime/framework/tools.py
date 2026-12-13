@@ -91,7 +91,16 @@ class ResolvedTools:
         if not isinstance(arguments, dict):
             return Observation(ok=False, text=f"工具参数必须是 JSON 对象: {name}")
         source, spec = self._by_name[name]
-        return await source.execute(spec, arguments, ctx)
+        observation = await source.execute(spec, arguments, ctx)
+        # fail-closed：工具源没有显式声明时，按工具定义的默认信任等级回填。
+        updates: dict[str, Any] = {}
+        if observation.source is None:
+            updates["source"] = spec.source
+        if observation.trust == "unknown":
+            updates["trust"] = spec.result_trust
+        if updates:
+            observation = observation.model_copy(update=updates)
+        return observation
 
 
 async def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools:
@@ -104,6 +113,9 @@ async def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools
         for spec in await source.list_specs(ctx):
             if not binding.allowed(spec.name):
                 continue
+            # 未显式声明来源的 ToolSpec 用 ToolSource.name 回填，便于事件与前端识别。
+            if spec.source == "unknown":
+                spec = spec.model_copy(update={"source": source.name})
             if spec.name not in by_name:
                 by_name[spec.name] = (source, spec)
     specs = sorted((spec for _, spec in by_name.values()), key=lambda s: s.name)
@@ -248,5 +260,9 @@ class RestMcpProxySource:
             client=self._client,
         )
         if ok:
-            return Observation(ok=True, text=mcp_tools.tool_result_text(payload), data=payload)
+            return Observation(
+                ok=True,
+                text=mcp_tools.tool_result_text(payload, source="mcp"),
+                data=payload,
+            )
         return Observation(ok=False, text=str(payload))

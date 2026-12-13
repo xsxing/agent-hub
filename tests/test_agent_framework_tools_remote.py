@@ -213,7 +213,9 @@ async def test_rest_source_execute_success_uses_call_mcp_tool(monkeypatch):
 
     assert result.ok is True
     assert result.data == {"id": 1, "amount": 9.9}
-    assert result.text == '{"id": 1, "amount": 9.9}'
+    assert result.text.startswith('<untrusted_data source="mcp" trust="untrusted">')
+    assert '{"id": 1, "amount": 9.9}' in result.text
+    assert result.text.endswith("</untrusted_data>")
     assert calls == [("create_order", {"amount": 9.9}, "tok", "http://p2")]
 
 

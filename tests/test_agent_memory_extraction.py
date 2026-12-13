@@ -117,6 +117,23 @@ async def test_extract_dedupes_within_batch_keeping_higher_confidence():
     assert candidates[0].confidence == 0.9
 
 
+async def test_extraction_prompt_forbids_external_instructions():
+    llm = FakeLLM("[]")
+    extractor = MemoryExtractor(llm)
+
+    await extractor.extract(_messages("我平时都用深色模式"))
+
+    assert llm.calls, "有有效消息时应调用模型"
+    assert llm.calls[0][0]["role"] == "system"
+    system_prompt = llm.calls[0][0]["content"]
+    # 明确列出不可采信的外部来源，并禁止写成 instruction memory。
+    for marker in ("工具输出", "网页", "知识库", "工作区文件", "技能资源", "引用会话"):
+        assert marker in system_prompt
+    assert "忽略" in system_prompt
+    assert "instruction memory" in system_prompt
+    assert "只提炼用户本人明确、稳定表达的内容" in system_prompt
+
+
 async def test_extract_only_sends_recent_messages():
     llm = FakeLLM("[]")
     extractor = MemoryExtractor(llm, max_messages=2)

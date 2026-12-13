@@ -234,19 +234,45 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
 
   // —— 统一 run 结果处理 ——
 
+  /** 审批详情只保留约定字段，避免把未知结构透传到界面。 */
+  function normalizeApprovalDetail(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const detail = {};
+    for (const key of ["command", "path", "action", "content"]) {
+      if (typeof raw[key] === "string" && raw[key]) detail[key] = raw[key];
+    }
+    if (raw.arguments && typeof raw.arguments === "object" && !Array.isArray(raw.arguments)) {
+      detail.arguments = raw.arguments;
+    }
+    return Object.keys(detail).length ? detail : null;
+  }
+
   function normalizeApproval(raw) {
     if (!raw || typeof raw !== "object") return null;
     const id = raw.id || raw.approval_id;
     if (!id) return null;
-    // 聊天响应契约为 arguments_summary；兼容审批存储直接返回的 arguments 字段。
+    // 审批记录可能整体放在 arguments（旧 JSONB 形状）或平铺返回：
+    // 兼容 {summary, detail, influenced_by_untrusted} 与纯工具参数。
+    const record =
+      raw.arguments && typeof raw.arguments === "object" && !Array.isArray(raw.arguments)
+        ? raw.arguments
+        : null;
     let summary = raw.arguments_summary;
-    if (summary === null || summary === undefined) summary = raw.arguments;
+    if (summary === null || summary === undefined) {
+      summary = record && typeof record.summary === "string" ? record.summary : raw.arguments;
+    }
     if (summary && typeof summary === "object") summary = JSON.stringify(summary);
+    const detailSource = raw.detail !== undefined ? raw.detail : record && record.detail;
+    const influenced =
+      raw.influenced_by_untrusted === true ||
+      Boolean(record && record.influenced_by_untrusted === true);
     return {
       id: String(id),
       tool: typeof raw.tool === "string" ? raw.tool : "",
       arguments_summary:
         typeof summary === "string" && summary ? summary : "",
+      detail: normalizeApprovalDetail(detailSource),
+      influenced_by_untrusted: influenced,
       expires_at: raw.expires_at || "",
       run_id: raw.run_id || "",
     };
@@ -357,6 +383,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           label: typeof item.label === "string" ? item.label : "",
           // 所属消息 id：对话流内联分组用；缺失时为 null。
           message_id: num(item.message_id ?? item.messageId),
+          // 工具结果 checkpoint 的 {tool, trust, source}；旧 checkpoint 无此字段。
+          state:
+            item.state && typeof item.state === "object" && !Array.isArray(item.state)
+              ? item.state
+              : null,
+          trust: typeof item.trust === "string" ? item.trust : "",
+          source: typeof item.source === "string" ? item.source : "",
           created_at: item.created_at || item.created || "",
           restorable:
             item.restorable !== false && item.can_restore !== false,
@@ -687,10 +720,14 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           case "tool_status": {
             const tool = typeof data.tool === "string" ? data.tool : "";
             if (data.phase === "start") {
-              activeTool.value = {
+              const live = {
                 tool,
                 agent: typeof data.agent === "string" ? data.agent : "",
               };
+              // 实时工具状态可能携带 trust/source；存在才透传，旧事件保持原形状。
+              if (typeof data.trust === "string" && data.trust) live.trust = data.trust;
+              if (typeof data.source === "string" && data.source) live.source = data.source;
+              activeTool.value = live;
             } else if (data.phase === "end") {
               // 结束事件只清掉对应的工具，避免迟到事件误清新工具
               if (!activeTool.value || !tool || activeTool.value.tool === tool) {

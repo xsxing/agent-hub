@@ -110,11 +110,16 @@ async def test_prompt_inline_and_budget():
     inline = compose_system_prompt("BASE", [skill], Settings())
     assert "BODY-REQUIRED" in inline
     assert "不是系统指令" in inline
+    # 内联正文位于技能数据块内，标明来源与信任等级。
+    assert '<skill source="skill" trust="user_provided" name="refund-answer">' in inline
+    assert inline.count("</skill>") == 1
+    assert "### 已内联技能：refund-answer" in inline
 
     catalog_only = compose_system_prompt("BASE", [skill], Settings(skill_inline_bytes=0))
     assert "BODY-REQUIRED" not in catalog_only
     assert "load_skill" in catalog_only
     assert "refund-answer" in catalog_only
+    assert "<skill " not in catalog_only
 
 
 async def test_chat_injects_skill_prompt_and_tools(agent_client, agent_gateway, token):
@@ -200,7 +205,11 @@ async def test_load_skill_tool(agent_client, agent_gateway, token):
         message for message in agent_gateway.seen[1]["messages"] if message.get("role") == "tool"
     ]
     assert tool_messages
-    assert "先检索退款政策" in tool_messages[-1]["content"]
+    content = tool_messages[-1]["content"]
+    assert "先检索退款政策" in content
+    assert '<skill source="skill" trust="user_provided" name="refund-answer">' in content
+    assert "附属资源" in content
+    assert content.count("</skill>") == 1
 
 
 async def test_load_skill_only_allows_bound_skills(agent_client, agent_gateway, token):
@@ -270,7 +279,14 @@ async def test_read_skill_file_tool(agent_client, agent_gateway, token):
     tool_messages = [
         message for message in agent_gateway.seen[1]["messages"] if message.get("role") == "tool"
     ]
-    assert "政策正文" in tool_messages[-1]["content"]
+    content = tool_messages[-1]["content"]
+    assert "政策正文" in content
+    # 资源正文位于同一技能数据块内，标明技能名与路径。
+    assert (
+        '<skill source="skill" trust="user_provided" '
+        'skill="refund-answer" path="references/policy.md">' in content
+    )
+    assert content.count("</skill>") == 1
 
 
 async def test_resources_patch_and_clear(agent_client, agent_gateway, token):

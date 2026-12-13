@@ -34,6 +34,8 @@ def test_action_and_observation_round_trip():
         "text": "[]",
         "data": [],
         "meta": {},
+        "source": None,
+        "trust": "unknown",
     }
 
 
@@ -72,6 +74,35 @@ def test_tool_spec_default_parameters_is_object_schema():
     spec = ToolSpec(name="ping", description="ping")
     assert spec.parameters == {"type": "object", "properties": {}}
     assert spec.destructive is False
+    assert spec.result_trust == "untrusted"
+
+
+def test_tool_result_event_carries_trust_and_defaults_to_unknown():
+    default = ToolResultEvent(
+        session_id="s",
+        run_id="r",
+        agent="chat",
+        tool_name="list_resumes",
+        ok=True,
+        text="[]",
+    )
+    assert default.source is None
+    assert default.trust == "unknown"
+
+    explicit = ToolResultEvent(
+        session_id="s",
+        run_id="r",
+        agent="chat",
+        tool_name="search_knowledge",
+        ok=True,
+        text="...",
+        source="knowledge",
+        trust="untrusted",
+    )
+    adapter: TypeAdapter[Event] = TypeAdapter(Event)
+    restored = adapter.validate_json(explicit.model_dump_json())
+    assert restored.source == "knowledge"
+    assert restored.trust == "untrusted"
 
 
 def test_agent_spec_defaults_and_validation():

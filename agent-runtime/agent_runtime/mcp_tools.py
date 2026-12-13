@@ -15,6 +15,9 @@ from typing import Any
 
 import httpx
 
+from .framework.models import TrustLevel
+from .prompt_security import wrap_data
+
 # 单次工具调用的超时秒数（Tool Bridge内部还要等Hub Server，留给链路整体）
 REQUEST_TIMEOUT = 30.0
 
@@ -131,11 +134,21 @@ async def call_mcp_tool(
     return False, body.get("error", "工具执行失败")
 
 
-def tool_result_text(data: Any) -> str:
-    """把 call_mcp_tool 成功分支的 data 序列化成给 LLM 看的文本。"""
-    if isinstance(data, str):
-        return data
-    return json.dumps(data, ensure_ascii=False)
+def tool_result_text(
+    data: Any,
+    *,
+    source: str = "mcp",
+    trust: TrustLevel = "untrusted",
+) -> str:
+    """把 call_mcp_tool 成功分支的 data 序列化并封装成给 LLM 看的文本。
+
+    成功返回值在 Agent Runtime 侧统一包进不可信数据块；Tool Bridge / Hub Server
+    的 HTTP 契约与序列化格式保持不变。为空的内容不生成空数据块。
+    """
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    if not text.strip():
+        return text
+    return wrap_data(text, source=source, trust=trust)
 
 
 def resume_tool_definitions() -> list[dict]:

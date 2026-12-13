@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   matchApprovalCheckpoint,
   parseApprovalMessage,
+  toolStepMeta,
   toolStepsForMessage,
   trailingToolSteps,
 } from "./checkpointSteps";
@@ -133,6 +134,50 @@ describe("toolStepsForMessage", () => {
       "c",
     ]);
     expect(toolStepsForMessage(checkpoints, null)).toEqual([]);
+  });
+});
+
+describe("toolStepMeta", () => {
+  it("reads trust and source from checkpoint.state", () => {
+    expect(
+      toolStepMeta(
+        checkpoint({
+          stage: "tool_result",
+          state: { tool: "read_file", trust: "untrusted", source: "file_editor" },
+        })
+      )
+    ).toEqual({ trust: "untrusted", source: "file_editor" });
+  });
+
+  it("returns empty strings for old checkpoints without state", () => {
+    expect(toolStepMeta(checkpoint())).toEqual({ trust: "", source: "" });
+    expect(toolStepMeta(null)).toEqual({ trust: "", source: "" });
+  });
+
+  it("ignores malformed state values instead of throwing", () => {
+    expect(toolStepMeta({ state: "untrusted" })).toEqual({
+      trust: "",
+      source: "",
+    });
+    expect(
+      toolStepMeta({ state: { trust: 1, source: { name: "web" } } })
+    ).toEqual({ trust: "", source: "" });
+  });
+
+  it("keeps the checkpoint available to toolStepsForMessage unchanged", () => {
+    const cp = checkpoint({
+      id: "cp-state",
+      stage: "tool_result",
+      message_id: 9,
+      state: { tool: "search_knowledge", trust: "untrusted", source: "knowledge" },
+    });
+
+    const steps = toolStepsForMessage([cp], 9);
+    expect(steps.map((step) => step.id)).toEqual(["cp-state"]);
+    expect(toolStepMeta(steps[0])).toEqual({
+      trust: "untrusted",
+      source: "knowledge",
+    });
   });
 });
 

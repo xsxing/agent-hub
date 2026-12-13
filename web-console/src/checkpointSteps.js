@@ -91,6 +91,36 @@ export function toolStepsForMessage(checkpoints, messageId) {
 }
 
 /**
+ * 读取工具步骤的信任等级与来源。
+ *
+ * 后端把工具结果 checkpoint 的 `{tool, trust, source}` 写入 `checkpoint.state`；
+ * 旧 checkpoint 没有 `state` 或字段缺失时返回空字符串，界面据此不显示徽标
+ * （design.md D8：缺失字段按 unknown 容错）。
+ *
+ * @param {object|null|undefined} checkpoint
+ * @returns {{trust: string, source: string}}
+ */
+export function toolStepMeta(checkpoint) {
+  const state =
+    checkpoint && checkpoint.state && typeof checkpoint.state === "object"
+      ? checkpoint.state
+      : {};
+  const trust =
+    typeof checkpoint?.trust === "string"
+      ? checkpoint.trust
+      : typeof state.trust === "string"
+        ? state.trust
+        : "";
+  const source =
+    typeof checkpoint?.source === "string"
+      ? checkpoint.source
+      : typeof state.source === "string"
+        ? state.source
+        : "";
+  return { trust, source };
+}
+
+/**
  * 无法归属到当前消息的工具步骤：`stage="tool_result"` 且 `message_id`
  * 为空或不在已知消息 id 集合里，保持服务端顺序。
  *

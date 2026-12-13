@@ -42,11 +42,14 @@ class RestoreBody(BaseModel):
 
 
 def _public(row: dict) -> dict:
+    state = row.get("state") or {}
     return {
         "id": row["id"],
         "kind": row["kind"],
         "label": row["label"],
-        "stage": (row.get("state") or {}).get("stage"),
+        "stage": state.get("stage"),
+        "trust": state.get("trust"),
+        "source": state.get("source"),
         "created_at": row["created_at"],
         "message_id": row["message_id"],
         "event_id": row["event_id"],

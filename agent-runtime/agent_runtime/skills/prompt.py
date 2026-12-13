@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 from ..framework.config import Settings
+from ..prompt_security import wrap_data
+from ..prompt_security.envelope import SKILL_NOTE
 from .models import Skill
 
 _SAFETY_NOTE = (
@@ -49,15 +51,16 @@ def compose_system_prompt(base_prompt: str, skills: list[Skill], settings: Setti
     ]
 
     for skill in inline:
-        body = skill.body.strip().replace("</skill>", "<\\/skill>")
-        parts.extend(
-            [
-                "",
-                f"### 已内联技能：{skill.name}",
-                f'<skill name="{skill.name}">',
-                body,
-                "</skill>",
-            ]
+        block = wrap_data(
+            skill.body.strip(),
+            tag="skill",
+            source="skill",
+            trust="user_provided",
+            attrs={"name": skill.name},
+            note=SKILL_NOTE,
         )
+        if not block:
+            continue
+        parts.extend(["", f"### 已内联技能：{skill.name}", block])
 
     return "\n".join(parts).strip() + "\n"

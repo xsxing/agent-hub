@@ -10,6 +10,9 @@ const props = defineProps({
   reason: { type: String, default: "" },
   checkpointId: { type: String, default: "" },
   restoring: { type: Boolean, default: false },
+  // 工具结果信任等级与来源（design.md D8）；旧事件/旧 checkpoint 为空时不显示徽标。
+  trust: { type: String, default: "" },
+  source: { type: String, default: "" },
 });
 
 const emit = defineEmits(["restore"]);
@@ -28,6 +31,21 @@ const statusClass = computed(() => {
   return "";
 });
 
+// 只给非可信来源显示徽标；trusted/unknown/缺失一律不标记。
+const TRUST_LABELS = {
+  untrusted: "外部内容",
+  user_provided: "用户技能",
+  user_context: "用户记忆",
+  derived: "历史摘要",
+};
+const trustLabel = computed(() => TRUST_LABELS[props.trust] || "");
+const sourceLabel = computed(() =>
+  trustLabel.value && props.source ? props.source : ""
+);
+const trustTitle = computed(() =>
+  sourceLabel.value ? `${trustLabel.value}（来源：${sourceLabel.value}）` : trustLabel.value
+);
+
 function onRestore() {
   if (!props.checkpointId || props.restoring) return;
   emit("restore", props.checkpointId);
@@ -37,6 +55,15 @@ function onRestore() {
 <template>
   <div class="action-step" :class="[kind, statusClass]">
     <span class="step-label">{{ kindLabel }} · {{ title }}</span>
+    <span
+      v-if="trustLabel"
+      class="step-trust"
+      :class="`trust-${trust}`"
+      :title="trustTitle"
+      :aria-label="trustTitle"
+    >
+      {{ trustLabel }}<template v-if="sourceLabel"> · {{ sourceLabel }}</template>
+    </span>
     <span v-if="status" class="step-status" :class="statusClass">{{ status }}</span>
     <span v-if="reason" class="step-reason">原因：{{ reason }}</span>
 
@@ -90,6 +117,31 @@ function onRestore() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.step-trust {
+  flex-shrink: 0;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 17px;
+  background: #fff7e6;
+  color: #b45309;
+}
+
+.step-trust.trust-user_provided {
+  background: #eff4ff;
+  color: #245bdb;
+}
+
+.step-trust.trust-user_context {
+  background: #f4f0ff;
+  color: #6938ef;
+}
+
+.step-trust.trust-derived {
+  background: #eef2f6;
+  color: #5b6472;
 }
 
 .step-status {

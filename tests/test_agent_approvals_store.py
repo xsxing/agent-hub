@@ -79,3 +79,25 @@ async def test_claim_expired(agent_db):
 
     # 第二次 claim 不再返回
     assert await store.claim_expired(dt.datetime.now(dt.UTC)) == []
+
+
+async def test_approval_arguments_keep_detail_and_influence(agent_db):
+    await _make_session(agent_db)
+    store = ApprovalStore(agent_db)
+    created = await store.create(
+        session_id="s-appr",
+        run_id="run-detail",
+        agent="chat",
+        tool="terminal",
+        arguments={
+            "summary": {"command": "echo ok"},
+            "detail": {"kind": "terminal", "command": "echo ok"},
+            "influenced_by_untrusted": True,
+        },
+    )
+
+    saved = await store.get("s-appr", created["id"])
+    assert saved is not None
+    assert saved["arguments"]["detail"]["kind"] == "terminal"
+    assert saved["arguments"]["detail"]["command"] == "echo ok"
+    assert saved["arguments"]["influenced_by_untrusted"] is True

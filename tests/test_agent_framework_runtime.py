@@ -14,10 +14,12 @@ from agent_runtime.framework.agent import (
     _stable_prefix_signature,
     _to_agent_result,
     _usage_from_state,
+    build_approval_detail,
     build_messages,
     resume,
     run,
 )
+from agent_runtime.framework.config import Settings
 from agent_runtime.framework.llm import (
     FakeGateway,
     LLMConfig,
@@ -30,6 +32,7 @@ from agent_runtime.framework.models import (
     Observation,
     ToolBinding,
     ToolSpec,
+    is_high_risk_tool,
 )
 from agent_runtime.framework.tools import (
     StaticToolSource,
@@ -247,6 +250,82 @@ async def test_runtime_single_tool_call():
     assert tool_message["role"] == "tool"
     assert tool_message["tool_call_id"] == "c1"
     assert gateway.seen[0]["tools"][0]["function"]["name"] == "echo"
+    tool_result = [event for event in result.events if event.kind == "tool_result"][0]
+    assert tool_result.source == "recording"
+    assert tool_result.trust == "untrusted"
+
+
+def _runtime(ctx=CTX):
+    return _GraphRuntime(
+        agent=make_agent(),
+        gateway=None,
+        config=CONFIG,
+        ctx=ctx,
+        event_sink=None,
+        cancel_check=None,
+        run_id="r1",
+        parent_run_id=None,
+    )
+
+
+def test_initial_state_reads_context_influenced_from_extra():
+    ctx = ToolContext(
+        token="tok",
+        tool_bridge_url="http://client",
+        user_id=1,
+        session_id="s1",
+        agent_name="test",
+        extra={"context_influenced": True},
+    )
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert _initial_state(messages, _runtime(ctx))["context_influenced"] is True
+    assert _initial_state(messages, _runtime(CTX))["context_influenced"] is False
+
+
+async def test_resolved_tools_backfills_source_and_trust():
+    source = RecordingSource()
+    resolved = await resolve_tools(ToolBinding(sources=(source,)), CTX)
+    observation = await resolved.execute("echo", {"x": 1}, CTX)
+    assert observation.source == "recording"
+    assert observation.trust == "untrusted"
+
+
+async def test_resolved_tools_backfill_uses_tool_spec_default():
+    async def executor(spec, arguments, ctx):
+        return Observation(ok=True, text="ok")
+
+    source = StaticToolSource(
+        "writer",
+        [ToolSpec(name="confirm", description="d", result_trust="trusted")],
+        executor,
+    )
+    resolved = await resolve_tools(ToolBinding(sources=(source,)), CTX)
+    observation = await resolved.execute("confirm", {}, CTX)
+    assert observation.source == "writer"
+    assert observation.trust == "trusted"
+
+
+async def test_resolved_tools_preserves_explicit_trust():
+    async def executor(spec, arguments, ctx):
+        return Observation(
+            ok=True,
+            text="ok",
+            source="custom",
+            trust="user_provided",
+        )
+
+    source = StaticToolSource(
+        "skills",
+        [ToolSpec(name="load_skill", description="d")],
+        executor,
+    )
+    resolved = await resolve_tools(ToolBinding(sources=(source,)), CTX)
+    observation = await resolved.execute("load_skill", {}, CTX)
+    assert observation.source == "custom"
+    assert observation.trust == "user_provided"
 
 
 async def test_runtime_non_object_arguments_are_unknown_tool():
@@ -534,6 +613,185 @@ def test_approval_policy_defaults_and_modes():
     assert ApprovalPolicy(mode="none").requires("save_resume") is False
     explicit = ApprovalPolicy(mode="destructive", tools=frozenset({"list_resumes"}))
     assert explicit.requires("list_resumes") is True
+
+
+def test_is_high_risk_tool():
+    assert is_high_risk_tool("terminal")
+    assert is_high_risk_tool("file_editor")
+    assert is_high_risk_tool("delete_resume")
+    assert is_high_risk_tool("remove_file")
+    assert not is_high_risk_tool("save_resume")
+    assert not is_high_risk_tool("list_resumes")
+
+
+def test_build_approval_detail_redacts_and_caps():
+    terminal = build_approval_detail(
+        "terminal", {"command": "x" * 100, "token": "secret"}, max_chars=10
+    )
+    assert terminal["kind"] == "terminal"
+    assert terminal["command"].endswith("...")
+    assert terminal["arguments"]["token"] == "***"
+
+    file_editor = build_approval_detail(
+        "file_editor",
+        {
+            "command": "create",
+            "path": "a.txt",
+            "file_text": "hello",
+            "api_key": "k",
+        },
+    )
+    assert file_editor["kind"] == "file_editor"
+    assert file_editor["path"] == "a.txt"
+    assert file_editor["action"] == "create"
+    assert file_editor["content"] == "hello"
+    assert file_editor["arguments"]["api_key"] == "***"
+
+    generic = build_approval_detail("save_resume", {"title": "t", "password": "p"})
+    assert generic["kind"] == "generic"
+    assert generic["arguments"]["password"] == "***"
+    assert generic["arguments"]["title"] == "t"
+
+
+class TerminalSource:
+    name = "workspace"
+
+    def __init__(self):
+        self.calls = []
+
+    async def list_specs(self, ctx):
+        return [
+            ToolSpec(
+                name="terminal",
+                description="执行命令",
+                parameters={"type": "object"},
+                destructive=True,
+            )
+        ]
+
+    async def execute(self, spec, arguments, ctx):
+        self.calls.append((spec.name, arguments))
+        return Observation(
+            ok=True,
+            text="done",
+            source="terminal",
+            trust="untrusted",
+        )
+
+
+def _influenced_ctx() -> ToolContext:
+    return ToolContext(
+        token="tok",
+        tool_bridge_url="http://client",
+        user_id=1,
+        session_id="s1",
+        agent_name="test",
+        settings=Settings(),
+        extra={"context_influenced": True},
+    )
+
+
+async def test_approval_floor_forces_terminal_under_none_policy():
+    source = TerminalSource()
+    gateway = FakeGateway(
+        [
+            (
+                "",
+                [
+                    {
+                        "name": "terminal",
+                        "arguments": {"command": "rm -rf build"},
+                        "id": "c1",
+                    }
+                ],
+            ),
+            ("完成", []),
+        ]
+    )
+    agent = make_agent([source]).model_copy(update={"approval": ApprovalPolicy(mode="none")})
+    with pytest.raises(AgentInterrupted) as info:
+        await run(
+            agent,
+            messages(),
+            gateway,
+            CONFIG,
+            _influenced_ctx(),
+            run_id="r-floor",
+            checkpointer=InMemorySaver(),
+            thread_id="r-floor",
+        )
+
+    assert info.value.tool == "terminal"
+    assert info.value.influenced_by_untrusted is True
+    assert info.value.detail["kind"] == "terminal"
+    assert info.value.detail["command"] == "rm -rf build"
+    assert source.calls == []
+
+
+async def test_approval_floor_disabled_by_total_switch():
+    source = TerminalSource()
+    gateway = FakeGateway(
+        [
+            (
+                "",
+                [
+                    {
+                        "name": "terminal",
+                        "arguments": {"command": "echo ok"},
+                        "id": "c1",
+                    }
+                ],
+            ),
+            ("完成", []),
+        ]
+    )
+    agent = make_agent([source]).model_copy(update={"approval": ApprovalPolicy(mode="none")})
+    ctx = ToolContext(
+        token="tok",
+        tool_bridge_url="http://client",
+        user_id=1,
+        session_id="s1",
+        agent_name="test",
+        settings=Settings(
+            prompt_security_enabled=False,
+            prompt_security_approval_floor=True,
+        ),
+        extra={"context_influenced": True},
+    )
+    result = await run(agent, messages(), gateway, CONFIG, ctx)
+    assert result.executed_tools == ["terminal"]
+    assert source.calls == [("terminal", {"command": "echo ok"})]
+
+
+async def test_none_policy_without_untrusted_context_executes_terminal():
+    source = TerminalSource()
+    gateway = FakeGateway(
+        [
+            (
+                "",
+                [
+                    {
+                        "name": "terminal",
+                        "arguments": {"command": "echo ok"},
+                        "id": "c1",
+                    }
+                ],
+            ),
+            ("完成", []),
+        ]
+    )
+    agent = make_agent([source]).model_copy(update={"approval": ApprovalPolicy(mode="none")})
+    ctx = ToolContext(
+        token="tok",
+        tool_bridge_url="http://client",
+        user_id=1,
+        session_id="s1",
+        agent_name="test",
+        settings=Settings(),
+    )
+    result = await run(agent, messages(), gateway, CONFIG, ctx)
+    assert result.executed_tools == ["terminal"]
+    assert source.calls == [("terminal", {"command": "echo ok"})]
 
 
 async def test_interrupt_then_resume_approve_executes_tool_once():

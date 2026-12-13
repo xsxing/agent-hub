@@ -34,6 +34,7 @@ import { useWorkspacePanels } from "../composables/useWorkspacePanels";
 import {
   matchApprovalCheckpoint,
   parseApprovalMessage,
+  toolStepMeta,
   toolStepsForMessage,
   trailingToolSteps,
 } from "../checkpointSteps";
@@ -377,7 +378,13 @@ function approvalStepFor(message) {
   const parsed = parseApprovalMessage(message && message.content);
   if (!parsed) return null;
   const checkpoint = matchApprovalCheckpoint(message, checkpoints.value);
-  return { ...parsed, checkpointId: checkpoint ? checkpoint.id : "" };
+  const meta = toolStepMeta(checkpoint);
+  return {
+    ...parsed,
+    checkpointId: checkpoint ? checkpoint.id : "",
+    trust: meta.trust,
+    source: meta.source,
+  };
 }
 
 /** 工具步骤标题：去掉 checkpoint label 的「工具 」前缀。 */
@@ -1035,6 +1042,8 @@ onMounted(() => {
               :status="approvalStepFor(m).status"
               :reason="approvalStepFor(m).reason"
               :checkpoint-id="approvalStepFor(m).checkpointId"
+              :trust="approvalStepFor(m).trust"
+              :source="approvalStepFor(m).source"
               :restoring="restoringCheckpointId === approvalStepFor(m).checkpointId"
               @restore="restoreCheckpoint"
             />
@@ -1058,6 +1067,8 @@ onMounted(() => {
             kind="tool"
             :title="toolStepTitle(cp)"
             :checkpoint-id="cp.id"
+            :trust="toolStepMeta(cp).trust"
+            :source="toolStepMeta(cp).source"
             :restoring="restoringCheckpointId === cp.id"
             @restore="restoreCheckpoint"
           />
@@ -1068,6 +1079,8 @@ onMounted(() => {
           kind="tool"
           :title="toolStepTitle(cp)"
           :checkpoint-id="cp.id"
+          :trust="toolStepMeta(cp).trust"
+          :source="toolStepMeta(cp).source"
           :restoring="restoringCheckpointId === cp.id"
           @restore="restoreCheckpoint"
         />
@@ -1077,9 +1090,14 @@ onMounted(() => {
           :busy="deciding"
           @decide="onApprovalDecide"
         />
-        <div v-if="activeTool" class="hint thinking tool-status">
-          正在执行 {{ activeTool.tool || "工具" }}…
-        </div>
+        <ActionStep
+          v-if="activeTool"
+          kind="tool"
+          :title="activeTool.tool || '工具'"
+          status="执行中"
+          :trust="activeTool.trust || ''"
+          :source="activeTool.source || ''"
+        />
         <div v-else-if="sending" class="hint thinking">对方正在输入…</div>
         <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
       </div>

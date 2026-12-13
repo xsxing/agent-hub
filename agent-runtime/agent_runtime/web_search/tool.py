@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from ..framework.models import Observation, ToolSpec
 from ..framework.tools import ToolContext
+from ..prompt_security import wrap_data
 from .base import ProviderError, SearchProvider, SearchResult
 from .deepseek import DeepSeekProvider
 from .resolver import ResolvedProvider
@@ -90,7 +91,7 @@ def _clamp_count(value: Any, default_count: int, max_count: int) -> int:
         return default
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return default
     return max(1, min(number, maximum))
 
@@ -221,7 +222,13 @@ class WebSearchToolSource:
         meta_results = _result_meta(results)
         return Observation(
             ok=True,
-            text=_format_results(provider.name, results),
+            # 搜索结果属于不可信数据；标题、URL、摘要与编号保持在数据块内。
+            text=wrap_data(
+                _format_results(provider.name, results),
+                source="web_search",
+                trust="untrusted",
+                attrs={"provider": provider.name},
+            ),
             data={"results": meta_results},
             meta={"provider": provider.name, "results": meta_results},
         )
@@ -243,7 +250,13 @@ class WebSearchToolSource:
         text = f"# {title}\nURL: {url}\n\n{content}"
         return Observation(
             ok=True,
-            text=text,
+            # 网页正文属于不可信数据；原始 URL 与截断标记保留在数据块内。
+            text=wrap_data(
+                text,
+                source="read_url",
+                trust="untrusted",
+                attrs={"url": url, "title": title},
+            ),
             data={
                 "url": url,
                 "title": title,

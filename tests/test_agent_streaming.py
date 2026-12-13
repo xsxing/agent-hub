@@ -117,12 +117,18 @@ async def test_stream_tool_status(agent_client, agent_gateway, token, monkeypatc
 
     events = parse_sse(response.text)
     statuses = [
-        (data["tool"], data["phase"], data.get("ok"))
+        (
+            data["tool"],
+            data["phase"],
+            data.get("ok"),
+            data.get("trust"),
+            data.get("source"),
+        )
         for name, data in events
         if name == "tool_status"
     ]
-    assert ("list_resumes", "start", None) in statuses
-    assert ("list_resumes", "end", True) in statuses
+    assert ("list_resumes", "start", None, None, None) in statuses
+    assert ("list_resumes", "end", True, "untrusted", "mcp-rest") in statuses
     assert any(name == "done" for name, _ in events)
 
 
@@ -253,6 +259,8 @@ async def test_stream_approval_event(agent_client, agent_gateway, token, monkeyp
     approval = next(data for name, data in events if name == "approval")
     assert approval["status"] == "requires_approval"
     assert approval["approval"]["tool"] == "save_resume"
+    assert approval["approval"]["influenced_by_untrusted"] is False
+    assert approval["approval"]["detail"]["kind"] == "generic"
 
 
 async def test_stream_requires_auth_401(agent_client):
