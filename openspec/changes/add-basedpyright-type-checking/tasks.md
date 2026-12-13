@@ -28,7 +28,7 @@
 
 - [x] 4.1 运行 `uv run basedpyright`、`uv run mypy`、`uv run ruff check .`，确认三者均退出码为 0。
 - [x] 4.2 在本地数据库可用时运行 `uv run pytest -q`，确认类型修复未改变运行时行为；若本地无数据库，由 CI 的 Pytest 步骤覆盖。
-- [ ] 4.3 提交后观察 CI：`Ruff`、`Mypy`、`Basedpyright`、`Pytest` 全部通过。
+- [x] 4.3 提交后观察 CI：`Ruff`、`Mypy`、`Basedpyright`、`Pytest` 全部通过。
 
 ## Workflow follow-up
 
