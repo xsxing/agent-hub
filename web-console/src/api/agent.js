@@ -11,6 +11,13 @@ import { SseParser } from "../sse";
 export function buildChatBody(sessionId, message, extra = {}) {
   const body = {};
   if (sessionId) body.session_id = sessionId;
+  if (
+    extra &&
+    typeof extra.draft_session_id === "string" &&
+    extra.draft_session_id
+  ) {
+    body.draft_session_id = extra.draft_session_id;
+  }
   body.message = message;
   if (extra && Array.isArray(extra.skill_ids)) body.skill_ids = extra.skill_ids;
   if (extra && Array.isArray(extra.kb_ids)) body.kb_ids = extra.kb_ids;
@@ -100,6 +107,22 @@ export function updateResumeContent(resumeId, content) {
 /** GET /api/agents → [{name, title, description, tools}] */
 export function listAgents() {
   return request("/api/agents");
+}
+
+/**
+ * POST /api/agents/<name>/chat/sessions → 预创建空会话
+ * body `{workspace_id?}`；响应 `{session_id, workspace_id, agent}`，不创建消息/运行。
+ * 粘贴附件在没有当前会话时先调用它，让上传路径从一开始就带上 session 作用域。
+ */
+export function createAgentSession(agent, workspaceId = "") {
+  const body = {};
+  if (typeof workspaceId === "string" && workspaceId) {
+    body.workspace_id = workspaceId;
+  }
+  return request(`/api/agents/${encodeURIComponent(agent)}/chat/sessions`, {
+    method: "POST",
+    body,
+  });
 }
 
 /** POST /api/agents/<name>/chat → 统一 run 结果（completed 或 requires_approval） */

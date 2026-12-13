@@ -6,11 +6,14 @@
 // 数据与动作由 workspace store 提供。
 import { computed, ref, watch } from "vue";
 import { useWorkspaceStore } from "../stores/workspace";
+import { isPastedRef } from "../fileMention";
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   workspaceId: { type: String, default: "" },
   workspaceName: { type: String, default: "" },
+  // 当前会话 id：用于「粘贴附件」入口（pasted/<session_id>/）。
+  sessionId: { type: String, default: "" },
 });
 
 const emit = defineEmits(["close"]);
@@ -21,6 +24,8 @@ const fileInput = ref(null);
 const uploadError = ref("");
 const actionError = ref("");
 const dragActive = ref(false);
+// 普通文件浏览默认隐藏 pasted/；该开关进入当前会话的粘贴附件目录。
+const pasteMode = ref(false);
 
 const segments = computed(() =>
   (store.filesPath || "").split("/").filter(Boolean)
@@ -29,6 +34,16 @@ const segments = computed(() =>
 const parentPath = computed(() => {
   const list = segments.value;
   return list.length > 1 ? list.slice(0, -1).join("/") : "";
+});
+
+const pasteDirectory = computed(() =>
+  props.sessionId ? `pasted/${props.sessionId}` : ""
+);
+
+// 普通浏览隐藏顶层 pasted/ 及其内容；粘贴附件模式显示目录本身。
+const visibleFiles = computed(() => {
+  if (pasteMode.value) return store.files;
+  return store.files.filter((entry) => !isPastedRef(entry.path));
 });
 
 const usageText = computed(() => {
@@ -48,8 +63,10 @@ const usageText = computed(() => {
 });
 
 watch(
-  () => [props.open, props.workspaceId],
+  () => [props.open, props.workspaceId, props.sessionId],
   ([open, workspaceId]) => {
+    // 每次打开或切换工作区/会话都回到普通文件浏览（pasted/ 默认隐藏）。
+    pasteMode.value = false;
     if (!open || !workspaceId) return;
     uploadError.value = "";
     actionError.value = "";
@@ -100,13 +117,32 @@ function pathAt(index) {
 }
 
 function navigate(path) {
-  if (!props.workspaceId) return;
+  if (!props.workspaceId || pasteMode.value) return;
   uploadError.value = "";
   actionError.value = "";
-  store.loadFiles(props.workspaceId, path || "");
+  store.loadFiles(props.workspaceId, path || "", "");
+}
+
+function enterPasteMode() {
+  if (!props.workspaceId || !props.sessionId) return;
+  uploadError.value = "";
+  actionError.value = "";
+  pasteMode.value = true;
+  store.loadFiles(props.workspaceId, pasteDirectory.value, props.sessionId);
+}
+
+function exitPasteMode() {
+  uploadError.value = "";
+  actionError.value = "";
+  pasteMode.value = false;
+  store.loadFiles(props.workspaceId, "", "");
 }
 
 function reload() {
+  if (pasteMode.value) {
+    store.loadFiles(props.workspaceId, pasteDirectory.value, props.sessionId);
+    return;
+  }
   navigate(store.filesPath);
 }
 
@@ -115,6 +151,7 @@ function triggerUpload() {
 }
 
 async function uploadFiles(fileList) {
+  if (pasteMode.value) return;
   const files = Array.from(fileList || []);
   if (!files.length || !props.workspaceId) return;
   uploadError.value = "";
@@ -132,15 +169,29 @@ function onInputChange(event) {
   uploadFiles(event.target.files);
 }
 
+function onDragOver() {
+  if (!pasteMode.value) dragActive.value = true;
+}
+
+function onDragLeave() {
+  dragActive.value = false;
+}
+
 function onDrop(event) {
   dragActive.value = false;
+  if (pasteMode.value) return;
   uploadFiles(event.dataTransfer && event.dataTransfer.files);
 }
 
 async function download(entry) {
   actionError.value = "";
   try {
-    await store.downloadFile(props.workspaceId, entry.path, entry.name);
+    await store.downloadFile(
+      props.workspaceId,
+      entry.path,
+      entry.name,
+      pasteMode.value ? props.sessionId : ""
+    );
   } catch (error) {
     actionError.value = errorText(error, "下载失败");
   }
@@ -153,7 +204,12 @@ async function confirmDelete(entry) {
   if (!window.confirm(`确定删除${label}吗？删除后不可恢复。`)) return;
   actionError.value = "";
   try {
-    await store.deleteFile(props.workspaceId, entry.path, entry.isDir);
+    await store.deleteFile(
+      props.workspaceId,
+      entry.path,
+      entry.isDir,
+      pasteMode.value ? props.sessionId : ""
+    );
   } catch (error) {
     actionError.value = errorText(error, "删除失败");
   }
@@ -171,8 +227,10 @@ async function confirmDelete(entry) {
     >
       <header class="drawer-head">
         <div class="drawer-title">
-          <h3>工作区文件</h3>
-          <p class="drawer-sub">{{ workspaceName || "当前工作区" }}</p>
+          <h3>{{ pasteMode ? "粘贴附件" : "工作区文件" }}</h3>
+          <p class="drawer-sub">
+            {{ pasteMode ? "仅当前会话可见" : workspaceName || "当前工作区" }}
+          </p>
         </div>
         <button type="button" class="link-btn" @click="emit('close')">
           关闭
@@ -180,7 +238,7 @@ async function confirmDelete(entry) {
       </header>
 
       <div class="file-toolbar">
-        <nav class="breadcrumb" aria-label="目录路径">
+        <nav v-if="!pasteMode" class="breadcrumb" aria-label="目录路径">
           <button type="button" @click="navigate('')">根目录</button>
           <template v-for="(segment, index) in segments" :key="index">
             <span class="sep">/</span>
@@ -189,9 +247,10 @@ async function confirmDelete(entry) {
             </button>
           </template>
         </nav>
+        <span v-else class="paste-banner">当前会话的粘贴附件</span>
         <div class="toolbar-actions">
           <button
-            v-if="segments.length"
+            v-if="!pasteMode && segments.length"
             type="button"
             class="btn btn-secondary btn-sm"
             :disabled="store.filesLoading"
@@ -207,6 +266,7 @@ async function confirmDelete(entry) {
             @change="onInputChange"
           />
           <button
+            v-if="!pasteMode"
             type="button"
             class="btn btn-secondary btn-sm"
             :disabled="store.uploading || !workspaceId"
@@ -214,10 +274,28 @@ async function confirmDelete(entry) {
           >
             {{ store.uploading ? "上传中…" : "上传文件" }}
           </button>
+          <button
+            v-if="pasteMode"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="store.filesLoading"
+            @click="exitPasteMode"
+          >
+            返回文件
+          </button>
+          <button
+            v-else-if="sessionId"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="store.filesLoading || !workspaceId"
+            @click="enterPasteMode"
+          >
+            粘贴附件
+          </button>
         </div>
       </div>
 
-      <div v-if="usageText" class="usage">{{ usageText }}</div>
+      <div v-if="usageText && !pasteMode" class="usage">{{ usageText }}</div>
       <div v-if="store.filesTruncated" class="warn">
         当前目录条目过多，仅显示前 500 项。
       </div>
@@ -230,17 +308,17 @@ async function confirmDelete(entry) {
 
       <div
         class="drop-zone"
-        :class="{ active: dragActive }"
-        @dragover.prevent="dragActive = true"
-        @dragleave.prevent="dragActive = false"
+        :class="{ active: dragActive && !pasteMode }"
+        @dragover.prevent="onDragOver"
+        @dragleave.prevent="onDragLeave"
         @drop.prevent="onDrop"
       >
         <div v-if="store.filesLoading" class="hint">文件加载中…</div>
-        <div v-else-if="store.files.length === 0" class="hint">
-          此目录为空，拖拽文件到这里或点击“上传文件”。
+        <div v-else-if="visibleFiles.length === 0" class="hint">
+          {{ pasteMode ? "当前会话还没有粘贴附件。" : "此目录为空，拖拽文件到这里或点击“上传文件”。" }}
         </div>
         <ul v-else class="file-list">
-          <li v-for="entry in store.files" :key="entry.path" class="file-row">
+          <li v-for="entry in visibleFiles" :key="entry.path" class="file-row">
             <button
               v-if="entry.isDir"
               type="button"
@@ -281,7 +359,7 @@ async function confirmDelete(entry) {
 
       <footer class="drawer-foot">
         <span class="hint-inline">
-          上传受单文件、总字节与文件数配额限制。
+          {{ pasteMode ? "粘贴附件按会话隔离，其他会话不可见。" : "上传受单文件、总字节与文件数配额限制。" }}
         </span>
         <button type="button" class="link-btn" @click="emit('close')">
           关闭
@@ -380,6 +458,12 @@ async function confirmDelete(entry) {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.paste-banner {
+  color: var(--brand-600, #3370ff);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .hidden-input {

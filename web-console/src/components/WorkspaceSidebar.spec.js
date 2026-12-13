@@ -66,6 +66,36 @@ describe("WorkspaceSidebar 按 agent 过滤会话", () => {
     expect(titles(wrapper)).toEqual([]);
     expect(wrapper.find(".ws-session").exists()).toBe(false);
     expect(wrapper.find(".ws-empty").text()).toContain("当前 agent 还没有会话");
+    expect(wrapper.find(".ws-empty").text()).toContain("点击上方「+ 新建会话」");
+    // 顶部常驻入口保留，空状态内部不再重复渲染按钮。
+    expect(wrapper.find(".ws-new-session").exists()).toBe(true);
+    expect(wrapper.find(".ws-empty button").exists()).toBe(false);
+  });
+
+  it("隐藏没有消息的非当前会话，保留当前空会话", () => {
+    const wrapper = mountSidebar({
+      agent: "chat",
+      activeSessionId: "s-active-empty",
+      sessions: [
+        ...sessions,
+        {
+          sessionId: "s-empty",
+          agent: "chat",
+          title: "空会话",
+          updatedAt: "2026-12-09T13:00:00Z",
+          messageCount: 0,
+        },
+        {
+          sessionId: "s-active-empty",
+          agent: "chat",
+          title: "当前空会话",
+          updatedAt: "2026-12-09T14:00:00Z",
+          messageCount: 0,
+        },
+      ],
+    });
+
+    expect(titles(wrapper)).toEqual(["聊天会话", "当前空会话"]);
   });
 
   it("切换 agent 后列表响应式收窄", async () => {

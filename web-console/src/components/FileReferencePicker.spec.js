@@ -204,4 +204,34 @@ describe("FileReferencePicker", () => {
 
     expect(wrapper.find(".picker-hint").text()).toContain("暂无可引用的会话");
   });
+
+  it("does not list the pasted directory or its contents", async () => {
+    listWorkspaceFiles.mockResolvedValue({
+      entries: [
+        { name: "pasted", is_dir: true },
+        { name: "notes.md", type: "file" },
+        { name: "粘贴的文本 (1).txt", type: "file", path: "pasted/s1/粘贴的文本 (1).txt" },
+      ],
+    });
+
+    const wrapper = mountPicker();
+    await flushPromises();
+
+    const rows = wrapper.findAll(".picker-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].text()).toContain("notes.md");
+    expect(wrapper.text()).not.toContain("pasted");
+    expect(wrapper.text()).not.toContain("粘贴的文本");
+  });
+
+  it("shows an empty state when only pasted entries exist", async () => {
+    listWorkspaceFiles.mockResolvedValue({
+      entries: [{ name: "pasted", is_dir: true }],
+    });
+
+    const wrapper = mountPicker();
+    await flushPromises();
+
+    expect(wrapper.find(".picker-hint").text()).toContain("此目录为空");
+  });
 });

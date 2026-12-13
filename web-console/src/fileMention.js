@@ -166,6 +166,40 @@ export function extractSessionRefs(value) {
   return refs;
 }
 
+/** 粘贴附件目录前缀：`pasted/<session_id>/...`（design.md D2）。 */
+export const PASTED_DIR = "pasted";
+
+/** 路径是否属于粘贴附件（顶层 `pasted/` 目录）。 */
+export function isPastedRef(path) {
+  return (
+    typeof path === "string" &&
+    (path === PASTED_DIR || path.startsWith(`${PASTED_DIR}/`))
+  );
+}
+
+/**
+ * 从 `pasted/<session_id>/...` 中取出会话 id；不是粘贴附件时返回空串。
+ * @param {string} path
+ * @returns {string}
+ */
+export function pastedSessionId(path) {
+  if (typeof path !== "string") return "";
+  const match = /^pasted\/([^/]+)\//.exec(path);
+  return match ? match[1] : "";
+}
+
+/**
+ * 附件卡片显示的短名称：去掉目录与最后一个扩展名。
+ * `pasted/s-1/粘贴的 Markdown (1).md` → `粘贴的 Markdown (1)`
+ * @param {string} path
+ * @returns {string}
+ */
+export function attachmentDisplayName(path) {
+  const text = typeof path === "string" ? path : "";
+  const base = text.split("/").pop() || text;
+  return base.replace(/\.[^./]+$/, "") || base;
+}
+
 /**
  * 把消息拆成纯文本与文件引用片段，供消息气泡渲染 chip。
  *

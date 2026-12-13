@@ -172,4 +172,22 @@ describe("MessageBubble", () => {
     expect(wrapper.find(".thinking-block").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("思考过程");
   });
+
+  it("forwards attachment open-file events from the user message", async () => {
+    const wrapper = mountBubble({
+      role: "user",
+      content: '参考 @"pasted/s-1/粘贴的 Markdown (1).md"',
+    });
+
+    await wrapper.find(".attachment-card").trigger("click");
+
+    expect(wrapper.emitted("open-file")).toEqual([
+      [
+        {
+          path: "pasted/s-1/粘贴的 Markdown (1).md",
+          title: "粘贴的 Markdown (1)",
+        },
+      ],
+    ]);
+  });
 });

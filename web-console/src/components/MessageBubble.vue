@@ -22,6 +22,8 @@ const props = defineProps({
   turnSkills: { type: Array, default: () => [] },
 });
 
+const emit = defineEmits(["open-file"]);
+
 const isUser = computed(() => props.role === "user");
 const hasContent = computed(
   () => typeof props.content === "string" && props.content.trim() !== ""
@@ -38,6 +40,7 @@ const hasContent = computed(
         :text="content"
         :skill-names="skillNames"
         :session-refs="sessionRefs"
+        @open-file="emit('open-file', $event)"
       />
       <!-- assistant：该轮技能标识在思考过程与正文上方 -->
       <LoadedSkills v-if="!isUser" :skills="turnSkills" compact />

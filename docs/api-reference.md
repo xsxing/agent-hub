@@ -176,10 +176,11 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
+| POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区属于当前用户（否则 404），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
-| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}` |
+| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；助手消息可含 `reasoning`（推理模型返回的思考内容） |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
@@ -255,17 +256,19 @@ curl -N -X POST http://localhost:8080/api/agents/chat/chat/stream \
 | PATCH | `/api/workspaces/<id>` | 重命名 `{name}`（默认工作区也可改名） |
 | DELETE | `/api/workspaces/<id>` | 永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
 | GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count`；`title` 优先为已存 AI 标题，缺失时回退首条用户消息 |
-| GET | `/api/workspaces/<id>/files?path=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项，默认根目录 |
-| POST | `/api/workspaces/<id>/files?path=` | multipart `files` 上传一个或多个文件到 `path` 目录 |
-| GET | `/api/workspaces/<id>/files/content?path=` | 下载文件（附 `Content-Disposition: attachment` + `nosniff`） |
-| DELETE | `/api/workspaces/<id>/files?path=&recursive=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根 |
+| GET | `/api/workspaces/<id>/files?path=&session_id=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项，默认根目录；普通根目录不返回 `pasted/`。请求 `pasted/` 时 `path` 可为 `pasted`、`pasted/<sid>` 或其子目录，必须带当前会话的 `session_id`，只返回 `pasted/<session_id>/` 下的内容 |
+| POST | `/api/workspaces/<id>/files?path=&session_id=` | multipart `files` 上传一个或多个文件到 `path` 目录。上传到 `pasted/<session_id>/` 时必须带 `session_id` 且 `path` 前缀匹配；已存在同名文件返回 409 `file_exists`，不覆盖 |
+| GET | `/api/workspaces/<id>/files/content?path=&session_id=` | 下载文件（附 `Content-Disposition: attachment` + `nosniff`）；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
+| DELETE | `/api/workspaces/<id>/files?path=&recursive=&session_id=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
 
-工作区错误码：`workspace_not_found`（404）、`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）。错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
+工作区错误码：`workspace_not_found`（404）、`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）、`file_exists`（409）、`workspace_move_failed`（500）。错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
 
 补充约定：
 
 - 会话列表与元数据标题优先取 `sessions.title`（AI 生成或手动改名），为空时回退首条 user 消息的空白归一化截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序，标题不参与排序。移动会话不改变标题；自动生成使用 `WHERE title IS NULL` 条件写入，不覆盖已有/手动标题。
 - 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
 - 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。
+- `pasted/<session_id>/` 是粘贴附件的会话私有目录：聊天 `file_refs`、文件列表/下载/删除/上传都必须携带匹配的会话 id，路径或会话不匹配统一 404（聊天 `file_refs` 返回 400 `invalid_file_ref`）；普通根目录列表不暴露该目录。会话创建前允许用 UUID 草稿 id 访问自己的 `pasted/<draft_session_id>/`；会话创建后按正常归属校验。
+- 预创建后未发送的空会话、以及会话移动/删除后遗留的孤儿 `pasted/<session_id>/` 目录由 `scripts/cleanup_agent_data.py` 按 `AGENT_RETENTION_DAYS` 清理，命令见 [`operations.md`](operations.md)。
 
 出错约定沿用上面的 401 / 502；DeepSeek 调用失败返回 502 `{"error": "llm_unavailable"}`；访问他人的会话或工作区一律 404（不区分“不存在”与“非本人”）。

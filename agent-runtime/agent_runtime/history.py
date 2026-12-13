@@ -56,10 +56,14 @@ async def create_session(
     workspace_id: str,
     session: AsyncSession | None = None,
     *,
+    session_id: str | None = None,
     web_search_enabled: bool = False,
     web_search_provider: str | None = None,
 ) -> str:
-    """新建一个归属工作区的会话，返回 uuid4 生成的 session_id。
+    """新建一个归属工作区的会话，返回 session_id。
+
+    默认生成 uuid4；调用方可传 ``session_id``（草稿会话 id）在首次发送时
+    用客户端已上传附件目录对应的 id 建会话，避免提前创建空会话。
 
     ``workspace_id`` 是必填：每个会话必须恰好属于一个工作区（数据库列为
     NOT NULL + FK）。调用方负责把用户指定的工作区或默认工作区解析成 id。
@@ -69,7 +73,10 @@ async def create_session(
         raise ValueError(f"kind 必须是 {kinds} 之一，收到 {kind!r}")
     if not isinstance(workspace_id, str) or not workspace_id:
         raise ValueError("workspace_id 必须是非空字符串")
-    session_id = str(uuid.uuid4())
+    if session_id is None:
+        session_id = str(uuid.uuid4())
+    elif not isinstance(session_id, str) or not session_id:
+        raise ValueError("session_id 必须是非空字符串")
     async with _session_scope(session) as db:
         db.add(
             ChatSession(

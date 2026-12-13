@@ -37,6 +37,26 @@ beforeEach(() => {
   getAgentUsage.mockResolvedValue({});
 });
 
+describe("useConversation.adoptSession", () => {
+  it("adopts a pre-created session when none is current", () => {
+    const conversation = makeConversation();
+
+    conversation.adoptSession("s-new");
+
+    expect(conversation.sessionId.value).toBe("s-new");
+  });
+
+  it("does not overwrite an existing session or accept an empty id", () => {
+    const conversation = makeConversation();
+    conversation.adoptSession("s-new");
+
+    conversation.adoptSession("s-other");
+    conversation.adoptSession("");
+
+    expect(conversation.sessionId.value).toBe("s-new");
+  });
+});
+
 describe("useConversation.onRunCompleted", () => {
   it("fires after a completed send with the run id", async () => {
     const send = vi.fn().mockResolvedValue({

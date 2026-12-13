@@ -115,6 +115,8 @@ uv run python scripts/cleanup_agent_data.py
 ```
 
 - 脚本**不再删除仍存在的用户工作区目录**，无论目录 mtime 多旧；只清理：已不在 `workspaces` 表中且超过保留期的孤儿工作区目录 `<root>/<user>/workspaces/<id>`，以及超过保留期且数据库会话已不存在的旧按会话目录（过期会话数据）。
+- 预创建后一直未发送的空会话（`sessions` 表无任何消息且早于保留期）会被删除；报告里的 `empty_sessions` / `empty_sessions_removed` 给出明细与数量。
+- 工作区内不属于当前会话的过期 `pasted/<session_id>/` 目录（会话已移动、已删除或被清理）会被回收，计数见 `pasted_removed`；仍归属当前工作区会话的粘贴附件永不删除。
 - 数据库中的过期运行/事件/FileStore 文件仍由 `purge_older_than` 处理；`--dry-run` 同时报告数据库与文件系统的计划操作，但不修改任何数据。
 - 旧按会话目录（`<root>/<user>/<session_id>/`）不属于任何现有工作区，脚本只在“会话已不存在且超过保留期”时才会回收；需要保留或立即清理时由运维手动备份/删除。
 

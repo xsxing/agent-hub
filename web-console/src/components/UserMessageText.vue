@@ -4,7 +4,12 @@
 // - 文本仍用插值（不是 v-html），保留 pre-wrap 换行；
 // - chip 展示可读的 `@path`（引号语法只用于输入/存储，不在界面上暴露）。
 import { computed } from "vue";
-import { scanSessionMentions, splitMentionSegments } from "../fileMention";
+import {
+  attachmentDisplayName,
+  isPastedRef,
+  scanSessionMentions,
+  splitMentionSegments,
+} from "../fileMention";
 import { scanSkillTokens } from "../skillCommand";
 
 const props = defineProps({
@@ -14,6 +19,20 @@ const props = defineProps({
   // 用户消息的会话引用快照 [{session_id,title}]，用于渲染「会话：标题」chip。
   sessionRefs: { type: Array, default: () => [] },
 });
+
+const emit = defineEmits(["open-file"]);
+
+/** `@pasted/<session_id>/...` 渲染为附件卡片；其余 `@path` 仍是普通文件 chip。 */
+function decorateFileSegment(segment) {
+  if (!segment || segment.type !== "file" || !isPastedRef(segment.path)) {
+    return segment;
+  }
+  return {
+    ...segment,
+    pasted: true,
+    displayName: attachmentDisplayName(segment.path),
+  };
+}
 
 const sessionTitles = computed(() => {
   const map = new Map();
@@ -70,7 +89,7 @@ const segments = computed(() => {
   if (cursor < text.length) {
     result.push(...splitSessionSegments(text.slice(cursor)));
   }
-  return result;
+  return result.map(decorateFileSegment);
 });
 </script>
 
@@ -88,6 +107,25 @@ const segments = computed(() => {
         class="session-chip"
         :title="`会话：${segment.title}`"
       >会话：{{ segment.title }}</span>
+      <button
+        v-else-if="segment.type === 'file' && segment.pasted"
+        type="button"
+        class="attachment-card"
+        :title="segment.displayName"
+        @click="emit('open-file', { path: segment.path, title: segment.displayName })"
+      >
+        <span class="attachment-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18">
+            <path d="M6 3h8l4 4v14H6z" />
+            <path d="M14 3v4h4" />
+            <path d="M9 12h6M9 15h6M9 18h4" />
+          </svg>
+        </span>
+        <span class="attachment-meta">
+          <span class="attachment-name">{{ segment.displayName }}</span>
+          <span class="attachment-type">文档</span>
+        </span>
+      </button>
       <span v-else class="file-chip" :title="segment.path">@{{ segment.path }}</span>
     </template>
   </p>
@@ -140,5 +178,68 @@ const segments = computed(() => {
   font-weight: 600;
   line-height: 1.6;
   white-space: nowrap;
+}
+
+/* 粘贴附件卡片：文档图标 + 显示名 + 类型，点击打开预览抽屉。 */
+.attachment-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 3px 2px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #1f2329;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.attachment-card:hover {
+  background: #fff;
+}
+
+.attachment-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: var(--brand-600, #3370ff);
+}
+
+.attachment-icon svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.attachment-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.attachment-name {
+  max-width: 240px;
+  overflow: hidden;
+  color: #1f2329;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-type {
+  color: #8a919f;
+  font-size: 11px;
 }
 </style>

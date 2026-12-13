@@ -206,6 +206,9 @@ export const useWorkspaceStore = defineStore("workspace", {
     // 文件浏览器状态（同一时刻只展示一个工作区的一个目录）
     files: [],
     filesPath: "",
+    // 当前文件列表的会话作用域：粘贴附件（pasted/<session_id>/）需要带到
+    // 列表/下载/删除请求里；普通目录为空字符串。
+    filesSessionId: "",
     filesTruncated: false,
     filesUsage: null,
     filesLoading: false,
@@ -482,21 +485,27 @@ export const useWorkspaceStore = defineStore("workspace", {
     clearFiles() {
       this.files = [];
       this.filesPath = "";
+      this.filesSessionId = "";
       this.filesTruncated = false;
       this.filesUsage = null;
       this.filesError = "";
     },
 
-    async loadFiles(workspaceId, path = "") {
+    async loadFiles(workspaceId, path = "", sessionId = "") {
       if (!workspaceId) {
         this.clearFiles();
         return;
       }
+      const scopedSessionId =
+        typeof sessionId === "string" ? sessionId : "";
       this.filesLoading = true;
       this.filesError = "";
       this.filesPath = path || "";
+      this.filesSessionId = scopedSessionId;
       try {
-        const data = await listWorkspaceFiles(workspaceId, path || "");
+        const data = await listWorkspaceFiles(workspaceId, path || "", {
+          sessionId: scopedSessionId,
+        });
         // 期间切换了工作区：丢弃迟到结果
         if (workspaceId !== this.selectedWorkspaceId) return;
         const normalized = normalizeFiles(data, path);
@@ -517,13 +526,20 @@ export const useWorkspaceStore = defineStore("workspace", {
       }
     },
 
-    async uploadFiles(workspaceId, path, files) {
+    async uploadFiles(workspaceId, path, files, sessionId = "") {
       const list = Array.isArray(files) ? files.filter(Boolean) : [];
       if (!workspaceId || list.length === 0) return null;
+      const scopedSessionId =
+        typeof sessionId === "string" ? sessionId : "";
       this.uploading = true;
       try {
-        const data = await uploadWorkspaceFiles(workspaceId, path || "", list);
-        await this.loadFiles(workspaceId, path || "");
+        const data = await uploadWorkspaceFiles(
+          workspaceId,
+          path || "",
+          list,
+          { sessionId: scopedSessionId }
+        );
+        await this.loadFiles(workspaceId, path || "", scopedSessionId);
         // 文件/字节用量变化 → 静默刷新工作区计数（供删除确认弹窗展示）
         this.loadWorkspaces({ silent: true });
         return data;
@@ -532,15 +548,23 @@ export const useWorkspaceStore = defineStore("workspace", {
       }
     },
 
-    async deleteFile(workspaceId, path, recursive = false) {
-      const data = await deleteWorkspaceFileApi(workspaceId, path, recursive);
-      await this.loadFiles(workspaceId, this.filesPath);
+    async deleteFile(workspaceId, path, recursive = false, sessionId = null) {
+      const scopedSessionId =
+        typeof sessionId === "string" ? sessionId : this.filesSessionId;
+      const data = await deleteWorkspaceFileApi(workspaceId, path, recursive, {
+        sessionId: scopedSessionId,
+      });
+      await this.loadFiles(workspaceId, this.filesPath, scopedSessionId);
       this.loadWorkspaces({ silent: true });
       return data;
     },
 
-    async downloadFile(workspaceId, path, fallbackName = "") {
-      const { blob, filename } = await downloadWorkspaceFile(workspaceId, path);
+    async downloadFile(workspaceId, path, fallbackName = "", sessionId = null) {
+      const scopedSessionId =
+        typeof sessionId === "string" ? sessionId : this.filesSessionId;
+      const { blob, filename } = await downloadWorkspaceFile(workspaceId, path, {
+        sessionId: scopedSessionId,
+      });
       triggerDownload(blob, filename || fallbackName || path.split("/").pop());
       return true;
     },

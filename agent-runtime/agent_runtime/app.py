@@ -152,6 +152,7 @@ from .workspaces.errors import (
     WorkspaceServiceError,
 )
 from .workspaces.service import (
+    copy_pasted_attachments,
     create_workspace,
     delete_workspace,
     ensure_default_workspace,
@@ -425,6 +426,15 @@ async def get_current_user(
     return user
 
 
+def _is_uuid(value: str) -> bool:
+    """是否为规范 UUID 字符串（草稿会话 id / 粘贴附件目录使用）。"""
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError, AttributeError, TypeError:
+        return False
+    return str(parsed) == value.lower()
+
+
 def _http_error(status: int, code: str, message: str) -> NoReturn:
     raise HTTPException(status_code=status, detail={"code": code, "message": message})
 
@@ -501,6 +511,9 @@ class ChatBody(BaseModel):
     # 未提供时落库与展示都用 message。
     display_message: str | None = None
     session_id: str | None = None
+    # 新会话的草稿 id：客户端在粘贴附件时已用它作为 pasted/<id>/ 目录，
+    # 首次发送时后端用同一个 id 建会话，避免预创建空会话。
+    draft_session_id: str | None = None
     # 新会话可指定自己的工作区；缺省落到默认工作区。已有会话必须一致。
     workspace_id: str | None = None
     skill_ids: list[str] | None = None
@@ -538,6 +551,14 @@ class MoveSessionBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     workspace_id: str
+
+
+class PreCreateSessionBody(BaseModel):
+    """预创建空会话：可指定自己的工作区，缺省落到默认工作区。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    workspace_id: str | None = None
 
 
 class SessionTitleBody(BaseModel):
@@ -1655,14 +1676,39 @@ def create_app(
             else:
                 default = await ensure_default_workspace(user["id"], session)
                 workspace_id = default.id
-            session_id = await create_session(
-                user["id"],
-                agent.name,
-                workspace_id,
-                session=session,
-                web_search_enabled=bool(body.web_search),
-                web_search_provider=requested_provider,
-            )
+            draft_id = body.draft_session_id
+            if draft_id is not None:
+                if not _is_uuid(draft_id):
+                    _http_error(400, "invalid_session_id", "draft_session_id 必须是 UUID")
+                existing = await get_session_row(draft_id, session=session)
+                if existing is not None:
+                    # 允许客户端在网络重试时用同一草稿 id；会话必须属于同范围。
+                    if (
+                        existing["user_id"] != user["id"]
+                        or existing["kind"] != agent.name
+                        or existing["workspace_id"] != workspace_id
+                    ):
+                        _http_error(404, "not_found", "会话不存在")
+                    session_id = draft_id
+                else:
+                    session_id = await create_session(
+                        user["id"],
+                        agent.name,
+                        workspace_id,
+                        session=session,
+                        session_id=draft_id,
+                        web_search_enabled=bool(body.web_search),
+                        web_search_provider=requested_provider,
+                    )
+            else:
+                session_id = await create_session(
+                    user["id"],
+                    agent.name,
+                    workspace_id,
+                    session=session,
+                    web_search_enabled=bool(body.web_search),
+                    web_search_provider=requested_provider,
+                )
             if requested_skills is not None:
                 await set_session_skills(session, session_id, requested_skills)
             if requested_kbs is not None:
@@ -1774,6 +1820,18 @@ def create_app(
         )
 
         if body.file_refs:
+            # 粘贴附件按会话隔离：pasted/ 路径必须是当前会话目录下的文件。
+            # 在读取文件与创建 run 之前拒绝，避免注入其他会话内容或留下运行。
+            pasted_prefix = f"{workspace_files.PASTED_DIRNAME}/{session_id}/"
+            for ref in body.file_refs:
+                if ref.startswith(f"{workspace_files.PASTED_DIRNAME}/") and not ref.startswith(
+                    pasted_prefix
+                ):
+                    _http_error(
+                        400,
+                        "invalid_file_ref",
+                        "粘贴附件路径不属于当前会话",
+                    )
             _workspace_row, workspace_base = await _workspace_base(
                 session, session_row.workspace_id, user
             )
@@ -2809,6 +2867,49 @@ def create_app(
         )
         return row, base
 
+    async def _pasted_session_path(
+        session: AsyncSession,
+        workspace_id: str,
+        user: dict,
+        path: str,
+        session_id: str | None,
+        *,
+        allow_root: bool = False,
+    ) -> str | None:
+        """校验 ``pasted/`` 路径的会话归属，返回规范化后的相对路径。
+
+        非 ``pasted/`` 路径返回 None（保持原有文件 API 行为）。``pasted/`` 路径
+        缺少 ``session_id``、会话不属于当前用户/工作区、或路径前缀不是
+        ``pasted/<session_id>/`` 时统一 404，不泄漏文件是否存在。
+        ``allow_root=True`` 时允许把 ``pasted`` 解析为 ``pasted/<session_id>``
+        （目录列表入口）。
+        """
+        parts = await run_in_threadpool(workspace_files.pasted_path_parts, path)
+        if parts is None:
+            return None
+        if not session_id:
+            _http_error(404, "not_found", "粘贴附件不存在")
+        try:
+            workspace_files.validate_filename(session_id)
+        except WorkspacePathInvalid:
+            _http_error(404, "not_found", "粘贴附件不存在")
+        row = await get_session_row(session_id, session=session)
+        if row is not None:
+            if row["user_id"] != user["id"] or row["workspace_id"] != workspace_id:
+                _http_error(404, "not_found", "粘贴附件不存在")
+        elif not _is_uuid(session_id):
+            # 草稿会话 id 允许在会话创建前访问自己的 pasted/<id>/ 目录；
+            # 非 UUID 的未知 session_id 继续 404。
+            _http_error(404, "not_found", "粘贴附件不存在")
+        expected = [workspace_files.PASTED_DIRNAME, session_id]
+        if allow_root and parts == expected[:1]:
+            effective = expected
+        elif len(parts) >= 2 and parts[:2] == expected:
+            effective = parts
+        else:
+            _http_error(404, "not_found", "粘贴附件不存在")
+        return "/".join(effective)
+
     async def _workspace_sessions_payload(
         session: AsyncSession, workspace_id: str, limit: int, offset: int
     ) -> list[dict[str, Any]]:
@@ -2927,14 +3028,33 @@ def create_app(
     async def workspace_files_list(
         workspace_id: str,
         path: str = Query(default=""),
+        session_id: str | None = Query(default=None),
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
         _row, base = await _workspace_base(session, workspace_id, user)
-        entries, truncated = await run_in_threadpool(workspace_files.list_directory, base, path)
+        # pasted/ 目录只能按当前会话查看；普通根目录列表隐藏整个 pasted/。
+        effective = await _pasted_session_path(
+            session, workspace_id, user, path, session_id, allow_root=True
+        )
+        list_path = effective if effective is not None else path
+        try:
+            entries, truncated = await run_in_threadpool(
+                workspace_files.list_directory, base, list_path
+            )
+        except WorkspacePathInvalid:
+            # 当前会话还没有粘贴附件时目录尚未创建：返回空列表而不是 400，
+            # 让「粘贴附件」入口显示空状态。
+            if effective is None:
+                raise
+            entries, truncated = [], False
+        if effective is None and (path or "").strip() in ("", "."):
+            entries = [
+                entry for entry in entries if entry["name"] != workspace_files.PASTED_DIRNAME
+            ]
         bytes_used, file_count = await run_in_threadpool(workspace_files.usage, base)
         return {
-            "path": path or ".",
+            "path": list_path or ".",
             "entries": entries,
             "truncated": truncated,
             "usage": {"bytes": bytes_used, "files": file_count},
@@ -2944,12 +3064,17 @@ def create_app(
     async def workspace_files_upload(
         workspace_id: str,
         path: str = Query(default=""),
+        session_id: str | None = Query(default=None),
         files: list[UploadFile] = File(...),
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
         row, base = await _workspace_base(session, workspace_id, user)
-        target_dir = await run_in_threadpool(workspace_files.resolve_relative, base, path)
+        effective = await _pasted_session_path(session, workspace_id, user, path, session_id)
+        pasted_scope = effective is not None
+        target_dir = await run_in_threadpool(
+            workspace_files.resolve_relative, base, effective if pasted_scope else path
+        )
         if target_dir.exists() and not target_dir.is_dir():
             raise WorkspacePathInvalid(f"不是目录: {path or '/'}")
         await run_in_threadpool(target_dir.mkdir, parents=True, exist_ok=True)
@@ -2962,6 +3087,9 @@ def create_app(
                 target = await run_in_threadpool(workspace_files.resolve_relative, target_dir, name)
                 if target.exists() and target.is_dir():
                     raise WorkspacePathInvalid(f"目标是目录，不能覆盖: {name}")
+                if pasted_scope and target.exists():
+                    # 粘贴附件按会话隔离，同名文件必须换名上传，不能覆盖。
+                    _http_error(409, "file_exists", f"文件已存在: {name}")
                 fd, temp_name = await run_in_threadpool(
                     workspace_files.make_temp_upload, target_dir
                 )
@@ -3034,11 +3162,15 @@ def create_app(
     async def workspace_files_download(
         workspace_id: str,
         path: str = Query(...),
+        session_id: str | None = Query(default=None),
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
         _row, base = await _workspace_base(session, workspace_id, user)
-        target = await run_in_threadpool(workspace_files.resolve_relative, base, path)
+        effective = await _pasted_session_path(session, workspace_id, user, path, session_id)
+        target = await run_in_threadpool(
+            workspace_files.resolve_relative, base, effective if effective is not None else path
+        )
         if not target.exists() or not target.is_file():
             raise WorkspacePathInvalid(f"文件不存在: {path}")
         # 统一按附件下载并禁止 MIME 嗅探，避免内联渲染 HTML。
@@ -3054,12 +3186,44 @@ def create_app(
         workspace_id: str,
         path: str = Query(...),
         recursive: bool = Query(default=False),
+        session_id: str | None = Query(default=None),
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
         _row, base = await _workspace_base(session, workspace_id, user)
-        await run_in_threadpool(workspace_files.delete_target, base, path, recursive=recursive)
-        return {"deleted": path}
+        effective = await _pasted_session_path(session, workspace_id, user, path, session_id)
+        delete_path = effective if effective is not None else path
+        await run_in_threadpool(
+            workspace_files.delete_target, base, delete_path, recursive=recursive
+        )
+        return {"deleted": delete_path}
+
+    @app.post("/api/agents/{agent_name}/chat/sessions")
+    async def agent_session_precreate(
+        agent_name: str,
+        body: PreCreateSessionBody | None = None,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """预创建空会话：不创建消息或运行，供粘贴附件前拿到 session_id。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        requested = body.workspace_id if body is not None else None
+        if requested is not None:
+            target = await get_owned_workspace(session, requested, user["id"])
+            if target is None:
+                _http_error(404, "workspace_not_found", "工作区不存在")
+            workspace_id = target.id
+        else:
+            default = await ensure_default_workspace(user["id"], session)
+            workspace_id = default.id
+        session_id = await create_session(user["id"], agent.name, workspace_id, session=session)
+        return {
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+            "agent": agent.name,
+        }
 
     @app.get("/api/agents/{agent_name}/chat/{session_id}")
     async def agent_session_metadata(
@@ -3141,6 +3305,20 @@ def create_app(
         chat_row = await session.get(ChatSession, session_id)
         if chat_row is None:
             _http_error(404, "not_found", "会话不存在")
+        # 先复制粘贴附件目录，再更新归属；复制失败时整个移动失败，会话仍留在
+        # 原工作区（不提交 DB 变更），目标工作区也不会留下半迁移目录。
+        if chat_row.workspace_id != target.id:
+            try:
+                await run_in_threadpool(
+                    copy_pasted_attachments,
+                    settings.workspace_root,
+                    user["id"],
+                    chat_row.workspace_id,
+                    target.id,
+                    session_id,
+                )
+            except WorkspacePathInvalid as exc:
+                _http_error(500, "workspace_move_failed", str(exc))
         chat_row.workspace_id = target.id
         await session.commit()
         return {

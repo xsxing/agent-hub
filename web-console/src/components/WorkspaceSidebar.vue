@@ -54,9 +54,19 @@ const isDefaultSelected = computed(
 );
 const visibleSessions = computed(() => {
   const list = Array.isArray(props.sessions) ? props.sessions : [];
-  if (showAll.value) return list;
-  const agent = typeof props.agent === "string" ? props.agent : "";
-  return agent ? list.filter((session) => session.agent === agent) : list;
+  const scoped = showAll.value
+    ? list
+    : (() => {
+        const agent = typeof props.agent === "string" ? props.agent : "";
+        return agent ? list.filter((session) => session.agent === agent) : list;
+      })();
+  // 没有消息的空会话（预创建/草稿遗留）默认不展示；当前会话始终保留。
+  return scoped.filter(
+    (session) =>
+      session.sessionId === props.activeSessionId ||
+      typeof session.messageCount !== "number" ||
+      session.messageCount > 0
+  );
 });
 const emptyLabel = computed(() =>
   showAll.value ? "当前工作区还没有会话" : "当前 agent 还没有会话"
@@ -402,15 +412,7 @@ function onRename(session, event) {
       </div>
       <div v-else-if="visibleSessions.length === 0" class="ws-empty">
         <div class="ws-empty-icon" aria-hidden="true">✦</div>
-        <p>{{ emptyLabel }}</p>
-        <button
-          type="button"
-          class="btn btn-primary btn-sm"
-          :disabled="!selectedId || busy"
-          @click="onNewSession"
-        >
-          新建会话
-        </button>
+        <p>{{ emptyLabel }}，点击上方「+ 新建会话」开始。</p>
       </div>
 
       <ul v-else class="ws-session-list">

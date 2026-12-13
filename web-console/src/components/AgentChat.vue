@@ -12,10 +12,13 @@ import UsagePanel from "./UsagePanel.vue";
 import SkillCommandMenu from "./SkillCommandMenu.vue";
 import FileReferencePicker from "./FileReferencePicker.vue";
 import SuggestedActions from "./SuggestedActions.vue";
+import FilePreviewDrawer from "./FilePreviewDrawer.vue";
+import ComposerAttachments from "./ComposerAttachments.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
-import { extractSessionRefs } from "../fileMention";
+import { usePasteAttachment } from "../composables/usePasteAttachment";
+import { extractSessionRefs, pastedSessionId } from "../fileMention";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import {
   matchApprovalCheckpoint,
@@ -46,6 +49,8 @@ const workspaceStore = useWorkspaceStore();
 const draft = ref("");
 const draftInput = ref(null);
 const pendingFileRefs = ref([]);
+// 粘贴附件的草稿会话 id；首次发送时作为 draft_session_id 交给后端建会话。
+const pasteDraftSessionId = ref("");
 // 仅用于界面/落库展示的原始输入（含 `/skill-name`）；请求正文仍是剥离后的消息。
 const pendingDisplayMessage = ref("");
 const listEl = ref(null);
@@ -114,6 +119,8 @@ function buildMessageExtra(sid) {
     workspace_id: workspaceStore.selectedWorkspaceId,
     // 本轮消息中 `@path` 提取出的工作区相对路径（design.md D1）
     file_refs: pendingFileRefs.value,
+    // 新会话的附件草稿 id：后端用它创建会话，避免预创建空会话。
+    draft_session_id: sid ? undefined : pasteDraftSessionId.value,
     // 本轮消息中 `@session:<id>` 提取出的会话引用。
     session_refs: extractSessionRefs(pendingDisplayMessage.value),
     // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
@@ -170,6 +177,49 @@ const {
   restoreCheckpoint,
 } = conversation;
 
+// 大段文本粘贴 → pasted/<session_id>/ 附件；无会话时先预创建会话。
+const {
+  pending: pastePending,
+  error: pasteError,
+  attachments: pasteAttachments,
+  draftSessionId: pasteDraftSessionIdSource,
+  handlePaste,
+  removeAttachment: removePasteAttachment,
+  clearAttachments: clearPasteAttachments,
+  reset: resetPasteAttachments,
+  buildDisplayMessage: buildPasteDisplayMessage,
+} = usePasteAttachment({
+  agent: props.agent,
+  workspaceId: () => workspaceStore.selectedWorkspaceId,
+  sessionId,
+});
+
+watch(
+  () => pasteDraftSessionIdSource.value,
+  (value) => {
+    pasteDraftSessionId.value = value || "";
+  },
+  { immediate: true }
+);
+
+// 附件预览抽屉：点击消息中的 `@pasted/...` 卡片打开。
+const filePreview = ref({ open: false, path: "", title: "", sessionId: "" });
+
+function openFile(payload = {}) {
+  const path = typeof payload.path === "string" ? payload.path : "";
+  if (!path) return;
+  filePreview.value = {
+    open: true,
+    path,
+    title: typeof payload.title === "string" ? payload.title : "",
+    sessionId: pastedSessionId(path) || sessionId.value,
+  };
+}
+
+function closeFilePreview() {
+  filePreview.value = { ...filePreview.value, open: false };
+}
+
 // 工作区壳层：会话列表与 ?workspace=&session= 恢复（不做旧 localStorage 兼容）
 const shell = useWorkspaceShell({ agent: props.agent, conversation });
 const {
@@ -178,6 +228,28 @@ const {
   newSession: startWorkspaceSession,
   refreshSessions,
 } = shell;
+
+/** 清空输入框、附件与草稿 id；新建会话和切换会话时复用。 */
+function resetComposer() {
+  draft.value = "";
+  pendingFileRefs.value = [];
+  pendingDisplayMessage.value = "";
+  pasteDraftSessionId.value = "";
+  resetPasteAttachments();
+  nextTick(() => {
+    if (draftInput.value && typeof draftInput.value.focus === "function") {
+      draftInput.value.focus();
+    }
+  });
+}
+
+/** 侧栏「新建会话」：即使当前 URL 已经没有 session，也要清空本地草稿。 */
+function newSession() {
+  startWorkspaceSession();
+  resetComposer();
+}
+
+defineExpose({ newSession });
 
 const showCheckpoints = ref(false);
 
@@ -380,7 +452,9 @@ async function onSuggested(action) {
 
 async function submit() {
   const text = draft.value;
-  if (!text.trim() || busy.value) return;
+  const hasAttachments = pasteAttachments.value.length > 0;
+  // 粘贴附件上传中不允许发送；只有附件、没有文字时也允许发送。
+  if ((!text.trim() && !hasAttachments) || busy.value || pastePending.value) return;
   // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
   // （已有会话由后端按会话所属工作区校验，侧栏故障时仍可继续对话）
   if (!sessionId.value && !workspaceStore.selectedWorkspaceId) {
@@ -394,14 +468,21 @@ async function submit() {
     return;
   }
   skillHint.value = "";
-  // 先记录本轮引用与展示文本再清空草稿（buildMessageExtra 在发送时读取）。
-  // 原始输入用于消息气泡（技能/文件/会话引用 chip）；请求正文仍用 result.message。
-  pendingDisplayMessage.value = text.trim();
-  pendingFileRefs.value = extractRefs(draft.value);
+  // 附件不写入草稿：展示文本由附件标记 + 用户问题组成，输入框只保留问题。
+  const bodyText = text.trim();
+  pendingDisplayMessage.value = buildPasteDisplayMessage(bodyText);
+  pendingFileRefs.value = [
+    ...new Set([
+      ...extractRefs(draft.value),
+      ...pasteAttachments.value.map((item) => item.path),
+    ]),
+  ];
   closePicker();
   draft.value = "";
+  const modelMessage =
+    result.message || (hasAttachments ? "请查看附件。" : "");
   try {
-    await sendUserMessage(result.message, {
+    await sendUserMessage(modelMessage, {
       displayText: pendingDisplayMessage.value,
       skills: selectedSkills.value,
       sessionRefs: sessionRefsFromDisplay(pendingDisplayMessage.value),
@@ -409,6 +490,7 @@ async function submit() {
   } finally {
     pendingFileRefs.value = [];
     pendingDisplayMessage.value = "";
+    clearPasteAttachments();
   }
   refreshSessions();
 }
@@ -489,6 +571,7 @@ async function submit() {
           :skill-names="skillNames"
           :session-refs="m.sessionRefs"
           :turn-skills="m.turnSkills"
+          @open-file="openFile"
         />
         <ActionStep
           v-for="cp in toolStepsForMessage(checkpoints, m.id)"
@@ -522,6 +605,10 @@ async function submit() {
       <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
     </div>
 
+    <div v-if="pasteError" class="error-bar" role="alert">{{ pasteError }}</div>
+    <div v-if="pastePending" class="paste-pending" role="status">
+      正在上传粘贴附件…
+    </div>
     <div v-if="errorMessage" class="error-bar" role="alert">{{ errorMessage }}</div>
 
     <SuggestedActions
@@ -535,6 +622,11 @@ async function submit() {
       :open="menuOpen"
       :skills="filteredSkills"
       @select="selectSkill"
+    />
+
+    <ComposerAttachments
+      :attachments="pasteAttachments"
+      @remove="removePasteAttachment"
     />
 
     <footer class="composer">
@@ -556,6 +648,7 @@ async function submit() {
         :disabled="busy"
         @input="handleInput"
         @keydown="onKeydown"
+        @paste="handlePaste"
       ></textarea>
       <button
         v-if="sending"
@@ -568,10 +661,10 @@ async function submit() {
       <button
         type="button"
         class="btn btn-primary btn-send"
-        :disabled="busy || !draft.trim()"
+        :disabled="busy || pastePending || (!draft.trim() && !pasteAttachments.length)"
         @click="submit"
       >
-        {{ sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
+        {{ pastePending ? "上传中…" : sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
       </button>
     </footer>
 
@@ -593,6 +686,15 @@ async function submit() {
         @restore="restoreCheckpoint"
       />
     </aside>
+
+    <FilePreviewDrawer
+      :open="filePreview.open"
+      :workspace-id="workspaceStore.selectedWorkspaceId"
+      :session-id="filePreview.sessionId"
+      :path="filePreview.path"
+      :title="filePreview.title"
+      @close="closeFilePreview"
+    />
   </main>
 </template>
 
@@ -846,5 +948,15 @@ async function submit() {
 
 .tool-status {
   color: var(--brand-600);
+}
+
+.paste-pending {
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--brand-100);
+  border-radius: 10px;
+  background: var(--brand-50);
+  color: var(--brand-600);
+  font-size: 13px;
 }
 </style>

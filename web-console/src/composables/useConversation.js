@@ -1057,6 +1057,22 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     clear();
   }
 
+  /**
+   * 采用预创建会话（粘贴附件前尚无当前会话时调用）。
+   * 只在当前没有会话时生效：已有的会话不会被覆盖；session id 变化后
+   * 工作区壳层的 watch 会同步 ?session= 并刷新侧栏，沿用现有流程。
+   */
+  function adoptSession(id) {
+    const sid = typeof id === "string" ? id : "";
+    if (!sid || sessionId.value) return;
+    // 使任何迟到的历史/发送结果作废（与 loadSession 的代次语义一致）
+    generation += 1;
+    discardActiveStream();
+    sessionId.value = sid;
+    errorMessage.value = "";
+    suggestedActions.value = [];
+  }
+
   return {
     messages,
     sessionId,
@@ -1077,6 +1093,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     usageLoading,
     usageError,
     loadSession,
+    adoptSession,
     sendUserMessage,
     cancelStream,
     startNew,

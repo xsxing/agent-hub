@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
+import shutil
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -28,9 +30,17 @@ from .errors import (
     WorkspaceNameConflict,
     WorkspaceNameInvalid,
     WorkspaceNotFound,
+    WorkspacePathInvalid,
     WorkspaceServiceError,
 )
-from .files import remove_workspace_dir, usage, validate_workspace_id, workspace_path
+from .files import (
+    PASTED_DIRNAME,
+    remove_workspace_dir,
+    usage,
+    validate_filename,
+    validate_workspace_id,
+    workspace_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +145,7 @@ async def get_owned_workspace(
     """按 id 与所有者查工作区；不存在或跨用户统一返回 None。"""
     try:
         validate_workspace_id(workspace_id)
-    except (WorkspaceServiceError, ValueError):
+    except WorkspaceServiceError, ValueError:
         return None
     stmt = select(Workspace).where(Workspace.id == workspace_id, Workspace.user_id == user_id)
     return (await session.scalars(stmt)).first()
@@ -221,6 +231,64 @@ async def rename_workspace(
             raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}") from None
         raise
     return workspace_dict(row)
+
+
+def copy_pasted_attachments(
+    root: str | Path,
+    user_id: int,
+    source_workspace_id: str,
+    target_workspace_id: str,
+    session_id: str,
+) -> bool:
+    """把 ``pasted/<session_id>/`` 从源工作区复制到目标工作区。
+
+    路径保持不变，消息历史中的 ``@pasted/<session_id>/...`` 无需重写。
+    没有附件目录时返回 False（移动行为不变）。复制先落到目标工作区的临时
+    目录，成功后才原子替换目标目录；任何失败都清理临时目录并抛错，避免
+    留下半迁移状态。
+    """
+    validate_filename(session_id)
+    source_base = workspace_path(root, user_id, source_workspace_id)
+    target_base = workspace_path(root, user_id, target_workspace_id)
+    source = source_base / PASTED_DIRNAME / session_id
+    if not source.exists():
+        return False
+    if source.is_symlink() or not source.is_dir():
+        raise WorkspacePathInvalid(f"粘贴附件目录不合法: {session_id}")
+
+    target_parent = target_base / PASTED_DIRNAME
+    target = target_parent / session_id
+    token = uuid.uuid4().hex
+    temp = target_parent / f".paste-move-{token}"
+    backup: Path | None = None
+    try:
+        target_parent.mkdir(parents=True, exist_ok=True)
+        # symlinks=True：复制链接本身，不跟随到工作区外读取内容。
+        shutil.copytree(source, temp, symlinks=True)
+        if target.exists() or target.is_symlink():
+            backup = target_parent / f".paste-move-old-{token}"
+            os.replace(target, backup)
+        try:
+            os.replace(temp, target)
+        except Exception:
+            # 恢复被替换的旧目录，保证目标工作区回到复制前状态。
+            if backup is not None and not target.exists() and not target.is_symlink():
+                try:
+                    os.replace(backup, target)
+                    backup = None
+                except OSError:
+                    logger.error("恢复粘贴附件旧目录失败，保留备份: %s", backup)
+            raise
+    except WorkspacePathInvalid:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 统一转成可读业务错误
+        shutil.rmtree(temp, ignore_errors=True)
+        raise WorkspacePathInvalid(f"复制粘贴附件失败: {exc}") from exc
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+        if backup is not None and target.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+    return True
 
 
 async def _delete_threads(

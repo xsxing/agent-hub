@@ -17,6 +17,8 @@ import { sessionRoute } from "../composables/useWorkspaceShell";
 const route = useRoute();
 const router = useRouter();
 const store = useWorkspaceStore();
+// 子组件暴露 newSession()：即使 URL 已经无 session，也要清空输入框与附件。
+const chatRef = ref(null);
 
 const {
   actionError,
@@ -77,6 +79,10 @@ async function onSelectWorkspace(id) {
 }
 
 function onNewSession() {
+  if (chatRef.value && typeof chatRef.value.newSession === "function") {
+    chatRef.value.newSession();
+    return;
+  }
   store.syncUrl("");
 }
 
@@ -251,6 +257,7 @@ onMounted(() => {
     <div v-else-if="agents.length === 0" class="hint">暂无可用 agent。</div>
     <AgentChat
       v-else-if="selected"
+      ref="chatRef"
       :key="selected"
       :agent="selected"
       :title="currentTitle()"
@@ -264,6 +271,7 @@ onMounted(() => {
     :open="filesOpen"
     :workspace-id="store.selectedWorkspaceId"
     :workspace-name="store.selectedWorkspace ? store.selectedWorkspace.name : ''"
+    :session-id="activeSessionId"
     @close="closeFiles"
   />
   <WorkspaceDeleteDialog

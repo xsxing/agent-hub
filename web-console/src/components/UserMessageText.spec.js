@@ -205,4 +205,66 @@ describe("UserMessageText", () => {
     expect(wrapper.find(".user-message-text").exists()).toBe(true);
     expect(wrapper.text()).toContain("第一行\n第二行");
   });
+
+  it("renders a pasted attachment as a document card, not a file chip", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text: '请参考 @"pasted/s-1/浏览器粘贴测试.md" 总结',
+      },
+    });
+
+    const card = wrapper.find(".attachment-card");
+    expect(card.exists()).toBe(true);
+    expect(card.text()).toContain("浏览器粘贴测试");
+    expect(card.text()).toContain("文档");
+    expect(card.attributes("title")).toBe("浏览器粘贴测试");
+    expect(wrapper.find(".file-chip").exists()).toBe(false);
+    expect(wrapper.text()).toContain("请参考");
+    expect(wrapper.text()).toContain("总结");
+  });
+
+  it("emits open-file with the path and display name when clicked", async () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text: '参考 @"pasted/s-1/粘贴的文本 (2).txt"',
+      },
+    });
+
+    await wrapper.find(".attachment-card").trigger("click");
+
+    expect(wrapper.emitted("open-file")).toEqual([
+      [
+        {
+          path: "pasted/s-1/粘贴的文本 (2).txt",
+          title: "粘贴的文本 (2)",
+        },
+      ],
+    ]);
+  });
+
+  it("renders multiple attachments as independent cards", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text:
+          '对比 @"pasted/s-1/粘贴的 Markdown (1).md" 和 @"pasted/s-1/粘贴的文本 (2).txt"',
+      },
+    });
+
+    const cards = wrapper.findAll(".attachment-card");
+    expect(cards).toHaveLength(2);
+    expect(cards[0].text()).toContain("粘贴的 Markdown (1)");
+    expect(cards[1].text()).toContain("粘贴的文本 (2)");
+  });
+
+  it("keeps ordinary @paths as file chips next to attachment cards", () => {
+    const wrapper = mount(UserMessageText, {
+      props: {
+        text:
+          '参考 @docs/spec.md 和 @"pasted/s-1/粘贴的 Markdown (1).md"',
+      },
+    });
+
+    expect(wrapper.find(".file-chip").text()).toBe("@docs/spec.md");
+    expect(wrapper.find(".attachment-card").exists()).toBe(true);
+  });
 });

@@ -82,37 +82,61 @@ export function getSessionMeta(agent, sessionId) {
 
 // —— 工作区文件 ——
 
-/** GET /api/workspaces/{id}/files?path= → {entries, truncated, usage} */
-export function listWorkspaceFiles(id, path = "") {
+/** 读取可选的 session 作用域（粘贴附件位于 pasted/<session_id>/）。 */
+function sessionIdOf(options) {
+  if (!options) return "";
+  if (typeof options === "string") return options;
+  return typeof options.sessionId === "string" ? options.sessionId : "";
+}
+
+/**
+ * GET /api/workspaces/{id}/files?path=&session_id= → {entries, truncated, usage}
+ * 访问 `pasted/` 路径时必须带 `sessionId`；普通列表不传。
+ */
+export function listWorkspaceFiles(id, path = "", options = {}) {
   return request(
-    `/api/workspaces/${enc(id)}/files${buildQuery({ path })}`
+    `/api/workspaces/${enc(id)}/files${buildQuery({
+      path,
+      session_id: sessionIdOf(options),
+    })}`
   );
 }
 
 /**
- * POST /api/workspaces/{id}/files?path= （multipart，多文件）
+ * POST /api/workspaces/{id}/files?path=&session_id= （multipart，多文件）
  * 字段名使用 `files`（与知识库多文件上传保持一致）。
+ * 上传到 `pasted/<session_id>/` 时必须带 `sessionId`。
  */
-export function uploadWorkspaceFiles(id, path, files) {
+export function uploadWorkspaceFiles(id, path, files, options = {}) {
   const form = new FormData();
   for (const file of files) form.append("files", file);
   return requestForm(
-    `/api/workspaces/${enc(id)}/files${buildQuery({ path })}`,
+    `/api/workspaces/${enc(id)}/files${buildQuery({
+      path,
+      session_id: sessionIdOf(options),
+    })}`,
     form
   );
 }
 
-/** GET /api/workspaces/{id}/files/content?path= → {blob, filename} */
-export function downloadWorkspaceFile(id, path) {
+/** GET /api/workspaces/{id}/files/content?path=&session_id= → {blob, filename} */
+export function downloadWorkspaceFile(id, path, options = {}) {
   return requestBlob(
-    `/api/workspaces/${enc(id)}/files/content${buildQuery({ path })}`
+    `/api/workspaces/${enc(id)}/files/content${buildQuery({
+      path,
+      session_id: sessionIdOf(options),
+    })}`
   );
 }
 
-/** DELETE /api/workspaces/{id}/files?path=&recursive= */
-export function deleteWorkspaceFile(id, path, recursive = false) {
+/** DELETE /api/workspaces/{id}/files?path=&recursive=&session_id= */
+export function deleteWorkspaceFile(id, path, recursive = false, options = {}) {
   return request(
-    `/api/workspaces/${enc(id)}/files${buildQuery({ path, recursive: recursive ? "true" : "" })}`,
+    `/api/workspaces/${enc(id)}/files${buildQuery({
+      path,
+      recursive: recursive ? "true" : "",
+      session_id: sessionIdOf(options),
+    })}`,
     { method: "DELETE" }
   );
 }

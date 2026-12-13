@@ -23,6 +23,8 @@ from ..framework.workspace import WorkspacePathError, _validate_relative
 from .errors import WorkspacePathInvalid, WorkspaceQuotaExceeded
 
 WORKSPACES_DIRNAME = "workspaces"
+# 粘贴附件目录：按会话隔离，路径为 ``pasted/<session_id>/<file>``。
+PASTED_DIRNAME = "pasted"
 # 目录列表上限：超过时返回前 limit 项并标记 truncated（design D4）。
 DEFAULT_LIST_LIMIT = 500
 # 上传流式读取的块大小：不把整个文件读进内存。
@@ -162,6 +164,23 @@ def resolve_relative(base: Path, relative: str | Path | None) -> Path:
     if not _is_within(candidate, base):
         raise WorkspacePathInvalid(f"路径越界，拒绝访问: {relative}")
     return candidate
+
+
+def pasted_path_parts(relative: str | Path | None) -> list[str] | None:
+    """返回 ``pasted/`` 路径的分量；不在 ``pasted/`` 下返回 None。
+
+    仅做路径规范化与越界字符校验，不做会话归属判断。``pasted`` 本身、
+    ``pasted/<session_id>`` 与更深层路径都会返回完整分量列表，调用方据此
+    校验会话前缀。
+    """
+    try:
+        path = _validate_relative(relative or "")
+    except WorkspacePathError as exc:
+        raise WorkspacePathInvalid(str(exc)) from exc
+    parts = list(path.parts)
+    if parts and parts[0] == PASTED_DIRNAME:
+        return parts
+    return None
 
 
 def usage(base: Path) -> tuple[int, int]:
@@ -333,7 +352,7 @@ def display_relative(base: Path, path: Path) -> str:
     """把工作区内的真实路径转为 POSIX 相对路径（越界抛错）。"""
     try:
         relative = path.resolve(strict=False).relative_to(base)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise WorkspacePathInvalid(f"路径不在工作区内: {path}") from None
     text = relative.as_posix()
     return text or "."

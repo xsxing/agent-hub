@@ -8,6 +8,7 @@
 // - 绝对定位在输入框上方，自身滚动，不占用 composer 布局、不阻塞输入。
 import { computed, ref, watch } from "vue";
 import { listWorkspaceFiles } from "../api/workspaces";
+import { isPastedRef } from "../fileMention";
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -128,10 +129,15 @@ const normalizedQuery = computed(() =>
   props.query.replace(/^"/, "").trim().toLowerCase()
 );
 
+// 粘贴附件（pasted/）不在 `@` 选择器里暴露：入口统一走工作区文件的「粘贴附件」。
+const visibleEntries = computed(() =>
+  entries.value.filter((entry) => !isPastedRef(entry.path))
+);
+
 const filteredEntries = computed(() => {
   const query = normalizedQuery.value;
-  if (!query) return entries.value;
-  return entries.value.filter(
+  if (!query) return visibleEntries.value;
+  return visibleEntries.value.filter(
     (entry) =>
       entry.name.toLowerCase().includes(query) ||
       entry.path.toLowerCase().includes(query)
@@ -267,7 +273,7 @@ function pickSession(session) {
           <span>{{ error }}</span>
           <button type="button" class="retry" @click="reload">重试</button>
         </div>
-        <div v-else-if="entries.length === 0" class="picker-hint">
+        <div v-else-if="visibleEntries.length === 0" class="picker-hint">
           此目录为空。
         </div>
         <div v-else-if="filteredEntries.length === 0" class="picker-hint">
@@ -343,7 +349,7 @@ function pickSession(session) {
       <span class="count">
         {{ filteredEntries.length }} 项
         <template v-if="normalizedQuery">
-          / 共 {{ entries.length }} 项
+          / 共 {{ visibleEntries.length }} 项
         </template>
       </span>
       <button
