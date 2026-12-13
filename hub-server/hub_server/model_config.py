@@ -209,7 +209,7 @@ def decrypt_api_key(cipher_text: str | None) -> str:
         return ""
     try:
         return _fernet().decrypt(cipher_text.encode("ascii")).decode("utf-8")
-    except (InvalidToken, ValueError):
+    except InvalidToken, ValueError:
         logger.warning("模型配置的 api_key 解密失败（JWT_SECRET 可能已轮换），请重新保存配置")
         return ""
 

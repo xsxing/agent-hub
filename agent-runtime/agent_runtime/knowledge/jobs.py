@@ -226,7 +226,9 @@ async def get_job(session: AsyncSession, job_id: str, user: dict) -> dict:
     return job_payload(row[0], row[1], row[2])
 
 
-async def _require_write(session: AsyncSession, job_id: str, user: dict):
+async def _require_write(
+    session: AsyncSession, job_id: str, user: dict
+) -> tuple[KbJob, KnowledgeBase, KbDocument]:
     row = (
         await session.execute(
             _select_rows(KbJob, KnowledgeBase, KbDocument).where(KbJob.id == job_id)
@@ -236,7 +238,7 @@ async def _require_write(session: AsyncSession, job_id: str, user: dict):
         raise KnowledgeError("任务不存在", 404, "not_found")
     if not can_write(row[1], user):
         raise KnowledgeError("无权操作该任务", 403, "forbidden")
-    return row
+    return row[0], row[1], row[2]
 
 
 async def retry_job(session: AsyncSession, job_id: str, user: dict) -> dict:

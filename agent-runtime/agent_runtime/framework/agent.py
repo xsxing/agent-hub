@@ -18,7 +18,7 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, TypedDict, cast
 
 from langchain_core.messages import (
     AIMessage,
@@ -27,6 +27,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
@@ -954,7 +955,7 @@ def _resolve_checkpointer(ctx: ToolContext, checkpointer: Any | None) -> Any | N
     return (ctx.app_config or {}).get("LANGGRAPH_CHECKPOINTER")
 
 
-def _run_config(runtime: _GraphRuntime, thread_id: str) -> dict[str, Any]:
+def _run_config(runtime: _GraphRuntime, thread_id: str) -> RunnableConfig:
     return {
         "configurable": {"thread_id": thread_id},
         # 一次工具调用一个 super-step；预留足够余量避免图递归上限误伤。
@@ -1074,15 +1075,22 @@ async def run(
         saver = _resolve_checkpointer(ctx, checkpointer)
         effective_thread = thread_id or (ctx.extra or {}).get("langgraph_thread_id") or run_id
         graph = _compile_graph(runtime, saver)
-        start_state = input_state if input_state is not None else _initial_state(messages, runtime)
-        state = await graph.ainvoke(start_state, _run_config(runtime, effective_thread))
+        start_state = (
+            cast(AgentGraphState, input_state)
+            if input_state is not None
+            else _initial_state(messages, runtime)
+        )
+        state = cast(
+            AgentGraphState,
+            await graph.ainvoke(start_state, _run_config(runtime, effective_thread)),
+        )
         interrupts = _extract_interrupts(state)
         if interrupts:
             raise AgentInterrupted(
                 run_id=run_id,
                 session_id=ctx.session_id,
                 interrupts=interrupts,
-                state=state,
+                state=cast(dict[str, Any], state),
                 events=runtime.events,
                 thread_id=effective_thread,
             )
@@ -1117,7 +1125,9 @@ async def resume(
     saver = _resolve_checkpointer(ctx, checkpointer)
     if saver is None:
         raise RuntimeError("恢复 agent 运行需要 LangGraph checkpointer")
-    effective_thread = thread_id or (ctx.extra or {}).get("langgraph_thread_id") or run_id
+    effective_thread = cast(
+        str, thread_id or (ctx.extra or {}).get("langgraph_thread_id") or run_id
+    )
     if not effective_thread:
         raise RuntimeError("恢复 agent 运行需要 thread_id 或 run_id")
     run_id = run_id or effective_thread
@@ -1135,9 +1145,12 @@ async def resume(
     try:
         await _prepare_runtime(runtime)
         graph = _compile_graph(runtime, saver)
-        state = await graph.ainvoke(
-            Command(resume=resume_value),
-            _run_config(runtime, effective_thread),
+        state = cast(
+            AgentGraphState,
+            await graph.ainvoke(
+                Command(resume=resume_value),
+                _run_config(runtime, effective_thread),
+            ),
         )
         interrupts = _extract_interrupts(state)
         if interrupts:
@@ -1145,7 +1158,7 @@ async def resume(
                 run_id=run_id,
                 session_id=ctx.session_id,
                 interrupts=interrupts,
-                state=state,
+                state=cast(dict[str, Any], state),
                 events=runtime.events,
                 thread_id=effective_thread,
             )

@@ -62,7 +62,7 @@ def verify_asset_token(token: str, key: str) -> dict[str, Any]:
         body_bytes = _b64url_decode(body)
         sig_bytes = _b64url_decode(sig)
         payload = json.loads(body_bytes)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError, UnicodeDecodeError:
         raise AssetTokenError("malformed") from None
     if not isinstance(payload, dict):
         raise AssetTokenError("malformed")

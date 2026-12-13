@@ -760,7 +760,7 @@ def create_app(
         finally:
             if sweeper is not None:
                 await sweeper.stop()
-            tasks = list(getattr(app.state, "memory_tasks", ()) or ())
+            tasks: list[asyncio.Task[Any]] = list(getattr(app.state, "memory_tasks", ()) or ())
             for task in tasks:
                 task.cancel()
             for task in tasks:

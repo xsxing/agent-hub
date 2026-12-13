@@ -23,11 +23,12 @@ uv run pre-commit install --install-hooks    # 可选：提前下载钩子环境
 uv run pre-commit run --all-files
 ```
 
-- 钩子：基础文件卫生、`ruff check --fix`、`ruff format`、`mypy`。
-- `mypy` 通过 `uv run mypy` 使用项目环境，需先 `uv sync` 且 `uv` 在 PATH 中。
+- 钩子：基础文件卫生、`ruff check --fix`、`ruff format`、`mypy`、`basedpyright`。
+- `mypy` / `basedpyright` 通过 `uv run` 使用项目环境，需先 `uv sync` 且 `uv` 在 PATH 中。
 - CI 不需要 install，直接 `uv run pre-commit run --all-files`。
-- 单独运行：`uv run ruff check .`、`uv run mypy`。
-- 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]`；Alembic 生成迁移不参与 ruff/基础钩子。
+- 单独运行：`uv run ruff check .`、`uv run mypy`、`uv run basedpyright`。
+- 规则配置在根 `pyproject.toml` 的 `[tool.ruff]` / `[tool.mypy]` / `[tool.basedpyright]`；Alembic 生成迁移不参与 ruff/基础钩子。
+- `basedpyright` 使用 `standard` 模式检查四个后端包（`hub-server`、`tool-bridge`、`agent-runtime`、`sandbox`），与 `mypy` 并行；CI 中任一检查失败都会阻断构建。
 - 紧急情况可 `git commit --no-verify` 跳过，但不建议。
 
 ## 测试
@@ -153,7 +154,7 @@ agent-hub/
 ├── openspec/                规格与变更提案（specs、changes）
 ├── scripts/requirements.sh  从 uv.lock 导出各子项目 requirements.txt
 ├── tests/                   全部测试（uv workspace 下统一放在仓库根）
-├── .pre-commit-config.yaml 提交前钩子（ruff / ruff-format / mypy）
+├── .pre-commit-config.yaml 提交前钩子（ruff / ruff-format / mypy / basedpyright）
 ├── pyproject.toml           workspace 定义与 dev 依赖
 ├── uv.lock
 └── README.md

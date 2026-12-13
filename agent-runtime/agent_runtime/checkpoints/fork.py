@@ -10,11 +10,11 @@ import datetime as dt
 import uuid
 from typing import cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
     Checkpoint,
-    RunnableConfig,
 )
 
 

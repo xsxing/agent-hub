@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import docker
 from docker.errors import DockerException, ImageNotFound, NotFound
@@ -752,7 +752,7 @@ class DockerSandboxManager:
         """兼容 DockerClient（无 inspect_volume）与低层 APIClient。"""
         inspector = getattr(self.client, "inspect_volume", None)
         if callable(inspector):
-            return inspector(name)
+            return cast(dict[str, Any], inspector(name))
         return self.client.api.inspect_volume(name)
 
     def _ensure_scope_dir(self, key: Scope) -> str:

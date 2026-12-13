@@ -80,7 +80,7 @@ def _iso(value: datetime) -> str:
 def _clamp_confidence(value: Any) -> float:
     try:
         confidence = float(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0.0
     return min(1.0, max(0.0, confidence))
 
