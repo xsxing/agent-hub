@@ -4,7 +4,7 @@
 
 - :class:`MemoryService`：列表/新增/编辑/启停/删除、用户总开关、提炼落库与提示词注入。
 - :class:`MemoryExtractor`：基于注入的异步 LLM callable 提炼 0-3 条 memory。
-- :class:`MemoryStore` / :class:`LangGraphMemoryStore` / :class:`InMemoryMemoryStore`：
+- :class:`MemoryStore` / :class:`LangGraphMemoryStore`：
   存储抽象与 LangGraph Store 实现（namespace ``(str(user_id), "memories")``）。
 - :data:`router`：``/api/memories`` APIRouter，由应用层以 ``get_current_user`` 依赖挂载，
   并在 ``app.state.memory_service`` 注入 :class:`MemoryService`。
@@ -35,7 +35,6 @@ from .store import (
     MEMORY_KINDS,
     MEMORY_STATUSES,
     InMemoryMemorySettingsStore,
-    InMemoryMemoryStore,
     LangGraphMemoryStore,
     MemoryRecord,
     MemorySettings,
@@ -53,7 +52,6 @@ from .store import (
 __all__ = [
     "DEFAULT_SIMILARITY_THRESHOLD",
     "InMemoryMemorySettingsStore",
-    "InMemoryMemoryStore",
     "LangGraphMemoryStore",
     "MEMORY_CONTEXT_HEADER",
     "MEMORY_KINDS",

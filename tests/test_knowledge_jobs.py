@@ -8,11 +8,12 @@ from dataclasses import replace
 import pytest
 from agent_runtime.framework.config import Settings
 from agent_runtime.kb_worker import process_claimed_job
-from agent_runtime.knowledge.embeddings import EmbeddingUnavailable, FakeEmbeddingProvider
+from agent_runtime.knowledge.embeddings import EmbeddingUnavailable
 from agent_runtime.knowledge.jobs import claim_job, recover_stale_jobs
 from agent_runtime.knowledge.models import KbJob
 
 from tests.conftest import login, register
+from tests.fakes import FakeEmbeddingProvider
 
 
 def auth(token: str) -> dict[str, str]:

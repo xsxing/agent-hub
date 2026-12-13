@@ -9,12 +9,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from agent_runtime.memory import InMemoryMemoryStore, MemoryNotFound, MemoryRecord, MemoryService
+from agent_runtime.memory import MemoryNotFound, MemoryRecord, MemoryService
 from agent_runtime.memory.api import current_memory_user, router
 from agent_runtime.memory.service import _fit_context
 from agent_runtime.prompt_security.envelope import MEMORY_NOTE
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+
+from tests.fakes import InMemoryMemoryStore
 
 USER_A = {"id": 7, "username": "alice"}
 USER_B = {"id": 8, "username": "bob"}

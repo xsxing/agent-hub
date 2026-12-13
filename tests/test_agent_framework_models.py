@@ -427,9 +427,10 @@ def _stream_script():
 
 async def test_chat_model_astream_matches_ainvoke():
     """astream 累加结果与 ainvoke 在正文、工具调用与元数据上等价。"""
-    from agent_runtime.framework.llm import FakeGateway
     from agent_runtime.framework.llm_adapter import build_llm_gateway_model
     from langchain_core.messages import HumanMessage
+
+    from tests.fakes import FakeGateway
 
     config = _stream_config()
     plain_model = build_llm_gateway_model(FakeGateway([_stream_script()]), config)
@@ -450,9 +451,10 @@ async def test_chat_model_astream_matches_ainvoke():
 
 async def test_chat_model_astream_empty_final_chunk_carries_metadata():
     """结束 chunk 正文为空，避免与文本分片重复；元数据与工具调用在其上。"""
-    from agent_runtime.framework.llm import FakeGateway
     from agent_runtime.framework.llm_adapter import build_llm_gateway_model
     from langchain_core.messages import HumanMessage
+
+    from tests.fakes import FakeGateway
 
     model = build_llm_gateway_model(FakeGateway([_stream_script()]), _stream_config())
     chunks = [chunk async for chunk in model.astream([HumanMessage(content="hi")])]

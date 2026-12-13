@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 import threading
 import weakref
-from collections.abc import Callable
 from typing import Any, Protocol
 
 from ..framework.config import Settings
@@ -78,33 +77,6 @@ class OpenAIEmbeddingProvider:
                     )
             vectors.extend(batch_vectors)
         return vectors
-
-
-class FakeEmbeddingProvider:
-    """测试用确定性 provider；``fn`` 可覆盖文本到向量的映射。"""
-
-    def __init__(
-        self,
-        dim: int = KB_VECTOR_DIM,
-        fn: Callable[[str], list[float]] | None = None,
-    ):
-        self.dim = dim
-        self._fn = fn
-
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        return [self._fn(text) if self._fn else _hash_vector(text, self.dim) for text in texts]
-
-
-def _hash_vector(text: str, dim: int) -> list[float]:
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
-    values: list[float] = []
-    while len(values) < dim:
-        for byte in digest:
-            values.append((byte - 127.5) / 127.5)
-            if len(values) == dim:
-                break
-        digest = hashlib.sha256(digest).digest()
-    return values
 
 
 # provider 缓存按事件循环隔离：AsyncOpenAI 客户端绑定创建它的事件循环，

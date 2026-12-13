@@ -6,12 +6,12 @@ from dataclasses import replace
 
 import pytest
 from agent_runtime.framework.config import Settings
-from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
 from agent_runtime.knowledge.models import KB_VECTOR_DIM
 from agent_runtime.knowledge.rerank import RerankUnavailable
 from agent_runtime.knowledge.retrieval import apply_diversity, rrf_fuse
 
 from tests.conftest import login, register
+from tests.fakes import FakeEmbeddingProvider
 
 DOC = """# 退款政策
 

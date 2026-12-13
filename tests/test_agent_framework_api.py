@@ -4,7 +4,7 @@ import json
 
 import pytest
 from agent_runtime.app import _cache_reset_reasons, create_app
-from agent_runtime.framework.llm import FakeGateway, LLMResponse
+from agent_runtime.framework.llm import LLMResponse
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
@@ -15,6 +15,7 @@ from asgi_lifespan import LifespanManager
 
 from tests.asgi_utils import async_client
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 def auth(token):

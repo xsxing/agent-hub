@@ -14,7 +14,6 @@ import uuid
 from pathlib import Path
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.history import append_message, create_session
 from agent_runtime.models import ChatSession
 from agent_runtime.workspaces.errors import WorkspacePathInvalid
@@ -22,6 +21,7 @@ from agent_runtime.workspaces.service import ensure_default_workspace
 
 from scripts.cleanup_agent_data import cleanup_workspaces, purge_empty_sessions
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture

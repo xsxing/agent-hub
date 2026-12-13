@@ -2,7 +2,6 @@
 
 import pytest
 from agent_runtime.app import create_app
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.presets.resume import SYSTEM_PROMPT as RESUME_SYSTEM_PROMPT
 from agent_runtime.prompt_security import SECURITY_POLICY_HEADING
 from asgi_lifespan import LifespanManager
@@ -11,6 +10,7 @@ from tool_bridge.app import create_app as create_client_app
 from tests.asgi_utils import async_client
 from tests.asgi_utils import live_server as run_live_server
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 def auth(token):

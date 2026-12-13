@@ -6,7 +6,7 @@
 - 用户总开关属于单例设置，放到同一 Store 的 ``(str(user_id), "settings")``；
 - item value 为 JSON 友好结构，时间戳统一存 ISO 字符串；
 - :class:`LangGraphMemoryStore` 只依赖 ``BaseStore`` 的 ``aput/aget/asearch/adelete``，
-  因此生产环境用 ``AsyncPostgresStore``、测试用 ``InMemoryStore`` 行为一致。
+  因此生产环境用 ``AsyncPostgresStore``、测试注入 LangGraph ``InMemoryStore`` 行为一致。
 
 本模块不写日志、不输出 memory 内容。
 """
@@ -21,7 +21,6 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from langgraph.store.base import BaseStore
-from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -304,13 +303,6 @@ class LangGraphMemoryStore:
         if kind is not None and record.kind != kind:
             return False
         return True
-
-
-class InMemoryMemoryStore(LangGraphMemoryStore):
-    """测试与本地开发用内存实现，行为与 LangGraph 内存 Store 一致。"""
-
-    def __init__(self) -> None:
-        super().__init__(InMemoryStore())
 
 
 class StoreMemorySettingsStore:

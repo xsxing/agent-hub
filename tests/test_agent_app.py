@@ -168,7 +168,7 @@ async def test_explicit_urls_override_env(monkeypatch, agent_database_url):
 async def test_injected_deepseek_is_stored(monkeypatch, agent_database_url):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
-    from agent_runtime.framework.llm import FakeGateway
+    from tests.fakes import FakeGateway
 
     fake = FakeGateway()
     app = create_app(llm_gateway=fake)

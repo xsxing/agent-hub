@@ -21,7 +21,6 @@ from agent_runtime.framework.agent import (
 )
 from agent_runtime.framework.config import Settings
 from agent_runtime.framework.llm import (
-    FakeGateway,
     LLMConfig,
     LLMGatewayError,
     LLMResponse,
@@ -41,6 +40,8 @@ from agent_runtime.framework.tools import (
 )
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
+
+from tests.fakes import FakeGateway
 
 CONFIG = LLMConfig(
     provider="deepseek",

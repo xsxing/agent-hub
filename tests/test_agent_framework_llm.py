@@ -11,7 +11,6 @@ import litellm
 import openai
 import pytest
 from agent_runtime.framework.llm import (
-    FakeGateway,
     LitellmGateway,
     LLMConfig,
     LLMGatewayError,
@@ -19,6 +18,8 @@ from agent_runtime.framework.llm import (
     OpenAICompatibleGateway,
     provider_cache_capability,
 )
+
+from tests.fakes import FakeGateway
 
 # ---------------------------------------------------------------------------
 # 测试替身

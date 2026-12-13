@@ -2,10 +2,12 @@
 
 from agent_runtime.framework.agent import run
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway, LLMConfig
+from agent_runtime.framework.llm import LLMConfig
 from agent_runtime.framework.models import AgentSpec, ApprovalPolicy, ToolBinding
 from agent_runtime.framework.tools import ToolContext
 from agent_runtime.framework.workspace import Workspace, WorkspaceToolSource
+
+from tests.fakes import FakeGateway
 
 CONFIG = LLMConfig(
     provider="deepseek", base_url="", api_key="sk-secret", model="m", temperature=0.3
