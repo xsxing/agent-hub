@@ -58,8 +58,8 @@ def _domain_matches(domain: str, host: str) -> bool:
 
 
 def _domain_allowed(host: str, settings: Any) -> tuple[bool, str]:
-    denied = tuple(getattr(settings, "sink_policy_denied_domains", ()) or ())
-    allowed = tuple(getattr(settings, "sink_policy_allowed_domains", ()) or ())
+    denied: tuple[str, ...] = tuple(getattr(settings, "sink_policy_denied_domains", ()) or ())
+    allowed: tuple[str, ...] = tuple(getattr(settings, "sink_policy_allowed_domains", ()) or ())
     if any(_domain_matches(domain, host) for domain in denied):
         return False, "域名在出口拒绝列表"
     if allowed and not any(_domain_matches(domain, host) for domain in allowed):

@@ -21,7 +21,7 @@ import os
 import threading
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -131,7 +131,9 @@ def _url_label(url: str) -> str:
 
 
 @asynccontextmanager
-async def streamable_http_connection(url: str, token: str | None, timeout: float) -> Any:
+async def streamable_http_connection(
+    url: str, token: str | None, timeout: float
+) -> AsyncIterator[ClientSession]:
     """默认 connector：建立 Streamable HTTP 传输并产出 ClientSession。"""
     headers = {"Accept": "application/json, text/event-stream"}
     if token:

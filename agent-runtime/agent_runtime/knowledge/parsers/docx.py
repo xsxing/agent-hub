@@ -27,7 +27,7 @@ def _iter_blocks(document):
 
 
 def _heading_level(paragraph: Paragraph) -> int | None:
-    style = paragraph.style.name if paragraph.style is not None else ""
+    style = (paragraph.style.name or "") if paragraph.style is not None else ""
     if style.strip().lower() in ("title", "标题"):
         return 1
     match = _HEADING.match(style.strip())

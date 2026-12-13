@@ -86,16 +86,20 @@ class LLMGateway(Protocol):
     ) -> AsyncIterator[LLMStreamEvent]: ...
 
 
+FakeScriptItem = LLMResponse | tuple[str, list[dict[str, Any]]]
+
+
 class FakeGateway:
     """脚本化假网关：按序弹出 LLMResponse，并记录每次入参。
 
-    script 元素可以是 LLMResponse，也可以是 (content, tool_calls) 二元组。
+    script 元素可以是 LLMResponse，也可以是 (content, tool_calls) 二元组；
+    测试会直接向 ``script`` 追加二元组，因此类型需同时容纳两种形态。
     ``stream_chat`` 复用同一队列：先按 ``chunk_size`` 切分 reasoning，再切分
     content，最后产出携带完整响应的结束事件。
     """
 
     def __init__(self, script: list[Any] | None = None, *, chunk_size: int = 4):
-        self.script: list[LLMResponse] = [
+        self.script: list[FakeScriptItem] = [
             item
             if isinstance(item, LLMResponse)
             else LLMResponse(content=item[0], tool_calls=item[1])
