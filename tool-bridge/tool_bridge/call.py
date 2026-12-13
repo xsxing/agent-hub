@@ -47,7 +47,7 @@ def _request(path: str, payload: dict, auth_url: str) -> dict:
     except urllib.error.HTTPError as e:
         try:
             message = json.loads(e.read()).get("message", e.reason)
-        except (ValueError, AttributeError):
+        except ValueError, AttributeError:
             message = e.reason
         raise CliError(f"{path} 返回 {e.code}: {message}") from None
     except urllib.error.URLError as e:
@@ -68,7 +68,7 @@ def _load_tokens() -> dict:
     path = _credentials_path()
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
 
 
@@ -87,7 +87,7 @@ def _is_expired(token: str, leeway: int = 30) -> bool:
         segment = token.split(".")[1]
         payload = json.loads(urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
         return payload["exp"] <= time.time() + leeway
-    except (IndexError, ValueError, KeyError, TypeError):
+    except IndexError, ValueError, KeyError, TypeError:
         return True
 
 

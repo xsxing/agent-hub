@@ -43,5 +43,5 @@ def decrypt_token(value: str | None) -> str | None:
         return None
     try:
         return fernet.decrypt(value.encode("ascii")).decode("utf-8")
-    except (InvalidToken, ValueError):
+    except InvalidToken, ValueError:
         return None

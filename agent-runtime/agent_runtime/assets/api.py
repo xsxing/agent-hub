@@ -78,7 +78,7 @@ def _verify_token(token: str, key: str) -> dict[str, Any]:
         return verify_asset_token(token, key)
     except AssetTokenError:
         raise
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         # 深嵌套 JSON 会抛 RecursionError；其余解码/解析错误均为 ValueError。
         raise AssetTokenError("malformed") from None
 
