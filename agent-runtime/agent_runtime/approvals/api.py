@@ -51,6 +51,11 @@ def _public_approval(row: dict) -> dict:
     influenced = (
         bool(arguments.get("influenced_by_untrusted")) if isinstance(arguments, dict) else False
     )
+    risk_level = (arguments.get("risk_level") if isinstance(arguments, dict) else None) or "low"
+    risk_reason = (arguments.get("risk_reason") if isinstance(arguments, dict) else None) or ""
+    sink_decision = (
+        arguments.get("sink_decision") if isinstance(arguments, dict) else None
+    ) or "allow"
     return {
         "id": row["id"],
         "status": row["status"],
@@ -60,6 +65,9 @@ def _public_approval(row: dict) -> dict:
         ),
         "detail": detail,
         "influenced_by_untrusted": influenced,
+        "risk_level": risk_level,
+        "risk_reason": risk_reason,
+        "sink_decision": sink_decision,
         "requested_at": row["requested_at"],
         "expires_at": _expires_at(row["requested_at"]),
     }

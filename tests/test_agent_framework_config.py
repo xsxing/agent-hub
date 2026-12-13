@@ -75,6 +75,10 @@ def _clear(monkeypatch):
         "AGENT_PROMPT_SECURITY_ENABLED",
         "AGENT_PROMPT_SECURITY_APPROVAL_FLOOR",
         "AGENT_APPROVAL_DETAIL_MAX_CHARS",
+        "AGENT_SINK_POLICY_ENABLED",
+        "AGENT_SINK_POLICY_ALLOWED_DOMAINS",
+        "AGENT_SINK_POLICY_DENIED_DOMAINS",
+        "AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -144,6 +148,10 @@ def test_defaults(monkeypatch):
     assert settings.prompt_security_enabled is True
     assert settings.prompt_security_approval_floor is True
     assert settings.approval_detail_max_chars == 8192
+    assert settings.sink_policy_enabled is True
+    assert settings.sink_policy_allowed_domains == ()
+    assert settings.sink_policy_denied_domains == ()
+    assert settings.sink_policy_search_max_query_chars == 2048
 
 
 @pytest.mark.parametrize(
@@ -529,4 +537,31 @@ def test_approval_detail_max_chars_must_be_at_least_256(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_APPROVAL_DETAIL_MAX_CHARS", "255")
     with pytest.raises(ConfigError, match="AGENT_APPROVAL_DETAIL_MAX_CHARS"):
+        Settings.from_env()
+
+
+def test_sink_policy_settings_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SINK_POLICY_ENABLED", "false")
+    monkeypatch.setenv("AGENT_SINK_POLICY_ALLOWED_DOMAINS", "Example.com, api.example.com")
+    monkeypatch.setenv("AGENT_SINK_POLICY_DENIED_DOMAINS", "evil.example")
+    monkeypatch.setenv("AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS", "128")
+    settings = Settings.from_env()
+    assert settings.sink_policy_enabled is False
+    assert settings.sink_policy_allowed_domains == ("example.com", "api.example.com")
+    assert settings.sink_policy_denied_domains == ("evil.example",)
+    assert settings.sink_policy_search_max_query_chars == 128
+
+
+def test_invalid_sink_policy_boolean(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SINK_POLICY_ENABLED", "maybe")
+    with pytest.raises(ConfigError, match="AGENT_SINK_POLICY_ENABLED"):
+        Settings.from_env()
+
+
+def test_sink_policy_search_limit_must_be_at_least_64(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS", "63")
+    with pytest.raises(ConfigError, match="AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS"):
         Settings.from_env()

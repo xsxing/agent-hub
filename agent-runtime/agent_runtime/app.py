@@ -336,6 +336,11 @@ def _approval_payload(row: dict[str, Any]) -> dict[str, Any]:
     influenced = (
         bool(arguments.get("influenced_by_untrusted")) if isinstance(arguments, dict) else False
     )
+    risk_level = (arguments.get("risk_level") if isinstance(arguments, dict) else None) or "low"
+    risk_reason = (arguments.get("risk_reason") if isinstance(arguments, dict) else None) or ""
+    sink_decision = (
+        arguments.get("sink_decision") if isinstance(arguments, dict) else None
+    ) or "allow"
     return {
         "id": row["id"],
         "tool": row["tool"],
@@ -344,6 +349,9 @@ def _approval_payload(row: dict[str, Any]) -> dict[str, Any]:
         ),
         "detail": detail,
         "influenced_by_untrusted": influenced,
+        "risk_level": risk_level,
+        "risk_reason": risk_reason,
+        "sink_decision": sink_decision,
         "expires_at": requested_at + dt.timedelta(seconds=_approval_timeout()),
     }
 
@@ -2064,6 +2072,9 @@ def create_app(
                     "summary": exc.arguments_summary or {},
                     "detail": exc.detail,
                     "influenced_by_untrusted": exc.influenced_by_untrusted,
+                    "risk_level": exc.risk_level,
+                    "risk_reason": exc.risk_reason,
+                    "sink_decision": exc.sink_decision,
                 },
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),
@@ -2362,6 +2373,9 @@ def create_app(
                     "summary": exc.arguments_summary or {},
                     "detail": exc.detail,
                     "influenced_by_untrusted": exc.influenced_by_untrusted,
+                    "risk_level": exc.risk_level,
+                    "risk_reason": exc.risk_reason,
+                    "sink_decision": exc.sink_decision,
                 },
                 langgraph_thread_id=paused_thread,
                 encrypted_token=encrypt_token(token),

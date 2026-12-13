@@ -48,6 +48,13 @@ def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None =
     return value
 
 
+def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
 def _env_float(
     name: str, default: float, *, minimum: float = 0.0, maximum: float | None = None
 ) -> float:
@@ -190,6 +197,12 @@ class Settings:
     prompt_security_enabled: bool = True
     prompt_security_approval_floor: bool = True
     approval_detail_max_chars: int = 8192
+
+    # 工具 sink 策略：执行前的确定性 allow/require_approval/block。
+    sink_policy_enabled: bool = True
+    sink_policy_allowed_domains: tuple[str, ...] = ()
+    sink_policy_denied_domains: tuple[str, ...] = ()
+    sink_policy_search_max_query_chars: int = 2048
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -417,5 +430,17 @@ class Settings:
                 "AGENT_APPROVAL_DETAIL_MAX_CHARS",
                 cls.approval_detail_max_chars,
                 minimum=256,
+            ),
+            sink_policy_enabled=_env_bool("AGENT_SINK_POLICY_ENABLED", cls.sink_policy_enabled),
+            sink_policy_allowed_domains=_env_list(
+                "AGENT_SINK_POLICY_ALLOWED_DOMAINS", cls.sink_policy_allowed_domains
+            ),
+            sink_policy_denied_domains=_env_list(
+                "AGENT_SINK_POLICY_DENIED_DOMAINS", cls.sink_policy_denied_domains
+            ),
+            sink_policy_search_max_query_chars=_env_int(
+                "AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS",
+                cls.sink_policy_search_max_query_chars,
+                minimum=64,
             ),
         )

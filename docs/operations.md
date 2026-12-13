@@ -208,6 +208,10 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_APPROVAL_DETAIL_MAX_CHARS` | Agent Runtime | `8192` | 审批详情（完整命令/变更预览）单值上限；凭据字段仍脱敏 |
 | `AGENT_PROMPT_SECURITY_ENABLED` | Agent Runtime | `true` | 安全策略与审批底线总开关；数据块封装始终开启作为安全基线 |
 | `AGENT_PROMPT_SECURITY_APPROVAL_FLOOR` | Agent Runtime | `true` | 本轮受不可信内容影响时，终端/文件编辑/删除类工具强制审批 |
+| `AGENT_SINK_POLICY_ENABLED` | Agent Runtime | `true` | 工具 sink 策略总开关；关闭后恢复上一轮行为 |
+| `AGENT_SINK_POLICY_ALLOWED_DOMAINS` | Agent Runtime | 空 | 出口域名 allow 列表（逗号分隔）；为空表示不限制 |
+| `AGENT_SINK_POLICY_DENIED_DOMAINS` | Agent Runtime | 空 | 出口域名 deny 列表（逗号分隔），优先于 allow |
+| `AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS` | Agent Runtime | `2048` | 搜索查询长度上限，超限升级审批 |
 | `AGENT_MEMORY_ENABLED` | Agent Runtime | `true` | 是否允许 memory 注入与提炼的总开关（用户可在页面关闭） |
 | `AGENT_MEMORY_EXTRACTION_ENABLED` | Agent Runtime | `true` | 是否在成功 run 后后台提炼 memory |
 | `AGENT_CONTEXT_WINDOW` | Agent Runtime | 空 | 覆盖模型上下文窗口（token）；为空时用模型配置/供应商预设/保守默认值 |

@@ -31,6 +31,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
+from ..sink_policy import evaluate_sink
 from .llm import LLMConfig, LLMGateway
 from .llm_adapter import LLMGatewayChatModel, build_llm_gateway_model, message_text
 from .models import (
@@ -135,6 +136,9 @@ class AgentInterrupted(Exception):
         self.arguments_summary = self.approval.get("arguments_summary")
         self.detail = self.approval.get("detail")
         self.influenced_by_untrusted = bool(self.approval.get("influenced_by_untrusted"))
+        self.risk_level = self.approval.get("risk_level") or "low"
+        self.risk_reason = self.approval.get("risk_reason") or ""
+        self.sink_decision = self.approval.get("sink_decision") or "allow"
         super().__init__(f"agent 运行暂停等待审批: {self.tool}")
 
 
@@ -653,51 +657,68 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         executed_name: str | None = None
         cancel = False
         context_influenced = bool(state.get("context_influenced"))
-        # 未知工具不会执行，无需审批；直接走“未知工具”观察。
-        floor_enabled = bool(
-            getattr(runtime.ctx.settings, "prompt_security_approval_floor", True)
-            and getattr(runtime.ctx.settings, "prompt_security_enabled", True)
+        sink = evaluate_sink(
+            name,
+            arguments,
+            context_influenced=context_influenced,
+            trust=(spec.result_trust if spec is not None else "unknown"),
+            settings=runtime.ctx.settings,
         )
-        approval_floor = floor_enabled and context_influenced and is_high_risk_tool(name)
-        needs_approval = spec is not None and (
-            policy.requires(name, destructive=bool(spec.destructive)) or approval_floor
-        )
-        if needs_approval:
-            max_chars = int(
-                getattr(runtime.ctx.settings, "approval_detail_max_chars", 8192) or 8192
+        if sink.blocked:
+            block_reason = sink.reason or "命中安全策略"
+            observation = Observation(ok=False, text=f"已阻断该操作：{block_reason}")
+            await _emit_tool_events(runtime, name, arguments, call_id, observation)
+        else:
+            # 未知工具不会执行，无需审批；直接走“未知工具”观察。
+            floor_enabled = bool(
+                getattr(runtime.ctx.settings, "prompt_security_approval_floor", True)
+                and getattr(runtime.ctx.settings, "prompt_security_enabled", True)
             )
-            payload = {
-                "tool": name,
-                "arguments_summary": summarize_arguments(arguments),
-                "detail": build_approval_detail(name, arguments, max_chars=max_chars),
-                "influenced_by_untrusted": context_influenced,
-                "run_id": runtime.run_id,
-            }
-            # approval_requested 由检测到 Interrupt 的应用层写入（D3）；节点在
-            # 恢复时会从头重跑，不能在这里发，否则会重复。
-            decision = _normalize_decision(interrupt(payload))
-            await _emit_extension(
-                runtime,
-                EXTENSION_APPROVAL_RESOLVED,
-                tool=name,
-                decision=decision["decision"],
-                reason=decision["reason"],
+            approval_floor = floor_enabled and context_influenced and is_high_risk_tool(name)
+            needs_approval = spec is not None and (
+                policy.requires(name, destructive=bool(spec.destructive))
+                or approval_floor
+                or sink.requires_approval
             )
-            if decision["decision"] in ("reject", "rejected", "deny", "denied"):
-                reason = decision["reason"]
-                observation = Observation(
-                    ok=False,
-                    text="用户拒绝了该操作" + (f"：{reason}" if reason else ""),
+            if needs_approval:
+                max_chars = int(
+                    getattr(runtime.ctx.settings, "approval_detail_max_chars", 8192) or 8192
                 )
-                await _emit_tool_events(runtime, name, arguments, call_id, observation)
-            elif decision["decision"] in ("cancel", "cancelled", "canceled"):
-                observation = Observation(ok=False, text="用户取消了该操作")
-                await _emit_tool_events(runtime, name, arguments, call_id, observation)
-                cancel = True
+                payload = {
+                    "tool": name,
+                    "arguments_summary": summarize_arguments(arguments),
+                    "detail": build_approval_detail(name, arguments, max_chars=max_chars),
+                    "influenced_by_untrusted": context_influenced,
+                    "risk_level": sink.risk_level,
+                    "risk_reason": sink.reason,
+                    "sink_decision": sink.decision,
+                    "run_id": runtime.run_id,
+                }
+                # approval_requested 由检测到 Interrupt 的应用层写入（D3）；节点在
+                # 恢复时会从头重跑，不能在这里发，否则会重复。
+                decision = _normalize_decision(interrupt(payload))
+                await _emit_extension(
+                    runtime,
+                    EXTENSION_APPROVAL_RESOLVED,
+                    tool=name,
+                    decision=decision["decision"],
+                    reason=decision["reason"],
+                )
+                if decision["decision"] in ("reject", "rejected", "deny", "denied"):
+                    reason = decision["reason"]
+                    observation = Observation(
+                        ok=False,
+                        text="用户拒绝了该操作" + (f"：{reason}" if reason else ""),
+                    )
+                    await _emit_tool_events(runtime, name, arguments, call_id, observation)
+                elif decision["decision"] in ("cancel", "cancelled", "canceled"):
+                    observation = Observation(ok=False, text="用户取消了该操作")
+                    await _emit_tool_events(runtime, name, arguments, call_id, observation)
+                    cancel = True
+                else:
+                    observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
             else:
                 observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
-        else:
-            observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
 
         if observation.trust in ("untrusted", "derived"):
             context_influenced = True

@@ -171,3 +171,34 @@ describe("ApprovalCard 向后兼容", () => {
     ]);
   });
 });
+
+describe("ApprovalCard 风险等级", () => {
+  it("展示风险等级与命中原因", () => {
+    const wrapper = mountCard(
+      baseApproval({
+        risk_level: "high",
+        risk_reason: "受影响运行中的命令包含网络外传工具",
+      })
+    );
+
+    expect(wrapper.get(".risk-badge").text()).toBe("高风险");
+    expect(wrapper.get(".risk-reason").text()).toContain(
+      "网络外传工具"
+    );
+  });
+
+  it("中/低风险显示对应文案", () => {
+    expect(
+      mountCard(baseApproval({ risk_level: "medium" })).get(".risk-badge").text()
+    ).toBe("中风险");
+    expect(
+      mountCard(baseApproval({ risk_level: "low" })).get(".risk-badge").text()
+    ).toBe("低风险");
+  });
+
+  it("旧审批缺少风险字段时不显示徽标与原因", () => {
+    const wrapper = mountCard(baseApproval());
+    expect(wrapper.find(".risk-badge").exists()).toBe(false);
+    expect(wrapper.find(".risk-reason").exists()).toBe(false);
+  });
+});

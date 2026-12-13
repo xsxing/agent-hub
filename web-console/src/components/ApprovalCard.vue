@@ -24,6 +24,16 @@ const summary = computed(() =>
 const influenced = computed(
   () => Boolean(props.approval && props.approval.influenced_by_untrusted === true)
 );
+const RISK_LABELS = { low: "低风险", medium: "中风险", high: "高风险" };
+const riskLevel = computed(() => {
+  const value = props.approval && props.approval.risk_level;
+  return typeof value === "string" && RISK_LABELS[value] ? value : "";
+});
+const riskLabel = computed(() => (riskLevel.value ? RISK_LABELS[riskLevel.value] : ""));
+const riskReason = computed(() => {
+  const value = props.approval && props.approval.risk_reason;
+  return typeof value === "string" ? value : "";
+});
 const detail = computed(() => {
   const value = props.approval && props.approval.detail;
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
@@ -78,6 +88,14 @@ function decide(decision) {
     <header class="approval-head">
       <span class="badge">待审批</span>
       <strong class="tool">{{ toolName }}</strong>
+      <span
+        v-if="riskLevel"
+        class="risk-badge"
+        :class="`risk-${riskLevel}`"
+        aria-label="风险等级"
+      >
+        {{ riskLabel }}
+      </span>
     </header>
 
     <div
@@ -87,6 +105,11 @@ function decide(decision) {
       aria-label="外部内容影响警告"
     >
       ⚠ 该操作可能受外部内容影响，请核对完整内容后再决定。
+    </div>
+
+    <div v-if="riskReason" class="risk-reason" role="status">
+      <span class="risk-reason-label">风险原因</span>
+      <span>{{ riskReason }}</span>
     </div>
 
     <div v-if="summary" class="summary">
@@ -185,6 +208,50 @@ function decide(decision) {
   font-size: 14px;
   color: #92400e;
   word-break: break-all;
+}
+
+.risk-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.risk-low {
+  background: #eef2f6;
+  color: #5b6472;
+}
+
+.risk-medium {
+  border-color: #fec84b;
+  background: #fffaeb;
+  color: #b54708;
+}
+
+.risk-high {
+  border-color: #f04438;
+  background: #fef3f2;
+  color: #b42318;
+}
+
+.risk-reason {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fff7ed;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.risk-reason-label {
+  flex-shrink: 0;
+  font-weight: 600;
 }
 
 .summary-label {
