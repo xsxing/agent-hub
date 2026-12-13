@@ -43,7 +43,7 @@ curl -X POST localhost:8002/api/tools/create_order/call -H "Authorization: Beare
      -H 'Content-Type: application/json' -d '{"amount": 99.5}'
 ```
 
-Tool Bridge 的 `McpClient` 在进程内复用 MCP 会话：同步 `list_tools` / `call_tool` 按 `(MCP URL, sha256(token))` 复用已初始化的 `ClientSession`（每 token 默认一个、同一会话串行），空闲超时或认证/网络/协议错误时关闭并在下次调用重建；不会自动重试工具调用。异步 `alist_tools` / `acall_tool` 不走池，每次新建会话。
+Tool Bridge 的 `McpClient` 只提供异步方法 `alist_tools` / `acall_tool`，两者默认都经进程内 MCP 会话池执行：按 `(MCP URL, sha256(token))` 复用已初始化的 `ClientSession`（每 token 默认一个、同一会话串行），空闲超时或认证/网络/协议错误时关闭并在下次调用重建；不会自动重试工具调用。不存在同步的 `list_tools` / `call_tool` 方法。
 
 每个 uvicorn worker 有独立的池，总连接数约为 `workers × MCP_POOL_MAX_SESSIONS`；池不跨 worker/进程共享。token 只以 SHA-256 哈希作为池键，不写入日志。池的容量与回收参数见 [`operations.md`](operations.md#环境变量) 中的 `MCP_POOL_*`。
 
@@ -72,14 +72,21 @@ MCP 服务同时提供两种传输，所有请求都必须带 `Authorization: Be
 | prompt | `summarize-orders` | 参数 `status?`，生成订单总结提示 |
 | prompt | `improve-resume` | 参数 `resume_id?` / `content?`，生成简历优化提示 |
 
-用代码调时可以直接复用 Tool Bridge 里的 `tool_bridge.client.McpClient`（同步方法会复用进程内会话池）：
+用代码调时可以直接复用 Tool Bridge 里的 `tool_bridge.client.McpClient`（异步方法，复用进程内会话池）：
 
 ```python
+import asyncio
+
 from tool_bridge.client import McpClient
 
-client = McpClient("http://127.0.0.1:8001/mcp")
-print(client.list_tools(token=TOKEN))
-print(client.call_tool("list_orders", {"status": "paid"}, token=TOKEN))
+
+async def main() -> None:
+    client = McpClient("http://127.0.0.1:8001/mcp")
+    print(await client.alist_tools(token=TOKEN))
+    print(await client.acall_tool("list_orders", {"status": "paid"}, token=TOKEN))
+
+
+asyncio.run(main())
 ```
 
 ## 接口清单

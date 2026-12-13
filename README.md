@@ -1,7 +1,7 @@
 # Agent Hub（agent-hub）：Hub Server + Tool Bridge + Agent Runtime + Web Console
 
 单仓库内的三个后端服务、gateway、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
-Agent Runtime 基于 LangGraph：agent 由“系统提示词 + 工具集 + 模型配置”声明，
+Agent Runtime 基于 LangGraph：agent 由“系统提示词 + 工具集 + 模型配置”声明，模型通过 function calling 自主选择工具；
 状态由 Postgres checkpointer 持久化，支持事件、审批、checkpoint/回退、用户级 memory、
 上下文压缩、工作区工具（按工作区容器隔离执行）与 planner/executor 编排。
 

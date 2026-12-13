@@ -42,7 +42,7 @@
 - **WHEN** 达到 `max_loops` 后模型仍要求工具
 - **THEN** 运行时返回固定中文提示（含"未能完成"），`stop_reason` 为 `loop_cap`，不再执行工具
 
-### Requirement: 工具绑定支持静态、REST 代理与 MCP 直连来源
+### Requirement: 工具绑定支持静态定义与 REST 代理来源
 
 系统 SHALL 支持静态定义与经 Tool Bridge 的 REST 代理两种工具来源；工具绑定 MUST 支持 allow/deny 过滤、去重与稳定排序，deny 优先于 allow。
 

@@ -47,6 +47,58 @@ agent-runtime/agent_runtime/
 
 ## 3. 运行流程
 
+### 3.0 工具调用（function calling）
+
+术语约定：本文把模型返回 `tool_calls` 的过程称为**工具调用**（OpenAI 风格的 function calling），把运行时实际执行工具（本地工具源、Tool Bridge 或 sandbox）并回填结果称为**工具执行**。
+
+模型只决定“调用哪个工具、传什么参数”，不直接执行任何函数。运行时把工具定义随模型请求一起发送；模型需要外部能力时返回一个或多个 `tool_calls`，运行时执行对应工具，并把结果作为工具消息（`role=tool`）回填，再次请求模型，直到模型不再调用工具或达到循环上限。正式契约见 [`openspec/specs/agent-llm-gateway/spec.md`](../openspec/specs/agent-llm-gateway/spec.md)。
+
+工具定义（随模型请求发送）：
+
+```json
+{
+  "type": "function",
+  "function": {
+    "name": "search_knowledge",
+    "description": "在会话绑定的知识库中做语义检索。",
+    "parameters": {
+      "type": "object",
+      "properties": {"query": {"type": "string"}},
+      "required": ["query"]
+    }
+  }
+}
+```
+
+模型返回（经网关归一化后的 `tool_calls`，`arguments` 已解析为对象，可一次多个）：
+
+```json
+{"id": "call_01", "name": "search_knowledge", "arguments": {"query": "退货政策"}}
+```
+
+运行时回填（工具消息）：
+
+```json
+{"role": "tool", "tool_call_id": "call_01", "name": "search_knowledge",
+ "content": "1. 退货需在签收后 7 天内发起……"}
+```
+
+时序：
+
+```
+用户 → 运行时（系统提示词 + 工具定义 + 历史）→ 模型
+                                      │
+                          返回 tool_calls（可多个）
+                                      ▼
+                    运行时执行工具（本地工具源 / Tool Bridge / sandbox）
+                                      │
+                          工具结果回填为 role=tool 消息
+                                      ▼
+                                    模型 → … → 最终文本
+```
+
+业务失败不抛异常：运行时把可读错误作为工具结果回填，让模型自行纠正；未知工具或非法参数同样回填错误文本。
+
 ### 3.1 一次 agent 请求
 
 ```
@@ -69,10 +121,10 @@ POST /api/agents/<name>/chat
         ▼
 [5] LangGraph StateGraph：
         prepare_context（memory 注入 + 上下文压缩）
-          -> model（LLMGateway 适配器）
-          -> execute_tools（写/破坏性工具先 interrupt）
+          -> model（带 tools 调 LLM，可能返回 tool_calls）
+          -> execute_tools（执行模型请求的工具并回填；写/破坏性工具先 interrupt）
                ├── 需要审批 -> 返回 status=requires_approval
-               └── 不需要 -> 执行工具 -> 回到 model
+               └── 不需要 -> 工具执行 -> 回到 model
         │
         ▼
 [6] 每条事件写 agent_events；RunStore.finish(status, metrics)
@@ -90,13 +142,17 @@ POST /api/agents/<name>/chat
 
 审批决策端点用 `Command(resume=...)` 恢复同一 thread，返回同一结构；超时按拒绝恢复图。
 
-- 工具调用统一经 Tool Bridge `POST /api/tools/<name>/call`。
+模型如何返回 `tool_calls`、运行时如何回填，见 §3.0。
+
+- 业务工具的执行统一经 Tool Bridge `POST /api/tools/<name>/call`；工作区工具经 sandbox 执行。
 - 业务失败用 `Observation(ok=False)` 回填，不抛异常；传输/认证失败向上抛，
   应用层映射 502/401。
 - 取消：`POST /api/agents/<name>/chat/<sid>/cancel` 写
   `agent_runs.cancel_requested`；运行循环在每个模型/工具步骤前查库。
 
-### 3.2 工具调用链路
+### 3.2 工具执行链路
+
+本节描述模型请求之后、运行时如何到达后端的传输链路；模型侧如何发起调用与回填见 §3.0。
 
 ```
 general agent（默认工具源）：
@@ -106,7 +162,7 @@ general agent（默认工具源）：
 
 resume agent：
   StaticToolSource
-    └── save_resume / list_resumes ──▶ client REST ──▶ server /mcp
+    └── save_resume / list_resumes ──▶ client REST ──▶ Tool Bridge ──▶ server /mcp
 
 workspace 工具（默认关闭）：
   WorkspaceToolSource（sandbox facade）
@@ -123,7 +179,7 @@ Streamable HTTP（`/mcp`）与 SSE（`/sse` + `/messages/`），除 tools 外还
 `progressToken` 进度通知。gateway 把 `/mcp`、`/sse`、`/messages/` 转给 Hub Server
 （关闭缓冲、长读超时）。
 
-Tool Bridge 的 `McpClient` 异步方法（`list_tools` / `call_tool`）在进程内复用 MCP 会话：
+Tool Bridge 的 `McpClient` 异步方法（`alist_tools` / `acall_tool`）默认在进程内复用 MCP 会话：
 按 `(MCP URL, sha256(token))` 缓存已初始化的 `ClientSession`，每 token 默认一个、串行执行，
 空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。会话池原生 async，
 不再需要后台事件循环线程。每个 uvicorn worker 独立一个池，总连接数约为
@@ -319,7 +375,7 @@ Markdown 标题提取，取不到用 URL。
 
 - **事件形状**：`LLMStreamEvent(text=..., response=None)` 表示一段文本增量，按到达顺序产出；
   最后一个事件为 `LLMStreamEvent(response=LLMResponse(...))`，携带聚合后的完整正文、
-  `tool_calls`、`usage` 与 `latency_ms`。工具调用分片只在网关内部按 `index`
+  `tool_calls`、`usage` 与 `latency_ms`。`tool_calls` 分片只在网关内部按 `index`
   聚合，不产生文本事件；结束时若参数拼接不是合法 JSON 对象，按 API 错误处理。
 - **供应商回退**：DeepSeek 走 `deepseek/<model>`，GLM / 自定义供应商走
   `openai/<model>` + `api_base`，与同步调用的映射一致。流式请求优先带
@@ -487,7 +543,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 运行时补充说明：
 
 - **鉴权是透传的**：agent 自己不签发令牌，每个请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
-- **工具调用经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
+- **工具执行经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
 - **模型配置**：优先用 `/settings` 保存的全局配置（存 Hub Server 的库，单份）；未配置时回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按“全局配置 + 会话覆盖”解析（经 Tool Bridge 转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，提示去 `/settings` 配置（这是“运行期可配”后的语义变化）。
 

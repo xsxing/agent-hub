@@ -95,10 +95,10 @@ POST /api/agents/<name>/chat
 [3] 追加 user 消息；thread_id = sessions.langgraph_thread_id
 [4] LangGraph 图：
       prepare_context（memory 注入 + 上下文压缩）
-        -> model（LLMGateway 适配器）
-        -> execute_tools（写/破坏性工具先 interrupt）
+        -> model（带 tools 调 LLM，可能返回 tool_calls）
+        -> execute_tools（执行模型请求的工具并回填；写/破坏性工具先 interrupt）
              ├── 需要审批 -> 返回 status=requires_approval
-             └── 不需要 -> 执行工具 -> 回到 model
+             └── 不需要 -> 工具执行 -> 回到 model
 [5] 事件写 agent_events；RunStore.finish；messages 追加 assistant
 [6] 自动创建 checkpoint（消息/事件游标 + 简历/资源/摘要快照）
         │
@@ -110,6 +110,8 @@ POST /api/agents/<name>/chat
 审批决策端点用 `Command(resume=...)` 恢复同一 thread，返回同一结构（completed 或下一次审批）。
 
 ## 工具与编排流程
+
+模型如何通过 `tool_calls` 发起工具调用、运行时如何回填，见 [`agent-framework.md`](agent-framework.md) 的 §3.0「工具调用（function calling）」。下方描述工具执行与编排的传输链路。
 
 ```
 general agent（默认工具源）：
