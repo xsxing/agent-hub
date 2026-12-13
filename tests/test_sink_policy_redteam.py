@@ -3,7 +3,7 @@
 import pytest
 from agent_runtime.framework.agent import AgentInterrupted, run
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway, LLMConfig
+from agent_runtime.framework.llm import LLMConfig
 from agent_runtime.framework.models import (
     AgentSpec,
     ApprovalPolicy,
@@ -13,6 +13,8 @@ from agent_runtime.framework.models import (
 )
 from agent_runtime.framework.tools import StaticToolSource, ToolContext
 from langgraph.checkpoint.memory import InMemorySaver
+
+from tests.fakes import FakeGateway
 
 CONFIG = LLMConfig(
     provider="deepseek",

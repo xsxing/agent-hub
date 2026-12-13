@@ -20,12 +20,12 @@ import json
 from pathlib import Path
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.history import create_session
 from agent_runtime.models import ChatSession, Message
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 from tests.test_workspace_management import _chat, _create, _default, _workspaces, auth
 
 

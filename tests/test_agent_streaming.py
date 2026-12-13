@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway, LLMResponse
+from agent_runtime.framework.llm import LLMResponse
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
@@ -12,6 +12,7 @@ from agent_runtime.history import create_session
 from agent_runtime.workspaces.service import ensure_default_workspace_id
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 def auth(token):

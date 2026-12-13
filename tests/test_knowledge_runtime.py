@@ -6,13 +6,12 @@ from dataclasses import replace
 
 import pytest
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation
 from agent_runtime.framework.tools import RestMcpProxySource
-from agent_runtime.knowledge.embeddings import FakeEmbeddingProvider
 from agent_runtime.knowledge.rerank import RerankUnavailable
 
 from tests.conftest import login, register
+from tests.fakes import FakeEmbeddingProvider, FakeGateway
 from tests.test_knowledge_parsers import pdf_bytes, xlsx_bytes
 
 DOC = """# 退款政策

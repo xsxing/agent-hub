@@ -4,13 +4,13 @@ import secrets
 
 import pytest
 from agent_runtime import app as app_module
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation
 from agent_runtime.framework.tools import RestMcpProxySource
 from asgi_lifespan import LifespanManager
 
 from tests.asgi_utils import async_client
 from tests.conftest import bearer, login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture

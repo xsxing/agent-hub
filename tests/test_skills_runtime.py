@@ -8,7 +8,6 @@ from dataclasses import replace
 
 import pytest
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation
 from agent_runtime.framework.tools import RestMcpProxySource
 from agent_runtime.skills.models import Skill
@@ -16,6 +15,7 @@ from agent_runtime.skills.prompt import compose_system_prompt
 from agent_runtime.skills.service import SkillError, resolve_skill_ids
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 MD = """---
 name: refund-answer

@@ -1,6 +1,6 @@
 """多 agent 编排：delegate、handoff、事件归属与深度限制。"""
 
-from agent_runtime.framework.llm import FakeGateway, LLMConfig, LLMResponse
+from agent_runtime.framework.llm import LLMConfig, LLMResponse
 from agent_runtime.framework.models import AgentSpec, Usage
 from agent_runtime.framework.orchestration import (
     _add_usage,
@@ -9,6 +9,8 @@ from agent_runtime.framework.orchestration import (
     run_orchestrated,
 )
 from agent_runtime.framework.tools import ToolContext
+
+from tests.fakes import FakeGateway
 
 CONFIG = LLMConfig(provider="deepseek", base_url="", api_key="k", model="m", temperature=0.3)
 CTX = ToolContext(

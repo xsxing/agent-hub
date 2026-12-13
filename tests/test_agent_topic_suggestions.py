@@ -6,12 +6,14 @@ import asyncio
 import json
 
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway, LLMConfig, LLMResponse
+from agent_runtime.framework.llm import LLMConfig, LLMResponse
 from agent_runtime.topic_suggestions import (
     build_suggestions_prompt,
     generate_topic_suggestions,
     parse_suggestions,
 )
+
+from tests.fakes import FakeGateway
 
 CONFIG = LLMConfig(
     provider="deepseek",

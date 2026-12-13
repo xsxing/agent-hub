@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 from agent_runtime.extensions import build_engine
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.models import ChatSession
 from agent_runtime.workspaces.service import ensure_default_workspace
 from asgi_lifespan import LifespanManager
 
 from tests.asgi_utils import async_client
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture

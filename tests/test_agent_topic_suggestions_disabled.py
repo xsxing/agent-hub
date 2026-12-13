@@ -1,9 +1,9 @@
 """AI 话题推荐关闭：普通对话返回空建议且不调用推荐模型。"""
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture

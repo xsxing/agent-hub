@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 from agent_runtime.memory import (
-    InMemoryMemoryStore,
     MemoryExtractor,
     MemoryService,
     content_similarity,
 )
+
+from tests.fakes import InMemoryMemoryStore
 
 
 class FakeLLM:

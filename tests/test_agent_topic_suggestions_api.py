@@ -3,11 +3,11 @@
 import json
 
 import pytest
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.tools import RestMcpProxySource
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture

@@ -11,7 +11,6 @@ import json
 
 import pytest
 from agent_runtime.approvals import ApprovalSweeper
-from agent_runtime.framework.llm import FakeGateway
 from agent_runtime.framework.models import Observation, ToolSpec
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
@@ -19,6 +18,7 @@ from agent_runtime.models import AgentApproval, ChatSession, Message
 from sqlalchemy import update
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 def auth(token):

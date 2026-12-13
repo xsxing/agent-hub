@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 from agent_runtime.framework.config import Settings
-from agent_runtime.framework.llm import FakeGateway, LLMConfig, LLMResponse
+from agent_runtime.framework.llm import LLMConfig, LLMResponse
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.history import create_session
 from agent_runtime.models import ChatSession
@@ -15,6 +15,7 @@ from agent_runtime.workspaces.service import ensure_default_workspace_id
 from sqlalchemy import select
 
 from tests.conftest import login, register
+from tests.fakes import FakeGateway
 
 
 @pytest.fixture
