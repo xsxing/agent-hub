@@ -172,9 +172,11 @@ uv run python scripts/cleanup_agent_data.py
 | `HUB_SERVER_DATABASE_URL` | Hub Server | `postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/hub_server` | SQLAlchemy 异步连接串 |
 | `PROVIDER_PRESET_BASE_URLS` | Hub Server | 无 | JSON，覆盖预设供应商的 base_url（测试/代理用，如 `{"glm":"http://127.0.0.1:9099"}`）；生产无需设置 |
 | `HUB_SERVER_MCP_URL` | Tool Bridge | `http://127.0.0.1:8001/mcp` | Hub Server 的 MCP 地址 |
+| `TOOL_BRIDGE_WORKERS` | Tool Bridge | `2` | uvicorn 进程 worker 数（compose 的 `command` 使用）；每个 worker 独立一个 MCP 池 |
 | `MCP_POOL_MAX_SESSIONS` | Tool Bridge | `100` | 单 worker 进程内 MCP 会话池上限；`0` = 关闭复用（每次新建，回滚/排障开关） |
 | `MCP_POOL_IDLE_SECONDS` | Tool Bridge | `300` | 池内空闲会话回收秒数；超过后关闭、下次调用重建 |
 | `MCP_POOL_MAX_PER_TOKEN` | Tool Bridge | `1` | 每个 `(MCP URL, token)` 的最大会话数；默认同一 token 串行复用 |
+| `MCP_POOL_ACQUIRE_TIMEOUT` | Tool Bridge | `10` | 等待可用会话的超时（秒）；超过后返回 503 `mcp_pool_busy`，`0` = 不超时 |
 | `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_tool_bridge_credentials.json` | 命令行保存令牌的文件 |
 | `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
@@ -445,7 +447,7 @@ docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
 
 ## 已知限制
 
-- Tool Bridge 的 MCP 会话池按 uvicorn worker 隔离：`--workers N` 时总连接数约为 `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。`MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
+- Tool Bridge 的 MCP 会话池按 uvicorn worker 隔离：`TOOL_BRIDGE_WORKERS=N`（或直接 `--workers N`）时总连接数约为 `N × MCP_POOL_MAX_SESSIONS`，不跨 worker/进程共享；高频调用横向扩容时注意上游连接上限。`MCP_POOL_MAX_SESSIONS=0` 可关闭复用（每次新建连接），用于回滚或排障。
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**，由 `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制；chat/resume 也可按配置启用。开启后不再在 agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的隔离容器内执行：`--network none`（无网络）、只读根文件系统 + tmpfs、非 root、cap-drop、no-new-privileges，并限制 pids/内存/CPU/超时/输出；容器只挂当前工作区目录，不能访问其他工作区或宿主文件系统。仍需注意：`sandbox` 服务挂载 `/var/run/docker.sock`（高权限），且这是单机 Docker 容器隔离，不是 VM/Firecracker 级多租户隔离；生产启用前应完成网络/文件系统/资源隔离的安全验证。关闭时 sandbox 不创建任何工作区容器。
 - 工作区文件浏览（列表/上传/下载/删除）不依赖工作区工具开关；开关关闭时 agent 只是没有 Terminal/FileEditor/Glob/Grep，用户仍可在侧栏管理工作区文件。

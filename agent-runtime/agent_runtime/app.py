@@ -95,8 +95,15 @@ from .framework.workspace import (
 from .graph_persistence import GraphPersistence
 from .history import append_message, create_session, get_session_row, list_messages
 from .knowledge.api import router as knowledge_router
-from .knowledge.embeddings import EmbeddingUnavailable, get_provider
+from .knowledge.embeddings import (
+    EmbeddingUnavailable,
+    get_provider,
+)
+from .knowledge.embeddings import (
+    close_provider_cache as close_embedding_cache,
+)
 from .knowledge.prompt import apply_knowledge
+from .knowledge.rerank import close_provider_cache as close_rerank_cache
 from .knowledge.service import (
     KnowledgeError,
     get_bound_kbs,
@@ -726,6 +733,8 @@ def create_app(
             mcp_tools.reset_http_client(token)
             if persistence is not None:
                 await persistence.__aexit__(None, None, None)
+            await close_embedding_cache()
+            await close_rerank_cache()
             await http_client.aclose()
             await engine.dispose()
 

@@ -115,7 +115,19 @@ def two_users(base_url):
 
 
 async def test_project_two_requires_token(api):
-    assert (await api.get("/health")).status_code == 200
+    health = await api.get("/health")
+    assert health.status_code == 200
+    assert {
+        "entries",
+        "max_sessions",
+        "max_per_token",
+        "acquire_timeout",
+        "created",
+        "hits",
+        "misses",
+        "evictions",
+        "errors",
+    } <= health.json()["pool"].keys()
     response = await api.get("/api/tools")
     assert response.status_code == 401
     assert response.json()["detail"]["code"] == "unauthorized"

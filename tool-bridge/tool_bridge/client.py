@@ -15,7 +15,7 @@ import httpx2
 from mcp.client import ClientSession
 from mcp.shared.exceptions import MCPError as McpError
 
-from .pool import McpConnectionPool, Operation, get_pool
+from .pool import McpConnectionPool, McpPoolBusy, Operation, get_pool
 
 # 与服务端约定：未通过认证时返回的 JSON-RPC 错误码
 UNAUTHORIZED = -32001
@@ -28,6 +28,7 @@ class McpCallError(Exception):
       - "auth"      未携带令牌、令牌无效或已过期
       - "network"   连不上 MCP 服务
       - "protocol"  MCP 服务返回了协议错误
+      - "busy"      池内没有可用会话（等待超过 acquire_timeout）
     """
 
     def __init__(self, kind: str, message: str):
@@ -114,11 +115,17 @@ class McpClient:
     ) -> ToolResult:
         return await self._run(token, _call_tool_operation(name, arguments))
 
+    def snapshot(self) -> dict[str, Any]:
+        """返回当前进程/事件循环内池的计数快照（不包含 token）。"""
+        return self._ensure_pool().snapshot()
+
     async def _run(self, token: str | None, operation: Operation) -> Any:
         try:
             return await self._ensure_pool().run(self.url, token, operation, self.timeout)
         except asyncio.CancelledError:
             raise
+        except McpPoolBusy as exc:
+            raise McpCallError("busy", str(exc)) from None
         except TimeoutError as exc:
             raise McpCallError("network", f"调用 MCP 服务超时 {self.url}: {exc}") from None
         except Exception as exc:

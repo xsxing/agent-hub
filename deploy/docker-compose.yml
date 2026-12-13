@@ -108,6 +108,11 @@ services:
       dockerfile: tool-bridge/Dockerfile
     environment:
       HUB_SERVER_MCP_URL: http://hub-server:8000/mcp
+      TOOL_BRIDGE_WORKERS: ${TOOL_BRIDGE_WORKERS:-2}
+    command:
+      - sh
+      - -c
+      - exec uvicorn tool_bridge.app:app --host 0.0.0.0 --port 8000 --workers "$${TOOL_BRIDGE_WORKERS}"
     depends_on:
       hub-server:
         condition: service_healthy

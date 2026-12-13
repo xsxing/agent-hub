@@ -35,7 +35,9 @@ async def test_health_is_public():
     async with async_client(app) as client:
         response = await client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["pool"]["max_sessions"] == 100
 
 
 async def test_api_routes_require_bearer():

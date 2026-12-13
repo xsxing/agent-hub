@@ -79,6 +79,11 @@ def _mcp_http_error(exc: McpCallError) -> HTTPException:
             status_code=401,
             detail={"code": "unauthorized", "message": str(exc)},
         )
+    if exc.kind == "busy":
+        return HTTPException(
+            status_code=503,
+            detail={"code": "mcp_pool_busy", "message": str(exc)},
+        )
     return HTTPException(
         status_code=502,
         detail={"code": "mcp_unavailable", "message": str(exc)},
@@ -116,8 +121,8 @@ def create_app(
     api = APIRouter(prefix="/api")
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health(request: Request) -> dict[str, Any]:
+        return {"status": "ok", "pool": request.app.state.mcp_client.snapshot()}
 
     @api.get("/model-config/current")
     async def forward_model_config(request: Request, token: Token) -> Any:

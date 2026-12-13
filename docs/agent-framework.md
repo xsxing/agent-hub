@@ -181,11 +181,14 @@ Streamable HTTP（`/mcp`）与 SSE（`/sse` + `/messages/`），除 tools 外还
 
 Tool Bridge 的 `McpClient` 异步方法（`alist_tools` / `acall_tool`）默认在进程内复用 MCP 会话：
 按 `(MCP URL, sha256(token))` 缓存已初始化的 `ClientSession`，每 token 默认一个、串行执行，
-空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。会话池原生 async，
-不再需要后台事件循环线程。每个 uvicorn worker 独立一个池，总连接数约为
+空闲 TTL 或认证/网络/协议错误后关闭并在下次调用重建，不自动重试。等待可用会话超过
+`MCP_POOL_ACQUIRE_TIMEOUT`（默认 10 秒）时返回 503 `mcp_pool_busy`；Tool Bridge 的
+`/health` 返回当前 worker 的池计数快照（`entries` / `created` / `hits` 等）。会话池原生
+async，不再需要后台事件循环线程。每个 uvicorn worker 独立一个池，总连接数约为
 `workers × MCP_POOL_MAX_SESSIONS`。
 
-`MCP_POOL_MAX_SESSIONS`、`MCP_POOL_IDLE_SECONDS`、`MCP_POOL_MAX_PER_TOKEN` 的默认值与说明见 [`operations.md`](operations.md#环境变量)。token 只以 SHA-256 哈希作为池键，不写入日志。
+`TOOL_BRIDGE_WORKERS`、`MCP_POOL_MAX_SESSIONS`、`MCP_POOL_IDLE_SECONDS`、
+`MCP_POOL_MAX_PER_TOKEN`、`MCP_POOL_ACQUIRE_TIMEOUT` 的默认值与说明见 [`operations.md`](operations.md#环境变量)。token 只以 SHA-256 哈希作为池键，不写入日志。
 
 ### 3.3 编排流程
 

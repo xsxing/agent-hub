@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_SESSIONS = 100
 DEFAULT_IDLE_SECONDS = 300.0
 DEFAULT_MAX_PER_TOKEN = 1
+DEFAULT_ACQUIRE_TIMEOUT = 10.0
 
 # 无 token 时使用的固定池键（只用于允许匿名的调用）。
 _ANONYMOUS = "anonymous"
@@ -49,6 +50,10 @@ Connector = Callable[[str, str | None, float], AbstractAsyncContextManager[Clien
 Operation = Callable[[ClientSession], Awaitable[Any]]
 
 
+class McpPoolBusy(Exception):
+    """等待可用 MCP 会话超时；调用方可映射为 503。"""
+
+
 @dataclass(frozen=True)
 class PoolConfig:
     """池配置；环境变量在首次创建池时读取。"""
@@ -56,6 +61,7 @@ class PoolConfig:
     max_sessions: int = DEFAULT_MAX_SESSIONS
     idle_seconds: float = DEFAULT_IDLE_SECONDS
     max_per_token: int = DEFAULT_MAX_PER_TOKEN
+    acquire_timeout: float = DEFAULT_ACQUIRE_TIMEOUT
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> PoolConfig:
@@ -70,6 +76,12 @@ class PoolConfig:
             max_per_token=_read_int(
                 source, "MCP_POOL_MAX_PER_TOKEN", DEFAULT_MAX_PER_TOKEN, minimum=1
             ),
+            acquire_timeout=_read_float(
+                source,
+                "MCP_POOL_ACQUIRE_TIMEOUT",
+                DEFAULT_ACQUIRE_TIMEOUT,
+                minimum=0.0,
+            ),
         )
 
 
@@ -79,7 +91,7 @@ def _read_int(source: Mapping[str, str], name: str, default: int, *, minimum: in
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning("mcp pool: %s=%r 不是整数，回退默认值 %s", name, raw, default)
         return default
     if value < minimum:
@@ -94,7 +106,7 @@ def _read_float(source: Mapping[str, str], name: str, default: float, *, minimum
         return default
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning("mcp pool: %s=%r 不是数字，回退默认值 %s", name, raw, default)
         return default
     if value < minimum:
@@ -241,11 +253,13 @@ class McpConnectionPool:
             entry.lock.release()
             self._wakeup_event().set()
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> dict[str, int | float]:
         """返回池计数快照（只含数值，不含 token）。"""
         return {
             "entries": len(self._entries),
             "max_sessions": self.config.max_sessions,
+            "max_per_token": self.config.max_per_token,
+            "acquire_timeout": self.config.acquire_timeout,
             "created": self._stats.created,
             "hits": self._stats.hits,
             "misses": self._stats.misses,
@@ -307,6 +321,10 @@ class McpConnectionPool:
     ) -> _Entry:
         key = (url, token_digest)
         wakeup = self._wakeup_event()
+        acquire_timeout = self.config.acquire_timeout
+        deadline = (
+            asyncio.get_running_loop().time() + acquire_timeout if acquire_timeout > 0 else None
+        )
         while True:
             expired: list[_Entry]
             async with self._state_lock:
@@ -368,7 +386,18 @@ class McpConnectionPool:
                 continue
 
             wakeup.clear()
-            await wakeup.wait()
+            if deadline is None:
+                await wakeup.wait()
+                continue
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise McpPoolBusy(f"MCP 会话池繁忙：等待可用会话超过 {acquire_timeout:g}s")
+            try:
+                await asyncio.wait_for(wakeup.wait(), remaining)
+            except TimeoutError:
+                raise McpPoolBusy(
+                    f"MCP 会话池繁忙：等待可用会话超过 {acquire_timeout:g}s"
+                ) from None
 
     async def _try_reuse_locked(self, key: tuple[str, str]) -> _Entry | None:
         for entry in list(self._buckets.get(key, ())):

@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import threading
+import weakref
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -49,6 +52,9 @@ class OpenAIEmbeddingProvider:
             timeout=timeout,
             max_retries=0,
         )
+
+    async def aclose(self) -> None:
+        await self._client.close()
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -101,8 +107,52 @@ def _hash_vector(text: str, dim: int) -> list[float]:
     return values
 
 
+# provider 缓存按事件循环隔离：AsyncOpenAI 客户端绑定创建它的事件循环，
+# 测试与多 worker 场景下不同 loop 不能共用。
+_provider_cache: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[Any, ...], EmbeddingProvider]
+] = weakref.WeakKeyDictionary()
+_provider_cache_lock = threading.Lock()
+
+
+def _cache_key(settings: Settings) -> tuple[Any, ...]:
+    api_key_digest = hashlib.sha256((settings.embedding_api_key or "").encode()).hexdigest()
+    return (
+        settings.embedding_base_url,
+        api_key_digest,
+        settings.embedding_model,
+        settings.embedding_dim,
+        settings.embedding_batch_size,
+        settings.embedding_timeout,
+    )
+
+
+def reset_provider_cache() -> None:
+    """清空缓存（测试隔离用）；已创建的客户端由进程退出或 close 释放。"""
+    with _provider_cache_lock:
+        _provider_cache.clear()
+
+
+async def close_provider_cache() -> None:
+    """关闭当前事件循环缓存的客户端；应用 shutdown 时调用。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _provider_cache_lock:
+        cache = _provider_cache.pop(loop, {})
+        providers = list(cache.values())
+    for provider in providers:
+        aclose = getattr(provider, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - shutdown 不应因单个客户端失败而中断
+                pass
+
+
 def get_provider(app_config: dict[str, Any] | None, settings: Settings) -> EmbeddingProvider | None:
-    """取 provider：测试注入优先；否则按环境配置惰性构造。
+    """取 provider：测试注入优先；否则按环境配置惰性构造并缓存。
 
     返回 ``None`` 表示未配置（知识库接口返回 503），不会发起网络请求。
     """
@@ -115,11 +165,31 @@ def get_provider(app_config: dict[str, Any] | None, settings: Settings) -> Embed
         raise EmbeddingUnavailable(
             f"AGENT_EMBEDDING_DIM 必须为 {KB_VECTOR_DIM}（当前 {settings.embedding_dim}）"
         )
-    return OpenAIEmbeddingProvider(
-        base_url=settings.embedding_base_url,
-        api_key=settings.embedding_api_key,
-        model=settings.embedding_model,
-        dim=settings.embedding_dim,
-        batch_size=settings.embedding_batch_size,
-        timeout=settings.embedding_timeout,
-    )
+
+    def build() -> EmbeddingProvider:
+        return OpenAIEmbeddingProvider(
+            base_url=settings.embedding_base_url,
+            api_key=settings.embedding_api_key,
+            model=settings.embedding_model,
+            dim=settings.embedding_dim,
+            batch_size=settings.embedding_batch_size,
+            timeout=settings.embedding_timeout,
+        )
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # 同步测试调用：没有事件循环时不缓存，保持原有行为。
+        return build()
+
+    key = _cache_key(settings)
+    with _provider_cache_lock:
+        cache = _provider_cache.get(loop)
+        if cache is None:
+            cache = {}
+            _provider_cache[loop] = cache
+        provider = cache.get(key)
+        if provider is None:
+            provider = build()
+            cache[key] = provider
+        return provider

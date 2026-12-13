@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
+import weakref
 from typing import Any, Protocol
 
 from ..framework.config import Settings
@@ -181,6 +184,37 @@ def rank_by_scores(
     return ranked
 
 
+# provider 缓存按事件循环隔离：httpx.AsyncClient 绑定创建它的事件循环。
+_reranker_cache: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[Any, ...], RerankProvider]
+] = weakref.WeakKeyDictionary()
+_reranker_cache_lock = threading.Lock()
+
+
+def reset_provider_cache() -> None:
+    """清空缓存（测试隔离用）。"""
+    with _reranker_cache_lock:
+        _reranker_cache.clear()
+
+
+async def close_provider_cache() -> None:
+    """关闭当前事件循环缓存的客户端；应用 shutdown 时调用。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _reranker_cache_lock:
+        cache = _reranker_cache.pop(loop, {})
+        providers = list(cache.values())
+    for provider in providers:
+        aclose = getattr(provider, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001 - shutdown 不应因单个客户端失败而中断
+                pass
+
+
 def get_reranker(app_config: dict[str, Any] | None, settings: Settings) -> RerankProvider | None:
     """取 provider：测试注入优先；未配置 ``rerank_base_url`` 返回 ``None``。"""
     config = app_config or {}
@@ -191,8 +225,26 @@ def get_reranker(app_config: dict[str, Any] | None, settings: Settings) -> Reran
         return None
     provider = (getattr(settings, "rerank_provider", "tei") or "tei").strip().lower()
     provider_cls = InfinityRerankProvider if provider == "infinity" else TEIRerankProvider
-    return provider_cls(
-        base_url=base_url,
-        model=getattr(settings, "rerank_model", "BAAI/bge-reranker-v2-m3"),
-        timeout=getattr(settings, "rerank_timeout", 15),
-    )
+    model = getattr(settings, "rerank_model", "BAAI/bge-reranker-v2-m3")
+    timeout = getattr(settings, "rerank_timeout", 15)
+
+    def build() -> RerankProvider:
+        return provider_cls(base_url=base_url, model=model, timeout=timeout)
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        # 同步测试调用：没有事件循环时不缓存，保持原有行为。
+        return build()
+
+    key = (provider, base_url, model, timeout)
+    with _reranker_cache_lock:
+        cache = _reranker_cache.get(loop)
+        if cache is None:
+            cache = {}
+            _reranker_cache[loop] = cache
+        reranker = cache.get(key)
+        if reranker is None:
+            reranker = build()
+            cache[key] = reranker
+        return reranker

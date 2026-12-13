@@ -202,6 +202,7 @@ def _pool(**overrides) -> McpConnectionPool:
         max_sessions=overrides.pop("max_sessions", 10),
         idle_seconds=overrides.pop("idle_seconds", 300.0),
         max_per_token=overrides.pop("max_per_token", 1),
+        acquire_timeout=overrides.pop("acquire_timeout", 10.0),
     )
     return McpConnectionPool(config, **overrides)
 
@@ -224,7 +225,12 @@ def _client(server: FakeMcpServer, pool: McpConnectionPool) -> McpClient:
 
 def test_config_defaults():
     config = PoolConfig.from_env({})
-    assert (config.max_sessions, config.idle_seconds, config.max_per_token) == (100, 300.0, 1)
+    assert (
+        config.max_sessions,
+        config.idle_seconds,
+        config.max_per_token,
+        config.acquire_timeout,
+    ) == (100, 300.0, 1, 10.0)
 
 
 def test_config_reads_valid_values():
@@ -233,9 +239,15 @@ def test_config_reads_valid_values():
             "MCP_POOL_MAX_SESSIONS": "7",
             "MCP_POOL_IDLE_SECONDS": "12.5",
             "MCP_POOL_MAX_PER_TOKEN": "3",
+            "MCP_POOL_ACQUIRE_TIMEOUT": "2.5",
         }
     )
-    assert (config.max_sessions, config.idle_seconds, config.max_per_token) == (7, 12.5, 3)
+    assert (
+        config.max_sessions,
+        config.idle_seconds,
+        config.max_per_token,
+        config.acquire_timeout,
+    ) == (7, 12.5, 3, 2.5)
 
 
 def test_config_zero_max_sessions_disables_reuse():
@@ -258,13 +270,20 @@ def test_config_invalid_values_fall_back_with_warning(monkeypatch):
             "MCP_POOL_MAX_SESSIONS": "not-a-number",
             "MCP_POOL_IDLE_SECONDS": "-1",
             "MCP_POOL_MAX_PER_TOKEN": "0",
+            "MCP_POOL_ACQUIRE_TIMEOUT": "-1",
         }
     )
-    assert (config.max_sessions, config.idle_seconds, config.max_per_token) == (100, 300.0, 1)
+    assert (
+        config.max_sessions,
+        config.idle_seconds,
+        config.max_per_token,
+        config.acquire_timeout,
+    ) == (100, 300.0, 1, 10.0)
     text = "\n".join(warnings)
     assert "MCP_POOL_MAX_SESSIONS" in text
     assert "MCP_POOL_IDLE_SECONDS" in text
     assert "MCP_POOL_MAX_PER_TOKEN" in text
+    assert "MCP_POOL_ACQUIRE_TIMEOUT" in text
 
 
 # ---------- 复用与隔离 ----------
@@ -488,6 +507,31 @@ async def test_per_token_limit_queues_extra_calls(server):
         assert server.max_active_by_token["same"] <= 2
     finally:
         await p.close_all()
+
+
+async def test_acquire_timeout_returns_busy(server):
+    server.delay = 0.5
+    p = _pool(max_sessions=1, max_per_token=1, acquire_timeout=0.05)
+    try:
+        client = _client(server, p)
+        first = asyncio.create_task(client.acall_tool("echo", {"text": "a"}, "token-a"))
+        await asyncio.sleep(0.1)  # 让第一个调用占用唯一会话
+        with pytest.raises(McpCallError) as err:
+            await client.acall_tool("echo", {"text": "b"}, "token-b")
+        assert err.value.kind == "busy"
+        assert "繁忙" in str(err.value)
+        await first
+        assert p.snapshot()["entries"] == 1
+    finally:
+        await p.close_all()
+
+
+def test_busy_error_maps_to_503():
+    from tool_bridge.app import _mcp_http_error
+
+    exc = _mcp_http_error(McpCallError("busy", "pool busy"))
+    assert exc.status_code == 503
+    assert exc.detail["code"] == "mcp_pool_busy"
 
 
 # ---------- 关闭与凭据 ----------
