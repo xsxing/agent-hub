@@ -205,6 +205,14 @@ function closeFilePreview() {
   filePreview.value = { ...filePreview.value, open: false };
 }
 
+/** 反馈提交/撤销后按消息 id 就地更新，无需重载历史。 */
+function applyFeedback(messageId, feedback) {
+  const target = messages.value.find(
+    (item) => item && item.id === messageId
+  );
+  if (target) target.feedback = feedback;
+}
+
 // —— 简历与图片插入状态 ——
 // currentResumeId：当前已知的已保存简历 id（打开简历或 save_resume 事件得到）。
 const currentResumeId = ref("");
@@ -1059,7 +1067,12 @@ onMounted(() => {
             :skill-names="skillNames"
             :session-refs="m.sessionRefs"
             :turn-skills="m.turnSkills"
+            agent="resume"
+            :session-id="sessionId"
+            :message-id="m.id"
+            :feedback="m.feedback"
             @open-file="openFile"
+            @feedback-updated="applyFeedback(m.id, $event)"
           />
           <ActionStep
             v-for="cp in toolStepsForMessage(checkpoints, m.id)"

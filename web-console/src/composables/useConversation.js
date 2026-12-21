@@ -156,6 +156,16 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     return refs;
   }
 
+  function normalizeFeedback(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (raw.rating !== "up" && raw.rating !== "down") return null;
+    const comment =
+      typeof raw.comment === "string" && raw.comment.trim()
+        ? raw.comment.trim()
+        : null;
+    return { rating: raw.rating, comment };
+  }
+
   function mapHistory(history) {
     let pendingText = "";
     let pendingSkills = [];
@@ -198,6 +208,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         reasoning,
         turnSkills: resolveTurnSkills(pendingText, pendingSkills),
         suggestedActions: normalizeActions(m && m.suggested_actions),
+        feedback: normalizeFeedback(m && m.feedback),
         created_at: m && m.created_at,
       };
     });

@@ -36,7 +36,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_tools
@@ -68,6 +68,17 @@ from .extensions import (
     build_engine,
     ensure_database_ready,
     get_session,
+)
+from .feedback import (
+    RATINGS as FEEDBACK_RATINGS,
+)
+from .feedback import (
+    FeedbackValidationError,
+    delete_feedback,
+    export_feedback,
+    feedback_map,
+    normalize_comment,
+    upsert_feedback,
 )
 from .file_refs import FileReferenceError, render_file_references, resolve_file_references
 from .framework.agent import AgentInterrupted, TokenSink, UsageSink
@@ -679,6 +690,13 @@ class PriceBody(BaseModel):
     cache_hit_per_1m: float | None = None
 
 
+class FeedbackBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    rating: Any = None
+    comment: Any = None
+
+
 class ModelConfigBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -1015,10 +1033,15 @@ def create_app(
             return None
         return row
 
-    async def _messages_payload(session: AsyncSession, session_id: str):
+    async def _messages_payload(
+        session: AsyncSession, session_id: str, user_id: int
+    ) -> list[dict[str, Any]]:
         rows = await list_messages(session_id, session=session)
-        return [
-            {
+        assistant_ids = [row["id"] for row in rows if row["role"] == "assistant"]
+        feedback = await feedback_map(session, user_id=user_id, message_ids=assistant_ids)
+        payload: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
                 "id": row["id"],
                 "role": row["role"],
                 "content": row["content"],
@@ -1028,8 +1051,10 @@ def create_app(
                 "session_refs": row.get("session_refs"),
                 "created_at": row["created_at"].isoformat(),
             }
-            for row in rows
-        ]
+            if row["role"] == "assistant":
+                item["feedback"] = feedback.get(row["id"])
+            payload.append(item)
+        return payload
 
     async def _gateway_for(agent, override: dict | None, token: str):
         """选择网关：显式注入（测试/自定义）优先，否则生产 litellm。
@@ -4165,7 +4190,70 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
             _http_error(404, "not_found", "会话不存在")
-        return await _messages_payload(session, session_id)
+        return await _messages_payload(session, session_id, user["id"])
+
+    async def _feedback_message(
+        session: AsyncSession,
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        user: dict,
+    ) -> Message:
+        """校验会话归属 + 消息属于该会话且为 assistant，否则统一 404。"""
+        agent = get_agent(agent_name)
+        if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
+            _http_error(404, "not_found", "会话不存在")
+        row = await session.get(Message, message_id)
+        if row is None or row.session_id != session_id or row.role != "assistant":
+            _http_error(404, "not_found", "消息不存在")
+        return row
+
+    @app.put("/api/agents/{agent_name}/chat/{session_id}/messages/{message_id}/feedback")
+    async def agent_message_feedback_put(
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        body: FeedbackBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        rating = body.rating
+        if not isinstance(rating, str) or rating not in FEEDBACK_RATINGS:
+            _http_error(400, "invalid_request", "rating 只能是 up 或 down")
+        raw_comment = body.comment
+        if raw_comment is not None and not isinstance(raw_comment, str):
+            _http_error(400, "invalid_request", "comment 必须是字符串或 null")
+        try:
+            comment = normalize_comment(raw_comment)
+        except FeedbackValidationError as exc:
+            _http_error(400, "invalid_request", str(exc))
+        await _feedback_message(session, agent_name, session_id, message_id, user)
+        row = await upsert_feedback(
+            session,
+            user_id=user["id"],
+            session_id=session_id,
+            message_id=message_id,
+            rating=rating,
+            comment=comment,
+        )
+        return {
+            "message_id": row.message_id,
+            "rating": row.rating,
+            "comment": row.comment,
+            "updated_at": row.updated_at.isoformat(),
+        }
+
+    @app.delete("/api/agents/{agent_name}/chat/{session_id}/messages/{message_id}/feedback")
+    async def agent_message_feedback_delete(
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        await _feedback_message(session, agent_name, session_id, message_id, user)
+        await delete_feedback(session, user_id=user["id"], message_id=message_id)
+        return {"deleted": True}
 
     @app.post("/api/agents/{agent_name}/chat/{session_id}/cancel")
     async def agent_cancel(
@@ -4472,9 +4560,9 @@ def create_app(
             "cache_hit_per_1m": body.cache_hit_per_1m,
         }
 
-    def _parse_summary_time(raw: str | None, default: dt.datetime) -> dt.datetime:
+    def _parse_optional_time(raw: str | None) -> dt.datetime | None:
         if raw is None or not raw.strip():
-            return default
+            return None
         text = raw.strip()
         if text.endswith("Z"):
             text = text[:-1] + "+00:00"
@@ -4485,6 +4573,10 @@ def create_app(
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=dt.UTC)
         return parsed.astimezone(dt.UTC)
+
+    def _parse_summary_time(raw: str | None, default: dt.datetime) -> dt.datetime:
+        parsed = _parse_optional_time(raw)
+        return default if parsed is None else parsed
 
     @app.get("/api/admin/usage/summary")
     async def admin_usage_summary(
@@ -4508,6 +4600,30 @@ def create_app(
             "to": end_at.isoformat(),
             "rows": rows,
         }
+
+    @app.get("/api/admin/feedback/export")
+    async def admin_feedback_export(
+        format: str = Query("jsonl"),
+        rating: str | None = Query(None),
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        if format != "jsonl":
+            _http_error(400, "invalid_request", "format 目前仅支持 jsonl")
+        rating_filter: str | None = None
+        if rating is not None and rating.strip():
+            rating_filter = rating.strip()
+            if rating_filter not in FEEDBACK_RATINGS:
+                _http_error(400, "invalid_request", "rating 只能是 up 或 down")
+        start_at = _parse_optional_time(start)
+        end_at = _parse_optional_time(end)
+        if start_at is not None and end_at is not None and end_at <= start_at:
+            _http_error(400, "invalid_request", "to 必须晚于 from")
+        items = await export_feedback(session, rating=rating_filter, start=start_at, end=end_at)
+        body = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items)
+        return Response(body, media_type="application/x-ndjson; charset=utf-8")
 
     return app
 

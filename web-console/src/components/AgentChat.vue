@@ -217,6 +217,14 @@ function openFile(payload = {}) {
   };
 }
 
+/** 反馈提交/撤销后按消息 id 就地更新，无需重载历史。 */
+function applyFeedback(messageId, feedback) {
+  const target = messages.value.find(
+    (item) => item && item.id === messageId
+  );
+  if (target) target.feedback = feedback;
+}
+
 function closeFilePreview() {
   filePreview.value = { ...filePreview.value, open: false };
 }
@@ -580,7 +588,12 @@ async function submit() {
           :skill-names="skillNames"
           :session-refs="m.sessionRefs"
           :turn-skills="m.turnSkills"
+          :agent="agent"
+          :session-id="sessionId"
+          :message-id="m.id"
+          :feedback="m.feedback"
           @open-file="openFile"
+          @feedback-updated="applyFeedback(m.id, $event)"
         />
         <ActionStep
           v-for="cp in toolStepsForMessage(checkpoints, m.id)"

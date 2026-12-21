@@ -7,6 +7,7 @@ import MarkdownView from "./MarkdownView.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import UserMessageText from "./UserMessageText.vue";
 import LoadedSkills from "./LoadedSkills.vue";
+import MessageFeedback from "./MessageFeedback.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
@@ -20,9 +21,14 @@ const props = defineProps({
   sessionRefs: { type: Array, default: () => [] },
   // 该轮回答前显示的技能（由 useConversation 从用户消息快照/显式调用推导）。
   turnSkills: { type: Array, default: () => [] },
+  // assistant 消息反馈：仅持久化消息（有 id）且非流式时渲染操作区。
+  agent: { type: String, default: "" },
+  sessionId: { type: String, default: "" },
+  messageId: { type: [Number, String], default: null },
+  feedback: { type: Object, default: null },
 });
 
-const emit = defineEmits(["open-file"]);
+const emit = defineEmits(["open-file", "feedback-updated"]);
 
 const isUser = computed(() => props.role === "user");
 const hasContent = computed(
@@ -54,6 +60,14 @@ const hasContent = computed(
       />
       <!-- assistant：Markdown（可信图片签名 + marked + DOMPurify 消毒） -->
       <MarkdownView v-if="!isUser" :text="content" :workspace-id="workspaceId" />
+      <MessageFeedback
+        v-if="!isUser && messageId != null && !streaming && agent && sessionId"
+        :agent="agent"
+        :session-id="sessionId"
+        :message-id="messageId"
+        :feedback="feedback"
+        @updated="emit('feedback-updated', $event)"
+      />
     </div>
     <div v-if="isUser" class="avatar avatar-me" aria-hidden="true">我</div>
   </div>

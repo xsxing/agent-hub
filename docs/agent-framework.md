@@ -501,6 +501,7 @@ Markdown 标题提取，取不到用 URL。
 | `kb_jobs` | 异步入库任务：status/attempts/progress/error/cancel_requested/时间戳，document_id 唯一 |
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
+| `message_feedback` | 用户对 assistant 消息的反馈：`(message_id, user_id)` 唯一、rating/comment、级联随消息/会话删除 |
 
 `sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
@@ -614,6 +615,14 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；在下一次模型调用前按阈值
   自动执行，无需用户操作。`GET .../context` 继续返回占用、阈值与 active 摘要；系统不提供手动压缩接口或按钮。
 - 上下文窗口优先取供应商 `/models` 的 `context_window`（兼容 `context_length` 等扩展字段），其次已知模型/供应商预设，最后保守默认值；设置页不再要求手填，只读展示自动值。
+
+### 用户反馈闭环
+
+- **写入**：`PUT /api/agents/<name>/chat/<sid>/messages/<mid>/feedback` 对当前用户自己会话中的 assistant 消息点赞/点踩（`rating: "up"|"down"`）并附可选 `comment`（trim 后最长 1000 字符，空存 `NULL`）；按 `(message_id, user_id)` upsert，DELETE 幂等撤回。跨用户、跨会话、跨 agent kind 或针对 user 消息统一 404。
+- **读取**：聊天与简历共用的 `GET .../messages` 对每条 assistant 消息附带当前用户视角的 `feedback: {rating, comment} | null`；只按当前 `user_id` 查询，不泄露其他用户反馈，其他消息角色不增加该字段。
+- **存储**：`message_feedback` 表（Alembic revision `a3b4c5d6e7f8`，基于 `a2b3c4d5e6f7`）：`id` 自增主键、`(message_id, user_id)` 唯一、`session_id` 与 `message_id` 外键均 `ON DELETE CASCADE`，索引 `(user_id, created_at)` 与 `(session_id)`；删除消息/会话时反馈同步清理。
+- **评测导出**：`GET /api/admin/feedback/export?format=jsonl&rating=&from=&to=` 仅管理员可用。按 `(created_at, id)` 稳定升序输出 NDJSON，`input.messages` 只取被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，排除错误回答本身），错误回答文本放在 `metadata.bad_answer`；其余 metadata 含 `source=feedback`、`rating`、`comment`、`session_id`、`message_id`、`feedback_id`、`created_at`，schema 与评测回归 harness 对齐。`from`/`to` 为 ISO 8601 的 `[from, to)` 过滤，格式或参数非法返回 400。
+- **前端**：`AgentChat.vue` 与简历页共用 `MessageBubble.vue` / `MessageFeedback.vue`：仅对持久化（有消息 id）且非流式的 assistant 消息显示 👍/👎；从历史 `feedback` 初始化，点击即 PUT（点踩展开备注输入），再次点击当前方向 DELETE，切换方向直接覆盖；成功后按消息 id 就地更新状态，失败只显示轻量错误。旧消息无 `feedback` 字段时按 `null` 处理。
 
 ## 9. 运维与部署
 

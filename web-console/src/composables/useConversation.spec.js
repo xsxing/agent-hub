@@ -214,6 +214,33 @@ describe("useConversation.reasoning", () => {
   });
 });
 
+describe("useConversation.feedback", () => {
+  it("maps assistant feedback from history and ignores malformed values", async () => {
+    const fetchMessages = vi.fn().mockResolvedValue([
+      { id: 1, role: "user", content: "问题" },
+      {
+        id: 2,
+        role: "assistant",
+        content: "回答",
+        feedback: { rating: "down", comment: " 不准确 " },
+      },
+      { id: 3, role: "assistant", content: "无反馈", feedback: null },
+      { id: 4, role: "assistant", content: "脏数据", feedback: { rating: "x" } },
+    ]);
+    const conversation = makeConversation({ fetchMessages });
+
+    await conversation.loadSession("s-1");
+
+    expect(conversation.messages.value[0].feedback).toBeUndefined();
+    expect(conversation.messages.value[1].feedback).toEqual({
+      rating: "down",
+      comment: "不准确",
+    });
+    expect(conversation.messages.value[2].feedback).toBeNull();
+    expect(conversation.messages.value[3].feedback).toBeNull();
+  });
+});
+
 describe("useConversation.checkpoints", () => {
   it("preserves the stage returned by the API and keeps server order", async () => {
     listCheckpoints.mockResolvedValue([

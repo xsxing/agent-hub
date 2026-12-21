@@ -425,6 +425,39 @@ class UsageQuota(Base):
     )
 
 
+class MessageFeedback(Base):
+    """用户对单条 assistant 消息的反馈；每个用户对同一条消息最多一条。"""
+
+    __tablename__ = "message_feedback"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    message_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("messages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rating: Mapped[str] = mapped_column(Text, nullable=False)  # "up" / "down"
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("message_id", "user_id", name="uq_message_feedback_message_user"),
+        Index("ix_message_feedback_user_created", "user_id", "created_at"),
+        Index("ix_message_feedback_session_id", "session_id"),
+    )
+
+
 class LlmPrice(Base):
     """按 (provider, model) 配置的模型单价（每百万 token，美元）。"""
 

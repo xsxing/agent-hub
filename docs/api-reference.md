@@ -182,7 +182,9 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；助手消息可含 `reasoning`（推理模型返回的思考内容） |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
+| PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对自己会话中的 assistant 消息操作，否则 404 |
+| DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
@@ -193,6 +195,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | PUT | `/api/admin/quotas/users/<user_id>` | 管理员：设置用户配额覆盖（body 同上） |
 | GET / PUT | `/api/admin/prices` | 管理员：读取/设置模型单价（每百万 token：`provider, model, input_per_1m, output_per_1m, cache_hit_per_1m?`） |
 | GET | `/api/admin/usage/summary` | 管理员：用量聚合 `from`/`to`（ISO 8601，默认近 30 天）与 `group_by=user\|workspace\|agent\|model` |
+| GET | `/api/admin/feedback/export` | 管理员：导出反馈为 JSONL 评测用例；`format=jsonl`（默认，其他值 400）、`rating=up\|down`、`from`/`to`（ISO 8601，`[from, to)`），返回 `application/x-ndjson; charset=utf-8` |
 | GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间与是否可回退 |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
@@ -227,6 +230,34 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | `cache_reset_reasons` | 缓存重置原因计数：`compression` / `memory_changed` / `prefix_changed` / `model_changed` / `provider_changed` |
 
 缓存能力按供应商/模型分类：DeepSeek 与已确认的 OpenAI 兼容模型为自动前缀缓存；GLM / 自定义默认 `unknown`，不发送未经验证的缓存参数。Anthropic 等需显式创建缓存的供应商本次不启用。
+
+#### 消息反馈与评测导出
+
+登录用户可对自己的会话中 `role == "assistant"` 的消息点赞/点踩并附可选备注，每个用户对同一条消息只有一条反馈（再次 PUT 覆盖 rating/comment，`updated_at` 刷新）；DELETE 幂等撤回。会话归属、会话 `kind == <name>`、消息属于该会话且为 assistant 任一不满足统一返回 404；`rating` 非 `up`/`down` 或 `comment` 超过 1000 字符返回 400。聊天页 `/agents/<name>` 与简历页 `agent=resume` 共用同一路径，GET 消息历史对每条 assistant 消息返回当前用户视角的 `feedback` 对象（其他角色不带该字段）；前端消息气泡据此展示 👍/👎 与备注输入。
+
+管理员导出 `GET /api/admin/feedback/export`（`get_admin_user`，非管理员 403）按 `created_at` 升序、同时间按 `id` 升序输出 NDJSON（无数据返回空 body），每行一个评测用例：
+
+```json
+{
+  "id": "feedback-45",
+  "kind": "agent",
+  "agent": "chat",
+  "input": {"messages": [{"role": "user", "content": "问题一"}, {"role": "assistant", "content": "回答一"}, {"role": "user", "content": "问题二"}]},
+  "expected": null,
+  "metadata": {
+    "source": "feedback",
+    "rating": "down",
+    "comment": "答案引用了错误文档",
+    "session_id": "...",
+    "message_id": 123,
+    "feedback_id": 45,
+    "created_at": "2026-12-21T12:00:00+00:00",
+    "bad_answer": "回答二"
+  }
+}
+```
+
+`input.messages` 只包含被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，不含错误回答本身）；被反馈回答文本放在 `metadata.bad_answer`，便于评测 harness 重放同一输入并比较新回答。导出不包含 reasoning、技能快照、工具参数或令牌等敏感/非对话字段。`rating` 仅允许 `up`/`down`，`from`/`to` 非法或 `to <= from` 返回 400。
 
 #### 流式聊天
 

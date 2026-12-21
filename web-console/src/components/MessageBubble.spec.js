@@ -8,10 +8,22 @@ const MarkdownViewStub = {
   template: "<div class='markdown-stub' />",
 };
 
+const MessageFeedbackStub = {
+  name: "MessageFeedback",
+  props: ["agent", "sessionId", "messageId", "feedback"],
+  emits: ["updated"],
+  template: "<div class='message-feedback-stub' />",
+};
+
 function mountBubble(props) {
   return mount(MessageBubble, {
     props,
-    global: { stubs: { MarkdownView: MarkdownViewStub } },
+    global: {
+      stubs: {
+        MarkdownView: MarkdownViewStub,
+        MessageFeedback: MessageFeedbackStub,
+      },
+    },
   });
 }
 
@@ -189,5 +201,61 @@ describe("MessageBubble", () => {
         },
       ],
     ]);
+  });
+
+  it("renders feedback controls for persisted assistant messages and forwards updates", async () => {
+    const feedback = { rating: "down", comment: "不准确" };
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "answer",
+      agent: "chat",
+      sessionId: "s-1",
+      messageId: 42,
+      feedback,
+    });
+
+    const controls = wrapper.findComponent(MessageFeedbackStub);
+    expect(controls.exists()).toBe(true);
+    expect(controls.props()).toMatchObject({
+      agent: "chat",
+      sessionId: "s-1",
+      messageId: 42,
+      feedback,
+    });
+
+    controls.vm.$emit("updated", { rating: "up", comment: null });
+    expect(wrapper.emitted("feedback-updated")).toEqual([
+      [{ rating: "up", comment: null }],
+    ]);
+  });
+
+  it("hides feedback controls for user, streaming, or id-less messages", () => {
+    expect(
+      mountBubble({
+        role: "user",
+        content: "hi",
+        agent: "chat",
+        sessionId: "s-1",
+        messageId: 42,
+      }).findComponent(MessageFeedbackStub).exists()
+    ).toBe(false);
+    expect(
+      mountBubble({
+        role: "assistant",
+        content: "answer",
+        agent: "chat",
+        sessionId: "s-1",
+        messageId: 42,
+        streaming: true,
+      }).findComponent(MessageFeedbackStub).exists()
+    ).toBe(false);
+    expect(
+      mountBubble({
+        role: "assistant",
+        content: "answer",
+        agent: "chat",
+        sessionId: "s-1",
+      }).findComponent(MessageFeedbackStub).exists()
+    ).toBe(false);
   });
 });
