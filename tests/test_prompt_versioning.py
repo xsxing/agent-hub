@@ -178,7 +178,7 @@ def test_prompt_versioning_migration_roundtrip(empty_database_url):
             AGENT_PREVIOUS_REVISION,
         )
 
-    alembic_upgrade(url, AGENT_INI, "head")
+    alembic_upgrade(url, AGENT_INI, AGENT_PROMPT_REVISION)
     with _connect(url) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
             AGENT_PROMPT_REVISION,
@@ -231,7 +231,7 @@ def test_prompt_versioning_migration_roundtrip(empty_database_url):
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
             AGENT_PREVIOUS_REVISION,
         )
-    alembic_upgrade(url, AGENT_INI, "head")
+    alembic_upgrade(url, AGENT_INI, AGENT_PROMPT_REVISION)
     with _connect(url) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
             AGENT_PROMPT_REVISION,
