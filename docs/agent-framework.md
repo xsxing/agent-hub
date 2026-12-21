@@ -99,6 +99,29 @@ agent-runtime/agent_runtime/
 
 业务失败不抛异常：运行时把可读错误作为工具结果回填，让模型自行纠正；未知工具或非法参数同样回填错误文本。
 
+### 3.0.1 调用可靠性、用量账本与租户配额
+
+- **可靠性**：生产路径用 `ResilientGateway` 包装 `LitellmGateway`：单次调用超时
+  （`AGENT_LLM_TIMEOUT_SECONDS`，默认 60s）；可重试错误（429/5xx、网络、超时）
+  指数退避 + 抖动重试（`AGENT_LLM_MAX_ATTEMPTS` 默认 3，`AGENT_LLM_BACKOFF_BASE_SECONDS`
+  / `AGENT_LLM_BACKOFF_MAX_SECONDS`）；重试耗尽后按模型配置的 `fallback_models`
+  依次切换同供应商备用模型（最多 3 个，`AGENT_LLM_FALLBACK_ENABLED` 控制）。
+  不可重试错误（认证、参数、响应解析）直接抛出。流式调用只在尚未向前端输出任何
+  事件前重试/fallback，已输出 token 后失败直接报错，避免重复输出。超时映射 HTTP
+  504 `llm_timeout`。
+- **用量账本**：每次运行结束（成功、失败、取消、配额终止、审批暂停）按实际响应
+  模型把 `prompt_tokens` / `completion_tokens` / `cached_tokens` 与费用写入
+  `llm_usage`（同一 `run_id` 幂等覆盖，审批恢复后写入累计值）。费用按
+  `llm_prices` 的 (provider, model) 每百万 token 单价计算，未配置时记 0。
+- **租户配额**：`usage_quotas` 支持全局默认（`user_id IS NULL`）与按用户覆盖，
+  `period` 为 `daily`/`monthly`（UTC 自然边界），可分别限制 token 与费用美元上限。
+  运行前预检超限返回 429 `quota_exceeded`；运行中由 `ctx.extra["quota_guard"]`
+  在每次模型调用前检查，超限返回 `stop_reason="quota_exceeded"` 并终止。并发运行
+  允许少量软超限。默认不限配额（`AGENT_QUOTA_ENFORCEMENT_ENABLED=true` 但无配额行
+  时不拦截）。
+- **管理入口**：`/settings` 模型配置区可多选备用模型；管理页新增「配额与计费」面板
+  （全局默认/用户覆盖、模型单价、近 30 天用量与个人当前用量）。
+
 ### 3.1 一次 agent 请求
 
 ```

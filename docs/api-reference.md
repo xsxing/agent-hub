@@ -106,8 +106,8 @@ asyncio.run(main())
 | GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
 | PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
 | DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
-| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏，含 provider） |
-| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model；`api_key` 空 = 保持旧值，换供应商需重填） |
+| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏，含 provider 与 `fallback_models`） |
+| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model/`fallback_models`；`api_key` 空 = 保持旧值，换供应商需重填；备用模型最多 3 个且不含主模型） |
 | POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表；`/models` 不可用时按预设兜底 |
 | GET | `/api/model-config/providers` | 登录用户：供应商预设目录（DeepSeek/GLM/自定义，不含 Key） |
 | GET | `/api/model-config/options` | 登录用户：模型/思考等级选项 + provider/supports_effort（不含 Key） |
@@ -187,6 +187,12 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/缓存/耗时聚合；含缓存命中/未命中/写入 token、命中率与重置原因汇总 |
+| GET | `/api/usage/me` | 登录用户：当前交易日/月已用 token 与费用、限额与重置时间 |
+| GET | `/api/admin/quotas` | 管理员：配额列表（全局默认 + 用户覆盖） |
+| PUT | `/api/admin/quotas/global` | 管理员：设置全局默认配额 `{period:"daily"\|"monthly", token_limit?, cost_limit_usd?}`（null=不限） |
+| PUT | `/api/admin/quotas/users/<user_id>` | 管理员：设置用户配额覆盖（body 同上） |
+| GET / PUT | `/api/admin/prices` | 管理员：读取/设置模型单价（每百万 token：`provider, model, input_per_1m, output_per_1m, cache_hit_per_1m?`） |
+| GET | `/api/admin/usage/summary` | 管理员：用量聚合 `from`/`to`（ISO 8601，默认近 30 天）与 `group_by=user\|workspace\|agent\|model` |
 | GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间与是否可回退 |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
