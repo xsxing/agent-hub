@@ -29,6 +29,10 @@ class LLMConfig:
     reasoning_effort: str | None = None
     temperature: float = 0.3
     supports_effort: bool = True
+    # 主模型失败后的备用模型列表（同供应商同 Key）；空表示不 fallback。
+    fallback_models: tuple[str, ...] = ()
+    # 单次调用超时（秒）；None 表示由外层网关决定。
+    timeout_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,11 @@ class LLMResponse:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, int] | None = None
     latency_ms: float | None = None
+    # 实际响应的模型名（fallback 后以实际模型为准）。
+    model: str = ""
+    # 可靠性包装层记录的尝试次数与 fallback 下标（默认 1/0）。
+    attempts: int = 1
+    fallback_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -60,12 +69,68 @@ class LLMStreamEvent:
     response: LLMResponse | None = None
 
 
-class LLMGatewayError(Exception):
-    """模型调用失败；kind 语义与现有 DeepseekError 一致。"""
+# 可重试的 HTTP 状态码：限流、超时与服务端瞬时错误。
+_RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
-    def __init__(self, kind: str, message: str):
+
+def is_retryable_status(status: int | None) -> bool:
+    """状态码是否属于可重试的瞬时错误。"""
+    return status in _RETRYABLE_STATUS_CODES
+
+
+def _status_code_of(exc: BaseException) -> int | None:
+    """从 SDK 异常（或其 response）提取 HTTP 状态码。"""
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, int):
+            return candidate
+    return None
+
+
+def _retry_after_of(exc: BaseException) -> float | None:
+    """从异常响应头解析 Retry-After 秒数；缺失或非法返回 None。"""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("retry-after")
+    except AttributeError:
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except TypeError, ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+class LLMGatewayError(Exception):
+    """模型调用失败；kind 语义与现有 DeepseekError 一致。
+
+    ``status_code`` / ``retry_after`` 来自上游异常；``retryable`` 缺省按
+    kind 与状态码推导（network/timeout/429/5xx 可重试）。
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool | None = None,
+        retry_after: float | None = None,
+    ):
         super().__init__(message)
         self.kind = kind
+        self.status_code = status_code
+        self.retry_after = retry_after
+        if retryable is None:
+            retryable = kind in ("network", "timeout") or is_retryable_status(status_code)
+        self.retryable = retryable
 
 
 class LLMGateway(Protocol):
@@ -235,7 +300,7 @@ def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]], str]:
     choices = getattr(response, "choices", None)
     if not choices:
         # 200 却没有候选属于上游异常行为，按 api 错误处理，避免裸 IndexError。
-        raise LLMGatewayError("api", "模型返回的响应没有 choices")
+        raise LLMGatewayError("api", "模型返回的响应没有 choices", retryable=False)
     message = choices[0].message
     content = getattr(message, "content", None) or ""
     reasoning = _extract_reasoning(message)
@@ -249,7 +314,9 @@ def _parse_completion(response: Any) -> tuple[str, list[dict[str, Any]], str]:
             for call in (getattr(message, "tool_calls", None) or [])
         ]
     except (ValueError, TypeError, AttributeError) as exc:
-        raise LLMGatewayError("api", f"模型返回的 tool_calls 无法解析: {exc}") from None
+        raise LLMGatewayError(
+            "api", f"模型返回的 tool_calls 无法解析: {exc}", retryable=False
+        ) from None
     return content, tool_calls, reasoning
 
 
@@ -419,9 +486,11 @@ class _StreamToolCallAccumulator:
             try:
                 arguments = json.loads(raw)
             except (ValueError, TypeError) as exc:
-                raise LLMGatewayError("api", f"流式 tool_calls 参数无法解析: {exc}") from None
+                raise LLMGatewayError(
+                    "api", f"流式 tool_calls 参数无法解析: {exc}", retryable=False
+                ) from None
             if not isinstance(arguments, dict):
-                raise LLMGatewayError("api", "流式 tool_calls 参数不是 JSON 对象")
+                raise LLMGatewayError("api", "流式 tool_calls 参数不是 JSON 对象", retryable=False)
             calls.append({"name": entry["name"], "arguments": arguments, "id": entry["id"]})
         return calls
 
@@ -454,7 +523,12 @@ async def _open_completion_stream(
             kind = classify(exc)
             if index == 0 and kind == "api":
                 continue
-            raise LLMGatewayError(kind, _safe_error_text(prefix, exc, api_key)) from None
+            raise LLMGatewayError(
+                kind,
+                _safe_error_text(prefix, exc, api_key),
+                status_code=_status_code_of(exc),
+                retry_after=_retry_after_of(exc),
+            ) from None
         return iterator, first_chunk
     raise LLMGatewayError("api", f"{prefix}: 上游流式调用失败")
 
@@ -474,9 +548,13 @@ async def _consume_completion_stream(
     parts: list[str] = []
     reasoning_parts: list[str] = []
     usage: dict[str, int] | None = None
+    response_model = ""
     chunk = first_chunk
     try:
         while chunk is not None and iterator is not None:
+            chunk_model = getattr(chunk, "model", None)
+            if isinstance(chunk_model, str) and chunk_model:
+                response_model = chunk_model
             text, reasoning, tool_deltas, chunk_usage = _stream_delta(chunk)
             if chunk_usage is not None:
                 usage = chunk_usage
@@ -497,7 +575,12 @@ async def _consume_completion_stream(
         raise
     except Exception as exc:  # 已开始输出后的错误：按既有分类抛出，由调用方转 error 事件
         kind = classify(exc)
-        raise LLMGatewayError(kind, _safe_error_text(prefix, exc, api_key)) from None
+        raise LLMGatewayError(
+            kind,
+            _safe_error_text(prefix, exc, api_key),
+            status_code=_status_code_of(exc),
+            retry_after=_retry_after_of(exc),
+        ) from None
 
     tool_calls = accumulator.finalize()
     latency_ms = (time.monotonic() - started) * 1000.0
@@ -508,6 +591,7 @@ async def _consume_completion_stream(
             tool_calls=tool_calls,
             usage=usage,
             latency_ms=latency_ms,
+            model=response_model or model,
         )
     )
 
@@ -542,18 +626,23 @@ class LitellmGateway:
         except Exception as exc:  # litellm 的异常层次较杂，统一在此归类
             kind = _litellm_error_kind(litellm, exc)
             raise LLMGatewayError(
-                kind, _safe_error_text("模型调用失败", exc, config.api_key)
+                kind,
+                _safe_error_text("模型调用失败", exc, config.api_key),
+                status_code=_status_code_of(exc),
+                retry_after=_retry_after_of(exc),
             ) from None
         latency_ms = (time.monotonic() - started) * 1000.0
 
         content, tool_calls, reasoning = _parse_completion(response)
         usage = _extract_usage(response)
+        response_model = getattr(response, "model", None)
         return LLMResponse(
             content=content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
             latency_ms=latency_ms,
+            model=response_model if isinstance(response_model, str) else "",
         )
 
     async def stream_chat(
@@ -616,26 +705,36 @@ class OpenAICompatibleGateway:
             response = await client.chat.completions.create(**params)
         except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
             raise LLMGatewayError(
-                "auth", _safe_error_text("模型认证失败", exc, config.api_key)
+                "auth",
+                _safe_error_text("模型认证失败", exc, config.api_key),
+                status_code=_status_code_of(exc),
+                retry_after=_retry_after_of(exc),
             ) from None
         except (openai.APIConnectionError, httpx2.HTTPError, OSError) as exc:
             raise LLMGatewayError(
-                "network", _safe_error_text("连不上模型服务", exc, config.api_key)
+                "network",
+                _safe_error_text("连不上模型服务", exc, config.api_key),
+                retry_after=_retry_after_of(exc),
             ) from None
         except openai.OpenAIError as exc:
             raise LLMGatewayError(
-                "api", _safe_error_text("模型 API 调用失败", exc, config.api_key)
+                "api",
+                _safe_error_text("模型 API 调用失败", exc, config.api_key),
+                status_code=_status_code_of(exc),
+                retry_after=_retry_after_of(exc),
             ) from None
         latency_ms = (time.monotonic() - started) * 1000.0
 
         content, tool_calls, reasoning = _parse_completion(response)
         usage = _extract_usage(response)
+        response_model = getattr(response, "model", None)
         return LLMResponse(
             content=content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             usage=usage,
             latency_ms=latency_ms,
+            model=response_model if isinstance(response_model, str) else "",
         )
 
     async def stream_chat(
