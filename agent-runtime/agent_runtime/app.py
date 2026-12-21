@@ -973,6 +973,7 @@ def create_app(
             reasoning_effort=effective.reasoning_effort,
             temperature=agent.temperature,
             supports_effort=backend.get("supports_effort") is not False,
+            fallback_models=effective.fallback_models,
         )
         return LitellmGateway(), config, backend
 

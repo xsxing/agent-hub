@@ -123,7 +123,9 @@ class ModelConfig(Base):
     # 供应商预设 id（deepseek/glm/custom）；历史配置为空时按 base_url 推导
     provider: Mapped[str] = mapped_column(Text, nullable=True)
     # 管理员"测试连接"拉到的模型列表（JSON 文本），供所有登录用户的会话切换控件使用
-    model_options: Mapped[str] = mapped_column(Text, nullable=True)
+    model_options: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 主模型失败后的备用模型列表（JSON 数组文本）；NULL/空表示无备用模型
+    fallback_models: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

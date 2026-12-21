@@ -29,6 +29,7 @@ class EffectiveConfig:
     api_key: str
     model: str
     reasoning_effort: str | None
+    fallback_models: tuple[str, ...] = ()
 
 
 def _clean_override(value, allowed: tuple = ()) -> str | None:
@@ -58,11 +59,25 @@ def merge(backend: dict, session_override: dict | None) -> EffectiveConfig:
     if backend.get("supports_effort") is False:
         # 供应商（如 GLM）不支持 reasoning_effort：全局与会话覆盖都清空
         effort = None
+    primary = _clean_override(override.get("model")) or backend.get("model") or MODEL
+    raw_fallbacks = backend.get("fallback_models")
+    fallbacks: list[str] = []
+    if isinstance(raw_fallbacks, list):
+        for item in raw_fallbacks:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            name = item.strip()
+            if name == primary or name in fallbacks:
+                continue
+            fallbacks.append(name)
+            if len(fallbacks) >= 3:
+                break
     return EffectiveConfig(
         base_url=backend.get("base_url") or "https://api.deepseek.com",
         api_key=base,
-        model=_clean_override(override.get("model")) or backend.get("model") or MODEL,
+        model=primary,
         reasoning_effort=effort,
+        fallback_models=tuple(fallbacks),
     )
 
 

@@ -23,6 +23,7 @@ from .model_config import (
     model_context_window,
     normalize_provider,
     parse_context_window,
+    parse_fallback_models,
     preset_models,
     provider_public_list,
     public_view,
@@ -85,6 +86,17 @@ async def model_providers(_user=Depends(get_current_user)) -> dict:
     return {"providers": provider_public_list()}
 
 
+def _fallback_models_of(row) -> list[str]:
+    """从配置行解析已保存的备用模型列表；损坏时返回空列表。"""
+    if not row.fallback_models:
+        return []
+    try:
+        parsed = parse_fallback_models(row.fallback_models, row.model or "")
+    except Exception:  # noqa: BLE001 - 已保存数据损坏时按无备用模型处理
+        return []
+    return parsed
+
+
 @router.get("/model-config/options")
 async def model_options(
     _user=Depends(get_current_user), session: AsyncSession = Depends(get_session)
@@ -99,6 +111,7 @@ async def model_options(
             "provider": "custom",
             "supports_effort": True,
             "configured": False,
+            "fallback_models": [],
         }
     provider_id = row.provider or derive_provider(row.base_url)
     preset = get_preset(provider_id)
@@ -117,6 +130,7 @@ async def model_options(
         "supports_effort": preset["supports_effort"],
         "reasoning_effort": row.reasoning_effort if preset["supports_effort"] else None,
         "configured": True,
+        "fallback_models": _fallback_models_of(row),
     }
 
 
@@ -157,6 +171,8 @@ async def save_admin_config(
     if api_key is not None and not isinstance(api_key, str):
         raise invalid_request("api_key 必须是字符串")
     context_window = parse_context_window(body.get("context_window"))
+    fallback_models = body.get("fallback_models")
+    parse_fallback_models(fallback_models, model.strip())
     await save_config(
         session,
         base_url,
@@ -165,6 +181,7 @@ async def save_admin_config(
         effort or None,
         provider,
         context_window,
+        fallback_models,
     )
     return await public_view(session)
 

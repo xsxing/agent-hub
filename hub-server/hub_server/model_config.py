@@ -25,6 +25,50 @@ logger = logging.getLogger(__name__)
 VALID_EFFORTS = ("low", "high", "max")
 
 
+def parse_fallback_models(value: Any, primary_model: str) -> list[str]:
+    """校验并归一化备用模型列表。
+
+    接受 None/"" → []；接受 list 或 JSON 数组字符串；每项必须是非空字符串。
+    去重并排除主模型；超过 3 个抛 400 invalid_request。
+    """
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise invalid_request("fallback_models 必须是字符串数组") from None
+    if not isinstance(value, list):
+        raise invalid_request("fallback_models 必须是字符串数组")
+    primary = (primary_model or "").strip()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise invalid_request("fallback_models 每项必须是非空字符串")
+        name = item.strip()
+        if name == primary or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    if len(cleaned) > 3:
+        raise invalid_request("fallback_models 最多 3 个")
+    return cleaned
+
+
+def _stored_fallback_models(row: ModelConfig) -> list[str]:
+    """读取已保存的备用模型列表；缺失/损坏时返回空列表。"""
+    if not row.fallback_models:
+        return []
+    try:
+        data = json.loads(row.fallback_models)
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, str) and item.strip()]
+
+
 def parse_context_window(value: Any) -> int | None:
     """校验可选的上下文窗口：None/空串 → None，其余必须是正整数。
 
@@ -247,6 +291,7 @@ async def save_config(
     reasoning_effort: str | None,
     provider: str | None = None,
     context_window: int | None = None,
+    fallback_models: Any = None,
 ) -> ModelConfig:
     """保存单行配置（api_key 为 None/空 = 保持旧值）。
 
@@ -262,7 +307,7 @@ async def save_config(
         raise invalid_request("更换供应商后请重新填写 API Key")
     if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
-        row.model_options = None  # type: ignore[assignment]
+        row.model_options = None
     row.base_url = resolved_base_url
     row.provider = provider_id
     if api_key:  # 空值 = 保持旧密文
@@ -270,6 +315,10 @@ async def save_config(
     row.model = model
     row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
     row.context_window = context_window
+    cleaned_fallbacks = parse_fallback_models(fallback_models, model)
+    row.fallback_models = (
+        json.dumps(cleaned_fallbacks, ensure_ascii=False) if cleaned_fallbacks else None
+    )
     session.add(row)
     await session.commit()
     return row
@@ -320,6 +369,7 @@ async def resolve_effective(session: AsyncSession) -> dict:
                 "context_window": row.context_window,
                 "provider": provider_id,
                 "supports_effort": preset["supports_effort"],
+                "fallback_models": _stored_fallback_models(row),
                 "source": "db",
             }
         # 解密失败视为未设置，落到环境变量回退
@@ -332,6 +382,7 @@ async def resolve_effective(session: AsyncSession) -> dict:
         "context_window": None,
         "provider": "deepseek",
         "supports_effort": True,
+        "fallback_models": [],
         "source": "env",
     }
 
@@ -348,6 +399,7 @@ async def public_view(session: AsyncSession) -> dict:
             "context_window": None,
             "provider": "custom",
             "configured": False,
+            "fallback_models": [],
         }
     plain = decrypt_api_key(row.api_key_cipher)
     masked = (plain[:4] + "****" if len(plain) > 8 else "****") if plain else ""
@@ -361,4 +413,5 @@ async def public_view(session: AsyncSession) -> dict:
         "provider": row.provider or derive_provider(row.base_url),
         # JWT_SECRET 轮换导致解密失败时按"未配置"处理，避免页面误显示可用
         "configured": bool(plain),
+        "fallback_models": _stored_fallback_models(row),
     }
