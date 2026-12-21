@@ -206,6 +206,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 | [`docs/operations.md`](docs/operations.md) | Docker Compose 部署、管理员配置、数据库、环境变量、清理、BGE-M3、已知限制 |
 | [`docs/development.md`](docs/development.md) | 依赖与 requirements.txt、pre-commit、测试、新增工具、目录结构 |
 | [`docs/agent-framework.md`](docs/agent-framework.md) | Agent Runtime 内部设计：LangGraph 图、工具、审批、checkpoint、memory、技能、知识库与联网搜索 |
+| [`docs/evals.md`](docs/evals.md) | 离线评测回归：JSONL 用例格式、CLI、RAG 指标、基线比较与反馈导出衔接 |
 | [`docs/prompt-injection-defense.md`](docs/prompt-injection-defense.md) | 提示词注入防护：威胁模型、信任边界、来源传播、sink 策略、审批与红队 |
 | [`docs/async-service-migration.md`](docs/async-service-migration.md) | FastAPI/ASGI 实现约定（错误体、异步会话、线程池边界、测试写法） |
 | [`web-console/README.md`](web-console/README.md) | 前端安装、联调、页面行为与手动验收清单 |

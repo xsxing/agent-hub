@@ -57,7 +57,13 @@ ignore = ["B008"]
 
 [tool.mypy]
 python_version = "3.14"
-files = ["hub-server/hub_server", "tool-bridge/tool_bridge", "agent-runtime/agent_runtime", "sandbox"]
+files = [
+    "hub-server/hub_server",
+    "tool-bridge/tool_bridge",
+    "agent-runtime/agent_runtime",
+    "sandbox",
+    "evals",
+]
 exclude = ["/alembic/versions/"]
 ignore_missing_imports = true
 check_untyped_defs = true
@@ -71,6 +77,7 @@ include = [
     "tool-bridge/tool_bridge",
     "agent-runtime/agent_runtime",
     "sandbox",
+    "evals",
 ]
 exclude = ["**/alembic/versions/**", "**/__pycache__"]
 typeCheckingMode = "standard"
