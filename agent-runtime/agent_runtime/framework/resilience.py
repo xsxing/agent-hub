@@ -121,11 +121,76 @@ class ResilientGateway:
         assert last_error is not None
         raise last_error
 
-    async def stream_chat(  # pragma: no cover - Task 3 实现
+    @staticmethod
+    async def _close(iterator: Any) -> None:
+        closer = getattr(iterator, "aclose", None)
+        if closer is None:
+            return
+        try:
+            result = closer()
+            if hasattr(result, "__await__"):
+                await result
+        except Exception:  # noqa: BLE001 - 关闭失败不掩盖原始错误
+            pass
+
+    async def stream_chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         config: LLMConfig,
     ) -> AsyncIterator[LLMStreamEvent]:
-        raise NotImplementedError
-        yield  # pragma: no cover
+        candidates = self._candidate_configs(config)
+        last_error: LLMGatewayError | None = None
+        for index, candidate in enumerate(candidates):
+            for attempt in range(1, self._max_attempts + 1):
+                yielded = False
+                iterator: Any = None
+                try:
+                    iterator = self._inner.stream_chat(messages, tools, candidate).__aiter__()
+                    while True:
+                        try:
+                            if self._timeout_s and self._timeout_s > 0:
+                                event = await asyncio.wait_for(
+                                    iterator.__anext__(), timeout=self._timeout_s
+                                )
+                            else:
+                                event = await iterator.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        if event.response is not None:
+                            event = replace(
+                                event,
+                                response=replace(
+                                    event.response,
+                                    model=event.response.model or candidate.model,
+                                    attempts=attempt,
+                                    fallback_index=index,
+                                ),
+                            )
+                        yielded = True
+                        yield event
+                    if not yielded:
+                        raise LLMGatewayError(
+                            "api", "模型流式调用没有返回任何内容", retryable=False
+                        )
+                    return
+                except TimeoutError:
+                    last_error = LLMGatewayError("timeout", "模型流式调用超时", retryable=True)
+                    await self._close(iterator)
+                    if yielded:
+                        raise last_error from None
+                    if attempt < self._max_attempts:
+                        await self._sleep(self._backoff_delay(attempt, None))
+                        continue
+                    break
+                except LLMGatewayError as exc:
+                    last_error = exc
+                    await self._close(iterator)
+                    if not exc.retryable or yielded:
+                        raise
+                    if attempt >= self._max_attempts:
+                        break
+                    await self._sleep(self._backoff_delay(attempt, exc.retry_after))
+                    continue
+        assert last_error is not None
+        raise last_error

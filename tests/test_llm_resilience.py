@@ -17,6 +17,7 @@ from agent_runtime.framework.llm import (
     LLMConfig,
     LLMGatewayError,
     LLMResponse,
+    LLMStreamEvent,
     OpenAICompatibleGateway,
     is_retryable_status,
 )
@@ -373,3 +374,145 @@ async def test_chat_candidate_configs_skip_primary_and_duplicates():
 
     assert result.model == "backup"
     assert [call.model for call in inner.calls] == ["deepseek-chat", "backup"]
+
+
+# ---------------------------------------------------------------------------
+# Task 3: ResilientGateway streaming semantics
+# ---------------------------------------------------------------------------
+
+
+class StreamScriptedGateway:
+    """异步生成器假网关：每个脚本项是一串事件/异常。"""
+
+    def __init__(self, scripts):
+        self.scripts = list(scripts)
+        self.calls = []
+        self.closed = False
+
+    async def chat(self, messages, tools, config):  # pragma: no cover - Task 2 覆盖
+        raise NotImplementedError
+
+    async def stream_chat(self, messages, tools, config):
+        self.calls.append(replace(config))
+        script = self.scripts.pop(0)
+        try:
+            for item in script:
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            self.closed = True
+
+
+class SlowStreamGateway:
+    """首个事件前挂起的假网关，用于验证超时重试与迭代器关闭。"""
+
+    def __init__(self):
+        self.calls = []
+        self.closed = False
+
+    async def chat(self, messages, tools, config):
+        raise NotImplementedError
+
+    async def stream_chat(self, messages, tools, config):
+        self.calls.append(replace(config))
+        try:
+            await asyncio.sleep(1.0)
+            yield LLMStreamEvent(text="late")
+        finally:
+            self.closed = True
+
+
+async def _collect_stream(gateway, config):
+    return [event async for event in gateway.stream_chat([], None, config)]
+
+
+async def test_stream_retries_before_first_event_and_falls_back():
+    inner = StreamScriptedGateway(
+        [
+            [LLMGatewayError("api", "503", status_code=503)],
+            [
+                LLMStreamEvent(text="hi"),
+                LLMStreamEvent(response=LLMResponse(content="hi")),
+            ],
+        ]
+    )
+    gateway = _resilient(inner, max_attempts=1, rng=lambda: 0.0)
+
+    events = await _collect_stream(gateway, _config(fallback_models=("backup",)))
+
+    assert [e.text for e in events if e.text] == ["hi"]
+    assert [call.model for call in inner.calls] == ["deepseek-chat", "backup"]
+    final = events[-1].response
+    assert final is not None
+    assert final.model == "backup"
+    assert final.fallback_index == 1
+    assert final.attempts == 1
+
+
+async def test_stream_does_not_retry_after_emitting_text():
+    inner = StreamScriptedGateway(
+        [
+            [
+                LLMStreamEvent(text="he"),
+                LLMGatewayError("network", "connection dropped"),
+            ],
+            [LLMStreamEvent(text="should not be used")],
+        ]
+    )
+    gateway = _resilient(inner, max_attempts=3, rng=lambda: 0.0)
+    seen = []
+
+    with pytest.raises(LLMGatewayError) as info:
+        async for event in gateway.stream_chat([], None, _config(fallback_models=("backup",))):
+            if event.text:
+                seen.append(event.text)
+
+    assert info.value.kind == "network"
+    assert seen == ["he"]
+    assert len(inner.calls) == 1
+
+
+async def test_stream_timeout_before_first_event_retries_and_closes():
+    inner = SlowStreamGateway()
+    gateway = _resilient(inner, timeout_s=0.01, max_attempts=2, rng=lambda: 0.0)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect_stream(gateway, _config())
+
+    assert info.value.kind == "timeout"
+    assert len(inner.calls) == 2
+    assert inner.closed is True
+
+
+async def test_stream_sets_model_and_attempt_metadata_on_final_response():
+    inner = StreamScriptedGateway(
+        [
+            [LLMGatewayError("network", "blip")],
+            [
+                LLMStreamEvent(text="ok"),
+                LLMStreamEvent(response=LLMResponse(content="ok")),
+            ],
+        ]
+    )
+    gateway = _resilient(inner, max_attempts=3, rng=lambda: 0.0)
+
+    events = await _collect_stream(gateway, _config())
+
+    final = events[-1].response
+    assert final is not None
+    assert final.model == "deepseek-chat"
+    assert final.attempts == 2
+    assert final.fallback_index == 0
+
+
+async def test_stream_empty_success_is_error():
+    inner = StreamScriptedGateway([[]])
+    gateway = _resilient(inner, max_attempts=2, rng=lambda: 0.0)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await _collect_stream(gateway, _config())
+
+    assert info.value.kind == "api"
+    assert info.value.retryable is False
+    assert len(inner.calls) == 1
