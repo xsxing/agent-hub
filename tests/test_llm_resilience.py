@@ -4,7 +4,9 @@ Task 1 覆盖错误元数据与响应模型字段；后续任务在本文件追�
 ResilientGateway、Settings、QuotaGuard 的用例。
 """
 
+import asyncio
 import types
+from dataclasses import replace
 
 import httpx2
 import litellm
@@ -18,6 +20,7 @@ from agent_runtime.framework.llm import (
     OpenAICompatibleGateway,
     is_retryable_status,
 )
+from agent_runtime.framework.resilience import ResilientGateway
 
 
 def _config(**overrides):
@@ -184,3 +187,189 @@ def test_llm_config_and_response_new_fields():
     assert cfg.timeout_s == 12.5
     resp = LLMResponse(content="x", model="m", attempts=2, fallback_index=1)
     assert (resp.model, resp.attempts, resp.fallback_index) == ("m", 2, 1)
+
+
+# ---------------------------------------------------------------------------
+# Task 2: ResilientGateway chat (retry / timeout / fallback)
+# ---------------------------------------------------------------------------
+
+
+class ScriptedGateway:
+    """按脚本返回或抛错的假网关；记录每次调用的配置。"""
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    async def chat(self, messages, tools, config):
+        self.calls.append(replace(config))
+        item = self.outcomes.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    async def stream_chat(self, messages, tools, config):  # pragma: no cover - Task 3
+        raise NotImplementedError
+
+
+def _resilient(inner, **kwargs):
+    defaults = dict(timeout_s=5.0, max_attempts=3, backoff_base_s=0.5, backoff_max_s=8.0)
+    defaults.update(kwargs)
+    return ResilientGateway(inner, **defaults)
+
+
+async def test_chat_retries_retryable_error_and_counts_attempts():
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("api", "rate limited", status_code=429),
+            LLMResponse(content="ok", model="deepseek-chat"),
+        ]
+    )
+    gateway = _resilient(inner, sleep=fake_sleep, rng=lambda: 0.0)
+
+    result = await gateway.chat([], None, _config())
+
+    assert result.content == "ok"
+    assert result.attempts == 2
+    assert len(inner.calls) == 2
+    assert sleeps == [0.5]
+
+
+async def test_chat_does_not_retry_auth_error_and_skips_fallback():
+    inner = ScriptedGateway([LLMGatewayError("auth", "bad key", status_code=401)])
+    gateway = _resilient(inner)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await gateway.chat([], None, _config(fallback_models=("backup",)))
+
+    assert info.value.kind == "auth"
+    assert len(inner.calls) == 1
+    assert inner.calls[0].model == "deepseek-chat"
+
+
+async def test_chat_falls_back_after_attempts_exhausted():
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("api", "503", status_code=503),
+            LLMGatewayError("api", "503", status_code=503),
+            LLMGatewayError("api", "503", status_code=503),
+            LLMResponse(content="from backup", model="deepseek-reasoner"),
+        ]
+    )
+    gateway = _resilient(inner, sleep=fake_sleep, rng=lambda: 0.0)
+    config = _config(fallback_models=("deepseek-reasoner",))
+
+    result = await gateway.chat([], None, config)
+
+    assert result.content == "from backup"
+    assert result.model == "deepseek-reasoner"
+    assert result.fallback_index == 1
+    assert result.attempts == 1
+    assert [call.model for call in inner.calls] == [
+        "deepseek-chat",
+        "deepseek-chat",
+        "deepseek-chat",
+        "deepseek-reasoner",
+    ]
+    assert config.model == "deepseek-chat"
+    assert config.fallback_models == ("deepseek-reasoner",)
+    assert sleeps == [0.5, 1.0]
+
+
+async def test_chat_backoff_respects_max_and_jitter():
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("api", "503", status_code=503),
+            LLMGatewayError("api", "503", status_code=503),
+            LLMResponse(content="ok", model="deepseek-chat"),
+        ]
+    )
+    gateway = _resilient(
+        inner,
+        max_attempts=4,
+        backoff_base_s=4.0,
+        backoff_max_s=5.0,
+        sleep=fake_sleep,
+        rng=lambda: 0.5,
+    )
+
+    await gateway.chat([], None, _config())
+    # 第一次 4*1 上限内 + jitter 0.5；第二次 4*2=8 被上限 5 截断 + jitter 0.5
+    assert sleeps == [4.5, 5.5]
+
+
+async def test_chat_backoff_respects_retry_after():
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("api", "429", status_code=429, retry_after=2.0),
+            LLMResponse(content="ok", model="deepseek-chat"),
+        ]
+    )
+    gateway = _resilient(inner, sleep=fake_sleep, rng=lambda: 0.0)
+
+    await gateway.chat([], None, _config())
+    assert sleeps == [2.0]
+
+
+async def test_chat_timeout_retries_then_raises_timeout():
+    class SlowGateway(ScriptedGateway):
+        async def chat(self, messages, tools, config):
+            self.calls.append(config)
+            await asyncio.sleep(1.0)
+
+    inner = SlowGateway([])
+    gateway = _resilient(inner, timeout_s=0.01, max_attempts=2, rng=lambda: 0.0)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await gateway.chat([], None, _config())
+
+    assert info.value.kind == "timeout"
+    assert info.value.retryable is True
+    assert len(inner.calls) == 2
+
+
+async def test_chat_non_retryable_error_does_not_retry_or_fallback():
+    inner = ScriptedGateway([LLMGatewayError("api", "bad request", status_code=400)])
+    gateway = _resilient(inner)
+
+    with pytest.raises(LLMGatewayError) as info:
+        await gateway.chat([], None, _config(fallback_models=("backup",)))
+
+    assert info.value.status_code == 400
+    assert len(inner.calls) == 1
+
+
+async def test_chat_candidate_configs_skip_primary_and_duplicates():
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("network", "down"),
+            LLMResponse(content="ok", model="backup"),
+        ]
+    )
+    gateway = _resilient(inner, max_attempts=1, rng=lambda: 0.0)
+    config = _config(fallback_models=("deepseek-chat", "backup", "backup"))
+
+    result = await gateway.chat([], None, config)
+
+    assert result.model == "backup"
+    assert [call.model for call in inner.calls] == ["deepseek-chat", "backup"]
