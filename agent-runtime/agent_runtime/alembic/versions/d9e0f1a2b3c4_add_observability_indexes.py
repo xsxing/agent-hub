@@ -1,7 +1,7 @@
 """add observability query indexes
 
 Revision ID: d9e0f1a2b3c4
-Revises: a2b3c4d5e6f7
+Revises: a3b4c5d6e7f8
 Create Date: 2026-12-21
 
 管理看板按时间区间聚合 agent_runs / agent_events / llm_usage /
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "d9e0f1a2b3c4"
-down_revision: str | Sequence[str] | None = "a2b3c4d5e6f7"
+down_revision: str | Sequence[str] | None = "a3b4c5d6e7f8"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
