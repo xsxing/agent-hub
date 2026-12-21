@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff"]
+StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff", "quota_exceeded"]
 ApprovalMode = Literal["destructive", "all", "none"]
 SuggestionMode = Literal["none", "resume", "ai"]
 # 工具结果的信任等级：unknown 用于旧数据/未声明来源，按不可信容错。
@@ -284,6 +284,8 @@ class Usage(BaseModel):
     cache_hit_tokens: int | None = None
     cache_miss_tokens: int | None = None
     cache_write_tokens: int | None = None
+    # 逐模型用量明细：{model: {prompt_tokens, completion_tokens, cached_tokens, calls}}
+    model_usage: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 class _EventBase(BaseModel):

@@ -52,6 +52,7 @@ from .models import (
 from .tools import ResolvedTools, ToolContext, resolve_tools
 
 LOOP_CAP_TEXT = "工具调用次数已达上限，未能完成本次请求，请简化要求后重试。"
+QUOTA_CAP_TEXT = "已达到用量配额上限，本次运行已终止。"
 
 # 流式文本回调：``(text_delta, agent_name)``。应用层把增量转成 SSE `delta`；
 # 编排场景下子 agent 共用同一个 sink，agent_name 用于标注来源。
@@ -405,6 +406,22 @@ def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
     if latency is not None:
         metrics["latency_ms"] = (metrics.get("latency_ms") or 0.0) + float(latency)
     metrics["llm_calls"] = int(metrics.get("llm_calls") or 0) + 1
+    model = metadata.get("gateway_model") or metadata.get("model") or "unknown"
+    model_usage = metrics.setdefault("model_usage", {})
+    entry = model_usage.setdefault(
+        str(model),
+        {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0},
+    )
+    if isinstance(usage, dict):
+        for key, source in (
+            ("prompt_tokens", "prompt_tokens"),
+            ("completion_tokens", "completion_tokens"),
+            ("cached_tokens", "cache_hit_tokens"),
+        ):
+            value = usage.get(source)
+            if isinstance(value, int):
+                entry[key] = int(entry.get(key) or 0) + value
+    entry["calls"] = int(entry.get("calls") or 0) + 1
 
 
 def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
@@ -443,6 +460,11 @@ def _usage_from_state(state: AgentGraphState) -> Usage:
         cache_hit_tokens=metrics.get("cache_hit_tokens"),
         cache_miss_tokens=metrics.get("cache_miss_tokens"),
         cache_write_tokens=metrics.get("cache_write_tokens"),
+        model_usage={
+            str(name): {str(k): int(v) for k, v in detail.items()}
+            for name, detail in (metrics.get("model_usage") or {}).items()
+            if isinstance(detail, dict)
+        },
     )
 
 
@@ -559,6 +581,13 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
     async def model_node(state: AgentGraphState) -> dict[str, Any]:
         if await _is_cancelled(runtime):
             return {"cancel_requested": True, "stop_reason": "cancelled"}
+        guard = (runtime.ctx.extra or {}).get("quota_guard")
+        if guard is not None and guard.exceeded():
+            return {
+                "stop_reason": "quota_exceeded",
+                "reply": QUOTA_CAP_TEXT,
+                "pending_tool_calls": [],
+            }
         assert runtime.model is not None
         messages = list(state.get("messages") or [])
         if runtime.token_sink is None:
@@ -585,6 +614,15 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         previous_metrics = dict(state.get("metrics") or {})
         metrics = dict(previous_metrics)
         _accumulate_message(metrics, message)
+        if guard is not None:
+            metadata = message.response_metadata or {}
+            guard.consume(
+                str(metadata.get("gateway_model") or runtime.config.model),
+                runtime.config.provider,
+                metadata.get("gateway_usage")
+                if isinstance(metadata.get("gateway_usage"), dict)
+                else {},
+            )
         if runtime.usage_sink is not None:
             await _maybe_await(
                 runtime.usage_sink(_usage_delta(previous_metrics, metrics), runtime.agent.name)

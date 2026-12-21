@@ -128,6 +128,7 @@ def ai_message_from_response(response: LLMResponse, config: LLMConfig) -> AIMess
     response_metadata: dict[str, Any] = {
         "provider": config.provider,
         "model": config.model,
+        "gateway_model": response.model or config.model,
         "gateway_usage": usage or None,
         "gateway_latency_ms": response.latency_ms,
     }

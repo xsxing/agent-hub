@@ -4,6 +4,11 @@ import asyncio
 import datetime as dt
 
 import pytest
+from agent_runtime.framework.agent import QUOTA_CAP_TEXT, run
+from agent_runtime.framework.llm import LLMConfig, LLMResponse
+from agent_runtime.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
+from agent_runtime.framework.quota import QuotaGuard
+from agent_runtime.framework.tools import StaticToolSource, ToolContext
 from agent_runtime.quota import (
     QuotaExceeded,
     enforce_quota,
@@ -23,6 +28,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.asgi_utils import alembic_upgrade_async
 from tests.conftest import AGENT_INI
+from tests.fakes import FakeGateway
 
 PREVISION = "d7e8f9a0b1c2"
 
@@ -307,3 +313,141 @@ async def test_usage_migration_roundtrip(empty_database_url):
         assert {"llm_usage", "usage_quotas", "llm_prices"}.isdisjoint(tables)
     finally:
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Task 7: QuotaGuard 与运行时逐模型用量
+# ---------------------------------------------------------------------------
+
+
+CONFIG = LLMConfig(
+    provider="deepseek",
+    base_url="https://api.deepseek.com",
+    api_key="sk-test",
+    model="deepseek-chat",
+)
+
+
+def _ctx(extra=None):
+    return ToolContext(
+        token="tok",
+        tool_bridge_url="http://client",
+        user_id=1,
+        session_id="s1",
+        agent_name="test",
+        extra=extra or {},
+    )
+
+
+def _agent(tools=()):
+    return AgentSpec(
+        name="test",
+        title="测试",
+        system_prompt="你是测试",
+        tools=ToolBinding(sources=tuple(tools)),
+    )
+
+
+def _messages():
+    return [
+        {"role": "system", "content": "你是测试"},
+        {"role": "user", "content": "帮我"},
+    ]
+
+
+def test_quota_guard_limits_none_never_exceeds():
+    guard = QuotaGuard()
+    guard.consume("m", "deepseek", {"prompt_tokens": 10**9, "completion_tokens": 10**9})
+    assert guard.exceeded() is False
+
+
+def test_quota_guard_remaining_zero_exceeds():
+    guard = QuotaGuard(daily_remaining_tokens=0)
+    assert guard.exceeded() is True
+
+
+def test_quota_guard_consume_tracks_tokens_and_cost():
+    guard = QuotaGuard(
+        daily_remaining_tokens=100,
+        monthly_remaining_tokens=1000,
+        daily_remaining_cost=1.0,
+        monthly_remaining_cost=10.0,
+        prices={("deepseek", "m"): (10.0, 20.0, None)},
+    )
+    guard.consume(
+        "m",
+        "deepseek",
+        {"prompt_tokens": 100, "completion_tokens": 50, "cache_hit_tokens": 20},
+    )
+    assert guard.daily_tokens_used == 150
+    assert guard.monthly_tokens_used == 150
+    assert guard.daily_remaining_tokens == -50
+    assert guard.daily_cost_used == pytest.approx(0.002)
+    assert guard.daily_remaining_cost == pytest.approx(0.998)
+    assert guard.exceeded() is True
+
+
+def test_quota_guard_unknown_model_cost_zero():
+    guard = QuotaGuard(daily_remaining_tokens=1000, prices={})
+    guard.consume("m", "deepseek", {"prompt_tokens": 10, "completion_tokens": 5})
+    assert guard.daily_cost_used == 0.0
+    assert guard.daily_tokens_used == 15
+    assert guard.exceeded() is False
+
+
+async def test_run_blocks_before_model_when_guard_exceeded():
+    gateway = FakeGateway([("不应被调用", [])])
+    guard = QuotaGuard(daily_remaining_tokens=0)
+    result = await run(_agent(), _messages(), gateway, CONFIG, _ctx({"quota_guard": guard}))
+    assert result.stop_reason == "quota_exceeded"
+    assert result.reply == QUOTA_CAP_TEXT
+    assert gateway.seen == []
+
+
+async def test_run_stops_before_next_model_call_after_quota_consumed():
+    async def execute(spec, args, ctx):
+        return Observation(ok=True, text="pong")
+
+    source = StaticToolSource("static", [ToolSpec(name="echo", description="echo")], execute)
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[{"name": "echo", "arguments": {}, "id": "c1"}],
+                usage={"prompt_tokens": 150, "completion_tokens": 50},
+                model="deepseek-chat",
+            ),
+            LLMResponse(content="不应被调用", model="deepseek-chat"),
+        ]
+    )
+    guard = QuotaGuard(daily_remaining_tokens=100)
+    result = await run(_agent([source]), _messages(), gateway, CONFIG, _ctx({"quota_guard": guard}))
+    assert result.stop_reason == "quota_exceeded"
+    assert result.reply == QUOTA_CAP_TEXT
+    assert len(gateway.seen) == 1
+    assert guard.daily_tokens_used == 200
+
+
+async def test_run_records_model_usage_metrics():
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="ok",
+                usage={
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "cache_hit_tokens": 2,
+                },
+                model="deepseek-reasoner",
+            )
+        ]
+    )
+    result = await run(_agent(), _messages(), gateway, CONFIG, _ctx())
+    assert result.metrics.model_usage == {
+        "deepseek-reasoner": {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "cached_tokens": 2,
+            "calls": 1,
+        }
+    }
