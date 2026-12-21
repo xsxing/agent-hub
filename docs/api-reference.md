@@ -171,7 +171,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 ### Agent Runtime
 
-所有接口除 `/health` 外都要求 `Authorization: Bearer <access_token>`。
+所有接口除 `/health` 与内部指标端点 `/metrics` 外都要求 `Authorization: Bearer <access_token>`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -196,6 +196,10 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET / PUT | `/api/admin/prices` | 管理员：读取/设置模型单价（每百万 token：`provider, model, input_per_1m, output_per_1m, cache_hit_per_1m?`） |
 | GET | `/api/admin/usage/summary` | 管理员：用量聚合 `from`/`to`（ISO 8601，默认近 30 天）与 `group_by=user\|workspace\|agent\|model` |
 | GET | `/api/admin/feedback/export` | 管理员：导出反馈为 JSONL 评测用例；`format=jsonl`（默认，其他值 400）、`rating=up\|down`、`from`/`to`（ISO 8601，`[from, to)`），返回 `application/x-ndjson; charset=utf-8` |
+| GET | `/api/admin/observability/overview` | 管理员：运行/延迟/token/费用/工具/审批/重试与 fallback 概览，`from`/`to` 可选（默认近 30 天 UTC，非法 400） |
+| GET | `/api/admin/observability/tools` | 管理员：按工具的成功/失败次数、失败率与平均耗时（`duration_ms` 缺失时平均耗时为 null） |
+| GET | `/api/admin/usage/timeseries` | 管理员：按 UTC 日期（`interval=day`）与 `group_by=model\|agent\|user` 聚合 token/费用/调用次数 |
+| GET | `/metrics` | Prometheus 文本指标（无鉴权；**仅供内部端口抓取，gateway 显式 404，不可对外暴露**；`AGENT_METRICS_ENABLED=false` 时 404） |
 | GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间与是否可回退 |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
@@ -208,6 +212,46 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
+
+#### 可观测性与成本看板
+
+管理看板接口全部要求管理员令牌（非管理员 403），`from`/`to` 为 ISO 8601（缺省近
+30 天 UTC；带时区/无时区均按 UTC 归一，非法或 `to <= from` 返回 400）。
+
+`GET /api/admin/observability/overview` 返回：
+
+```json
+{
+  "from": "2026-11-21T00:00:00+00:00", "to": "2026-12-21T00:00:00+00:00",
+  "runs": {"total": 100, "completed": 90, "error": 2, "cancelled": 3, "loop_cap": 1, "quota_exceeded": 4},
+  "error_rate": 0.02,
+  "latency_ms": {"avg": 1234.5, "p95": 3456.0},
+  "tokens": {"prompt": 120000, "completion": 30000, "cached": 10000},
+  "cost_usd": 1.2345,
+  "tools": [{"tool": "search", "calls": 10, "failures": 1, "failure_rate": 0.1, "avg_duration_ms": 120.0}],
+  "approvals": {"approved": 5, "rejected": 1, "cancelled": 0},
+  "llm_retries": 3,
+  "llm_fallbacks": 1
+}
+```
+
+- 运行状态计数来自 `agent_runs`（`started_at` 在区间内），`error_rate = error / total`；
+  `latency_ms` 取运行 `metrics.latency_ms` 的均值与 P95（无数据时为 null）。
+- `tokens` 与 `cost_usd` 优先聚合区间内 `llm_usage`（更准确）；区间内无 `llm_usage`
+  行时回退到 `agent_runs.metrics` 的 token 累计，费用为 0。
+- `tools` 来自 `agent_events.kind='tool_result'`；`avg_duration_ms` 仅统计 payload 含
+  `duration_ms` 的事件，否则为 null。
+- `approvals` 来自 `agent_approvals.decided_at`（`expired` 计入 rejected，pending 不计）。
+- `llm_retries` / `llm_fallbacks` 聚合 `agent_runs.metrics` 中同名计数（缺失按 0）。
+
+`GET /api/admin/usage/timeseries?from=&to=&interval=day&group_by=model|agent|user`
+返回 `{"group_by", "interval", "from", "to", "rows":[{"date":"YYYY-MM-DD","group":...,
+"prompt_tokens", "completion_tokens", "cost_usd", "calls"}]}`；`date` 为 UTC 自然日，
+`calls` 为 `llm_usage` 行数（当前每 run 每模型合并一行，作为调用次数近似），
+`interval` 仅支持 `day`，`group_by` 仅支持 `model/agent/user`（否则 400）。
+
+`GET /api/admin/observability/tools?from=&to=` 返回同样结构的工具列表
+`{"from", "to", "tools": [...]}`。Web Console 管理员页面 `/observability` 使用上述接口。
 
 #### 技能调用展示
 

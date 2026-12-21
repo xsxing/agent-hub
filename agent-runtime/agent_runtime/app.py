@@ -133,6 +133,18 @@ from .memory.store import SqlMemorySettingsStore
 from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .models import Workspace as WorkspaceRow
+from .observability import (
+    init_tracing,
+    metrics_payload,
+    record_approval,
+    shutdown_tracing,
+    span,
+)
+from .observability_api import (
+    observability_overview,
+    observability_tools,
+    usage_timeseries,
+)
 from .prompt_security import apply_prompt_security, strip_dangerous_controls
 from .quota import (
     QuotaExceeded,
@@ -530,6 +542,10 @@ def _merge_usage_into_collected(collected: dict[str, Any], delta: Usage) -> None
         ("cache_hit_tokens", "cache_hit_tokens"),
     ):
         collected[key] = int(collected.get(key) or 0) + int(getattr(delta, source) or 0)
+    for field in ("llm_retries", "llm_fallbacks"):
+        value = int(getattr(delta, field) or 0)
+        if value:
+            collected[field] = int(collected.get(field) or 0) + value
     for model, detail in (delta.model_usage or {}).items():
         if not isinstance(detail, dict):
             continue
@@ -539,6 +555,9 @@ def _merge_usage_into_collected(collected: dict[str, Any], delta: Usage) -> None
         )
         for field in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls"):
             entry[field] = int(entry.get(field) or 0) + int(detail.get(field) or 0)
+        for field in ("retries", "fallbacks"):
+            if field in detail:
+                entry[field] = int(entry.get(field) or 0) + int(detail.get(field) or 0)
 
 
 def _merge_aux_usage(collected: dict[str, Any], model: str, usage: dict[str, Any] | None) -> None:
@@ -787,6 +806,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        init_tracing(settings)
         http_client = httpx.AsyncClient(timeout=30.0)
         app.state.http_client = http_client
         token = mcp_tools.set_http_client(http_client)
@@ -873,6 +893,8 @@ def create_app(
             await close_rerank_cache()
             await http_client.aclose()
             await engine.dispose()
+            if settings.otel_enabled:
+                shutdown_tracing()
 
     app = AgentApp(title="Agent Runtime", lifespan=lifespan)
     app.config = {
@@ -1023,6 +1045,16 @@ def create_app(
     @app.get("/health")
     async def health():
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    async def metrics():
+        """Prometheus 文本指标（无鉴权；仅供内部端口抓取，不经 gateway 暴露）。"""
+        if not settings.metrics_enabled:
+            _http_error(404, "metrics_disabled", "指标端点已关闭")
+        return Response(
+            content=metrics_payload(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     async def _owned_session(
         session: AsyncSession, session_id: str, kind: str, user: dict
@@ -2963,6 +2995,29 @@ def create_app(
             note = f"审批 {decided['tool']}：{decision_label}"
             if reason and reason.strip():
                 note += f"（原因：{reason.strip()}）"
+            requested_at = approval.get("requested_at")
+            wait_ms: float | None = None
+            if isinstance(requested_at, dt.datetime):
+                requested_utc = (
+                    requested_at
+                    if requested_at.tzinfo is not None
+                    else requested_at.replace(tzinfo=dt.UTC)
+                )
+                wait_ms = max(
+                    0.0,
+                    (dt.datetime.now(dt.UTC) - requested_utc.astimezone(dt.UTC)).total_seconds()
+                    * 1000.0,
+                )
+            with span(
+                "approval.wait",
+                tool=str(decided.get("tool") or "unknown"),
+                decision=decision,
+                run_id=run_id,
+                session_id=session_id,
+                agent=agent,
+                wait_ms=wait_ms if wait_ms is not None else 0.0,
+            ):
+                record_approval(decision, enabled=settings.metrics_enabled)
             await append_message(session_id, "tool", note, session=session)
 
             resume_value: dict[str, Any] = {"decision": decision}
@@ -2987,6 +3042,8 @@ def create_app(
             return
         token = decrypt_token(row.get("encrypted_token"))
         thread_id = row.get("langgraph_thread_id")
+        # 审批超时按拒绝恢复，指标与看板归入 rejected。
+        record_approval("reject", enabled=settings.metrics_enabled)
         async with app.state.sessionmaker() as session:
             session_row = await session.get(ChatSession, session_id)
             if session_row is None:
@@ -4277,7 +4334,13 @@ def create_app(
             ]
         cancelled = await RunStore(session).request_cancel(session_id)
         if run_id is not None:
-            await ApprovalStore(session).cancel_for_run(run_id)
+            cancelled_approvals = await ApprovalStore(session).cancel_for_run(run_id)
+            if cancelled_approvals:
+                record_approval(
+                    "cancel",
+                    count=cancelled_approvals,
+                    enabled=settings.metrics_enabled,
+                )
             session_row = await session.get(ChatSession, session_id)
             thread_id = (pending[0].get("langgraph_thread_id") if pending else None) or (
                 session_row.langgraph_thread_id if session_row is not None else None
@@ -4624,6 +4687,75 @@ def create_app(
         items = await export_feedback(session, rating=rating_filter, start=start_at, end=end_at)
         body = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items)
         return Response(body, media_type="application/x-ndjson; charset=utf-8")
+
+    def _parse_observability_range(
+        start: str | None, end: str | None
+    ) -> tuple[dt.datetime, dt.datetime]:
+        now = dt.datetime.now(dt.UTC)
+        start_at = _parse_summary_time(start, now - dt.timedelta(days=30))
+        end_at = _parse_summary_time(end, now)
+        if end_at <= start_at:
+            _http_error(400, "invalid_request", "to 必须晚于 from")
+        return start_at, end_at
+
+    @app.get("/api/admin/observability/overview")
+    async def admin_observability_overview(
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        start_at, end_at = _parse_observability_range(start, end)
+        overview = await observability_overview(session, start=start_at, end=end_at)
+        return {
+            "from": start_at.isoformat(),
+            "to": end_at.isoformat(),
+            **overview,
+        }
+
+    @app.get("/api/admin/observability/tools")
+    async def admin_observability_tools(
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        start_at, end_at = _parse_observability_range(start, end)
+        tools = await observability_tools(session, start=start_at, end=end_at)
+        return {
+            "from": start_at.isoformat(),
+            "to": end_at.isoformat(),
+            "tools": tools,
+        }
+
+    @app.get("/api/admin/usage/timeseries")
+    async def admin_usage_timeseries(
+        group_by: str = Query("model"),
+        interval: str = Query("day"),
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        if interval not in ("day",):
+            _http_error(400, "invalid_request", "interval 只能为 day")
+        if group_by not in ("model", "agent", "user"):
+            _http_error(400, "invalid_request", "group_by 只能是 model/agent/user")
+        start_at, end_at = _parse_observability_range(start, end)
+        rows = await usage_timeseries(
+            session,
+            start=start_at,
+            end=end_at,
+            group_by=group_by,
+            interval=interval,
+        )
+        return {
+            "group_by": group_by,
+            "interval": interval,
+            "from": start_at.isoformat(),
+            "to": end_at.isoformat(),
+            "rows": rows,
+        }
 
     return app
 

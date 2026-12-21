@@ -2,9 +2,12 @@
 # 部署形态下 nginx 是整套应用的唯一入口：浏览器只访问该服务。
 # 部署路由以本文件为准；web-console/vite.config.js 的 dev 代理仅用于本地开发，规则需保持一致：
 #   /api/auth、/api/admin → $UPSTREAM_HUB_SERVER（Hub Server，hub-server，认证 + 管理）
+#   /api/admin/observability、/api/admin/usage、/api/admin/quotas、/api/admin/prices
+#     → $UPSTREAM_AGENT_RUNTIME（看板/配额/定价等 Agent Runtime 管理接口）
 #   /api/model-config/options、/api/model-config/providers → $UPSTREAM_HUB_SERVER
 #     （模型选项 / 供应商预设，登录用户可读，不含 key）
 #   其余 /api → $UPSTREAM_AGENT_RUNTIME（Agent Runtime / agent-runtime，聊天/简历接口）
+#   /metrics 仅在 agent-runtime 内部端口暴露，gateway 不转发（显式 404）
 #   /mcp（Streamable HTTP）、/sse + /messages/（SSE 传输）→ $UPSTREAM_HUB_SERVER
 #     MCP 与 /api 共用 Hub Server 的 8000 端口；SSE 长连接需要关闭缓冲并放长超时。
 # 注意：/api/model-config/current 含明文 Key，仅供 agent 内部转发，不在此暴露。
@@ -48,7 +51,49 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # 管理员接口（用户管理 / 模型配置）→ Hub Server
+    # Agent Runtime 管理接口（可观测性看板 / 用量时序 / 配额 / 单价）→ Agent Runtime。
+    # 前缀匹配按最长优先，这些 location 优先于下方 /api/admin。
+    location /api/admin/observability {
+        set $obs_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $obs_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /api/admin/usage {
+        set $obs_usage_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $obs_usage_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /api/admin/quotas {
+        set $obs_quotas_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $obs_quotas_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /api/admin/prices {
+        set $obs_prices_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $obs_prices_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 其余管理员接口（用户管理 / 模型配置）→ Hub Server
     location /api/admin {
         set $admin_upstream ${UPSTREAM_HUB_SERVER};
         proxy_pass $admin_upstream;
@@ -57,6 +102,11 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # Prometheus 指标只在 agent-runtime 内部端口暴露，不经 gateway 暴露
+    location = /metrics {
+        return 404;
     }
 
     # 模型选项 / 供应商预设（登录用户可读，不含 key）→ Hub Server；精确匹配，避免暴露 /current

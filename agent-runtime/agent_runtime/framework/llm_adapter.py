@@ -131,6 +131,8 @@ def ai_message_from_response(response: LLMResponse, config: LLMConfig) -> AIMess
         "gateway_model": response.model or config.model,
         "gateway_usage": usage or None,
         "gateway_latency_ms": response.latency_ms,
+        "gateway_attempts": response.attempts,
+        "gateway_fallback_index": response.fallback_index,
     }
     reasoning = response.reasoning or ""
     if reasoning:

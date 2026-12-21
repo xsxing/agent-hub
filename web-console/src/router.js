@@ -9,6 +9,7 @@ import KnowledgeTasksView from "./views/KnowledgeTasksView.vue";
 import UsersView from "./views/UsersView.vue";
 import SettingsView from "./views/SettingsView.vue";
 import MemoryView from "./views/MemoryView.vue";
+import ObservabilityView from "./views/ObservabilityView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -25,6 +26,7 @@ const router = createRouter({
     { path: "/memories", name: "memories", component: MemoryView },
     { path: "/settings", name: "settings", component: SettingsView, meta: { admin: true } },
     { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
+    { path: "/observability", name: "observability", component: ObservabilityView, meta: { admin: true } },
     { path: "/:pathMatch(.*)*", redirect: "/agents/chat" },
   ],
 });

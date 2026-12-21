@@ -31,6 +31,10 @@ dependencies = [
     "psycopg[binary]>=3.3.9",
     "cryptography==50.0.2",
     "jieba==0.42.1",
+    "prometheus-client>=0.21",
+    "opentelemetry-api>=1.28",
+    "opentelemetry-sdk>=1.28",
+    "opentelemetry-exporter-otlp-proto-http>=1.28",
 ]
 
 [build-system]

@@ -44,7 +44,7 @@ cd deploy && docker compose up -d --no-build gateway
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面）与 MCP（`/mcp`、`/sse`、`/messages/`） | 8080 |
 
-后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、`/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露。
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、其余 `/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，`/api/admin/observability/*`、`/api/admin/usage/*`、`/api/admin/quotas/*`、`/api/admin/prices/*` 与其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露；`/metrics` 只在 agent-runtime 内部端口暴露，gateway 显式返回 404，需要抓取时在 compose 网络内直连 `agent-runtime:8000/metrics`。
 
 Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 8000 端口提供 MCP（`/mcp`、`/sse`、`/messages/`）与 FastAPI `/api`、`/health`。gateway/nginx 对 MCP 路径关闭 `proxy_buffering`/缓存并把读写超时放大到 3600s（SSE 长连接）；MCP 客户端可经 gateway `http://<主机>:8080/mcp` 访问，或本地直连 Hub Server `:8001/mcp`。数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime 容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按 `volume-subpath=<user_id>/workspaces/<workspace_id>` 只把当前工作区目录挂进工作区容器，同工作区的会话共享挂载，其他工作区不可见。
 
@@ -222,6 +222,10 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_TOPIC_SUGGESTIONS_TIMEOUT` | Agent Runtime | `5` | 话题推荐生成调用超时（秒，≥1）；超时返回空推荐，不影响聊天响应与输入 |
 | `AGENT_TOPIC_SUGGESTIONS_MAX` | Agent Runtime | `3` | 单次回复最多返回的话题推荐数量（≥1） |
 | `AGENT_RETENTION_DAYS` | Agent Runtime | `30` | 运行/事件/文件/过期会话数据的保留天数；不删除仍存在的用户工作区 |
+| `AGENT_OTEL_ENABLED` | Agent Runtime | `false` | 是否启用 OpenTelemetry OTLP/HTTP tracing；关闭时所有 span/传播为 no-op |
+| `AGENT_OTEL_SERVICE_NAME` | Agent Runtime | `agent-runtime` | tracing 的 `service.name` |
+| `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT` | Agent Runtime | 空 | OTLP/HTTP collector 基地址（如 `http://otel-collector:4318`，自动追加 `/v1/traces`）；启用但为空时使用 `http://localhost:4318` |
+| `AGENT_METRICS_ENABLED` | Agent Runtime | `true` | 是否记录 Prometheus 指标并暴露内部 `GET /metrics`；关闭后返回 404；`/metrics` 不经 gateway 暴露 |
 | `AGENT_MAX_TOTAL_LLM_CALLS` | Agent Runtime | `32` | 单次编排的总模型调用上限 |
 | `AGENT_MAX_HANDOFFS` | Agent Runtime | `3` | 单次编排 handoff 上限 |
 | `AGENT_MAX_SESSION_SKILLS` | Agent Runtime | `10` | 单会话最多绑定技能数 |

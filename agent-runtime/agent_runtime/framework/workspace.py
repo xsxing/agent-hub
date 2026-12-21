@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - 非 POSIX 平台
     resource = None  # type: ignore[assignment]
 
 from .. import mcp_tools
+from ..observability import inject_trace_headers, span
 from ..prompt_security import wrap_data
 from .config import Settings
 from .models import Observation, ToolSpec
@@ -1207,54 +1208,63 @@ class SandboxToolSource:
             json.dumps(payload, ensure_ascii=False)
         except TypeError, ValueError:
             return Observation(ok=False, text="工具参数无法序列化为 JSON")
-        headers = {
+        path = f"/v1/tools/{tool}"
+        base_headers = {
             "Content-Type": "application/json",
             "X-Sandbox-Token": self._token,
         }
 
-        async with mcp_tools.http_client_scope(
-            self._client, timeout=self.timeout, trust_env=False
-        ) as client:
-            try:
-                response = await client.post(
-                    f"{self.base_url}/v1/tools/{tool}",
-                    json=payload,
-                    headers=headers,
-                    timeout=self.timeout,
-                )
-            except httpx.TimeoutException:
-                return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
-            except httpx.RequestError as exc:
+        with span(
+            "sandbox.request",
+            method="POST",
+            path=path,
+            tool=tool,
+        ) as request_span:
+            headers = inject_trace_headers(dict(base_headers))
+            async with mcp_tools.http_client_scope(
+                self._client, timeout=self.timeout, trust_env=False
+            ) as client:
+                try:
+                    response = await client.post(
+                        f"{self.base_url}{path}",
+                        json=payload,
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+                except httpx.TimeoutException:
+                    return Observation(ok=False, text="sandbox 服务响应超时，请稍后重试")
+                except httpx.RequestError as exc:
+                    return Observation(
+                        ok=False,
+                        text=f"sandbox 服务不可达: {type(exc).__name__}",
+                    )
+                except (OSError, ValueError) as exc:
+                    return Observation(ok=False, text=f"sandbox 请求失败: {type(exc).__name__}")
+
+            status_code = response.status_code
+            request_span.set_attribute("status_code", status_code)
+            if status_code == 401:
                 return Observation(
                     ok=False,
-                    text=f"sandbox 服务不可达: {type(exc).__name__}",
+                    text="sandbox 服务认证失败（HTTP 401）：内部令牌无效或未配置",
                 )
-            except (OSError, ValueError) as exc:
-                return Observation(ok=False, text=f"sandbox 请求失败: {type(exc).__name__}")
+            if not 200 <= status_code < 300:
+                return Observation(
+                    ok=False,
+                    text=self._http_error_text(status_code, response.content),
+                )
 
-        status_code = response.status_code
-        if status_code == 401:
-            return Observation(
-                ok=False,
-                text="sandbox 服务认证失败（HTTP 401）：内部令牌无效或未配置",
-            )
-        if not 200 <= status_code < 300:
-            return Observation(
-                ok=False,
-                text=self._http_error_text(status_code, response.content),
-            )
-
-        try:
-            result = response.json()
-        except ValueError:
-            return Observation(ok=False, text="sandbox 响应不是合法 JSON")
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("ok"), bool)
-            or not isinstance(result.get("text"), str)
-        ):
-            return Observation(ok=False, text="sandbox 响应格式异常")
-        return Observation(ok=result["ok"], text=result["text"], data=result.get("data"))
+            try:
+                result = response.json()
+            except ValueError:
+                return Observation(ok=False, text="sandbox 响应不是合法 JSON")
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("ok"), bool)
+                or not isinstance(result.get("text"), str)
+            ):
+                return Observation(ok=False, text="sandbox 响应格式异常")
+            return Observation(ok=result["ok"], text=result["text"], data=result.get("data"))
 
     @staticmethod
     def _http_error_text(status: int, raw: bytes) -> str:

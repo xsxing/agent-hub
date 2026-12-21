@@ -122,6 +122,53 @@ agent-runtime/agent_runtime/
 - **管理入口**：`/settings` 模型配置区可多选备用模型；管理页新增「配额与计费」面板
   （全局默认/用户覆盖、模型单价、近 30 天用量与个人当前用量）。
 
+### 3.0.2 可观测性（Tracing / Metrics）与成本看板
+
+- **配置**：
+  - `AGENT_OTEL_ENABLED`（默认 `false`）：是否启用 OpenTelemetry tracing；关闭时
+    `span()`、请求头注入全部为 no-op，不初始化 exporter。
+  - `AGENT_OTEL_SERVICE_NAME`（默认 `agent-runtime`）：resource `service.name`。
+  - `AGENT_OTEL_EXPORTER_OTLP_ENDPOINT`（默认空）：OTLP/HTTP collector 基地址
+    （如 `http://otel-collector:4318`，自动补齐 `/v1/traces`）；启用但留空时使用
+    `http://localhost:4318`。非法 URL 在 `Settings.from_env()` 阶段 fail fast。
+  - `AGENT_METRICS_ENABLED`（默认 `true`）：是否记录指标并暴露 `/metrics`；
+    设为 `false` 时端点返回 404，运行期不写入指标。
+- **Span 结构**：`agent.run`（`agent` / `agent.name`、`run_id`、`session_id`、
+  `model`、`user_id`、结束时 `stop_reason` / `llm_calls` / `tokens` / `llm_retries` /
+  `llm_fallbacks`）、`llm.call`（`provider`、`model`、`stream`、`attempts`、
+  `fallback_index`、`prompt_tokens`、`completion_tokens`、`duration_ms`）、
+  `tool.execute`（`tool`、`approval_required`、`blocked`、`ok`、`duration_ms`）、
+  `approval.wait`（审批决策等待毫秒 `wait_ms`）与 `sandbox.request`
+  （`method`、`path`、`status_code`）。出站 Tool Bridge / sandbox HTTP 请求会注入
+  W3C `traceparent`。**span 属性不包含消息正文、工具参数、API Key 或用户令牌**；
+  异常会 `record_exception` 并标记 `ERROR` 状态。`ResilientGateway` 的
+  `attempts` / `fallback_index` 写入响应元数据并累计到运行指标
+  `llm_retries` / `llm_fallbacks` 与 `model_usage[model]` 的 `retries` / `fallbacks`。
+- **Prometheus 指标**：`GET /metrics` 返回标准文本格式（`text/plain; version=0.0.4`），
+  **无鉴权，仅供 agent-runtime 内部端口抓取；gateway 显式返回 404，不要对外暴露**。
+  指标包括 `agent_runs_total{agent,stop_reason}`、`agent_run_duration_seconds{agent}`、
+  `llm_calls_total{provider,model,outcome}`、`llm_call_duration_seconds{provider,model}`、
+  `llm_retries_total{provider,model}`、`llm_fallbacks_total{provider,model}`、
+  `tool_calls_total{tool,ok}`、`tool_call_duration_seconds{tool}`、
+  `approvals_total{decision}`（`approve` / `reject` / `cancel`）、
+  `tokens_total{provider,model,kind}`（`prompt` / `completion` / `cached`）。
+- **管理 API**（管理员，复用 `get_admin_user`；时间参数 ISO 8601，默认近 30 天 UTC，
+  非法或 `to <= from` 返回 400）：
+  - `GET /api/admin/observability/overview?from=&to=`：运行状态计数、错误率、
+    平均/P95 延迟、token 与费用总量、工具失败率、审批通过/拒绝/取消、重试与
+    fallback 计数。运行指标按 `agent_runs.started_at` 过滤；token/费用优先取区间内
+    `llm_usage`；工具来自 `agent_events.kind='tool_result'`；审批来自
+    `agent_approvals.decided_at`（`expired` 归入 rejected）。
+  - `GET /api/admin/observability/tools?from=&to=`：按工具返回调用/失败次数、失败率
+    与平均耗时（事件 payload 带 `duration_ms` 时统计，否则为 null）。
+  - `GET /api/admin/usage/timeseries?from=&to=&interval=day&group_by=model|agent|user`：
+    按 UTC 日期分桶的输入/输出 token、费用与调用次数；`calls` 为 `llm_usage` 行数
+    （当前一次运行同一模型合并为一行，作为调用次数近似）。
+- **Web Console**：管理员菜单新增「观测与成本」页 `/observability`（`meta.admin` +
+  后端 403 双重限制）：指标卡、近 7/30 天切换、纯 SVG 每日 Token/费用趋势图
+  （含悬停/键盘 tooltip 与数据表视图）、模型/Agent 成本表、工具失败率表与运行状态分布。
+- **数据保留**：看板与 tracing 不新增外部基础设施；数据沿用现有表与保留清理策略。
+
 ### 3.1 一次 agent 请求
 
 ```

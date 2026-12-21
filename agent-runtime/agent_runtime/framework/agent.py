@@ -12,9 +12,11 @@ ToolContext、已解析工具与事件 sink 通过闭包注入，不进入 check
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -32,6 +34,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
+from ..observability import (
+    record_llm_call,
+    record_run,
+    record_tokens,
+    record_tool_call,
+    span,
+)
 from ..sink_policy import evaluate_sink
 from .llm import LLMConfig, LLMGateway
 from .llm_adapter import LLMGatewayChatModel, build_llm_gateway_model, message_text
@@ -406,6 +415,28 @@ def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
     if latency is not None:
         metrics["latency_ms"] = (metrics.get("latency_ms") or 0.0) + float(latency)
     metrics["llm_calls"] = int(metrics.get("llm_calls") or 0) + 1
+    attempts_raw = metadata.get("gateway_attempts")
+    fallback_raw = metadata.get("gateway_fallback_index")
+    retries = (
+        max(0, int(attempts_raw) - 1)
+        if isinstance(attempts_raw, int) and not isinstance(attempts_raw, bool) and attempts_raw > 0
+        else 0
+    )
+    fallbacks = (
+        max(0, int(fallback_raw))
+        if isinstance(fallback_raw, int)
+        and not isinstance(fallback_raw, bool)
+        and fallback_raw >= 0
+        else 0
+    )
+    if retries:
+        metrics["llm_retries"] = int(metrics.get("llm_retries") or 0) + retries
+    elif "llm_retries" not in metrics:
+        metrics["llm_retries"] = 0
+    if fallbacks:
+        metrics["llm_fallbacks"] = int(metrics.get("llm_fallbacks") or 0) + fallbacks
+    elif "llm_fallbacks" not in metrics:
+        metrics["llm_fallbacks"] = 0
     model = metadata.get("gateway_model") or metadata.get("model") or "unknown"
     model_usage = metrics.setdefault("model_usage", {})
     entry = model_usage.setdefault(
@@ -422,6 +453,11 @@ def _accumulate_message(metrics: dict[str, Any], message: AIMessage) -> None:
             if isinstance(value, int):
                 entry[key] = int(entry.get(key) or 0) + value
     entry["calls"] = int(entry.get("calls") or 0) + 1
+    # 仅在有重试/fallback 时写入明细键，保持旧数据与既有序列化形状兼容。
+    if retries:
+        entry["retries"] = int(entry.get("retries") or 0) + retries
+    if fallbacks:
+        entry["fallbacks"] = int(entry.get("fallbacks") or 0) + fallbacks
 
 
 def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
@@ -450,6 +486,9 @@ def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
                 key: int(detail.get(key) or 0) - int(prev_detail.get(key) or 0)
                 for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls")
             }
+            for key in ("retries", "fallbacks"):
+                if key in detail or key in prev_detail:
+                    delta_detail[key] = int(detail.get(key) or 0) - int(prev_detail.get(key) or 0)
             if any(delta_detail.values()):
                 model_usage[str(model)] = delta_detail
     return Usage(
@@ -462,6 +501,9 @@ def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
         cache_miss_tokens=delta_int("cache_miss_tokens"),
         cache_write_tokens=delta_int("cache_write_tokens"),
         model_usage=model_usage,
+        llm_retries=int(current.get("llm_retries") or 0) - int(previous.get("llm_retries") or 0),
+        llm_fallbacks=int(current.get("llm_fallbacks") or 0)
+        - int(previous.get("llm_fallbacks") or 0),
     )
 
 
@@ -481,6 +523,8 @@ def _usage_from_state(state: AgentGraphState) -> Usage:
             for name, detail in (metrics.get("model_usage") or {}).items()
             if isinstance(detail, dict)
         },
+        llm_retries=int(metrics.get("llm_retries") or 0),
+        llm_fallbacks=int(metrics.get("llm_fallbacks") or 0),
     )
 
 
@@ -606,27 +650,108 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             }
         assert runtime.model is not None
         messages = list(state.get("messages") or [])
-        if runtime.token_sink is None:
-            message = await runtime.model.ainvoke(messages)
-        else:
-            accumulated = None
-            async for chunk in runtime.model.astream(messages):
-                text = message_text(chunk)
-                if text:
-                    await _maybe_await(runtime.token_sink(text, runtime.agent.name))
-                accumulated = chunk if accumulated is None else accumulated + chunk
-            if accumulated is None:
-                message = AIMessage(content="")
-            else:
-                # 分片累加得到 AIMessageChunk；还原为与 ainvoke 等价的 AIMessage，
-                # 供后续 _assistant_tool_calls / 指标聚合沿用既有逻辑。
-                message = AIMessage(
-                    content=message_text(accumulated),
-                    tool_calls=list(accumulated.tool_calls or []),
-                    additional_kwargs=dict(accumulated.additional_kwargs or {}),
-                    usage_metadata=accumulated.usage_metadata,
-                    response_metadata=dict(accumulated.response_metadata or {}),
+        metrics_enabled = bool(getattr(runtime.ctx.settings, "metrics_enabled", True))
+        provider = runtime.config.provider
+        requested_model = runtime.config.model
+        call_started = time.monotonic()
+        with span(
+            "llm.call",
+            provider=provider,
+            model=requested_model,
+            stream=runtime.token_sink is not None,
+            run_id=runtime.run_id,
+            session_id=runtime.ctx.session_id,
+            agent=runtime.agent.name,
+        ) as llm_span:
+            try:
+                if runtime.token_sink is None:
+                    message = await runtime.model.ainvoke(messages)
+                else:
+                    accumulated = None
+                    async for chunk in runtime.model.astream(messages):
+                        text = message_text(chunk)
+                        if text:
+                            await _maybe_await(runtime.token_sink(text, runtime.agent.name))
+                        accumulated = chunk if accumulated is None else accumulated + chunk
+                    if accumulated is None:
+                        message = AIMessage(content="")
+                    else:
+                        # 分片累加得到 AIMessageChunk；还原为与 ainvoke 等价的 AIMessage，
+                        # 供后续 _assistant_tool_calls / 指标聚合沿用既有逻辑。
+                        message = AIMessage(
+                            content=message_text(accumulated),
+                            tool_calls=list(accumulated.tool_calls or []),
+                            additional_kwargs=dict(accumulated.additional_kwargs or {}),
+                            usage_metadata=accumulated.usage_metadata,
+                            response_metadata=dict(accumulated.response_metadata or {}),
+                        )
+            except BaseException:
+                llm_span.set_attribute("ok", False)
+                record_llm_call(
+                    provider,
+                    requested_model,
+                    outcome="error",
+                    duration_seconds=time.monotonic() - call_started,
+                    enabled=metrics_enabled,
                 )
+                raise
+            metadata = message.response_metadata or {}
+            actual_model = str(
+                metadata.get("gateway_model")
+                or metadata.get("model")
+                or requested_model
+                or "unknown"
+            )
+            attempts_raw = metadata.get("gateway_attempts")
+            fallback_raw = metadata.get("gateway_fallback_index")
+            attempts = (
+                int(attempts_raw)
+                if isinstance(attempts_raw, int)
+                and not isinstance(attempts_raw, bool)
+                and attempts_raw > 0
+                else 1
+            )
+            fallback_index = (
+                int(fallback_raw)
+                if isinstance(fallback_raw, int)
+                and not isinstance(fallback_raw, bool)
+                and fallback_raw >= 0
+                else 0
+            )
+            usage = metadata.get("gateway_usage")
+            usage_dict = usage if isinstance(usage, dict) else {}
+            prompt_tokens = int(usage_dict.get("prompt_tokens") or 0)
+            completion_tokens = int(usage_dict.get("completion_tokens") or 0)
+            cached_tokens = int(usage_dict.get("cache_hit_tokens") or 0)
+            call_duration = time.monotonic() - call_started
+            llm_span.set_attribute("model", actual_model)
+            if requested_model and requested_model != actual_model:
+                llm_span.set_attribute("requested_model", requested_model)
+            llm_span.set_attribute("attempts", attempts)
+            llm_span.set_attribute("fallback_index", fallback_index)
+            llm_span.set_attribute("prompt_tokens", prompt_tokens)
+            llm_span.set_attribute("completion_tokens", completion_tokens)
+            if cached_tokens:
+                llm_span.set_attribute("cached_tokens", cached_tokens)
+            llm_span.set_attribute("duration_ms", round(call_duration * 1000.0, 3))
+            llm_span.set_attribute("ok", True)
+            record_llm_call(
+                provider,
+                actual_model,
+                outcome="ok",
+                duration_seconds=call_duration,
+                retries=max(0, attempts - 1),
+                fallbacks=fallback_index,
+                enabled=metrics_enabled,
+            )
+            record_tokens(
+                provider,
+                actual_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
+                enabled=metrics_enabled,
+            )
         previous_metrics = dict(state.get("metrics") or {})
         metrics = dict(previous_metrics)
         _accumulate_message(metrics, message)
@@ -675,10 +800,10 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             )
             return updates
         usage = (message.response_metadata or {}).get("gateway_usage") or {}
-        prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
-        if isinstance(prompt_tokens, int):
-            updates["last_prompt_tokens"] = prompt_tokens
-            updates["context_tokens"] = prompt_tokens
+        response_prompt_tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if isinstance(response_prompt_tokens, int):
+            updates["last_prompt_tokens"] = response_prompt_tokens
+            updates["context_tokens"] = response_prompt_tokens
         tool_calls = _assistant_tool_calls(message)
         if not tool_calls:
             updates.update(reply=content, stop_reason="completed", pending_tool_calls=[])
@@ -712,6 +837,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         executed_name: str | None = None
         cancel = False
         context_influenced = bool(state.get("context_influenced"))
+        metrics_enabled = bool(getattr(runtime.ctx.settings, "metrics_enabled", True))
         sink = evaluate_sink(
             name,
             arguments,
@@ -719,10 +845,64 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             trust=(spec.result_trust if spec is not None else "unknown"),
             settings=runtime.ctx.settings,
         )
+
+        async def execute_observed(
+            action: Callable[[], Awaitable[tuple[Observation, str | None]]],
+            *,
+            approval_required: bool,
+            blocked: bool,
+        ) -> tuple[Observation, str | None]:
+            started = time.monotonic()
+            try:
+                with span(
+                    "tool.execute",
+                    tool=name,
+                    run_id=runtime.run_id,
+                    session_id=runtime.ctx.session_id,
+                    agent=runtime.agent.name,
+                    approval_required=approval_required,
+                    blocked=blocked,
+                ) as tool_span:
+                    result_observation, result_executed = await action()
+                    duration_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    tool_span.set_attribute("ok", result_observation.ok)
+                    tool_span.set_attribute("duration_ms", round(duration_ms, 3))
+                    await _emit_tool_events(
+                        runtime,
+                        name,
+                        arguments,
+                        call_id,
+                        result_observation,
+                        duration_ms=duration_ms,
+                    )
+                    record_tool_call(
+                        name,
+                        ok=result_observation.ok,
+                        duration_seconds=duration_ms / 1000.0,
+                        enabled=metrics_enabled,
+                    )
+                    return result_observation, result_executed
+            except BaseException:
+                record_tool_call(
+                    name,
+                    ok=False,
+                    duration_seconds=max(0.0, time.monotonic() - started),
+                    enabled=metrics_enabled,
+                )
+                raise
+
         if sink.blocked:
             block_reason = sink.reason or "命中安全策略"
-            observation = Observation(ok=False, text=f"已阻断该操作：{block_reason}")
-            await _emit_tool_events(runtime, name, arguments, call_id, observation)
+            blocked_observation = Observation(ok=False, text=f"已阻断该操作：{block_reason}")
+
+            async def blocked_action() -> tuple[Observation, str | None]:
+                return blocked_observation, None
+
+            observation, executed_name = await execute_observed(
+                blocked_action,
+                approval_required=False,
+                blocked=True,
+            )
         else:
             # 未知工具不会执行，无需审批；直接走“未知工具”观察。
             floor_enabled = bool(
@@ -761,19 +941,51 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                 )
                 if decision["decision"] in ("reject", "rejected", "deny", "denied"):
                     reason = decision["reason"]
-                    observation = Observation(
+                    rejected_observation = Observation(
                         ok=False,
                         text="用户拒绝了该操作" + (f"：{reason}" if reason else ""),
                     )
-                    await _emit_tool_events(runtime, name, arguments, call_id, observation)
+
+                    async def rejected_action() -> tuple[Observation, str | None]:
+                        return rejected_observation, None
+
+                    observation, executed_name = await execute_observed(
+                        rejected_action,
+                        approval_required=True,
+                        blocked=False,
+                    )
                 elif decision["decision"] in ("cancel", "cancelled", "canceled"):
-                    observation = Observation(ok=False, text="用户取消了该操作")
-                    await _emit_tool_events(runtime, name, arguments, call_id, observation)
+                    cancelled_observation = Observation(ok=False, text="用户取消了该操作")
+
+                    async def cancelled_action() -> tuple[Observation, str | None]:
+                        return cancelled_observation, None
+
+                    observation, executed_name = await execute_observed(
+                        cancelled_action,
+                        approval_required=True,
+                        blocked=False,
+                    )
                     cancel = True
                 else:
-                    observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
+
+                    async def approved_action() -> tuple[Observation, str | None]:
+                        return await _run_tool(runtime, name, arguments, call_id)
+
+                    observation, executed_name = await execute_observed(
+                        approved_action,
+                        approval_required=True,
+                        blocked=False,
+                    )
             else:
-                observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
+
+                async def direct_action() -> tuple[Observation, str | None]:
+                    return await _run_tool(runtime, name, arguments, call_id)
+
+                observation, executed_name = await execute_observed(
+                    direct_action,
+                    approval_required=False,
+                    blocked=False,
+                )
 
         if observation.trust in ("untrusted", "derived"):
             context_influenced = True
@@ -874,6 +1086,8 @@ async def _emit_tool_events(
     arguments: Any,
     call_id: str,
     observation: Observation,
+    *,
+    duration_ms: float | None = None,
 ) -> None:
     await _emit(
         runtime,
@@ -901,6 +1115,7 @@ async def _emit_tool_events(
             meta=observation.meta,
             source=observation.source,
             trust=observation.trust,
+            duration_ms=(round(float(duration_ms), 3) if duration_ms is not None else None),
         ),
     )
 
@@ -911,7 +1126,7 @@ async def _run_tool(
     arguments: Any,
     call_id: str,
 ) -> tuple[Observation, str | None]:
-    """执行单个工具；事件、allow/deny 与异常语义与迁移前一致。"""
+    """执行单个工具；事件由外层观测包装统一发出。"""
     executed_name: str | None = None
     if runtime.resolved is not None and runtime.resolved.has(name) and isinstance(arguments, dict):
         executed_name = name
@@ -919,7 +1134,6 @@ async def _run_tool(
     else:
         # 未知工具与非法参数都回“未知工具”，让模型自纠。
         observation = Observation(ok=False, text=f"未知工具: {name}")
-    await _emit_tool_events(runtime, name, arguments, call_id, observation)
     return observation, executed_name
 
 
@@ -1052,7 +1266,124 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
     )
 
 
+def _run_span_attributes(
+    agent: AgentSpec,
+    config: LLMConfig,
+    ctx: ToolContext,
+    run_id: str,
+    parent_run_id: str | None = None,
+    *,
+    resumed: bool = False,
+) -> dict[str, Any]:
+    attributes: dict[str, Any] = {
+        "agent": agent.name,
+        "agent.name": agent.name,
+        "run_id": run_id,
+        "session_id": ctx.session_id,
+        "model": config.model,
+        "user_id": ctx.user_id,
+    }
+    if parent_run_id:
+        attributes["parent_run_id"] = parent_run_id
+    if resumed:
+        attributes["resumed"] = True
+    return attributes
+
+
+def _usage_token_total(usage: Usage) -> int:
+    if isinstance(usage.total_tokens, int):
+        return usage.total_tokens
+    return int(usage.prompt_tokens or 0) + int(usage.completion_tokens or 0)
+
+
+def _annotate_run_span(run_span: Any, result: AgentResult) -> None:
+    run_span.set_attribute("stop_reason", result.stop_reason)
+    run_span.set_attribute("llm_calls", result.metrics.llm_calls)
+    run_span.set_attribute("tokens", _usage_token_total(result.metrics))
+    run_span.set_attribute("ok", result.stop_reason == "completed")
+    run_span.set_attribute("llm_retries", result.metrics.llm_retries)
+    run_span.set_attribute("llm_fallbacks", result.metrics.llm_fallbacks)
+
+
 async def run(
+    agent: AgentSpec,
+    messages: list[dict[str, Any]],
+    gateway: LLMGateway,
+    config: LLMConfig,
+    ctx: ToolContext,
+    *,
+    event_sink: Callable[[Event], Awaitable[None] | None] | None = None,
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None = None,
+    run_id: str | None = None,
+    parent_run_id: str | None = None,
+    checkpointer: Any | None = None,
+    thread_id: str | None = None,
+    input_state: dict[str, Any] | None = None,
+    token_sink: TokenSink | None = None,
+    reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
+) -> AgentResult:
+    """执行一次 agent 运行并记录 ``agent.run`` span 与运行指标。"""
+    effective_run_id = run_id or str(uuid.uuid4())
+    started = time.monotonic()
+    metrics_enabled = bool(getattr(ctx.settings, "metrics_enabled", True))
+    attributes = _run_span_attributes(agent, config, ctx, effective_run_id, parent_run_id)
+    with span(
+        "agent.run",
+        attributes=attributes,
+        ignore_exceptions=(AgentInterrupted, asyncio.CancelledError),
+    ) as run_span:
+        try:
+            result = await _run_impl(
+                agent,
+                messages,
+                gateway,
+                config,
+                ctx,
+                event_sink=event_sink,
+                cancel_check=cancel_check,
+                run_id=effective_run_id,
+                parent_run_id=parent_run_id,
+                checkpointer=checkpointer,
+                thread_id=thread_id,
+                input_state=input_state,
+                token_sink=token_sink,
+                reasoning_sink=reasoning_sink,
+                usage_sink=usage_sink,
+            )
+        except AgentInterrupted:
+            run_span.set_attribute("approval_required", True)
+            raise
+        except asyncio.CancelledError:
+            run_span.set_attribute("stop_reason", "cancelled")
+            record_run(
+                agent.name,
+                "cancelled",
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            raise
+        except BaseException:
+            run_span.set_attribute("stop_reason", "error")
+            record_run(
+                agent.name,
+                "error",
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            raise
+        else:
+            _annotate_run_span(run_span, result)
+            record_run(
+                agent.name,
+                result.stop_reason,
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            return result
+
+
+async def _run_impl(
     agent: AgentSpec,
     messages: list[dict[str, Any]],
     gateway: LLMGateway,
@@ -1157,6 +1488,84 @@ async def run(
 
 
 async def resume(
+    agent: AgentSpec,
+    gateway: LLMGateway,
+    config: LLMConfig,
+    ctx: ToolContext,
+    resume_value: Any,
+    *,
+    event_sink: Callable[[Event], Awaitable[None] | None] | None = None,
+    cancel_check: Callable[[], bool | Awaitable[bool]] | None = None,
+    run_id: str | None = None,
+    parent_run_id: str | None = None,
+    checkpointer: Any | None = None,
+    thread_id: str | None = None,
+    reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
+) -> AgentResult:
+    """恢复暂停的 agent 运行并记录 ``agent.run`` span 与运行指标。"""
+    span_run_id = (
+        run_id
+        or cast(str, thread_id or (ctx.extra or {}).get("langgraph_thread_id") or "")
+        or "unknown"
+    )
+    started = time.monotonic()
+    metrics_enabled = bool(getattr(ctx.settings, "metrics_enabled", True))
+    attributes = _run_span_attributes(agent, config, ctx, span_run_id, parent_run_id, resumed=True)
+    with span(
+        "agent.run",
+        attributes=attributes,
+        ignore_exceptions=(AgentInterrupted, asyncio.CancelledError),
+    ) as run_span:
+        try:
+            result = await _resume_impl(
+                agent,
+                gateway,
+                config,
+                ctx,
+                resume_value,
+                event_sink=event_sink,
+                cancel_check=cancel_check,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                checkpointer=checkpointer,
+                thread_id=thread_id,
+                reasoning_sink=reasoning_sink,
+                usage_sink=usage_sink,
+            )
+        except AgentInterrupted:
+            run_span.set_attribute("approval_required", True)
+            raise
+        except asyncio.CancelledError:
+            run_span.set_attribute("stop_reason", "cancelled")
+            record_run(
+                agent.name,
+                "cancelled",
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            raise
+        except BaseException:
+            run_span.set_attribute("stop_reason", "error")
+            record_run(
+                agent.name,
+                "error",
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            raise
+        else:
+            _annotate_run_span(run_span, result)
+            record_run(
+                agent.name,
+                result.stop_reason,
+                time.monotonic() - started,
+                enabled=metrics_enabled,
+            )
+            return result
+
+
+async def _resume_impl(
     agent: AgentSpec,
     gateway: LLMGateway,
     config: LLMConfig,

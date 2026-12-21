@@ -142,6 +142,16 @@ async function onLogout() {
                 <span>模型配置</span>
               </router-link>
               <router-link
+                to="/observability"
+                class="user-menu-item"
+                :class="{ active: route.path === '/observability' }"
+                role="menuitem"
+                @click="closeMenu"
+              >
+                <span class="menu-icon" aria-hidden="true">▤</span>
+                <span>观测与成本</span>
+              </router-link>
+              <router-link
                 to="/users"
                 class="user-menu-item"
                 :class="{ active: route.path === '/users' }"

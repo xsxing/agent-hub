@@ -197,6 +197,7 @@ class AgentRun(Base):
             unique=True,
             postgresql_where=text("status = 'running'"),
         ),
+        Index("ix_agent_runs_started_at", "started_at"),
     )
 
 
@@ -229,6 +230,7 @@ class AgentEvent(Base):
     __table_args__ = (
         # 回放/分页按 (session_id, id) 升序扫描
         Index("ix_agent_events_session_id_id", "session_id", "id"),
+        Index("ix_agent_events_kind_created", "kind", "created_at"),
     )
 
 
@@ -317,6 +319,7 @@ class AgentApproval(Base):
     __table_args__ = (
         Index("ix_agent_approvals_session_status", "session_id", "status"),
         Index("ix_agent_approvals_run_id", "run_id"),
+        Index("ix_agent_approvals_decided_at", "decided_at"),
     )
 
 
@@ -397,6 +400,7 @@ class LlmUsage(Base):
         Index("ix_llm_usage_user_created", "user_id", "created_at"),
         Index("ix_llm_usage_workspace_created", "workspace_id", "created_at"),
         Index("ix_llm_usage_run_id", "run_id"),
+        Index("ix_llm_usage_created_at", "created_at"),
     )
 
 

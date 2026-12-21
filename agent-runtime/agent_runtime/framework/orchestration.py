@@ -117,6 +117,10 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
             )
             for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls"):
                 entry[key] = int(entry.get(key) or 0) + int(detail.get(key) or 0)
+            # 重试/fallback 只在存在时保留，兼容旧数据与既有序列化形状。
+            for key in ("retries", "fallbacks"):
+                if key in detail:
+                    entry[key] = int(entry.get(key) or 0) + int(detail.get(key) or 0)
     return Usage(
         prompt_tokens=add(a.prompt_tokens, b.prompt_tokens),
         completion_tokens=add(a.completion_tokens, b.completion_tokens),
@@ -127,6 +131,8 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
         cache_miss_tokens=add(a.cache_miss_tokens, b.cache_miss_tokens),
         cache_write_tokens=add(a.cache_write_tokens, b.cache_write_tokens),
         model_usage=model_usage,
+        llm_retries=a.llm_retries + b.llm_retries,
+        llm_fallbacks=a.llm_fallbacks + b.llm_fallbacks,
     )
 
 

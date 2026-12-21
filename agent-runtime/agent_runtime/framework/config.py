@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from agent_runtime.assets.signing import derive_signing_key
 
@@ -207,6 +208,12 @@ class Settings:
     # 租户用量配额：关闭后仍记录 llm_usage，但不拦截运行。
     quota_enforcement_enabled: bool = True
 
+    # 可观测性：OTLP/HTTP tracing 默认关闭；metrics 端点默认开启（内部端口）。
+    otel_enabled: bool = False
+    otel_service_name: str = "agent-runtime"
+    otel_exporter_otlp_endpoint: str = ""
+    metrics_enabled: bool = True
+
     # 工具 sink 策略：执行前的确定性 allow/require_approval/block。
     sink_policy_enabled: bool = True
     sink_policy_allowed_domains: tuple[str, ...] = ()
@@ -252,6 +259,22 @@ class Settings:
             "AGENT_WEB_SEARCH_TAVILY_API_KEY",
             _env_str("TAVILY_API_KEY", cls.web_search_tavily_api_key),
         )
+
+        otel_enabled = _env_bool("AGENT_OTEL_ENABLED", cls.otel_enabled)
+        otel_service_name = _env_str("AGENT_OTEL_SERVICE_NAME", cls.otel_service_name).strip()
+        if not otel_service_name:
+            raise ConfigError("AGENT_OTEL_SERVICE_NAME 不能为空")
+        otel_exporter_otlp_endpoint = _env_str(
+            "AGENT_OTEL_EXPORTER_OTLP_ENDPOINT", cls.otel_exporter_otlp_endpoint
+        ).strip()
+        if otel_exporter_otlp_endpoint:
+            parsed_endpoint = urlsplit(otel_exporter_otlp_endpoint)
+            if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.netloc:
+                raise ConfigError(
+                    "AGENT_OTEL_EXPORTER_OTLP_ENDPOINT 必须是 http(s) URL，"
+                    f"收到 {otel_exporter_otlp_endpoint!r}"
+                )
+        metrics_enabled = _env_bool("AGENT_METRICS_ENABLED", cls.metrics_enabled)
 
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
@@ -459,6 +482,10 @@ class Settings:
             quota_enforcement_enabled=_env_bool(
                 "AGENT_QUOTA_ENFORCEMENT_ENABLED", cls.quota_enforcement_enabled
             ),
+            otel_enabled=otel_enabled,
+            otel_service_name=otel_service_name,
+            otel_exporter_otlp_endpoint=otel_exporter_otlp_endpoint,
+            metrics_enabled=metrics_enabled,
             sink_policy_enabled=_env_bool("AGENT_SINK_POLICY_ENABLED", cls.sink_policy_enabled),
             sink_policy_allowed_domains=_env_list(
                 "AGENT_SINK_POLICY_ALLOWED_DOMAINS", cls.sink_policy_allowed_domains

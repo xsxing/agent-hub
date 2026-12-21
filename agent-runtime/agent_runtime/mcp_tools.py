@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from .framework.models import TrustLevel
+from .observability import inject_trace_headers
 from .prompt_security import wrap_data
 
 # 单次工具调用的超时秒数（Tool Bridge内部还要等Hub Server，留给链路整体）
@@ -93,10 +94,11 @@ async def call_mcp_tool(
     """
     async with http_client_scope(client, timeout=REQUEST_TIMEOUT) as http:
         try:
+            headers = inject_trace_headers({"Authorization": f"Bearer {token}"})
             response = await http.post(
                 f"{mcp_url}/api/tools/{name}/call",
                 json=arguments,
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
                 timeout=REQUEST_TIMEOUT,
             )
         except httpx.HTTPError as e:

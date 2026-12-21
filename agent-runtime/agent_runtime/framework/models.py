@@ -286,6 +286,9 @@ class Usage(BaseModel):
     cache_write_tokens: int | None = None
     # 逐模型用量明细：{model: {prompt_tokens, completion_tokens, cached_tokens, calls}}
     model_usage: dict[str, dict[str, int]] = Field(default_factory=dict)
+    # 模型调用重试与 fallback 次数（旧数据缺失时按 0 处理）
+    llm_retries: int = 0
+    llm_fallbacks: int = 0
 
 
 class _EventBase(BaseModel):
@@ -328,6 +331,8 @@ class ToolResultEvent(_EventBase):
     # 来源与信任；旧事件缺失时按 unknown 处理。
     source: str | None = None
     trust: TrustLevel = "unknown"
+    # 工具执行耗时（毫秒）；旧事件缺失时为 None，看板平均耗时会跳过。
+    duration_ms: float | None = None
 
 
 class ErrorEvent(_EventBase):
