@@ -848,7 +848,7 @@ def test_share_links_migration_roundtrip_and_constraints(empty_database_url):
             "VALUES ('s-share', 1, 'chat', 'w-share')"
         )
 
-    alembic_upgrade(url, AGENT_INI, "head")
+    alembic_upgrade(url, AGENT_INI, SHARE_REVISION)
     with _connect(url) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
             SHARE_REVISION,
@@ -907,7 +907,7 @@ def test_share_links_migration_roundtrip_and_constraints(empty_database_url):
         )
         assert conn.execute("SELECT to_regclass('public.sessions')").fetchone() != (None,)
 
-    alembic_upgrade(url, AGENT_INI, "head")
+    alembic_upgrade(url, AGENT_INI, SHARE_REVISION)
     with _connect(url) as conn:
         assert conn.execute("SELECT to_regclass('public.session_share_links')").fetchone() == (
             "session_share_links",
