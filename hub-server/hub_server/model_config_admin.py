@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .audit import record_audit
 from .auth import get_current_user, require_admin
 from .errors import api_error, invalid_request
 from .extensions import get_session
@@ -28,10 +29,12 @@ from .model_config import (
     provider_public_list,
     public_view,
     resolve_effective,
+    rotate_api_key,
     save_config,
     save_model_options,
     stored_model_options,
 )
+from .models import User
 
 router = APIRouter(prefix="/api", tags=["model-config"])
 
@@ -152,7 +155,7 @@ async def get_admin_config(
 @router.post("/admin/model-config")
 async def save_admin_config(
     request: Request,
-    _admin=Depends(require_admin),
+    admin: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     body = await _json_object(request)
@@ -170,10 +173,13 @@ async def save_admin_config(
     api_key = body.get("api_key")
     if api_key is not None and not isinstance(api_key, str):
         raise invalid_request("api_key 必须是字符串")
+    secondary_api_key = body.get("secondary_api_key")
+    if secondary_api_key is not None and not isinstance(secondary_api_key, str):
+        raise invalid_request("secondary_api_key 必须是字符串")
     context_window = parse_context_window(body.get("context_window"))
     fallback_models = body.get("fallback_models")
     parse_fallback_models(fallback_models, model.strip())
-    await save_config(
+    row = await save_config(
         session,
         base_url,
         api_key or None,
@@ -182,7 +188,51 @@ async def save_admin_config(
         provider,
         context_window,
         fallback_models,
+        secondary_api_key=secondary_api_key or None,
     )
+    record_audit(
+        session,
+        user_id=admin.id,
+        action="model_config.saved",
+        resource_type="model_config",
+        resource_id=row.id,
+        detail={
+            "provider": row.provider,
+            "base_url": row.base_url,
+            "model": row.model,
+            "reasoning_effort": row.reasoning_effort,
+            "context_window": row.context_window,
+            "primary_key_updated": bool(api_key),
+            "secondary_key_updated": bool(secondary_api_key),
+        },
+    )
+    await session.commit()
+    return await public_view(session)
+
+
+@router.post("/admin/model-config/rotate-key")
+async def rotate_model_config_key(
+    request: Request,
+    admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """无停机轮换：提升备用 Key（或写入新 Key 并清空备用），不返回明文。"""
+    body = await _json_object(request)
+    new_api_key = body.get("new_api_key")
+    if new_api_key is None:
+        new_api_key = body.get("api_key")
+    if new_api_key is not None and not isinstance(new_api_key, str):
+        raise invalid_request("new_api_key 必须是字符串")
+    row, method = await rotate_api_key(session, new_api_key=new_api_key)
+    record_audit(
+        session,
+        user_id=admin.id,
+        action="model_config.key_rotated",
+        resource_type="model_config",
+        resource_id=row.id,
+        detail={"method": method},
+    )
+    await session.commit()
     return await public_view(session)
 
 

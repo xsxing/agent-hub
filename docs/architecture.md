@@ -152,7 +152,9 @@ planning 编排：
 ```
 workspaces 1 ─── N sessions       （每个用户一个不可删除的默认工作区）
     │
-    └── 磁盘目录 <workspace_root>/<user_id>/workspaces/<workspace_id>
+    ├── 1 ─── N workspace_members （共享成员 editor/viewer；owner = workspaces.user_id）
+    │
+    └── 磁盘目录 <workspace_root>/<owner_user_id>/workspaces/<workspace_id>
 
 sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
@@ -161,9 +163,12 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │              └── 1 ─── N agent_events   （完整事件流，id 递增）
     │
     └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+
+api_keys / audit_logs              （Agent Runtime 库：服务密钥哈希与治理审计）
+audit_logs / model_configs          （Hub Server 库：模型配置管理与治理审计）
 ```
 
-同一工作区的所有会话共享工作区文件与 sandbox 容器；`sessions.workspace_id` 为 NOT NULL 外键，删除工作区会级联删除其会话与相关数据。
+同一工作区的所有会话共享工作区文件与 sandbox 容器；`sessions.workspace_id` 为 NOT NULL 外键，删除工作区会级联删除其会话、成员与相关数据。共享工作区按 owner/editor/viewer 角色授权（viewer 只读、editor 可写、owner 可管理成员/重命名/删除），文件目录仍按所有者布局；非成员访问统一 404。服务 API Key（`ak_...`）只存 SHA-256 哈希与前缀，认证时使用创建时用户快照；治理操作在两个服务的 `audit_logs` 中留痕，且不记录密钥/令牌明文。模型密钥支持主/备双密文列，可在不停机情况下提升备用 Key 或写入新 Key。
 
 更细的设计取舍、数据表与运行时细节见 [`agent-framework.md`](agent-framework.md)。四个服务的 FastAPI/ASGI 实现约定（错误体、异步会话、线程池边界与测试写法）见 [`async-service-migration.md`](async-service-migration.md)。
 
@@ -175,6 +180,32 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
 - **access token**：JWT（HS256），30 分钟过期。服务端不存状态，直接验签并检查过期，然后回库确认用户还在。
 - **refresh token**：随机串，库里只存 SHA-256 哈希，14 天过期；每用一次就换新的，登出即撤销。
 - **身份传递**：请求方带上 `Authorization: Bearer <access_token>`，Tool Bridge 原样转发给 Hub Server，Hub Server 验签后识别出用户。订单工具按这个身份做数据隔离。
+
+### 服务 API Key 与治理
+
+面向脚本的服务 API Key 存在 Agent Runtime 自己的库（`api_keys` 表），与用户 JWT 并存：
+
+- 明文格式 `ak_<random>`，创建时返回一次；库中只存 SHA-256 哈希、前 8 位前缀与作用域
+  （`*` / `chat` / `workspaces` / `usage`），并保存创建时的 `username`/`role` 快照。
+- Agent Runtime 的 `get_current_user` 同时接受登录 JWT、`Authorization: Bearer ak_...` 与
+  `X-API-Key: ak_...`；API Key 认证刷新 `last_used_at`，按请求路径前缀检查作用域，管理端
+  路径要求 `*` 且快照角色为 admin；`/api/api-keys` 自身只允许登录 JWT 管理（API Key 不能
+  自建或撤销 Key）。角色变更不会同步旧 Key 的快照，管理员应撤销并重签。
+- 依赖用户 JWT 透传的跨服务链路（模型配置拉取、Tool Bridge 调用）在 API Key 请求下没有
+  登录令牌；API Key 适用于 Agent Runtime 自有接口，完整聊天/工具运行使用 JWT（这是当前
+  跨服务边界的明确取舍，避免引入内部服务鉴权协议）。
+- **工作区共享**：`workspace_members` 表保存 editor/viewer，owner 由 `workspaces.user_id`
+  隐式表示；权限集中在 `workspaces.permissions`，覆盖工作区、会话、文件、聊天运行与
+  审批/checkpoint/上下文。成员按整数 `user_id` 添加，当前不跨服务校验 Hub 用户存在性；
+  管理员可管理任意工作区成员但不获得工作区内容隐式访问。
+- **审计日志**：Agent Runtime 与 Hub Server 各有 `audit_logs` 表与 `GET
+  /api/admin/audit-logs`（仅管理员）。Agent Runtime 记录配额/价格变更、工作区成员增删、
+  API Key 创建/撤销；Hub Server 记录模型配置保存/Key 轮换、用户角色变更/删除。`detail`
+  只含结构化元数据，不含密钥/令牌明文。
+- **模型密钥轮换**：`model_configs.api_key_secondary_cipher` 保存备用 Key 密文；管理端可写
+  `secondary_api_key`（只写），`POST /api/admin/model-config/rotate-key` 把备用 Key 提升为主
+  Key 或接受新 Key；视图只返回掩码与元数据，运行期默认使用主 Key、仅在主 Key 缺失/解密失败
+  时降级备用 Key。
 
 没有实现的部分：完整的 OAuth 授权服务器（授权码 + PKCE 登录跳转、`.well-known` 元数据发现、动态客户端注册）。那是第三方 MCP 客户端让用户登录后接入时才需要的；到时接 Keycloak、Auth0、Authing 这类产品，`/mcp` 改成校验它们签发的令牌即可（HS256 相应换成 RS256 / EdDSA + JWKS）。
 

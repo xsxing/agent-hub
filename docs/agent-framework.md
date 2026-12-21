@@ -285,7 +285,9 @@ planning 入口
 ```
 workspaces 1 ─── N sessions       （每用户一个不可删除的默认工作区）
     │
-    └── 磁盘目录 <workspace_root>/<user_id>/workspaces/<workspace_id>
+    ├── 1 ─── N workspace_members （共享成员 editor/viewer；owner 由 workspaces.user_id 隐式表示）
+    │
+    └── 磁盘目录 <workspace_root>/<owner_user_id>/workspaces/<workspace_id>
 
 sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
@@ -298,10 +300,14 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     ├── N ─── N skills              （session_skills：会话级技能绑定）
     │
     └── N ─── N knowledge_bases     （session_knowledge_bases：会话级知识库绑定）
+
+api_keys / audit_logs               （服务 API Key 哈希与治理审计，按用户/服务库隔离）
 ```
 
 `sessions.workspace_id` 是 NOT NULL 外键；同一工作区的会话共享工作区文件与 sandbox 容器。
-`agent_files` 仍是数据库版 FileStore（按会话），与磁盘上的工作区文件是两套存储。
+共享工作区按工作区角色授权：viewer 只读、editor 可写、owner 可管理成员/重命名/删除；工作区文件目录仍按
+所有者 `owner_user_id` 布局。`agent_files` 仍是数据库版 FileStore（按会话），与磁盘上的工作区文件是两套存储。
+API Key 只存 SHA-256 哈希与前 8 位前缀；审计日志只存操作元数据，不含密钥/令牌明文。
 
 `sessions.title` 是可空列，保存会话级 AI 标题或用户手动改名结果。读取时优先返回该列；为空时回退首条
 user 消息的空白归一化截断（无消息为“新会话”），因此旧会话无需回填即可继续使用。标题不参与会话排序，
@@ -570,6 +576,11 @@ Markdown 标题提取，取不到用 URL。
 | `webhooks` | 入站 Webhook：密钥哈希 + 前缀、加密令牌、enabled、revoked_at |
 | `webhook_deliveries` | Webhook 投递队列与结果：status、run_id、error、payload |
 | `batch_jobs` / `batch_items` | 批量运行批次与条目：条目状态/run_id/result/error/options |
+| `workspace_members` | 工作区共享成员：`(workspace_id, user_id)` 主键/唯一，`role` 为 editor/viewer，随工作区级联删除 |
+| `api_keys` | 服务 API Key：`key_hash` 唯一、`prefix`（明文前 8 位）、`scopes` JSONB、创建时 `username`/`role` 快照、`last_used_at`/`revoked_at` |
+| `audit_logs`（Agent Runtime 库） | 治理审计：`user_id`、`actor_type`、`action`、`resource_type`/`resource_id`、`detail` JSONB；索引 `created_at`、`user_id` |
+| `audit_logs`（Hub Server 库） | Hub Server 治理审计（模型配置保存/轮换、用户角色变更/删除）；索引 `created_at`、`user_id` |
+| `model_configs.api_key_secondary_cipher` | 模型备用 Key 密文（Fernet，可空），仅用于无停机轮换；运行期默认使用主 Key |
 
 `sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
@@ -659,9 +670,13 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 
 运行时补充说明：
 
-- **鉴权是透传的**：agent 自己不签发令牌，每个请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
+- **鉴权是透传的**：agent 自己不签发令牌，登录用户请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
+- **服务 API Key**：脚本可使用 `Authorization: Bearer ak_...` 或 `X-API-Key: ak_...`；agent 只查自己的 `api_keys` 表（SHA-256 哈希）并刷新 `last_used_at`，用户身份取创建时快照（`username`/`role`），不访问 Hub Server。作用域限制按路径前缀执行（`chat`/`workspaces`/`usage`/`*`）；API Key 不能管理 API Key 自身。依赖用户 JWT 透传的模型配置拉取与工具调用在 API Key 下没有登录令牌，因此脚本场景应优先使用 Agent Runtime 自有接口，完整聊天/工具链路使用登录令牌（详见 [`api-reference.md`](api-reference.md#服务-api-keyagent-runtime)）。
+- **工作区共享**：`workspace_members` 支持 editor/viewer 共享；权限校验集中在 `workspaces.permissions`，覆盖工作区、会话、消息、文件、聊天/流式运行、审批/checkpoint/上下文与会话引用。共享工作区文件目录仍按所有者布局；非成员统一 404，成员角色不足 403。
+- **治理审计**：Agent Runtime 的配额/价格变更、成员增删、API Key 创建/撤销写入本库 `audit_logs`；Hub Server 的模型配置保存/轮换、用户角色变更/删除写入 Hub 库 `audit_logs`；两边管理端均提供 `GET /api/admin/audit-logs` 过滤查询，`detail` 不含密钥/令牌明文。
 - **工具执行经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
 - **模型配置**：优先用 `/settings` 保存的全局配置（存 Hub Server 的库，单份）；未配置时回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按“全局配置 + 会话覆盖”解析（经 Tool Bridge 转发、5 秒内存缓存），保存后即时生效，无需重启。
+- **模型密钥轮换**：Hub Server `model_configs` 增加可空备用密钥密文（`api_key_secondary_cipher`），保存配置可写只读的 `secondary_api_key`，管理端脱敏视图展示主/备掩码与 `has_secondary_key`/`active_key_source`。`POST /api/admin/model-config/rotate-key` 可把备用 Key 提升为主 Key，或接受 `new_api_key` 直接替换；运行期仍只返回主 Key，主 Key 缺失/解密失败时才降级使用备用 Key。任何接口与审计日志均不返回/记录明文。
 - **没有可用 Key 时不阻断启动**：启动照常成功，首次聊天返回 502 `{"error": "llm_unavailable"}`，提示去 `/settings` 配置（这是“运行期可配”后的语义变化）。
 
 ### 工作区接口

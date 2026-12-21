@@ -3,16 +3,20 @@
 import datetime as dt
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     Identity,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .extensions import Base
@@ -116,6 +120,8 @@ class ModelConfig(Base):
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
     base_url: Mapped[str] = mapped_column(Text, nullable=False)
     api_key_cipher: Mapped[str] = mapped_column(Text, nullable=True)
+    # 备用 Key 密文：仅用于无停机轮换（先写入备用，再提升为主）；运行期默认用主 Key
+    api_key_secondary_cipher: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(Text, nullable=False)
     reasoning_effort: Mapped[str] = mapped_column(Text, nullable=True)  # low/high/max
     # 模型上下文窗口（token），供 agent 压缩预算使用；空 = 未配置
@@ -128,4 +134,26 @@ class ModelConfig(Base):
     fallback_models: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AuditLog(Base):
+    """Hub Server 治理操作审计事件；detail 只存元数据，禁止包含密钥明文。"""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor_type: Mapped[str] = mapped_column(Text, nullable=False)  # user / api_key / system
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    resource_type: Mapped[str] = mapped_column(Text, nullable=False)
+    resource_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_audit_logs_created_at", "created_at"),
+        Index("ix_audit_logs_user_id", "user_id"),
     )

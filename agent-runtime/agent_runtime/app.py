@@ -41,6 +41,16 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_tools
 from .agents import AGENTS, get_agent, list_agents
+from .api_keys import (
+    API_KEY_PREFIX,
+    ApiKeyValidationError,
+    api_key_allows,
+    api_key_public,
+    create_api_key,
+    list_api_keys,
+    resolve_api_key,
+    revoke_api_key,
+)
 from .approvals import ApprovalSweeper
 from .approvals import router as approvals_router
 from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
@@ -52,6 +62,7 @@ from .assets.attachments import (
     resolve_image_attachments,
     resolve_stored_images,
 )
+from .audit import ACTOR_TYPES, list_audit_logs, record_audit
 from .automation_api import management_router as automation_router
 from .automation_api import webhook_trigger_router
 from .checkpoints import CheckpointStore
@@ -205,15 +216,25 @@ from .workspaces.errors import (
     WorkspaceQuotaExceeded,
     WorkspaceServiceError,
 )
+from .workspaces.permissions import (
+    ROLE_EDITOR,
+    ROLE_VIEWER,
+    WorkspaceAccess,
+    add_workspace_member,
+    get_session_access,
+    list_workspace_members,
+    member_dict,
+    remove_workspace_member,
+    require_workspace_access,
+    resolve_workspace_for_members,
+)
 from .workspaces.service import (
     copy_pasted_attachments,
     create_workspace,
     delete_workspace,
     ensure_default_workspace,
-    get_owned_workspace,
     list_workspaces,
     rename_workspace,
-    require_owned_workspace,
 )
 
 # 环境变量默认值（见全局约束）
@@ -492,10 +513,54 @@ def _unauthorized(message: str = "未认证或令牌无效") -> HTTPException:
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    session: AsyncSession = Depends(get_session),
 ) -> dict:
-    if credentials is None or credentials.scheme.lower() != "bearer":
+    """认证依赖：支持 Hub Server JWT 与服务 API Key 两种凭据。
+
+    - API Key 通过 ``X-API-Key: ak_...`` 或 ``Authorization: Bearer ak_...``
+      传入；库里只校验 SHA-256 哈希，成功后刷新 ``last_used_at`` 并按路径
+      前缀检查作用域。用户信息来自创建时的快照（不调用 Hub Server），因此
+      ``request.state.token`` 为空字符串：依赖用户 JWT 的聊天/工具链路不适用
+      于 API Key（文档已注明边界）。
+    - 其他 Bearer 令牌仍原样转发给 Hub Server ``/api/auth/me`` 校验。
+    """
+    x_api_key = request.headers.get("X-API-Key")
+    bearer_token: str | None = None
+    api_key: str | None = None
+    if x_api_key is not None and x_api_key.strip():
+        api_key = x_api_key.strip()
+    elif credentials is not None and credentials.scheme.lower() == "bearer":
+        bearer_token = credentials.credentials
+        if bearer_token.startswith(API_KEY_PREFIX):
+            api_key = bearer_token
+
+    if api_key is not None:
+        if not api_key.startswith(API_KEY_PREFIX):
+            raise _unauthorized("API Key 无效")
+        row = await resolve_api_key(session, api_key)
+        if row is None:
+            raise _unauthorized("API Key 无效或已撤销")
+        scopes = list(row.scopes or [])
+        allowed, required = api_key_allows(scopes, request.url.path)
+        if not allowed:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "insufficient_scope",
+                    "message": f"API Key 缺少所需权限范围: {required}",
+                },
+            )
+        user = {"id": row.user_id, "username": row.username, "role": row.role}
+        request.state.user = user
+        request.state.auth_type = "api_key"
+        request.state.api_key_id = row.id
+        request.state.api_key_scopes = scopes
+        request.state.token = ""
+        return user
+
+    if bearer_token is None:
         raise _unauthorized()
-    token = credentials.credentials
+    token = bearer_token
     try:
         user = await verify_user(
             token,
@@ -513,6 +578,7 @@ async def get_current_user(
             },
         ) from None
     request.state.user = user
+    request.state.auth_type = "jwt"
     request.state.token = token
     return user
 
@@ -522,6 +588,47 @@ async def get_admin_user(user: dict = Depends(get_current_user)) -> dict:
     if user.get("role") != "admin":
         raise HTTPException(
             status_code=403, detail={"code": "forbidden", "message": "需要管理员权限"}
+        )
+    return user
+
+
+def _actor_type(request: Request) -> str:
+    """审计事件 actor_type：JWT 登录用户记 user，API Key 记 api_key。"""
+    return "api_key" if getattr(request.state, "auth_type", "jwt") == "api_key" else "user"
+
+
+async def _commit_audit(
+    session: AsyncSession,
+    request: Request,
+    *,
+    user_id: int | None,
+    action: str,
+    resource_type: str,
+    resource_id: str | int | None = None,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """写入一条审计日志并提交（detail 不得包含密钥/令牌明文）。"""
+    record_audit(
+        session,
+        user_id=user_id,
+        actor_type=_actor_type(request),
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        detail=detail,
+    )
+    await session.commit()
+
+
+async def _require_session_user(request: Request, user: dict = Depends(get_current_user)) -> dict:
+    """API Key 管理接口只允许登录令牌（避免泄露的 Key 自行提权）。"""
+    if getattr(request.state, "auth_type", "jwt") != "jwt":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "api_key_forbidden",
+                "message": "API Key 不能管理 API Key，请使用登录令牌",
+            },
         )
     return user
 
@@ -708,6 +815,32 @@ class WorkspaceDeleteBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     confirm_name: str | None = None
+
+
+class WorkspaceMemberBody(BaseModel):
+    """添加工作区共享成员；user_id/role 由服务层统一校验并返回 400。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    user_id: Any = None
+    role: Any = "viewer"
+
+
+class WorkspaceMemberDeleteBody(BaseModel):
+    """集合路径 DELETE /members 的请求体形式。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    user_id: Any = None
+
+
+class ApiKeyBody(BaseModel):
+    """创建服务 API Key；名称与作用域由服务层统一校验。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: Any = None
+    scopes: Any = None
 
 
 class MoveSessionBody(BaseModel):
@@ -1128,14 +1261,28 @@ def create_app(
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
+    async def _session_access(
+        session: AsyncSession,
+        session_id: str,
+        kind: str,
+        user: dict,
+        *,
+        min_role: str = ROLE_VIEWER,
+    ) -> tuple[dict, WorkspaceAccess] | None:
+        """查会话并按所属工作区校验角色；无访问返回 None，角色不足 403。"""
+        return await get_session_access(session, session_id, kind, user["id"], min_role=min_role)
+
     async def _owned_session(
-        session: AsyncSession, session_id: str, kind: str, user: dict
+        session: AsyncSession,
+        session_id: str,
+        kind: str,
+        user: dict,
+        *,
+        min_role: str = ROLE_VIEWER,
     ) -> dict | None:
-        """查属于当前用户的指定种类会话；不存在/非本人/种类不符统一返回 None。"""
-        row = await get_session_row(session_id, session=session)
-        if row is None or row["user_id"] != user["id"] or row["kind"] != kind:
-            return None
-        return row
+        """查可访问的指定种类会话；不存在/无工作区访问/种类不符统一返回 None。"""
+        result = await _session_access(session, session_id, kind, user, min_role=min_role)
+        return None if result is None else result[0]
 
     async def _messages_payload(
         session: AsyncSession, session_id: str, user_id: int
@@ -1633,10 +1780,19 @@ def create_app(
             logger.warning("列出 agent %s 的工具失败: %s", agent.name, e)
             return []
 
-    def _agent_with_workspace(agent, session_id: str, user: dict, workspace_id: str | None):
+    def _agent_with_workspace(
+        agent,
+        session_id: str,
+        user: dict,
+        workspace_id: str | None,
+        *,
+        owner_id: int | None = None,
+    ):
         """按双重开关给 agent 追加工作区工具源，并构造会话所属的 Workspace。
 
         ``workspace_id`` 来自会话行；会话必须归属工作区，缺少时按配置错误处理。
+        ``owner_id`` 是工作区所有者（共享工作区文件目录按所有者布局），缺省为
+        当前用户。
         """
         source = build_workspace_source(settings, agent.workspace_tools)
         if source is None:
@@ -1657,7 +1813,7 @@ def create_app(
             raise WorkspaceConfigError("会话未归属工作区，无法启用工作区工具")
         workspace = Workspace(
             settings.workspace_root,
-            user["id"],
+            user["id"] if owner_id is None else owner_id,
             workspace_id,
             settings,
         )
@@ -2060,12 +2216,12 @@ def create_app(
 
         session_id = body.session_id
         if session_id is None:
-            # 新会话：指定自己的工作区，缺省懒创建并落到默认工作区。
+            # 新会话：指定工作区（需要 editor 及以上），缺省懒创建并落到默认工作区。
             if body.workspace_id is not None:
-                target = await get_owned_workspace(session, body.workspace_id, user["id"])
-                if target is None:
-                    _http_error(404, "workspace_not_found", "工作区不存在")
-                workspace_id = target.id
+                target_access = await require_workspace_access(
+                    session, body.workspace_id, user["id"], min_role=ROLE_EDITOR
+                )
+                workspace_id = target_access.workspace.id
             else:
                 default = await ensure_default_workspace(user["id"], session)
                 workspace_id = default.id
@@ -2107,7 +2263,9 @@ def create_app(
             if requested_kbs is not None:
                 await set_session_kbs(session, session_id, requested_kbs)
         else:
-            owned = await _owned_session(session, session_id, agent.name, user)
+            owned = await _owned_session(
+                session, session_id, agent.name, user, min_role=ROLE_EDITOR
+            )
             if owned is None:
                 _http_error(404, "not_found", "会话不存在")
             if body.workspace_id is not None and body.workspace_id != owned["workspace_id"]:
@@ -2141,6 +2299,9 @@ def create_app(
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
+        workspace_access = await require_workspace_access(
+            session, session_row.workspace_id, user["id"], min_role=ROLE_EDITOR
+        )
         if session_ready is not None:
             # 尽早把 session_id 交给流式执行器：新会话首次发送后在首个 token
             # 之前断开时，也能据此请求取消，而不是让运行继续跑完。
@@ -2151,7 +2312,13 @@ def create_app(
             "reasoning_effort": session_row.effort_override,
         }
 
-        agent, workspace = _agent_with_workspace(agent, session_id, user, session_row.workspace_id)
+        agent, workspace = _agent_with_workspace(
+            agent,
+            session_id,
+            user,
+            session_row.workspace_id,
+            owner_id=workspace_access.owner_id,
+        )
         bound_skills = (
             requested_skills
             if requested_skills is not None
@@ -2213,6 +2380,7 @@ def create_app(
                     settings.session_ref_max_messages,
                     settings.session_ref_max_chars,
                     settings.session_ref_total_chars,
+                    allow_workspace_sessions=True,
                 )
             except SessionReferenceError as exc:
                 _http_error(400, "invalid_session_ref", str(exc))
@@ -2239,7 +2407,7 @@ def create_app(
                         "粘贴附件路径不属于当前会话",
                     )
             _workspace_row, workspace_base = await _workspace_base(
-                session, session_row.workspace_id, user
+                session, session_row.workspace_id, user, access=workspace_access
             )
             try:
                 refs = await run_in_threadpool(
@@ -3130,11 +3298,13 @@ def create_app(
         """审批决策：校验状态 -> 恢复图 -> 统一 run 结果。"""
         async with app.state.sessionmaker() as session:
             session_row = await session.get(ChatSession, session_id)
-            if (
-                session_row is None
-                or session_row.user_id != user["id"]
-                or session_row.kind != agent
-            ):
+            if session_row is None or session_row.kind != agent:
+                _http_error(404, "not_found", "会话不存在")
+            try:
+                await require_workspace_access(
+                    session, session_row.workspace_id, user["id"], min_role=ROLE_EDITOR
+                )
+            except WorkspaceNotFound:
                 _http_error(404, "not_found", "会话不存在")
             approval = await ApprovalStore(session).get(session_id, approval_id)
             if approval is None:
@@ -3314,11 +3484,13 @@ def create_app(
             _http_error(400, "invalid_request", "回退需要 confirm=true")
         async with app.state.sessionmaker() as session:
             session_row = await session.get(ChatSession, session_id)
-            if (
-                session_row is None
-                or session_row.user_id != user["id"]
-                or session_row.kind != agent
-            ):
+            if session_row is None or session_row.kind != agent:
+                _http_error(404, "not_found", "会话不存在")
+            try:
+                await require_workspace_access(
+                    session, session_row.workspace_id, user["id"], min_role=ROLE_EDITOR
+                )
+            except WorkspaceNotFound:
                 _http_error(404, "not_found", "会话不存在")
             run = await RunStore(session).get(session_id)
             if run is not None and run["status"] == "running":
@@ -3508,11 +3680,13 @@ def create_app(
     ) -> dict[str, Any]:
         async with app.state.sessionmaker() as session:
             session_row = await session.get(ChatSession, session_id)
-            if (
-                session_row is None
-                or session_row.user_id != user["id"]
-                or session_row.kind != agent
-            ):
+            if session_row is None or session_row.kind != agent:
+                _http_error(404, "not_found", "会话不存在")
+            try:
+                await require_workspace_access(
+                    session, session_row.workspace_id, user["id"], min_role=ROLE_VIEWER
+                )
+            except WorkspaceNotFound:
                 _http_error(404, "not_found", "会话不存在")
             _, config, backend = await _context_agent_model(agent, session_row, token)
             return await _context_payload_for(session, session_id, config, backend)
@@ -3525,13 +3699,28 @@ def create_app(
 
     # —— 工作区 CRUD、文件与会话归属 API ——
 
-    async def _workspace_base(session: AsyncSession, workspace_id: str, user: dict):
-        """校验所有权并返回 (工作区行, 已创建的工作区根目录)。"""
-        row = await require_owned_workspace(session, workspace_id, user["id"])
+    async def _workspace_base(
+        session: AsyncSession,
+        workspace_id: str,
+        user: dict,
+        *,
+        min_role: str = ROLE_VIEWER,
+        access: WorkspaceAccess | None = None,
+    ):
+        """校验工作区角色并返回 (工作区行, 已创建的工作区根目录)。
+
+        文件目录始终按工作区所有者 ``row.user_id`` 布局；共享成员访问同一
+        工作区目录。未传入已解析 ``access`` 时按 ``min_role`` 重新校验。
+        """
+        if access is None or access.workspace.id != workspace_id:
+            access = await require_workspace_access(
+                session, workspace_id, user["id"], min_role=min_role
+            )
+        row = access.workspace
         base = await run_in_threadpool(
             workspace_files.ensure_workspace_dir,
             settings.workspace_root,
-            user["id"],
+            row.user_id,
             row.id,
         )
         return row, base
@@ -3548,8 +3737,9 @@ def create_app(
         """校验 ``pasted/`` 路径的会话归属，返回规范化后的相对路径。
 
         非 ``pasted/`` 路径返回 None（保持原有文件 API 行为）。``pasted/`` 路径
-        缺少 ``session_id``、会话不属于当前用户/工作区、或路径前缀不是
+        缺少 ``session_id``、会话不属于该工作区、或路径前缀不是
         ``pasted/<session_id>/`` 时统一 404，不泄漏文件是否存在。
+        共享工作区成员可访问工作区内会话的粘贴附件（调用方已校验工作区角色）。
         ``allow_root=True`` 时允许把 ``pasted`` 解析为 ``pasted/<session_id>``
         （目录列表入口）。
         """
@@ -3564,7 +3754,7 @@ def create_app(
             _http_error(404, "not_found", "粘贴附件不存在")
         row = await get_session_row(session_id, session=session)
         if row is not None:
-            if row["user_id"] != user["id"] or row["workspace_id"] != workspace_id:
+            if row["workspace_id"] != workspace_id:
                 _http_error(404, "not_found", "粘贴附件不存在")
         elif not _is_uuid(session_id):
             # 草稿会话 id 允许在会话创建前访问自己的 pasted/<id>/ 目录；
@@ -3682,6 +3872,97 @@ def create_app(
         )
         return {"deleted": deleted}
 
+    @app.get("/api/workspaces/{workspace_id}/members")
+    async def workspace_members_list(
+        workspace_id: str,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        workspace, _role = await resolve_workspace_for_members(
+            session,
+            workspace_id,
+            user["id"],
+            is_admin=user.get("role") == "admin",
+            manage=False,
+        )
+        return await list_workspace_members(session, workspace)
+
+    @app.post("/api/workspaces/{workspace_id}/members")
+    async def workspace_members_add(
+        workspace_id: str,
+        body: WorkspaceMemberBody,
+        request: Request,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        workspace, _role = await resolve_workspace_for_members(
+            session,
+            workspace_id,
+            user["id"],
+            is_admin=user.get("role") == "admin",
+            manage=True,
+        )
+        row = await add_workspace_member(session, workspace, body.user_id, body.role)
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="workspace.member_added",
+            resource_type="workspace",
+            resource_id=workspace.id,
+            detail={"member_user_id": row.user_id, "role": row.role},
+        )
+        return member_dict(row)
+
+    async def _remove_workspace_member_audited(
+        workspace_id: str, member_user_id: Any, request: Request, user: dict, session: AsyncSession
+    ) -> dict[str, Any]:
+        workspace, _role = await resolve_workspace_for_members(
+            session,
+            workspace_id,
+            user["id"],
+            is_admin=user.get("role") == "admin",
+            manage=True,
+        )
+        row = await remove_workspace_member(session, workspace, member_user_id)
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="workspace.member_removed",
+            resource_type="workspace",
+            resource_id=workspace.id,
+            detail={"member_user_id": row.user_id, "role": row.role},
+        )
+        return {"deleted": row.user_id}
+
+    @app.delete("/api/workspaces/{workspace_id}/members/{member_user_id}")
+    async def workspace_members_remove(
+        workspace_id: str,
+        member_user_id: int,
+        request: Request,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return await _remove_workspace_member_audited(
+            workspace_id, member_user_id, request, user, session
+        )
+
+    @app.delete("/api/workspaces/{workspace_id}/members")
+    async def workspace_members_remove_by_body(
+        workspace_id: str,
+        request: Request,
+        body: WorkspaceMemberDeleteBody | None = None,
+        member_user_id: int | None = Query(default=None, alias="user_id"),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """集合路径删除成员：支持 JSON `{"user_id": n}` 或查询参数 `?user_id=n`。"""
+        target = body.user_id if body is not None else member_user_id
+        if target is None:
+            _http_error(400, "member_invalid", "需要 user_id")
+        return await _remove_workspace_member_audited(workspace_id, target, request, user, session)
+
     @app.get("/api/workspaces/{workspace_id}/sessions")
     async def workspaces_sessions(
         workspace_id: str,
@@ -3690,7 +3971,7 @@ def create_app(
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
-        await require_owned_workspace(session, workspace_id, user["id"])
+        await require_workspace_access(session, workspace_id, user["id"], min_role=ROLE_VIEWER)
         return await _workspace_sessions_payload(session, workspace_id, limit, offset)
 
     @app.get("/api/workspaces/{workspace_id}/files")
@@ -3738,7 +4019,7 @@ def create_app(
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
-        row, base = await _workspace_base(session, workspace_id, user)
+        row, base = await _workspace_base(session, workspace_id, user, min_role=ROLE_EDITOR)
         effective = await _pasted_session_path(session, workspace_id, user, path, session_id)
         pasted_scope = effective is not None
         target_dir = await run_in_threadpool(
@@ -3786,12 +4067,7 @@ def create_app(
 
             locked = (
                 await session.scalars(
-                    select(WorkspaceRow)
-                    .where(
-                        WorkspaceRow.id == row.id,
-                        WorkspaceRow.user_id == user["id"],
-                    )
-                    .with_for_update()
+                    select(WorkspaceRow).where(WorkspaceRow.id == row.id).with_for_update()
                 )
             ).first()
             if locked is None:
@@ -3859,7 +4135,7 @@ def create_app(
         user: dict = Depends(get_current_user),
         session: AsyncSession = Depends(get_session),
     ):
-        _row, base = await _workspace_base(session, workspace_id, user)
+        _row, base = await _workspace_base(session, workspace_id, user, min_role=ROLE_EDITOR)
         effective = await _pasted_session_path(session, workspace_id, user, path, session_id)
         delete_path = effective if effective is not None else path
         await run_in_threadpool(
@@ -3880,10 +4156,10 @@ def create_app(
             _http_error(404, "not_found", "agent 不存在")
         requested = body.workspace_id if body is not None else None
         if requested is not None:
-            target = await get_owned_workspace(session, requested, user["id"])
-            if target is None:
-                _http_error(404, "workspace_not_found", "工作区不存在")
-            workspace_id = target.id
+            target_access = await require_workspace_access(
+                session, requested, user["id"], min_role=ROLE_EDITOR
+            )
+            workspace_id = target_access.workspace.id
         else:
             default = await ensure_default_workspace(user["id"], session)
             workspace_id = default.id
@@ -3933,7 +4209,7 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
-        row = await _owned_session(session, session_id, agent.name, user)
+        row = await _owned_session(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
         if row is None:
             _http_error(404, "not_found", "会话不存在")
         title = body.title.strip()
@@ -3965,12 +4241,16 @@ def create_app(
         agent = get_agent(agent_name)
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
-        row = await _owned_session(session, session_id, agent.name, user)
-        if row is None:
+        session_result = await _session_access(
+            session, session_id, agent.name, user, min_role=ROLE_EDITOR
+        )
+        if session_result is None:
             _http_error(404, "not_found", "会话不存在")
-        target = await get_owned_workspace(session, body.workspace_id, user["id"])
-        if target is None:
-            _http_error(404, "workspace_not_found", "工作区不存在")
+        row, source_access = session_result
+        target_access = await require_workspace_access(
+            session, body.workspace_id, user["id"], min_role=ROLE_EDITOR
+        )
+        target = target_access.workspace
         chat_row = await session.get(ChatSession, session_id)
         if chat_row is None:
             _http_error(404, "not_found", "会话不存在")
@@ -3981,10 +4261,11 @@ def create_app(
                 await run_in_threadpool(
                     copy_pasted_attachments,
                     settings.workspace_root,
-                    user["id"],
+                    source_access.owner_id,
                     chat_row.workspace_id,
                     target.id,
                     session_id,
+                    target_user_id=target_access.owner_id,
                 )
             except WorkspacePathInvalid as exc:
                 _http_error(500, "workspace_move_failed", str(exc))
@@ -4235,7 +4516,12 @@ def create_app(
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
         if body.session_id is not None:
-            if await _owned_session(session, body.session_id, agent.name, user) is None:
+            if (
+                await _owned_session(
+                    session, body.session_id, agent.name, user, min_role=ROLE_EDITOR
+                )
+                is None
+            ):
                 _http_error(404, "not_found", "会话不存在")
             if await RunStore(session).is_busy(body.session_id):
                 _http_error(409, "session_busy", "该会话已有运行中的请求，请稍后再试")
@@ -4267,7 +4553,7 @@ def create_app(
         user: dict,
         body: ModelConfigBody,
     ):
-        session_row = await _owned_session(session, session_id, kind, user)
+        session_row = await _owned_session(session, session_id, kind, user, min_role=ROLE_EDITOR)
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
         row = await session.get(ChatSession, session_id)
@@ -4304,6 +4590,7 @@ def create_app(
         session,
         *,
         web_search_requested: bool = False,
+        min_role: str = ROLE_VIEWER,
     ):
         agent = get_agent(agent_name)
         if agent is None:
@@ -4316,7 +4603,7 @@ def create_app(
                 "resources_not_supported",
                 "该 agent 不支持技能、知识库或联网搜索",
             )
-        if await _owned_session(session, session_id, agent.name, user) is None:
+        if await _owned_session(session, session_id, agent.name, user, min_role=min_role) is None:
             _http_error(404, "not_found", "会话不存在")
         return agent
 
@@ -4346,6 +4633,7 @@ def create_app(
             user,
             session,
             web_search_requested=body.web_search is not None or provider_provided,
+            min_role=ROLE_EDITOR,
         )
         if (
             body.skill_ids is None
@@ -4451,7 +4739,11 @@ def create_app(
     ) -> Message:
         """校验会话归属 + 消息属于该会话且为 assistant，否则统一 404。"""
         agent = get_agent(agent_name)
-        if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
+        if (
+            agent is None
+            or await _owned_session(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
             _http_error(404, "not_found", "会话不存在")
         row = await session.get(Message, message_id)
         if row is None or row.session_id != session_id or row.role != "assistant":
@@ -4514,7 +4806,11 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         agent = get_agent(agent_name)
-        if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
+        if (
+            agent is None
+            or await _owned_session(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
             _http_error(404, "not_found", "会话不存在")
         run = await RunStore(session).get(session_id)
         run_id = run["id"] if run is not None and run["status"] == "running" else None
@@ -4730,6 +5026,75 @@ def create_app(
             },
         }
 
+    # ------------------------------------------------------------------
+    # 服务 API Key API（仅登录令牌可管理自己的 Key）
+    # ------------------------------------------------------------------
+
+    @app.post("/api/api-keys")
+    async def api_keys_create(
+        body: ApiKeyBody,
+        request: Request,
+        user: dict = Depends(_require_session_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        try:
+            row, raw = await create_api_key(
+                session,
+                user_id=user["id"],
+                username=str(user.get("username") or ""),
+                role=str(user.get("role") or "user"),
+                name=body.name,
+                scopes=body.scopes,
+            )
+        except ApiKeyValidationError as exc:
+            _http_error(400, "invalid_request", str(exc))
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="api_key.created",
+            resource_type="api_key",
+            resource_id=row.id,
+            detail={"name": row.name, "prefix": row.prefix, "scopes": list(row.scopes or [])},
+        )
+        payload = api_key_public(row)
+        payload["key"] = raw  # 明文仅此一次返回
+        return payload
+
+    @app.get("/api/api-keys")
+    async def api_keys_list(
+        include_revoked: bool = Query(default=False),
+        user: dict = Depends(_require_session_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        rows = await list_api_keys(session, user["id"], include_revoked=include_revoked)
+        return [api_key_public(row) for row in rows]
+
+    @app.delete("/api/api-keys/{key_id}")
+    async def api_keys_revoke(
+        key_id: int,
+        request: Request,
+        user: dict = Depends(_require_session_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        is_admin = user.get("role") == "admin"
+        row = await revoke_api_key(session, user["id"], key_id, is_admin=is_admin)
+        if row is None:
+            _http_error(404, "not_found", "API Key 不存在")
+        detail: dict[str, Any] = {"name": row.name, "prefix": row.prefix}
+        if row.user_id != user["id"]:
+            detail["owner_user_id"] = row.user_id
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="api_key.revoked",
+            resource_type="api_key",
+            resource_id=row.id,
+            detail=detail,
+        )
+        return {"revoked": row.id, "revoked_at": row.revoked_at}
+
     def _validate_quota_body(body: QuotaBody) -> None:
         if body.period not in ("daily", "monthly"):
             _http_error(400, "invalid_request", "period 只能是 daily 或 monthly")
@@ -4748,12 +5113,13 @@ def create_app(
     @app.put("/api/admin/quotas/global")
     async def admin_quota_global(
         body: QuotaBody,
-        _admin: dict = Depends(get_admin_user),
+        request: Request,
+        admin: dict = Depends(get_admin_user),
         session: AsyncSession = Depends(get_session),
     ):
         _validate_quota_body(body)
         row = await set_quota(session, None, body.period, body.token_limit, body.cost_limit_usd)
-        return {
+        payload = {
             "user_id": None,
             "period": row.period,
             "token_limit": row.token_limit,
@@ -4761,17 +5127,28 @@ def create_app(
                 float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
             ),
         }
+        await _commit_audit(
+            session,
+            request,
+            user_id=admin["id"],
+            action="quota.updated",
+            resource_type="quota",
+            resource_id="global",
+            detail=payload,
+        )
+        return payload
 
     @app.put("/api/admin/quotas/users/{user_id}")
     async def admin_quota_user(
         user_id: int,
         body: QuotaBody,
-        _admin: dict = Depends(get_admin_user),
+        request: Request,
+        admin: dict = Depends(get_admin_user),
         session: AsyncSession = Depends(get_session),
     ):
         _validate_quota_body(body)
         row = await set_quota(session, user_id, body.period, body.token_limit, body.cost_limit_usd)
-        return {
+        payload = {
             "user_id": user_id,
             "period": row.period,
             "token_limit": row.token_limit,
@@ -4779,6 +5156,16 @@ def create_app(
                 float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
             ),
         }
+        await _commit_audit(
+            session,
+            request,
+            user_id=admin["id"],
+            action="quota.updated",
+            resource_type="quota",
+            resource_id=str(user_id),
+            detail=payload,
+        )
+        return payload
 
     @app.get("/api/admin/prices")
     async def admin_prices_list(
@@ -4790,7 +5177,8 @@ def create_app(
     @app.put("/api/admin/prices")
     async def admin_price_set(
         body: PriceBody,
-        _admin: dict = Depends(get_admin_user),
+        request: Request,
+        admin: dict = Depends(get_admin_user),
         session: AsyncSession = Depends(get_session),
     ):
         provider = (body.provider or "").strip()
@@ -4814,13 +5202,23 @@ def create_app(
             output_price,
             body.cache_hit_per_1m,
         )
-        return {
+        payload = {
             "provider": provider,
             "model": model,
             "input_per_1m": input_price,
             "output_per_1m": output_price,
             "cache_hit_per_1m": body.cache_hit_per_1m,
         }
+        await _commit_audit(
+            session,
+            request,
+            user_id=admin["id"],
+            action="price.updated",
+            resource_type="price",
+            resource_id=f"{provider}:{model}",
+            detail=payload,
+        )
+        return payload
 
     def _parse_optional_time(raw: str | None) -> dt.datetime | None:
         if raw is None or not raw.strip():
@@ -4839,6 +5237,40 @@ def create_app(
     def _parse_summary_time(raw: str | None, default: dt.datetime) -> dt.datetime:
         parsed = _parse_optional_time(raw)
         return default if parsed is None else parsed
+
+    @app.get("/api/admin/audit-logs")
+    async def admin_audit_logs(
+        user_id: int | None = Query(default=None),
+        actor_type: str | None = Query(default=None),
+        action: str | None = Query(default=None),
+        resource_type: str | None = Query(default=None),
+        resource_id: str | None = Query(default=None),
+        start: str | None = Query(default=None, alias="from"),
+        end: str | None = Query(default=None, alias="to"),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        if actor_type is not None and actor_type not in ACTOR_TYPES:
+            _http_error(400, "invalid_request", "actor_type 只能是 user/api_key/system")
+        start_at = _parse_optional_time(start)
+        end_at = _parse_optional_time(end)
+        if start_at is not None and end_at is not None and end_at <= start_at:
+            _http_error(400, "invalid_request", "to 必须晚于 from")
+        logs, total = await list_audit_logs(
+            session,
+            user_id=user_id,
+            actor_type=actor_type,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            start=start_at,
+            end=end_at,
+            limit=limit,
+            offset=offset,
+        )
+        return {"logs": logs, "total": total}
 
     @app.get("/api/admin/usage/summary")
     async def admin_usage_summary(

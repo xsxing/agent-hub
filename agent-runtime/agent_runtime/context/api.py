@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..extensions import get_session
 from ..models import ChatSession
+from ..workspaces.errors import WorkspaceNotFound
+from ..workspaces.permissions import ROLE_VIEWER, require_workspace_access
 
 router = APIRouter(prefix="/api/agents/{agent}/chat/{session_id}", tags=["context"])
 
@@ -28,7 +30,11 @@ async def _require_session(
     if not isinstance(user, dict) or user.get("id") is None:
         _error(401, "unauthorized", "未认证或令牌无效")
     row = await session.get(ChatSession, session_id)
-    if row is None or row.user_id != user["id"] or row.kind != agent:
+    if row is None or row.kind != agent:
+        _error(404, "not_found", "会话不存在")
+    try:
+        await require_workspace_access(session, row.workspace_id, user["id"], min_role=ROLE_VIEWER)
+    except WorkspaceNotFound:
         _error(404, "not_found", "会话不存在")
     return user
 

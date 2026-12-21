@@ -3,6 +3,10 @@
 from .errors import (
     DefaultWorkspaceUndeletable,
     WorkspaceConfirmMismatch,
+    WorkspaceForbidden,
+    WorkspaceMemberExists,
+    WorkspaceMemberInvalid,
+    WorkspaceMemberNotFound,
     WorkspaceNameConflict,
     WorkspaceNameInvalid,
     WorkspaceNotFound,
@@ -14,6 +18,10 @@ from .errors import (
 __all__ = [
     "DefaultWorkspaceUndeletable",
     "WorkspaceConfirmMismatch",
+    "WorkspaceForbidden",
+    "WorkspaceMemberExists",
+    "WorkspaceMemberInvalid",
+    "WorkspaceMemberNotFound",
     "WorkspaceNameConflict",
     "WorkspaceNameInvalid",
     "WorkspaceNotFound",

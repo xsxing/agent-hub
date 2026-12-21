@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..extensions import get_session
 from ..models import ChatSession
+from ..workspaces.errors import WorkspaceNotFound
+from ..workspaces.permissions import ROLE_EDITOR, ROLE_VIEWER, require_workspace_access
 from .store import CheckpointStore
 
 router = APIRouter(prefix="/api/agents/{agent}/chat/{session_id}/checkpoints", tags=["checkpoints"])
@@ -24,13 +26,22 @@ def _error(status_code: int, code: str, message: str) -> NoReturn:
 
 
 async def _require_session(
-    session: AsyncSession, session_id: str, agent: str, request: Request
+    session: AsyncSession,
+    session_id: str,
+    agent: str,
+    request: Request,
+    *,
+    min_role: str = ROLE_VIEWER,
 ) -> dict:
     user = getattr(request.state, "user", None)
     if not isinstance(user, dict) or user.get("id") is None:
         _error(401, "unauthorized", "未认证或令牌无效")
     row = await session.get(ChatSession, session_id)
-    if row is None or row.user_id != user["id"] or row.kind != agent:
+    if row is None or row.kind != agent:
+        _error(404, "not_found", "会话不存在")
+    try:
+        await require_workspace_access(session, row.workspace_id, user["id"], min_role=min_role)
+    except WorkspaceNotFound:
         _error(404, "not_found", "会话不存在")
     return user
 
@@ -79,7 +90,7 @@ async def restore_checkpoint(
     confirm: bool | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    user = await _require_session(session, session_id, agent, request)
+    user = await _require_session(session, session_id, agent, request, min_role=ROLE_EDITOR)
     if not (body.confirm or confirm):
         _error(400, "invalid_request", "回退需要 confirm=true")
 

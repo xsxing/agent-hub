@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .audit import record_audit
 from .auth import get_current_user, require_admin
 from .errors import invalid_request, not_found
 from .extensions import get_session
@@ -71,7 +72,17 @@ async def change_role(
         raise invalid_request("不能修改自己的角色")
     if target.role == "admin" and role == "user" and await _is_last_admin(target, session):
         raise invalid_request("至少保留一个管理员")
+    old_role = target.role
     target.role = role
+    await session.commit()
+    record_audit(
+        session,
+        user_id=me.id,
+        action="user.role_changed",
+        resource_type="user",
+        resource_id=target.id,
+        detail={"username": target.username, "from_role": old_role, "to_role": role},
+    )
     await session.commit()
     return _user_dict(target)
 
@@ -89,6 +100,17 @@ async def delete_user(
         raise invalid_request("不能删除自己")
     if await _is_last_admin(target, session):
         raise invalid_request("至少保留一个管理员")
+    deleted_username = target.username
+    deleted_role = target.role
     await session.delete(target)
+    await session.commit()
+    record_audit(
+        session,
+        user_id=me.id,
+        action="user.deleted",
+        resource_type="user",
+        resource_id=user_id,
+        detail={"username": deleted_username, "role": deleted_role},
+    )
     await session.commit()
     return {"deleted": user_id}

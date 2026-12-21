@@ -18,12 +18,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
-from ..models import ChatSession, Workspace
+from ..models import ChatSession, Workspace, WorkspaceMember
 from .errors import (
     DefaultWorkspaceUndeletable,
     WorkspaceConfirmMismatch,
@@ -41,6 +41,7 @@ from .files import (
     validate_workspace_id,
     workspace_path,
 )
+from .permissions import ROLE_OWNER, require_workspace_access
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +61,14 @@ def _clean_name(name: str) -> str:
     return cleaned
 
 
-def workspace_dict(row: Workspace) -> dict[str, Any]:
+def workspace_dict(row: Workspace, *, role: str = ROLE_OWNER) -> dict[str, Any]:
     """ORM 行转接口 dict（时间保持 datetime，由 FastAPI 序列化为 ISO）。"""
     return {
         "id": row.id,
         "user_id": row.user_id,
         "name": row.name,
         "is_default": bool(row.is_default),
+        "role": role,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
@@ -163,15 +165,47 @@ async def require_owned_workspace(
 async def list_workspaces(
     user_id: int, session: AsyncSession, *, root: str | Path
 ) -> list[dict[str, Any]]:
-    """列出用户工作区（含会话数与会话/文件用量）；首次调用懒创建默认工作区。"""
+    """列出用户可访问的工作区（自有 + 共享），含角色、会话数与文件用量。
+
+    首次调用仍懒创建当前用户自己的默认工作区；共享工作区不参与默认工作区
+    唯一性约束。文件用量按工作区所有者目录统计。
+    """
     await ensure_default_workspace(user_id, session)
-    rows = (
-        await session.scalars(
-            select(Workspace)
-            .where(Workspace.user_id == user_id)
-            .order_by(Workspace.is_default.desc(), Workspace.created_at, Workspace.id)
+    access_rows = (
+        await session.execute(
+            select(Workspace, WorkspaceMember.role)
+            .outerjoin(
+                WorkspaceMember,
+                and_(
+                    WorkspaceMember.workspace_id == Workspace.id,
+                    WorkspaceMember.user_id == user_id,
+                ),
+            )
+            .where(or_(Workspace.user_id == user_id, WorkspaceMember.user_id == user_id))
         )
     ).all()
+    accessible: list[tuple[Workspace, str]] = []
+    seen_ids: set[str] = set()
+    for row, member_role in access_rows:
+        if row.id in seen_ids:
+            continue
+        if row.user_id == user_id:
+            role = ROLE_OWNER
+        elif member_role:
+            role = str(member_role)
+        else:
+            continue
+        seen_ids.add(row.id)
+        accessible.append((row, role))
+    accessible.sort(
+        key=lambda pair: (
+            0 if pair[0].user_id == user_id else 1,
+            0 if pair[0].is_default else 1,
+            pair[0].created_at,
+            pair[0].id,
+        )
+    )
+    rows = [pair[0] for pair in accessible]
     counts: dict[str, int] = {}
     if rows:
         counts = {
@@ -185,10 +219,10 @@ async def list_workspaces(
             ).all()
         }
     result: list[dict[str, Any]] = []
-    for row in rows:
-        items = workspace_dict(row)
+    for row, role in accessible:
+        items = workspace_dict(row, role=role)
         items["session_count"] = counts.get(row.id, 0)
-        base = workspace_path(root, user_id, row.id)
+        base = workspace_path(root, row.user_id, row.id)
         bytes_used, file_count = await run_in_threadpool(usage, base)
         items["bytes"] = bytes_used
         items["file_count"] = file_count
@@ -216,10 +250,11 @@ async def create_workspace(user_id: int, name: str, session: AsyncSession) -> di
 async def rename_workspace(
     user_id: int, workspace_id: str, name: str, session: AsyncSession
 ) -> dict[str, Any]:
-    """重命名工作区；默认工作区也允许改名。"""
-    row = await require_owned_workspace(session, workspace_id, user_id)
+    """重命名工作区（仅所有者）；默认工作区也允许改名。"""
+    access = await require_workspace_access(session, workspace_id, user_id, min_role=ROLE_OWNER)
+    row = access.workspace
     cleaned = _clean_name(name)
-    if await _name_exists(user_id, cleaned, session, exclude_id=row.id):
+    if await _name_exists(row.user_id, cleaned, session, exclude_id=row.id):
         raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}")
     row.name = cleaned
     row.updated_at = dt.datetime.now(dt.UTC)
@@ -227,7 +262,7 @@ async def rename_workspace(
         await session.commit()
     except Exception:
         await session.rollback()
-        if await _name_exists(user_id, cleaned, session, exclude_id=workspace_id):
+        if await _name_exists(row.user_id, cleaned, session, exclude_id=workspace_id):
             raise WorkspaceNameConflict(f"工作区名称已存在: {cleaned}") from None
         raise
     return workspace_dict(row)
@@ -239,17 +274,23 @@ def copy_pasted_attachments(
     source_workspace_id: str,
     target_workspace_id: str,
     session_id: str,
+    *,
+    target_user_id: int | None = None,
 ) -> bool:
     """把 ``pasted/<session_id>/`` 从源工作区复制到目标工作区。
 
     路径保持不变，消息历史中的 ``@pasted/<session_id>/...`` 无需重写。
+    ``user_id`` 是源工作区所有者目录；跨工作区共享时目标工作区可能属于
+    另一位用户，由 ``target_user_id`` 指定（缺省同源所有者）。
     没有附件目录时返回 False（移动行为不变）。复制先落到目标工作区的临时
     目录，成功后才原子替换目标目录；任何失败都清理临时目录并抛错，避免
     留下半迁移状态。
     """
     validate_filename(session_id)
     source_base = workspace_path(root, user_id, source_workspace_id)
-    target_base = workspace_path(root, user_id, target_workspace_id)
+    target_base = workspace_path(
+        root, user_id if target_user_id is None else target_user_id, target_workspace_id
+    )
     source = source_base / PASTED_DIRNAME / session_id
     if not source.exists():
         return False
@@ -337,12 +378,14 @@ async def delete_workspace(
     saver: Any | None = None,
     session_factory: Any | None = None,
 ) -> dict[str, int]:
-    """永久删除工作区，返回 ``{"sessions": n, "files": m}``。
+    """永久删除工作区（仅所有者），返回 ``{"sessions": n, "files": m}``。
 
     顺序：校验 -> 统计 -> 事务内删行（CASCADE）-> 删目录 -> 删 LangGraph thread。
     目录/thread 删除失败只记录日志，留下可被清理脚本回收的孤儿。
     """
-    row = await require_owned_workspace(session, workspace_id, user_id)
+    access = await require_workspace_access(session, workspace_id, user_id, min_role=ROLE_OWNER)
+    row = access.workspace
+    owner_id = row.user_id
     if row.is_default:
         raise DefaultWorkspaceUndeletable("默认工作区不可删除")
     expected = (confirm_name or "").strip()
@@ -369,14 +412,14 @@ async def delete_workspace(
         ).all()
         if thread_id
     ]
-    base = workspace_path(root, user_id, workspace_id)
+    base = workspace_path(root, owner_id, workspace_id)
     _bytes_used, file_count = await run_in_threadpool(usage, base)
 
     await session.delete(row)
     await session.commit()
 
     try:
-        await run_in_threadpool(remove_workspace_dir, root, user_id, workspace_id)
+        await run_in_threadpool(remove_workspace_dir, root, owner_id, workspace_id)
     except Exception as exc:  # noqa: BLE001 - 目录删除失败不改变数据库结果
         logger.warning("删除工作区目录失败 workspace_id=%s (%s)", workspace_id, type(exc).__name__)
 

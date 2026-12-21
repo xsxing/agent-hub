@@ -1,6 +1,6 @@
 # 接口参考
 
-本文汇总 Hub Server、Tool Bridge、Agent Runtime 的 REST 接口、MCP 能力与调用示例。所有需要鉴权的接口统一使用 `Authorization: Bearer <access_token>`；令牌的签发与校验设计见 [`architecture.md`](architecture.md#认证方案)，环境变量见 [`operations.md`](operations.md#环境变量)。
+本文汇总 Hub Server、Tool Bridge、Agent Runtime 的 REST 接口、MCP 能力与调用示例。所有需要鉴权的接口统一使用 `Authorization: Bearer <access_token>`；Agent Runtime 另支持服务 API Key（`Authorization: Bearer ak_...` 或 `X-API-Key: ak_...`，见下文「服务 API Key」）。令牌的签发与校验设计见 [`architecture.md`](architecture.md#认证方案)，环境变量见 [`operations.md`](operations.md#环境变量)。
 
 ## 使用方式
 
@@ -104,11 +104,13 @@ asyncio.run(main())
 | GET | `/sse` | MCP SSE 事件流（Bearer 鉴权；长连接） |
 | POST | `/messages/` | MCP SSE 客户端消息入口（Bearer 鉴权） |
 | GET | `/api/admin/users` | 管理员：用户列表（不含密码哈希） |
-| PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin） |
-| DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历） |
-| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（Key 脱敏，含 provider 与 `fallback_models`） |
-| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model/`fallback_models`；`api_key` 空 = 保持旧值，换供应商需重填；备用模型最多 3 个且不含主模型） |
+| PATCH | `/api/admin/users/<id>/role` | 管理员：改角色（user/admin）；写入 `user.role_changed` 审计日志 |
+| DELETE | `/api/admin/users/<id>` | 管理员：删除用户（级联删令牌/订单/简历）；写入 `user.deleted` 审计日志 |
+| GET | `/api/admin/model-config` | 管理员：读取全局模型配置（主/备 Key 仅返回掩码与元数据，含 provider 与 `fallback_models`） |
+| POST | `/api/admin/model-config` | 管理员：保存配置（provider/base_url/model/`fallback_models`；`api_key` 空 = 保持旧值，换供应商需重填；`secondary_api_key` 只写不读、用于轮换，空 = 保持旧值；备用模型最多 3 个且不含主模型）；写入 `model_config.saved` 审计日志 |
+| POST | `/api/admin/model-config/rotate-key` | 管理员：无停机轮换 Key。请求体可选 `{"new_api_key":"..."}`（也接受 `api_key` 别名）直接替换主 Key 并清空备用；省略时把已配置的备用 Key 提升为主 Key 并清空备用；返回脱敏视图，写入 `model_config.key_rotated` 审计日志 |
 | POST | `/api/admin/model-config/test` | 管理员：测试连接并拉取模型列表；`/models` 不可用时按预设兜底 |
+| GET | `/api/admin/audit-logs` | 管理员：查询 Hub Server 审计日志；过滤参数 `user_id`、`actor_type`、`action`、`resource_type`、`resource_id`、`from`/`to`（ISO 8601，`[from, to)`）、`limit`（1..200，默认 50）、`offset`；返回 `{"logs": [...], "total": n}` |
 | GET | `/api/model-config/providers` | 登录用户：供应商预设目录（DeepSeek/GLM/自定义，不含 Key） |
 | GET | `/api/model-config/options` | 登录用户：模型/思考等级选项 + provider/supports_effort（不含 Key） |
 | GET | `/api/model-config/current` | 内部：agent 经 Tool Bridge 读取生效配置（含明文 Key、provider/supports_effort，不从浏览器入口暴露） |
@@ -175,25 +177,29 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 ### Agent Runtime
 
-所有接口除 `/health` 与内部指标端点 `/metrics` 外都要求 `Authorization: Bearer <access_token>`。
+所有接口除 `/health` 与内部指标端点 `/metrics` 外都要求认证：登录用户的 `Authorization: Bearer <access_token>`，或服务 API Key（`Authorization: Bearer ak_...` / `X-API-Key: ak_...`，见下文「服务 API Key」）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
-| POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区属于当前用户（否则 404），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, approval?}` |
-| POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
-| GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
-| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
-| PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
-| PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对自己会话中的 assistant 消息操作，否则 404 |
-| DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
+| POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区需要 editor 及以上角色（非成员 404、viewer 403），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, approval?}` |
+| POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/403/409 语义与同步端点一致（已有会话需 editor+） |
+| GET | `/api/agents/<name>/chat/<sid>` | 成员可读：会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
+| PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 仅源会话与目标工作区均为 editor+：移动会话到 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
+| PATCH | `/api/agents/<name>/chat/<sid>/title` | 仅 editor+：手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，无访问/不存在 404 |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
+| PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对可访问会话中的 assistant 消息操作，否则 404 |
+| DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/缓存/耗时聚合；含缓存命中/未命中/写入 token、命中率与重置原因汇总 |
 | GET | `/api/usage/me` | 登录用户：当前交易日/月已用 token 与费用、限额与重置时间 |
+| POST | `/api/api-keys` | 登录用户创建服务 API Key `{name, scopes?}`；明文 `ak_...` 仅在本次响应的 `key` 字段返回一次，其余字段 `{id, name, prefix, scopes, created_at, last_used_at, revoked_at}`；缺省作用域 `["*"]`，可选 `chat`/`workspaces`/`usage`；写入 `api_key.created` 审计日志 |
+| GET | `/api/api-keys` | 登录用户列出自己的 API Key（脱敏：只含 `prefix`，不含明文/哈希）；默认只返回未撤销，`?include_revoked=true` 含已撤销记录 |
+| DELETE | `/api/api-keys/<id>` | 登录用户撤销自己的 API Key（管理员可撤销任意用户的 Key）；设置 `revoked_at` 幂等；返回 `{revoked, revoked_at}`；写入 `api_key.revoked` 审计日志（撤销他人 Key 时 detail 含 `owner_user_id`）。不存在或非本人 404 |
+| GET | `/api/admin/audit-logs` | 管理员：查询 Agent Runtime 审计日志；过滤参数同 Hub Server；返回 `{"logs": [...], "total": n}` |
 | GET | `/api/admin/quotas` | 管理员：配额列表（全局默认 + 用户覆盖） |
 | PUT | `/api/admin/quotas/global` | 管理员：设置全局默认配额 `{period:"daily"\|"monthly", token_limit?, cost_limit_usd?}`（null=不限） |
 | PUT | `/api/admin/quotas/users/<user_id>` | 管理员：设置用户配额覆盖（body 同上） |
@@ -225,6 +231,53 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
+
+#### 服务 API Key（Agent Runtime）
+
+- 存储：`api_keys` 表只保存 SHA-256 哈希、前 8 位 `prefix`、名称、作用域、创建时用户快照
+  （`user_id` / `username` / `role`）、`last_used_at` 与 `revoked_at`。创建响应中的 `key`
+  （格式 `ak_<random>`）是唯一一次明文返回；列表中只展示 `prefix`。
+- 认证：`Authorization: Bearer ak_...` 或 `X-API-Key: ak_...`；成功认证即刷新
+  `last_used_at`。用户角色取创建时快照，不访问 Hub Server；角色变更后旧 Key 仍按旧角色
+  生效，管理员应撤销并重新签发（文档限制）。
+- 鉴权边界：API Key 不能调用 `/api/api-keys` 管理自身（必须用登录 JWT，返回 403
+  `api_key_forbidden`）。依赖用户 JWT 透传的链路（模型配置拉取、Tool Bridge 工具调用等）
+  在 API Key 请求下没有登录令牌（`request.state.token` 为空），因此 API Key 适合脚本访问
+  工作区、会话读取、用量查询等 Agent Runtime 自有接口；完整聊天/工具运行仍建议使用登录
+  令牌或为后续版本增加服务间内部鉴权。该边界属于跨服务设计取舍，已在本文档明确。
+- 作用域：缺省 `["*"]`；可选 `chat`（`/api/agents`）、`workspaces`（`/api/workspaces`、
+  `/api/assets`）、`usage`（`/api/usage`）；其他路径（含 `/api/admin`）要求 `*`。缺少
+  所需作用域返回 403 `insufficient_scope`。API Key 不可管理 API Key；管理员端点还需快照
+  角色为 `admin`。
+
+#### 治理审计日志
+
+- Agent Runtime（`audit_logs`，本服务库）记录：`quota.updated`、`price.updated`、
+  `api_key.created`、`api_key.revoked`、`workspace.member_added`、
+  `workspace.member_removed`。`GET /api/admin/audit-logs` 仅管理员可读。
+- Hub Server（`audit_logs`，Hub 库）记录：`model_config.saved`、
+  `model_config.key_rotated`、`user.role_changed`、`user.deleted`。
+  `GET /api/admin/audit-logs` 仅管理员可读。
+- 日志字段：`id, user_id, actor_type(user|api_key|system), action, resource_type,
+  resource_id, detail, created_at`；`detail` 只存结构化元数据，禁止包含 Key/令牌明文或密文。
+- 查询过滤：`user_id`、`actor_type`、`action`、`resource_type`、`resource_id`、
+  `from`/`to`（ISO 8601，`[from, to)`，非法或 `to <= from` 返回 400）、`limit`（1..200，
+  默认 50）、`offset`；按 `created_at desc, id desc` 返回 `{"logs": [...], "total": n}`。
+
+#### 模型主/备密钥轮换（Hub Server）
+
+- `model_configs.api_key_secondary_cipher` 保存备用 Key 的 Fernet 密文；保存配置时通过
+  `POST /api/admin/model-config` 的 `secondary_api_key`（只写）写入。更换供应商时旧备用
+  Key 自动清空（除非同次请求提供新备用 Key）。
+- 管理视图（`GET/POST /api/admin/model-config`、`POST .../rotate-key`）返回
+  `api_key_masked`、`api_key_secondary_masked`、`has_secondary_key`、
+  `active_key_source(primary|secondary|null)` 与 `configured`，任何响应与审计日志都不含
+  明文或密文。
+- 无停机轮换：`POST /api/admin/model-config/rotate-key` 无 `new_api_key` 时把备用 Key
+  提升为主 Key 并清空备用；带 `new_api_key`（或 `api_key`）时直接写为主 Key 并清空备用。
+  无备用且无新 Key、配置不存在或备用 Key 无法解密均返回 400 `invalid_request`。
+- 运行期 `GET /api/model-config/current` 默认使用主 Key；仅当主 Key 缺失或解密失败时降级
+  尝试备用 Key（`JWT_SECRET` 轮换等场景），不改变“运行时只返回一个生效 Key”的契约。
 
 #### 可观测性与成本看板
 
@@ -382,24 +435,44 @@ curl -N -X POST http://localhost:8080/api/agents/chat/chat/stream \
 
 ### 工作区接口
 
-全部要求 Bearer 令牌，按所有者隔离；跨用户或管理员访问他人工作区一律 404，管理员不因角色获得隐式访问。
+全部要求认证（登录令牌或服务 API Key）；工作区支持所有者 + 共享成员协作。所有者由
+`workspaces.user_id` 隐式表示，成员表只保存 editor / viewer；成员列表统一把所有者以
+`role="owner"` 返回。
+
+角色矩阵：
+
+| 能力 | owner | editor | viewer | 非成员 | admin |
+|---|---|---|---|---|---|
+| 读取工作区/会话/消息/文件/成员列表 | ✓ | ✓ | ✓ | 404 | 404（成员管理除外） |
+| 创建/继续会话、上传/删除文件、改标题/资源/模型覆盖、取消运行、反馈 | ✓ | ✓ | 403 | 404 | 404 |
+| 重命名/删除工作区、管理成员 | ✓ | 403 | 403 | 404 | 仅成员管理 ✓ |
+
+非成员访问工作区或会话统一 404（不泄漏存在性）；角色不足返回 403 `workspace_forbidden`。
+管理员可查看/管理任意工作区成员（`GET/POST/DELETE .../members`），但不因管理员角色获得
+工作区会话/文件/重命名/删除的隐式访问（仍 404）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/workspaces` | 工作区列表，含 `is_default`、`session_count`、`bytes`、`file_count`；首次调用懒创建默认工作区 |
+| GET | `/api/workspaces` | 工作区列表（自有 + 共享），含 `is_default`、`role(owner\|editor\|viewer)`、`session_count`、`bytes`、`file_count`；首次调用懒创建当前用户默认工作区 |
 | POST | `/api/workspaces` | 创建 `{name}`；名称在用户内大小写不敏感唯一 |
-| PATCH | `/api/workspaces/<id>` | 重命名 `{name}`（默认工作区也可改名） |
-| DELETE | `/api/workspaces/<id>` | 永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
-| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count`；`title` 优先为已存 AI 标题，缺失时回退首条用户消息 |
-| GET | `/api/workspaces/<id>/files?path=&session_id=` | 目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项，默认根目录；普通根目录不返回 `pasted/`。请求 `pasted/` 时 `path` 可为 `pasted`、`pasted/<sid>` 或其子目录，必须带当前会话的 `session_id`，只返回 `pasted/<session_id>/` 下的内容 |
-| POST | `/api/workspaces/<id>/files?path=&session_id=` | multipart `files` 上传一个或多个文件到 `path` 目录。上传到 `pasted/<session_id>/` 时必须带 `session_id` 且 `path` 前缀匹配；已存在同名文件返回 409 `file_exists`，不覆盖 |
-| GET | `/api/workspaces/<id>/files/content?path=&session_id=` | 下载文件（附 `Content-Disposition: attachment` + `nosniff`）；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
-| DELETE | `/api/workspaces/<id>/files?path=&recursive=&session_id=` | 删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
+| PATCH | `/api/workspaces/<id>` | 仅 owner：重命名 `{name}`（默认工作区也可改名） |
+| DELETE | `/api/workspaces/<id>` | 仅 owner：永久删除，`confirm_name`（体或 query）必须匹配名称；默认工作区 409 |
+| GET | `/api/workspaces/<id>/members` | 成员列表（owner、成员、admin 可读）：`[{user_id, role, created_at}]`，owner 置顶 |
+| POST | `/api/workspaces/<id>/members` | 仅 owner/admin：`{user_id, role?}`，`role` 取 `editor`/`viewer`（缺省 viewer）；写入 `workspace.member_added` 审计日志。共享按整数 `user_id` 添加；当前无跨服务用户查询接口，不校验 Hub Server 中用户是否存在 |
+| DELETE | `/api/workspaces/<id>/members/<user_id>` | 仅 owner/admin：移除成员；写入 `workspace.member_removed` 审计日志；不能移除所有者。也支持集合路径 `DELETE /api/workspaces/<id>/members`（JSON `{"user_id": n}` 或 query `?user_id=n`） |
+| GET | `/api/workspaces/<id>/sessions?limit=&offset=` | 成员可读：工作区会话列表，按 `updated_at desc`；含 `agent`、`title`、`message_count`；`title` 优先为已存 AI 标题，缺失时回退首条用户消息 |
+| GET | `/api/workspaces/<id>/files?path=&session_id=` | 成员可读：目录列表 `{entries, truncated, usage}`，目录在前、最多 500 项，默认根目录；普通根目录不返回 `pasted/`。请求 `pasted/` 时 `path` 可为 `pasted`、`pasted/<sid>` 或其子目录，必须带当前会话的 `session_id`，只返回 `pasted/<session_id>/` 下的内容 |
+| POST | `/api/workspaces/<id>/files?path=&session_id=` | 仅 owner/editor：multipart `files` 上传一个或多个文件到 `path` 目录。上传到 `pasted/<session_id>/` 时必须带 `session_id` 且 `path` 前缀匹配；已存在同名文件返回 409 `file_exists`，不覆盖 |
+| GET | `/api/workspaces/<id>/files/content?path=&session_id=` | 成员可读：下载文件（附 `Content-Disposition: attachment` + `nosniff`）；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
+| DELETE | `/api/workspaces/<id>/files?path=&recursive=&session_id=` | 仅 owner/editor：删除文件/目录；非空目录需 `recursive=true`，不允许删除工作区根；`pasted/` 路径必须带当前会话的 `session_id` 且前缀匹配，否则 404 |
 
-工作区错误码：`workspace_not_found`（404）、`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）、`file_exists`（409）、`workspace_move_failed`（500）。错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
+工作区错误码：`workspace_not_found`（404）、`workspace_forbidden`（403）、`member_invalid`（400）、`member_exists`（400）、`member_not_found`（404）、`workspace_name_conflict`（400）、`workspace_name_invalid`（400）、`workspace_mismatch`（400）、`default_workspace_undeletable`（409）、`workspace_confirm_mismatch`（400）、`workspace_quota_exceeded`（413）、`workspace_path_invalid`（400）、`file_exists`（409）、`workspace_move_failed`（500）。错误体统一为 `{"detail": {"code": ..., "message": ...}}`。
 
 补充约定：
 
+- 共享工作区文件仍存放在所有者目录 `<workspace_root>/<owner_user_id>/workspaces/<workspace_id>`；
+  成员通过权限校验后复用同一目录与 `pasted/<session_id>/`。会话归属按工作区判定：同一共享工作区的
+  成员可读取/按角色操作其他成员创建的会话、事件、审批、checkpoint、上下文与会话引用；跨工作区仍隔离。
 - 会话列表与元数据标题优先取 `sessions.title`（AI 生成或手动改名），为空时回退首条 user 消息的空白归一化截断，无消息时为“新会话”；会话按 `(workspace_id, updated_at)` 排序，标题不参与排序。移动会话不改变标题；自动生成使用 `WHERE title IS NULL` 条件写入，不覆盖已有/手动标题。
 - 上传在流式落盘后于工作区行锁内做配额检查；超限删除临时文件并返回可读错误。
 - 删除非默认工作区是永久的：级联会话/消息/运行/事件/checkpoint/审批/摘要与 LangGraph thread，DB 提交后删除工作区目录；目录删除失败只留下清理脚本可回收的孤儿。

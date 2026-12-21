@@ -88,12 +88,16 @@ async def resolve_session_references(
     max_messages: int,
     max_chars: int,
     total_chars: int,
+    *,
+    allow_workspace_sessions: bool = False,
 ) -> list[SessionReference]:
     """解析并读取会话引用，返回按引用顺序排列的快照列表。
 
     ``None``/空列表返回空列表；重复 id 去重后仍计入数量上限。越权、跨工作区、
     当前会话、不存在的会话以及数量超限都抛 :class:`SessionReferenceError`。
-    消息按“最近优先”累计字符预算，单条消息超出剩余预算时直接截断。
+    ``allow_workspace_sessions=True`` 供共享工作区使用：同一工作区内其他成员
+    创建的会话也可引用（调用方已校验工作区访问权限）。消息按“最近优先”累计
+    字符预算，单条消息超出剩余预算时直接截断。
     """
 
     unique = _dedupe_refs(refs)
@@ -110,7 +114,11 @@ async def resolve_session_references(
         row = await session.get(ChatSession, ref)
         if row is not None and row.session_id == current_session_id:
             raise SessionReferenceError(f"不能引用当前会话: {ref}")
-        if row is None or row.user_id != user_id or row.workspace_id != workspace_id:
+        if (
+            row is None
+            or row.workspace_id != workspace_id
+            or (not allow_workspace_sessions and row.user_id != user_id)
+        ):
             raise SessionReferenceError(f"会话引用无效: {ref}")
 
         title = (row.title or "").strip()

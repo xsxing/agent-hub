@@ -239,12 +239,16 @@ def _fernet() -> Fernet:
     return Fernet(key)
 
 
-def mask_key(cipher_text: str | None) -> str:
-    """脱敏展示：明文前 4 位 + ****；无法解密或未设置时为空串。"""
-    plain = decrypt_api_key(cipher_text)
+def _mask_plain(plain: str) -> str:
+    """脱敏展示：明文前 4 位 + ****；空串返回空串。"""
     if not plain:
         return ""
     return plain[:4] + "****" if len(plain) > 8 else "****"
+
+
+def mask_key(cipher_text: str | None) -> str:
+    """脱敏展示：明文前 4 位 + ****；无法解密或未设置时为空串。"""
+    return _mask_plain(decrypt_api_key(cipher_text))
 
 
 def decrypt_api_key(cipher_text: str | None) -> str:
@@ -292,12 +296,15 @@ async def save_config(
     provider: str | None = None,
     context_window: int | None = None,
     fallback_models: Any = None,
+    secondary_api_key: str | None = None,
 ) -> ModelConfig:
     """保存单行配置（api_key 为 None/空 = 保持旧值）。
 
     预设供应商强制预设 base_url；custom 必须带 base_url；不支持思考等级的
     预设会清空 reasoning_effort。换供应商但没给新 Key 时拒绝，避免旧 Key
     与新的 base_url 错配。context_window 为 None 表示未配置（清空旧值）。
+    ``secondary_api_key`` 只写不读：用于无停机轮换的备用 Key；空/None 保持旧值；
+    更换供应商时自动清空旧备用 Key（除非本次同时提供了新的）。
     """
     provider_id, resolved_base_url = normalize_provider(provider, base_url)
     preset = get_preset(provider_id)
@@ -321,10 +328,19 @@ async def save_config(
     if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
         row.model_options = None
+    provider_changed = row.base_url != resolved_base_url or (
+        old_provider is not None and old_provider != provider_id
+    )
     row.base_url = resolved_base_url
     row.provider = provider_id
     if api_key:  # 空值 = 保持旧密文
         row.api_key_cipher = _fernet().encrypt(api_key.encode("utf-8")).decode("ascii")
+    if secondary_api_key:
+        row.api_key_secondary_cipher = (
+            _fernet().encrypt(secondary_api_key.encode("utf-8")).decode("ascii")
+        )
+    elif provider_changed:
+        row.api_key_secondary_cipher = None
     row.model = model
     row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
     row.context_window = context_window
@@ -366,10 +382,14 @@ async def resolve_effective(session: AsyncSession) -> dict:
     无库配置或缺 api_key 时回退环境变量 DEEPSEEK_API_KEY + deepseek-chat。
     返回 dict：base_url / api_key（明文，仅供 agent 进程内使用）/ model /
     reasoning_effort（可为 None）/ source（"db" | "env"）。
+    运行期默认只使用主 Key；若主 Key 缺失或解密失败（如 JWT_SECRET 轮换），
+    降级尝试备用 Key，便于轮换期间不中断。
     """
     row = await get_config(session)
-    if row and row.api_key_cipher:
+    if row and (row.api_key_cipher or row.api_key_secondary_cipher):
         key = decrypt_api_key(row.api_key_cipher)
+        if not key:
+            key = decrypt_api_key(row.api_key_secondary_cipher)
         if key:
             provider_id = row.provider or derive_provider(row.base_url)
             preset = get_preset(provider_id)
@@ -384,7 +404,7 @@ async def resolve_effective(session: AsyncSession) -> dict:
                 "fallback_models": _stored_fallback_models(row),
                 "source": "db",
             }
-        # 解密失败视为未设置，落到环境变量回退
+        # 主备均无法解密视为未设置，落到环境变量回退
     env_key = os.environ.get("DEEPSEEK_API_KEY")
     return {
         "base_url": "https://api.deepseek.com",
@@ -400,12 +420,15 @@ async def resolve_effective(session: AsyncSession) -> dict:
 
 
 async def public_view(session: AsyncSession) -> dict:
-    """管理页用的脱敏视图（不含明文 key）。"""
+    """管理页用的脱敏视图（不含明文 key；主/备 Key 只返回掩码与元数据）。"""
     row = await get_config(session)
     if row is None:
         return {
             "base_url": "",
             "api_key_masked": "",
+            "api_key_secondary_masked": "",
+            "has_secondary_key": False,
+            "active_key_source": None,
             "model": "",
             "reasoning_effort": "",
             "context_window": None,
@@ -413,17 +436,53 @@ async def public_view(session: AsyncSession) -> dict:
             "configured": False,
             "fallback_models": [],
         }
-    plain = decrypt_api_key(row.api_key_cipher)
-    masked = (plain[:4] + "****" if len(plain) > 8 else "****") if plain else ""
+    primary = decrypt_api_key(row.api_key_cipher)
+    secondary = decrypt_api_key(row.api_key_secondary_cipher)
     return {
         "base_url": row.base_url or "",
-        "api_key_masked": masked,
+        "api_key_masked": _mask_plain(primary),
+        "api_key_secondary_masked": _mask_plain(secondary),
+        "has_secondary_key": bool(secondary),
+        "active_key_source": ("primary" if primary else ("secondary" if secondary else None)),
         "model": row.model or "",
         "reasoning_effort": row.reasoning_effort or "",
         "context_window": row.context_window,
         # 历史配置没有 provider：按 base_url 推导，匹配不到为 custom
         "provider": row.provider or derive_provider(row.base_url),
         # JWT_SECRET 轮换导致解密失败时按"未配置"处理，避免页面误显示可用
-        "configured": bool(plain),
+        "configured": bool(primary or secondary),
         "fallback_models": _stored_fallback_models(row),
     }
+
+
+async def rotate_api_key(
+    session: AsyncSession,
+    *,
+    new_api_key: str | None = None,
+) -> tuple[ModelConfig, str]:
+    """轮换模型 Key：优先使用新 Key，否则把备用 Key 提升为主 Key。
+
+    返回 (配置行, 方式)；方式为 ``"new_key"`` 或 ``"promote_secondary"``。
+    - 提供新 Key：写入主 Key 并清空备用 Key；
+    - 未提供新 Key：要求存在可解密的备用 Key，提升为主 Key 后清空备用。
+    """
+    row = await get_config(session)
+    if row is None:
+        raise invalid_request("请先保存模型配置")
+    if new_api_key is not None:
+        key = new_api_key.strip()
+        if not key:
+            raise invalid_request("new_api_key 必须是非空字符串")
+        row.api_key_cipher = _fernet().encrypt(key.encode("utf-8")).decode("ascii")
+        row.api_key_secondary_cipher = None
+        await session.commit()
+        return row, "new_key"
+    if not row.api_key_secondary_cipher:
+        raise invalid_request("没有可提升的备用 Key，请先配置 secondary_api_key 或提供 new_api_key")
+    secondary = decrypt_api_key(row.api_key_secondary_cipher)
+    if not secondary:
+        raise invalid_request("备用 Key 无法解密，请重新配置 secondary_api_key")
+    row.api_key_cipher = row.api_key_secondary_cipher
+    row.api_key_secondary_cipher = None
+    await session.commit()
+    return row, "promote_secondary"

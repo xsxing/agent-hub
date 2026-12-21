@@ -14,6 +14,7 @@ from sqlalchemy import inspect
 
 from . import orders, resumes  # noqa: F401  导入即注册工具
 from .admin import router as admin_router
+from .audit import router as audit_router
 from .auth import router as auth_router
 from .extensions import DEFAULT_DATABASE_URL, build_engine
 from .mcp_app import MCPBearerAuth, create_mcp_bundle
@@ -90,6 +91,7 @@ def create_app() -> FastAPI:
 
     app.include_router(auth_router)
     app.include_router(admin_router)
+    app.include_router(audit_router)
     app.include_router(model_config_router)
 
     # MCP 传输路由（/mcp、/sse、/messages/）直接追加到 FastAPI 路由表。

@@ -61,3 +61,31 @@ class WorkspacePathInvalid(WorkspaceServiceError):
 
     status = 400
     code = "workspace_path_invalid"
+
+
+class WorkspaceForbidden(WorkspaceServiceError):
+    """当前用户是工作区成员，但角色不足以执行该操作。"""
+
+    status = 403
+    code = "workspace_forbidden"
+
+
+class WorkspaceMemberInvalid(WorkspaceServiceError):
+    """成员参数非法：角色不支持、用户 id 非法或试图操作所有者。"""
+
+    status = 400
+    code = "member_invalid"
+
+
+class WorkspaceMemberExists(WorkspaceServiceError):
+    """目标用户已经是该工作区的成员。"""
+
+    status = 400
+    code = "member_exists"
+
+
+class WorkspaceMemberNotFound(WorkspaceServiceError):
+    """成员不存在。"""
+
+    status = 404
+    code = "member_not_found"
