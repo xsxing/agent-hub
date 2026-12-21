@@ -40,6 +40,7 @@ from ..observability import (
     record_llm_call,
     record_run,
     record_tokens,
+    record_tool_batch,
     record_tool_call,
     span,
 )
@@ -59,6 +60,8 @@ from .models import (
     Usage,
     UserMessageEvent,
     is_high_risk_tool,
+    is_read_only_tool,
+    is_write_tool,
 )
 from .structured_output import (
     STRUCTURED_OUTPUT_INVALID_TEXT,
@@ -904,6 +907,9 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             return {}
         if await _is_cancelled(runtime):
             return {"cancel_requested": True, "stop_reason": "cancelled"}
+        if len(pending) > 1 and _batch_can_parallelize(runtime, state, pending):
+            return await _execute_parallel_batch(runtime, state, pending)
+        batch_started = time.monotonic()
 
         call = pending[0]
         remaining = pending[1:]
@@ -954,6 +960,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                         call_id,
                         result_observation,
                         duration_ms=duration_ms,
+                        tool_version=spec.version if spec is not None else None,
                     )
                     record_tool_call(
                         name,
@@ -1049,7 +1056,8 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                 else:
 
                     async def approved_action() -> tuple[Observation, str | None]:
-                        return await _run_tool(runtime, name, arguments, call_id)
+                        # 需要审批的调用不读取/写入只读结果缓存；幂等重放仍可用。
+                        return await _run_tool(runtime, name, arguments, call_id, use_cache=False)
 
                     observation, executed_name = await execute_observed(
                         approved_action,
@@ -1078,12 +1086,26 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             tool_call_id=call_id,
             name=name or None,
         )
+        diagnostics = _tool_diagnostics(
+            state,
+            mode="sequential",
+            count=1,
+            duration_ms=max(0.0, (time.monotonic() - batch_started) * 1000.0),
+            observations=[observation],
+        )
+        record_tool_batch(
+            "sequential",
+            max(0.0, time.monotonic() - batch_started),
+            size=1,
+            enabled=metrics_enabled,
+        )
         updates: dict[str, Any] = {
             "messages": [tool_message],
             "pending_tool_calls": remaining,
             "executed_tools": executed,
             "context_influenced": context_influenced,
             "approval": None,
+            "diagnostics": diagnostics,
         }
         if cancel:
             updates.update(cancel_requested=True, stop_reason="cancelled", pending_tool_calls=[])
@@ -1172,7 +1194,13 @@ async def _emit_tool_events(
     observation: Observation,
     *,
     duration_ms: float | None = None,
+    tool_version: str | None = None,
 ) -> None:
+    call_meta: dict[str, Any] = {}
+    result_meta = dict(observation.meta)
+    if tool_version:
+        call_meta["tool_version"] = tool_version
+        result_meta.setdefault("tool_version", tool_version)
     await _emit(
         runtime,
         ToolCallEvent(
@@ -1183,6 +1211,7 @@ async def _emit_tool_events(
             tool_name=name,
             arguments=arguments if isinstance(arguments, dict) else {},
             tool_call_id=call_id,
+            meta=call_meta,
         ),
     )
     await _emit(
@@ -1196,7 +1225,7 @@ async def _emit_tool_events(
             tool_call_id=call_id,
             ok=observation.ok,
             text=observation.text,
-            meta=observation.meta,
+            meta=result_meta,
             source=observation.source,
             trust=observation.trust,
             duration_ms=(round(float(duration_ms), 3) if duration_ms is not None else None),
@@ -1209,16 +1238,207 @@ async def _run_tool(
     name: str,
     arguments: Any,
     call_id: str,
+    *,
+    use_cache: bool = True,
 ) -> tuple[Observation, str | None]:
     """执行单个工具；事件由外层观测包装统一发出。"""
     executed_name: str | None = None
     if runtime.resolved is not None and runtime.resolved.has(name) and isinstance(arguments, dict):
         executed_name = name
-        observation = await runtime.resolved.execute(name, arguments, runtime.ctx)
+        observation = await runtime.resolved.execute(
+            name, arguments, runtime.ctx, use_cache=use_cache
+        )
     else:
         # 未知工具与非法参数都回“未知工具”，让模型自纠。
         observation = Observation(ok=False, text=f"未知工具: {name}")
     return observation, executed_name
+
+
+def _batch_can_parallelize(
+    runtime: _GraphRuntime,
+    state: AgentGraphState,
+    pending: list[dict[str, Any]],
+) -> bool:
+    """仅当批内每个调用都无需审批/阻断且只读时允许并发。"""
+    if runtime.resolved is None or runtime.agent.approval.mode == "all":
+        return False
+    context_influenced = bool(state.get("context_influenced"))
+    floor_enabled = bool(
+        getattr(runtime.ctx.settings, "prompt_security_approval_floor", True)
+        and getattr(runtime.ctx.settings, "prompt_security_enabled", True)
+    )
+    policy = runtime.agent.approval
+    for call in pending:
+        if not isinstance(call, dict):
+            return False
+        name = str(call.get("name", ""))
+        arguments = call.get("arguments")
+        if not isinstance(arguments, dict):
+            return False
+        spec = runtime.spec_by_name.get(name)
+        if spec is None or not runtime.resolved.has(name):
+            return False
+        if name in {"delegate", "handoff"}:
+            return False
+        if spec.destructive or is_write_tool(name) or not is_read_only_tool(spec):
+            return False
+        if policy.requires(name, destructive=bool(spec.destructive)):
+            return False
+        if floor_enabled and context_influenced and is_high_risk_tool(name):
+            return False
+        sink = evaluate_sink(
+            name,
+            arguments,
+            context_influenced=context_influenced,
+            trust=spec.result_trust,
+            settings=runtime.ctx.settings,
+        )
+        if sink.decision != "allow":
+            return False
+    return True
+
+
+def _tool_diagnostics(
+    state: AgentGraphState,
+    *,
+    mode: str,
+    count: int,
+    duration_ms: float,
+    observations: Iterable[Observation],
+) -> dict[str, Any]:
+    diagnostics = dict(state.get("diagnostics") or {})
+    info = dict(diagnostics.get("tool_execution") or {})
+    info[f"{mode}_batches"] = int(info.get(f"{mode}_batches") or 0) + 1
+    info[f"{mode}_calls"] = int(info.get(f"{mode}_calls") or 0) + count
+    info["last_batch_duration_ms"] = round(max(0.0, duration_ms), 3)
+    for observation in observations:
+        meta = observation.meta
+        if meta.get("cache_hit"):
+            info["cache_hits"] = int(info.get("cache_hits") or 0) + 1
+        if meta.get("idempotent_replay"):
+            info["idempotent_replays"] = int(info.get("idempotent_replays") or 0) + 1
+        if meta.get("error_kind") == "timeout":
+            info["timeouts"] = int(info.get("timeouts") or 0) + 1
+        retries = meta.get("retries")
+        if isinstance(retries, int) and retries > 0:
+            info["retries"] = int(info.get("retries") or 0) + retries
+    diagnostics["tool_execution"] = info
+    return diagnostics
+
+
+async def _execute_parallel_batch(
+    runtime: _GraphRuntime,
+    state: AgentGraphState,
+    pending: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """并发执行只读且无需审批的整批工具，结果/事件按原始调用顺序输出。"""
+    metrics_enabled = bool(getattr(runtime.ctx.settings, "metrics_enabled", True))
+    batch_started = time.monotonic()
+
+    async def run_one(
+        call: dict[str, Any],
+    ) -> tuple[dict[str, Any], Observation, str | None, float]:
+        name = str(call.get("name", ""))
+        arguments = call.get("arguments")
+        call_id = str(call.get("id", ""))
+        started = time.monotonic()
+        try:
+            with span(
+                "tool.execute",
+                tool=name,
+                run_id=runtime.run_id,
+                session_id=runtime.ctx.session_id,
+                agent=runtime.agent.name,
+                approval_required=False,
+                blocked=False,
+                parallel=True,
+            ) as tool_span:
+                observation, executed_name = await _run_tool(runtime, name, arguments, call_id)
+                duration_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                tool_span.set_attribute("ok", observation.ok)
+                tool_span.set_attribute("duration_ms", round(duration_ms, 3))
+                return call, observation, executed_name, duration_ms
+        except BaseException:
+            record_tool_call(
+                name,
+                ok=False,
+                duration_seconds=max(0.0, time.monotonic() - started),
+                enabled=metrics_enabled,
+            )
+            raise
+
+    tasks = [asyncio.create_task(run_one(call)) for call in pending]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    executed = list(state.get("executed_tools") or [])
+    context_influenced = bool(state.get("context_influenced"))
+    messages: list[ToolMessage] = []
+    observations: list[Observation] = []
+    for call, observation, executed_name, duration_ms in results:
+        name = str(call.get("name", ""))
+        arguments = call.get("arguments")
+        call_id = str(call.get("id", ""))
+        spec = runtime.spec_by_name.get(name)
+        if observation.meta.get("parallel_batch") is None:
+            observation = observation.model_copy(
+                update={
+                    "meta": {
+                        **observation.meta,
+                        "parallel_batch": len(pending),
+                    }
+                }
+            )
+        observations.append(observation)
+        await _emit_tool_events(
+            runtime,
+            name,
+            arguments,
+            call_id,
+            observation,
+            duration_ms=duration_ms,
+            tool_version=spec.version if spec is not None else None,
+        )
+        record_tool_call(
+            name,
+            ok=observation.ok,
+            duration_seconds=duration_ms / 1000.0,
+            enabled=metrics_enabled,
+        )
+        if observation.trust in ("untrusted", "derived"):
+            context_influenced = True
+        if executed_name is not None:
+            executed.append(executed_name)
+        messages.append(
+            ToolMessage(
+                content=observation.text,
+                tool_call_id=call_id,
+                name=name or None,
+            )
+        )
+    elapsed = max(0.0, time.monotonic() - batch_started)
+    record_tool_batch("parallel", elapsed, size=len(pending), enabled=metrics_enabled)
+    diagnostics = _tool_diagnostics(
+        state,
+        mode="parallel",
+        count=len(pending),
+        duration_ms=elapsed * 1000.0,
+        observations=observations,
+    )
+    return {
+        "messages": messages,
+        "pending_tool_calls": [],
+        "executed_tools": executed,
+        "context_influenced": context_influenced,
+        "approval": None,
+        "diagnostics": diagnostics,
+    }
 
 
 # ---------------------------------------------------------------------------

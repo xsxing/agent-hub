@@ -2,10 +2,12 @@
 
 import json
 
+import httpx
 import pytest
 from agent_runtime.app import _cache_reset_reasons, create_app
 from agent_runtime.framework.llm import LLMResponse
 from agent_runtime.framework.models import Observation, ToolSpec
+from agent_runtime.framework.openapi import OpenApiToolSource
 from agent_runtime.framework.persistence import RunStore
 from agent_runtime.framework.presets import resume as resume_preset
 from agent_runtime.framework.tools import RestMcpProxySource
@@ -1307,3 +1309,113 @@ async def test_chat_without_session_refs_has_null_snapshot(
     rows = history.json()
     assert rows[0]["content"] == "普通消息"
     assert rows[0]["session_refs"] is None
+
+
+async def test_list_agents_includes_tool_versions_and_spec_metadata(
+    agent_client, token, monkeypatch
+):
+    _patch_rest_source(
+        monkeypatch,
+        [
+            ToolSpec(
+                name="list_resumes",
+                description="列出简历",
+                version="2026.1",
+                result_trust="untrusted",
+            ),
+            ToolSpec(
+                name="save_resume",
+                description="保存简历",
+                version="2026.1",
+                idempotent=True,
+                destructive=False,
+            ),
+        ],
+    )
+    response = await agent_client.get("/api/agents", headers=auth(token))
+    assert response.status_code == 200
+    agents = {item["name"]: item for item in response.json()}
+    general = agents["general"]
+    assert "list_resumes" in general["tools"]
+    assert general["tool_versions"] == {
+        "list_resumes": "2026.1",
+        "save_resume": "2026.1",
+    }
+    specs = {item["name"]: item for item in general["tool_specs"]}
+    assert specs["list_resumes"]["version"] == "2026.1"
+    assert specs["list_resumes"]["source"] == "mcp-rest"
+    assert specs["list_resumes"]["read_only"] is True
+    assert specs["save_resume"]["read_only"] is False
+    assert specs["save_resume"]["idempotent"] is True
+    assert agents["chat"]["tool_versions"] == {}
+    assert agents["chat"]["tool_specs"] == []
+
+
+async def test_openapi_source_registered_in_agent_listing_and_chat(
+    agent_app, agent_client, agent_gateway, token
+):
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Demo", "version": "v1"},
+        "servers": [{"url": "https://openapi.example.com"}],
+        "paths": {
+            "/ping": {
+                "get": {
+                    "operationId": "ping_remote",
+                    "summary": "远程 ping",
+                }
+            }
+        },
+    }
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"pong": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        agent_app.config["OPENAPI_TOOL_SOURCE"] = OpenApiToolSource(spec, client=client)
+        listing = await agent_client.get("/api/agents", headers=auth(token))
+        assert listing.status_code == 200
+        agents = {item["name"]: item for item in listing.json()}
+        assert "ping_remote" in agents["chat"]["tools"]
+        assert agents["chat"]["tool_versions"]["ping_remote"] == "v1"
+        openapi_spec = next(
+            item for item in agents["chat"]["tool_specs"] if item["name"] == "ping_remote"
+        )
+        assert openapi_spec["read_only"] is True
+        assert openapi_spec["destructive"] is False
+
+        agent_gateway.script.append(
+            (
+                "",
+                [
+                    {
+                        "name": "ping_remote",
+                        "arguments": {},
+                        "id": "c1",
+                    }
+                ],
+            )
+        )
+        agent_gateway.script.append(("完成", []))
+        response = await agent_client.post(
+            "/api/agents/chat/chat",
+            json={"message": "ping"},
+            headers=auth(token),
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["reply"] == "完成"
+        assert seen and str(seen[0].url) == "https://openapi.example.com/ping"
+        events = await agent_client.get(
+            f"/api/agents/chat/chat/{body['session_id']}/events",
+            headers=auth(token),
+        )
+        tool_result = next(event for event in events.json() if event["kind"] == "tool_result")
+        assert tool_result["ok"] is True
+        assert "pong" in tool_result["text"]
+        assert tool_result["meta"]["tool_version"] == "v1"
+    finally:
+        await client.aclose()

@@ -8,7 +8,7 @@ ToolAuthError，由 app 层统一映射成 HTTP 响应。
 """
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -79,6 +79,7 @@ async def call_mcp_tool(
     mcp_url: str,
     *,
     client: httpx.AsyncClient | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[bool, Any]:
     """经Tool Bridge REST 接口异步调用一个 MCP 工具。
 
@@ -94,7 +95,12 @@ async def call_mcp_tool(
     """
     async with http_client_scope(client, timeout=REQUEST_TIMEOUT) as http:
         try:
-            headers = inject_trace_headers({"Authorization": f"Bearer {token}"})
+            headers: dict[str, str] = {}
+            if extra_headers:
+                headers.update({str(k): str(v) for k, v in extra_headers.items()})
+            headers = dict(inject_trace_headers(headers))
+            # 用户 JWT 始终优先，静态附加头不能覆盖身份令牌。
+            headers["Authorization"] = f"Bearer {token}"
             response = await http.post(
                 f"{mcp_url}/api/tools/{name}/call",
                 json=arguments,

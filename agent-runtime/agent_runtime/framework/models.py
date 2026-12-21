@@ -162,7 +162,12 @@ class Observation(BaseModel):
 
 
 class ToolSpec(BaseModel):
-    """一个可被模型调用的工具定义。"""
+    """一个可被模型调用的工具定义。
+
+    ``version`` / ``timeout_seconds`` / ``read_only`` / ``idempotent`` 属于
+    工具层成熟度扩展：全部可选且带向后兼容默认值，不改变发给模型的
+    OpenAI function schema（``to_openai`` 保持稳定）。
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -173,9 +178,32 @@ class ToolSpec(BaseModel):
     destructive: bool = False
     # 该工具输出的默认信任等级；fail-closed，未显式声明时按不可信处理。
     result_trust: TrustLevel = "untrusted"
+    # 工具契约版本（仅作元数据/缓存隔离，不进入模型 function schema）。
+    version: str | None = None
+    # 单次调用超时（秒）；None 时回退到 Settings.tool_timeout_seconds。
+    timeout_seconds: float | None = None
+    # 是否显式声明只读；None 时按“非破坏性且非写工具名启发式”推断。
+    read_only: bool | None = None
+    # 写工具是否幂等：为 True 时相同会话/工具/参数的重复成功调用可重放结果。
+    idempotent: bool = False
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _timeout_non_negative(cls, value: float | None) -> float | None:
+        if value is not None and value < 0:
+            raise ValueError("timeout_seconds 不能为负")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _version_normalized(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
 
     def to_openai(self) -> dict[str, Any]:
-        """转换为 OpenAI function calling 的工具定义。"""
+        """转换为 OpenAI function calling 的工具定义（不包含扩展元数据）。"""
         return {
             "type": "function",
             "function": {
@@ -184,6 +212,19 @@ class ToolSpec(BaseModel):
                 "parameters": self.parameters,
             },
         }
+
+
+def is_read_only_tool(spec: ToolSpec) -> bool:
+    """判断工具是否只读、可安全并发/缓存。
+
+    破坏性标记与写工具名启发式始终优先（fail-closed）；只有两者都不命中
+    时才参考显式 ``spec.read_only``，未声明时按非破坏性/非写工具视为只读。
+    """
+    if spec.destructive or is_write_tool(spec.name):
+        return False
+    if spec.read_only is not None:
+        return bool(spec.read_only)
+    return True
 
 
 class ToolBinding(BaseModel):
@@ -356,6 +397,8 @@ class ToolCallEvent(_EventBase):
     tool_name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
     tool_call_id: str = ""
+    # 工具元数据（如 tool_version）；旧事件缺失时为空 dict。
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolResultEvent(_EventBase):

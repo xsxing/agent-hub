@@ -113,8 +113,10 @@ from .framework.models import (
     MemoryUpdatedEvent,
     ToolBinding,
     Usage,
+    is_read_only_tool,
 )
 from .framework.multimodal import build_user_content
+from .framework.openapi import build_openapi_source_from_settings
 from .framework.orchestration import _add_usage, resume_orchestrated, run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.quota import QuotaGuard
@@ -1763,8 +1765,31 @@ def create_app(
             return agent, None
         return apply_web_search(agent, resolved.name), resolved
 
-    async def _agent_tool_names(agent, token: str, user: dict) -> list[str]:
-        """列出 agent 的工具名；动态来源失败时降级为空列表。"""
+    def _configured_openapi_source():
+        """返回进程内缓存的 OpenAPI 工具源（app.config 可显式注入/置 None 禁用）。"""
+        if "OPENAPI_TOOL_SOURCE" in app.config:
+            return app.config["OPENAPI_TOOL_SOURCE"]
+        source = build_openapi_source_from_settings(settings)
+        if source is not None:
+            app.config["OPENAPI_TOOL_SOURCE"] = source
+        return source
+
+    def _agent_with_openapi(agent):
+        """把配置的 OpenAPI 工具源追加到 agent 的 ToolBinding（保持 allow/deny）。"""
+        source = _configured_openapi_source()
+        if source is None:
+            return agent
+        if any(item is source for item in agent.tools.sources):
+            return agent
+        binding = ToolBinding(
+            sources=tuple(agent.tools.sources) + (source,),
+            allow=agent.tools.allow,
+            deny=agent.tools.deny,
+        )
+        return agent.model_copy(update={"tools": binding})
+
+    async def _agent_tool_specs(agent, token: str, user: dict) -> list[Any]:
+        """列出 agent 的解析后 ToolSpec；动态来源失败时降级为空列表。"""
         try:
             ctx = ToolContext(
                 token=token,
@@ -1775,10 +1800,15 @@ def create_app(
                 settings=settings,
                 app_config=app.config,
             )
-            return [spec.name for spec in (await resolve_tools(agent.tools, ctx)).specs]
+            configured = _agent_with_openapi(agent)
+            return list((await resolve_tools(configured.tools, ctx)).specs)
         except Exception as e:  # noqa: BLE001 - 元数据接口不应因工具发现失败而 502
             logger.warning("列出 agent %s 的工具失败: %s", agent.name, e)
             return []
+
+    async def _agent_tool_names(agent, token: str, user: dict) -> list[str]:
+        """列出 agent 的工具名；动态来源失败时降级为空列表。"""
+        return [spec.name for spec in await _agent_tool_specs(agent, token, user)]
 
     def _agent_with_workspace(
         agent,
@@ -2312,6 +2342,7 @@ def create_app(
             "reasoning_effort": session_row.effort_override,
         }
 
+        agent = _agent_with_openapi(agent)
         agent, workspace = _agent_with_workspace(
             agent,
             session_id,
@@ -2878,6 +2909,7 @@ def create_app(
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
+        spec = _agent_with_openapi(spec)
         agent, workspace = _agent_with_workspace(spec, session_id, user, session_row.workspace_id)
         bound_skills = (
             requested_skills
@@ -4285,26 +4317,45 @@ def create_app(
     ):
         token = request.state.token
         providers, default_provider = await _web_search_context(token)
-        return [
-            {
-                "name": agent.name,
-                "title": agent.title,
-                "description": agent.description,
-                "tools": await _agent_tool_names(agent, token, user),
-                "capabilities": {
-                    "skills": agent.skills_enabled,
-                    "knowledge": agent.knowledge_enabled,
-                    "web_search": bool(agent.web_search_enabled and default_provider is not None),
-                    "web_search_providers": (providers if agent.web_search_enabled else []),
-                    "web_search_default_provider": (
-                        default_provider.name
-                        if agent.web_search_enabled and default_provider is not None
-                        else None
-                    ),
-                },
-            }
-            for agent in list_agents()
-        ]
+        items = []
+        for agent in list_agents():
+            specs = await _agent_tool_specs(agent, token, user)
+            items.append(
+                {
+                    "name": agent.name,
+                    "title": agent.title,
+                    "description": agent.description,
+                    "tools": [spec.name for spec in specs],
+                    "tool_versions": {spec.name: spec.version for spec in specs if spec.version},
+                    "tool_specs": [
+                        {
+                            "name": spec.name,
+                            "description": spec.description,
+                            "version": spec.version,
+                            "source": spec.source,
+                            "destructive": spec.destructive,
+                            "read_only": is_read_only_tool(spec),
+                            "idempotent": spec.idempotent,
+                            "parameters": spec.parameters,
+                        }
+                        for spec in specs
+                    ],
+                    "capabilities": {
+                        "skills": agent.skills_enabled,
+                        "knowledge": agent.knowledge_enabled,
+                        "web_search": bool(
+                            agent.web_search_enabled and default_provider is not None
+                        ),
+                        "web_search_providers": (providers if agent.web_search_enabled else []),
+                        "web_search_default_provider": (
+                            default_provider.name
+                            if agent.web_search_enabled and default_provider is not None
+                            else None
+                        ),
+                    },
+                }
+            )
+        return items
 
     async def _sse_stream(
         agent_name: str,

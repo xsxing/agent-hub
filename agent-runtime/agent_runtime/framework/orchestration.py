@@ -49,6 +49,7 @@ DELEGATE_TOOL = ToolSpec(
         },
         "required": ["agent", "task"],
     },
+    read_only=False,
 )
 
 HANDOFF_TOOL = ToolSpec(
@@ -62,6 +63,7 @@ HANDOFF_TOOL = ToolSpec(
         },
         "required": ["agent"],
     },
+    read_only=False,
 )
 
 

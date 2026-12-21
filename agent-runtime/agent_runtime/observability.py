@@ -87,6 +87,27 @@ tokens_total = Counter(
     "模型 token 用量（kind: prompt / completion / cached）",
     ["provider", "model", "kind"],
 )
+tool_cache_total = Counter(
+    "tool_cache_total",
+    "工具结果缓存/幂等事件（result: hit / miss / store / replay）",
+    ["tool", "result"],
+)
+tool_retries_total = Counter(
+    "tool_retries_total",
+    "工具调用传输错误重试次数",
+    ["tool"],
+)
+tool_batches_total = Counter(
+    "tool_batches_total",
+    "工具调用批次次数（mode: parallel / sequential）",
+    ["mode"],
+)
+tool_batch_duration_seconds = Histogram(
+    "tool_batch_duration_seconds",
+    "工具调用批次墙钟耗时（秒）",
+    ["mode"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
+)
 
 
 def _label(value: Any, default: str = "unknown") -> str:
@@ -178,6 +199,51 @@ def record_tool_call(
         tool_call_duration_seconds.labels(tool=tool_label).observe(duration)
     except Exception:  # noqa: BLE001
         logger.debug("记录工具调用指标失败", exc_info=True)
+
+
+def record_tool_cache(tool: str, result: str, *, count: int = 1, enabled: bool = True) -> None:
+    """记录工具缓存/幂等重放事件（hit/miss/store/replay）。"""
+    if not enabled:
+        return
+    try:
+        amount = max(1, int(count or 0))
+        tool_cache_total.labels(tool=_label(tool), result=_label(result)).inc(amount)
+    except Exception:  # noqa: BLE001
+        logger.debug("记录工具缓存指标失败", exc_info=True)
+
+
+def record_tool_retry(tool: str, attempts: int, *, enabled: bool = True) -> None:
+    """记录工具调用重试次数（attempts - 1）。"""
+    if not enabled:
+        return
+    try:
+        retries = max(0, int(attempts or 0) - 1)
+        if retries > 0:
+            tool_retries_total.labels(tool=_label(tool)).inc(retries)
+    except Exception:  # noqa: BLE001
+        logger.debug("记录工具重试指标失败", exc_info=True)
+
+
+def record_tool_batch(
+    mode: str,
+    duration_seconds: float,
+    *,
+    size: int = 1,
+    enabled: bool = True,
+) -> None:
+    """记录一次工具批次（parallel/sequential）的次数、耗时与调用数。"""
+    if not enabled:
+        return
+    try:
+        label = _label(mode)
+        tool_batches_total.labels(mode=label).inc()
+        tool_batch_duration_seconds.labels(mode=label).observe(
+            max(0.0, float(duration_seconds or 0.0))
+        )
+        if int(size or 0) > 0:
+            tool_batches_total.labels(mode=label).inc(0)
+    except Exception:  # noqa: BLE001
+        logger.debug("记录工具批次指标失败", exc_info=True)
 
 
 def record_approval(decision: str, count: int = 1, *, enabled: bool = True) -> None:
@@ -474,10 +540,17 @@ __all__ = [
     "record_llm_call",
     "record_run",
     "record_tokens",
+    "record_tool_batch",
+    "record_tool_cache",
     "record_tool_call",
+    "record_tool_retry",
     "shutdown_tracing",
     "span",
+    "tool_batch_duration_seconds",
+    "tool_batches_total",
+    "tool_cache_total",
     "tool_call_duration_seconds",
     "tool_calls_total",
+    "tool_retries_total",
     "tokens_total",
 ]

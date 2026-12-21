@@ -6,8 +6,10 @@ true/false/1/0/yes/no/on/off（大小写不敏感）。
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
 from agent_runtime.assets.signing import derive_signing_key
@@ -54,6 +56,35 @@ def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     if raw is None or not raw.strip():
         return default
     return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def _env_names(name: str, default: tuple[str, ...], *, alias: str | None = None) -> tuple[str, ...]:
+    """逗号分隔名称列表（保留大小写，用于工具名 allow/deny）。"""
+    raw = os.environ.get(name)
+    if (raw is None or not raw.strip()) and alias:
+        raw = os.environ.get(alias)
+    if raw is None or not raw.strip():
+        return default
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _env_json_object(name: str) -> dict[str, str]:
+    """解析 JSON 对象环境变量（值必须是字符串），空值返回空 dict。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        parsed: Any = json.loads(raw)
+    except ValueError:
+        raise ConfigError(f"{name} 必须是 JSON 对象") from None
+    if not isinstance(parsed, dict):
+        raise ConfigError(f"{name} 必须是 JSON 对象")
+    result: dict[str, str] = {}
+    for key, value in parsed.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ConfigError(f"{name} 的键和值都必须是字符串")
+        result[key] = value
+    return result
 
 
 def _env_float(
@@ -115,7 +146,25 @@ class Settings:
     terminal_timeout: int = 30
     terminal_output_limit: int = 64 * 1024
 
+    # 工具层成熟度：结果缓存 TTL/容量、超时、传输重试、版本/幂等与 OpenAPI。
     tool_cache_ttl: int = 60
+    tool_cache_max_entries: int = 256
+    tool_timeout_seconds: float = 60.0
+    tool_max_attempts: int = 3
+    tool_backoff_base_seconds: float = 0.2
+    tool_backoff_max_seconds: float = 2.0
+    # 可选静态 MCP 附加请求头（按请求转发到 Tool Bridge；不得覆盖用户 JWT）。
+    mcp_extra_headers: dict[str, str] = field(default_factory=dict)
+    # OpenAPI 3 工具自动注册：内联 JSON 或 URL 二选一。
+    openapi_tools_json: str = ""
+    openapi_tools_url: str = ""
+    openapi_base_url: str = ""
+    openapi_auth_header: str = "Authorization"
+    openapi_auth_token: str = ""
+    openapi_headers: dict[str, str] = field(default_factory=dict)
+    openapi_timeout_seconds: float = 30.0
+    openapi_allow: tuple[str, ...] = ()
+    openapi_deny: tuple[str, ...] = ()
     max_delegate_depth: int = 2
     max_total_llm_calls: int = 32
     max_handoffs: int = 3
@@ -284,6 +333,19 @@ class Settings:
                 )
         metrics_enabled = _env_bool("AGENT_METRICS_ENABLED", cls.metrics_enabled)
 
+        openapi_tools_json = _env_str("AGENT_OPENAPI_TOOLS_JSON", cls.openapi_tools_json).strip()
+        if openapi_tools_json:
+            try:
+                parsed_openapi = json.loads(openapi_tools_json)
+            except ValueError:
+                raise ConfigError("AGENT_OPENAPI_TOOLS_JSON 必须是合法 JSON 对象") from None
+            if not isinstance(parsed_openapi, dict):
+                raise ConfigError("AGENT_OPENAPI_TOOLS_JSON 必须是 JSON 对象")
+        openapi_auth_token = _env_str("AGENT_OPENAPI_AUTH_TOKEN", cls.openapi_auth_token)
+        if not openapi_auth_token:
+            # 允许使用通用变量名；显式 AGENT_ 前缀优先。
+            openapi_auth_token = _env_str("OPENAPI_AUTH_TOKEN", cls.openapi_auth_token)
+
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
             workspace_tools_enabled=_env_bool(
@@ -342,6 +404,56 @@ class Settings:
                 "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit
             ),
             tool_cache_ttl=_env_int("AGENT_TOOL_CACHE_TTL", cls.tool_cache_ttl),
+            tool_cache_max_entries=_env_int(
+                "AGENT_TOOL_CACHE_MAX_ENTRIES",
+                cls.tool_cache_max_entries,
+                minimum=1,
+                maximum=4096,
+            ),
+            tool_timeout_seconds=_env_float(
+                "AGENT_TOOL_TIMEOUT_SECONDS",
+                cls.tool_timeout_seconds,
+                minimum=0.0,
+            ),
+            tool_max_attempts=_env_int(
+                "AGENT_TOOL_MAX_ATTEMPTS",
+                cls.tool_max_attempts,
+                minimum=1,
+                maximum=10,
+            ),
+            tool_backoff_base_seconds=_env_float(
+                "AGENT_TOOL_BACKOFF_BASE_SECONDS",
+                cls.tool_backoff_base_seconds,
+                minimum=0.0,
+            ),
+            tool_backoff_max_seconds=_env_float(
+                "AGENT_TOOL_BACKOFF_MAX_SECONDS",
+                cls.tool_backoff_max_seconds,
+                minimum=0.0,
+            ),
+            mcp_extra_headers=_env_json_object("AGENT_MCP_EXTRA_HEADERS_JSON")
+            or _env_json_object("AGENT_MCP_EXTRA_HEADERS"),
+            openapi_tools_json=openapi_tools_json,
+            openapi_tools_url=_env_str("AGENT_OPENAPI_TOOLS_URL", cls.openapi_tools_url).strip(),
+            openapi_base_url=_env_str("AGENT_OPENAPI_BASE_URL", cls.openapi_base_url).strip(),
+            openapi_auth_header=_env_str("AGENT_OPENAPI_AUTH_HEADER", cls.openapi_auth_header),
+            openapi_auth_token=openapi_auth_token,
+            openapi_headers=_env_json_object("AGENT_OPENAPI_HEADERS_JSON"),
+            openapi_timeout_seconds=_env_float(
+                "AGENT_OPENAPI_TIMEOUT_SECONDS",
+                cls.openapi_timeout_seconds,
+                minimum=0.0,
+            ),
+            openapi_allow=_env_names(
+                "AGENT_OPENAPI_ALLOW",
+                cls.openapi_allow,
+                alias="AGENT_OPENAPI_TOOLS_ALLOW",
+            ),
+            openapi_deny=_env_names(
+                "AGENT_OPENAPI_DENY",
+                cls.openapi_deny,
+                alias="AGENT_OPENAPI_TOOLS_DENY",
+            ),
             max_delegate_depth=_env_int("AGENT_MAX_DELEGATE_DEPTH", cls.max_delegate_depth),
             max_total_llm_calls=_env_int("AGENT_MAX_TOTAL_LLM_CALLS", cls.max_total_llm_calls),
             max_handoffs=_env_int("AGENT_MAX_HANDOFFS", cls.max_handoffs),

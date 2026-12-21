@@ -173,7 +173,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 检索元信息说明：`retrieval.mode` 为 `hybrid_rerank` / `hybrid` / `vector_rerank` / `vector`；`retrieval.rerank` 为 `applied` / `disabled` / `unavailable`；`retrieval.score_kind` 为 `rerank` / `rrf` / `cosine`，分别表示 `score` 是重排分、固定分母归一化的 RRF 排序分（单腿 rank-1 不超过 0.5）还是余弦相似度；`exhaustive=true` 表示小库全量重排；`candidates` 为参与融合/重排的候选数。各阶段分数字段未进入该阶段时为 `null`。
 
-出错时的约定：未带令牌或令牌失效返回 401；连不上 Hub Server 或 Hub Server 返回协议错误返回 502；工具自身执行失败（如订单不存在）返回 200 且 `success: false`。
+出错时的约定：未带令牌或令牌失效返回 401；连不上 Hub Server 或 Hub Server 返回协议错误返回 502；工具自身执行失败（如订单不存在）返回 200 且 `success: false`。Agent Runtime 的 `RestMcpProxySource` 始终把当前用户 JWT 作为 `Authorization: Bearer` 传给 Tool Bridge；`AGENT_MCP_EXTRA_HEADERS_JSON` 仅附加到发往 Tool Bridge 的请求并受用户 JWT 覆盖约束，Tool Bridge 当前只向 Hub Server MCP 透传用户 JWT。
 
 ### Agent Runtime
 
@@ -181,7 +181,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
+| GET | `/api/agents` | 列出启用的 agent、工具名与能力；含 `tools`（名称数组，兼容旧客户端）、`tool_versions`（`{工具名: version}`，仅列出声明了版本的工具有值）、`tool_specs`（`{name, description, version, source, destructive, read_only, idempotent, parameters}` 元数据数组）与 `capabilities` |
 | POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区需要 editor 及以上角色（非成员 404、viewer 403），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
 | POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/403/409 语义与同步端点一致（已有会话需 editor+） |
@@ -231,6 +231,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/resume/<id>` | 简历全文；不存在或非本人返回 `{"success": false, "error": …}` |
 | DELETE | `/api/resume/<id>` | 删除简历 |
 | GET | `/health` | 健康检查（免鉴权） |
+
+#### 工具元数据、缓存与 OpenAPI 自动注册
+
+- `GET /api/agents` 为每个 agent 解析工具后返回 `tools`（名称列表，保持旧契约）、`tool_versions`（仅含声明了 `version` 的工具）与 `tool_specs`（名称、描述、版本、来源、`destructive`、`read_only`、`idempotent` 与参数 JSON Schema）。`ToolSpec.version` 只作元数据，不进入发给模型的 OpenAI function schema；`tool_call` / `tool_result` 事件在声明了版本时通过 `meta.tool_version` 携带。
+- **工具调用行为**：同一 assistant 消息的多个只读且无需审批/未被 sink 阻断的工具调用可并发执行，但结果与事件严格按原始 `tool_calls` 顺序落库/下发；任一调用需要审批或属于写/破坏性工具时整批回退顺序执行。只读成功结果在 `AGENT_TOOL_CACHE_TTL`（默认 60 秒、进程内有界 LRU，容量 `AGENT_TOOL_CACHE_MAX_ENTRIES` 默认 256）内按 `(session_id, tool_name, 规范 JSON 参数, source, trust, version)` 缓存，命中标记 `meta.cache_hit=true`；同会话写工具执行后自动失效。`ToolSpec.idempotent=true` 的写工具成功后重复相同调用返回缓存结果并标记 `meta.idempotent_replay=true`，但审批仍在重放前照常评估。
+- **超时/重试**：单工具超时取 `ToolSpec.timeout_seconds` 或 `AGENT_TOOL_TIMEOUT_SECONDS`（默认 60 秒）；只读或显式幂等工具遇到瞬态传输错误按 `AGENT_TOOL_MAX_ATTEMPTS`（默认 3）、`AGENT_TOOL_BACKOFF_BASE_SECONDS`（0.2）、`AGENT_TOOL_BACKOFF_MAX_SECONDS`（2.0）重试，非幂等写不重试。最终超时/传输失败返回可读 `Observation` 错误（`meta.error_kind`、`attempts`、`retries`），不会使运行崩溃；`ToolAuthError` 与普通代码异常仍向上抛出。
+- **OpenAPI 3 注册**：设置 `AGENT_OPENAPI_TOOLS_JSON`（内联 OpenAPI 3 JSON）或 `AGENT_OPENAPI_TOOLS_URL`（延迟拉取），可选 `AGENT_OPENAPI_BASE_URL`、`AGENT_OPENAPI_AUTH_HEADER`（默认 `Authorization`）、`AGENT_OPENAPI_AUTH_TOKEN`（回退 `OPENAPI_AUTH_TOKEN`）、`AGENT_OPENAPI_HEADERS_JSON`、`AGENT_OPENAPI_ALLOW` / `AGENT_OPENAPI_DENY`（逗号分隔工具名）与 `AGENT_OPENAPI_TIMEOUT_SECONDS`（默认 30）。operationId 或 `<method>_<path>` 成为工具名，path/query/body 映射为 JSON Schema；GET 为只读，非 GET 标记破坏性并默认需要审批。执行走 `httpx.AsyncClient` 请求配置的 base URL/servers 地址，HTTP 错误与缺参作为 `Observation(ok=False)` 返回。也可在进程内通过 `app.config["OPENAPI_TOOL_SOURCE"]` 注入自定义 `OpenApiToolSource`（含测试用 `httpx.MockTransport`）；当前不实现 OAuth2 流程、外部 `$ref` 或非 JSON 请求体。
+- **MCP 凭据**：用户 JWT 继续从 `RestMcpProxySource` 以 `Authorization: Bearer` 透传到 Tool Bridge 并最终到达 Hub Server MCP；可选静态附加头通过 `AGENT_MCP_EXTRA_HEADERS_JSON`（或来源/请求级 `extra_headers`/`mcp_headers`）附加到 Tool Bridge 请求且不能覆盖 `Authorization`。当前 Tool Bridge 不把任意附加头继续转发给上游 MCP Server，也不提供全局 OAuth/每用户第三方 MCP 凭据管理。
 
 #### 服务 API Key（Agent Runtime）
 

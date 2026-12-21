@@ -9,11 +9,38 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .models import Observation, ToolBinding, ToolSpec
+import httpx
+
+from .. import mcp_tools
+from ..observability import (
+    record_tool_cache,
+    record_tool_retry,
+)
+from .models import (
+    Observation,
+    ToolBinding,
+    ToolSpec,
+    is_read_only_tool,
+    is_write_tool,
+)
+from .tool_cache import (
+    ToolResultCache as ToolResultCache,
+)
+from .tool_cache import (
+    cache_key,
+    get_idempotency_cache,
+    get_read_cache,
+    set_cache_capacity,
+)
+from .tool_cache import (
+    reset_tool_caches as reset_tool_caches,
+)
 
 
 @dataclass
@@ -85,22 +112,265 @@ class ResolvedTools:
     def has(self, name: str) -> bool:
         return name in self._by_name
 
-    async def execute(self, name: str, arguments: Any, ctx: ToolContext) -> Observation:
+    def spec(self, name: str) -> ToolSpec | None:
+        entry = self._by_name.get(name)
+        return entry[1] if entry is not None else None
+
+    async def execute(
+        self,
+        name: str,
+        arguments: Any,
+        ctx: ToolContext,
+        *,
+        use_cache: bool = True,
+        use_idempotency: bool = True,
+    ) -> Observation:
         if name not in self._by_name:
             return Observation(ok=False, text=f"未知工具: {name}")
         if not isinstance(arguments, dict):
             return Observation(ok=False, text=f"工具参数必须是 JSON 对象: {name}")
         source, spec = self._by_name[name]
-        observation = await source.execute(spec, arguments, ctx)
+        settings = ctx.settings
+        metrics_enabled = bool(getattr(settings, "metrics_enabled", True))
+
+        # 读缓存只对只读、非破坏性工具生效；未提供 Settings 时保持旧行为（不缓存）。
+        read_only = is_read_only_tool(spec)
+        cacheable = read_only and not spec.destructive and not is_write_tool(spec.name)
+        cache_ttl = _tool_cache_ttl(settings, default=0)
+        idempotency_ttl = _tool_cache_ttl(settings, default=60)
+        if settings is not None:
+            max_entries = int(getattr(settings, "tool_cache_max_entries", 0) or 0)
+            if max_entries > 0:
+                set_cache_capacity(max_entries)
+
+        read_key = (
+            cache_key(
+                session_id=ctx.session_id,
+                tool_name=name,
+                arguments=arguments,
+                source=spec.source,
+                trust=spec.result_trust,
+                version=spec.version,
+            )
+            if cacheable and cache_ttl > 0 and use_cache
+            else None
+        )
+        if read_key is not None:
+            cached = get_read_cache().get(read_key)
+            if cached is not None:
+                cached.meta["cache_hit"] = True
+                record_tool_cache(name, "hit", enabled=metrics_enabled)
+                return _with_tool_version(cached, spec)
+            record_tool_cache(name, "miss", enabled=metrics_enabled)
+
+        idem_key = (
+            cache_key(
+                session_id=ctx.session_id,
+                tool_name=name,
+                arguments=arguments,
+                source=spec.source,
+                trust=spec.result_trust,
+                version=spec.version,
+            )
+            if spec.idempotent and idempotency_ttl > 0 and use_idempotency
+            else None
+        )
+        if idem_key is not None:
+            replay = get_idempotency_cache().get(idem_key)
+            if replay is not None:
+                replay.meta["idempotent_replay"] = True
+                record_tool_cache(name, "replay", enabled=metrics_enabled)
+                return _with_tool_version(replay, spec)
+
+        try:
+            observation = await _execute_with_timeout_and_retry(
+                source,
+                spec,
+                arguments,
+                ctx,
+                retryable=read_only or spec.idempotent,
+                metrics_enabled=metrics_enabled,
+            )
+        except BaseException:
+            # 写工具即使异常/被取消也可能已产生副作用，保守清空会话读缓存。
+            if not cacheable:
+                get_read_cache().invalidate_session(ctx.session_id)
+            raise
         # fail-closed：工具源没有显式声明时，按工具定义的默认信任等级回填。
         updates: dict[str, Any] = {}
         if observation.source is None:
             updates["source"] = spec.source
         if observation.trust == "unknown":
             updates["trust"] = spec.result_trust
+        if spec.version and "tool_version" not in observation.meta:
+            updates["meta"] = {**observation.meta, "tool_version": spec.version}
         if updates:
             observation = observation.model_copy(update=updates)
+
+        if observation.ok:
+            if read_key is not None:
+                if get_read_cache().put(read_key, observation, cache_ttl):
+                    record_tool_cache(name, "store", enabled=metrics_enabled)
+            if idem_key is not None:
+                get_idempotency_cache().put(idem_key, observation, idempotency_ttl)
+        # 写工具（包含显式 read_only=False）执行后清空本会话读缓存，
+        # 防止后续只读调用命中写前数据；即使失败/超时也保守清空。
+        if not cacheable:
+            get_read_cache().invalidate_session(ctx.session_id)
         return observation
+
+
+def _with_tool_version(observation: Observation, spec: ToolSpec) -> Observation:
+    if not spec.version or "tool_version" in observation.meta:
+        return observation
+    return observation.model_copy(
+        update={"meta": {**observation.meta, "tool_version": spec.version}}
+    )
+
+
+def _tool_cache_ttl(settings: Any, *, default: float) -> float:
+    if settings is None:
+        return float(default)
+    try:
+        return float(getattr(settings, "tool_cache_ttl", default))
+    except TypeError, ValueError:
+        return float(default)
+
+
+def _tool_timeout_seconds(spec: ToolSpec, ctx: ToolContext) -> float:
+    if spec.timeout_seconds is not None:
+        return float(spec.timeout_seconds)
+    settings = ctx.settings
+    configured = getattr(settings, "tool_timeout_seconds", 60.0) if settings is not None else 60.0
+    try:
+        timeout = float(configured)
+    except TypeError, ValueError:
+        timeout = 60.0
+    return timeout if timeout > 0 else 0.0
+
+
+def _tool_retry_settings(settings: Any, *, retryable: bool) -> tuple[int, float, float]:
+    if not retryable:
+        return 1, 0.0, 0.0
+    # 未注入 Settings 时沿用默认 3 次尝试但不等待退避（测试/嵌入式调用快）。
+    if settings is None:
+        return 3, 0.0, 0.0
+    default_attempts = 3
+    try:
+        attempts = int(getattr(settings, "tool_max_attempts", default_attempts) or 1)
+    except TypeError, ValueError:
+        attempts = default_attempts
+    try:
+        base = float(getattr(settings, "tool_backoff_base_seconds", 0.2) or 0.0)
+    except TypeError, ValueError:
+        base = 0.2
+    try:
+        maximum = float(getattr(settings, "tool_backoff_max_seconds", 2.0) or 0.0)
+    except TypeError, ValueError:
+        maximum = 2.0
+    return max(1, attempts), max(0.0, base), max(0.0, maximum)
+
+
+def _is_transient_tool_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return True
+    if isinstance(exc, httpx.TransportError):
+        return True
+    proxy_error = getattr(mcp_tools, "ToolProxyError", None)
+    return bool(proxy_error is not None and isinstance(exc, proxy_error))
+
+
+def _tool_error_observation(
+    spec: ToolSpec,
+    *,
+    kind: str,
+    message: str,
+    attempts: int,
+    timeout_seconds: float | None = None,
+) -> Observation:
+    meta: dict[str, Any] = {
+        "error_kind": kind,
+        "attempts": attempts,
+        "retries": max(0, attempts - 1),
+    }
+    if timeout_seconds is not None:
+        meta["timeout_seconds"] = timeout_seconds
+    if spec.version:
+        meta["tool_version"] = spec.version
+    return Observation(ok=False, text=message, meta=meta)
+
+
+async def _execute_with_timeout_and_retry(
+    source: ToolSource,
+    spec: ToolSpec,
+    arguments: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    retryable: bool,
+    metrics_enabled: bool,
+) -> Observation:
+    timeout = _tool_timeout_seconds(spec, ctx)
+    attempts, backoff_base, backoff_max = _tool_retry_settings(ctx.settings, retryable=retryable)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            if timeout > 0:
+                observation = await asyncio.wait_for(
+                    source.execute(spec, arguments, ctx), timeout=timeout
+                )
+            else:
+                observation = await source.execute(spec, arguments, ctx)
+            if attempt > 1:
+                record_tool_retry(spec.name, attempt, enabled=metrics_enabled)
+                observation = observation.model_copy(
+                    update={
+                        "meta": {
+                            **observation.meta,
+                            "attempts": attempt,
+                            "retries": attempt - 1,
+                        }
+                    }
+                )
+            return observation
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            # wait_for 超时是本次调用的硬时限：直接映射为可读 Observation，
+            # 不叠加重试，避免慢工具把请求放大 N 倍。
+            label = f"{timeout:g} 秒" if timeout > 0 else "未知时长"
+            return _tool_error_observation(
+                spec,
+                kind="timeout",
+                message=f"工具执行超时（{label}）: {spec.name}",
+                attempts=attempt,
+                timeout_seconds=timeout if timeout > 0 else None,
+            )
+        except Exception as exc:
+            auth_error = getattr(mcp_tools, "ToolAuthError", None)
+            if auth_error is not None and isinstance(exc, auth_error):
+                raise
+            if _is_transient_tool_error(exc):
+                if attempt < attempts:
+                    await _sleep_backoff(attempt, backoff_base, backoff_max)
+                    continue
+                record_tool_retry(spec.name, attempt, enabled=metrics_enabled)
+                return _tool_error_observation(
+                    spec,
+                    kind="transport_error",
+                    message=f"工具服务暂时不可用: {exc}",
+                    attempts=attempt,
+                )
+            raise
+
+
+async def _sleep_backoff(attempt: int, base: float, maximum: float) -> None:
+    if base <= 0:
+        return
+    delay = base * (2 ** max(0, attempt - 1))
+    if maximum > 0:
+        delay = min(delay, maximum)
+    await asyncio.sleep(delay)
 
 
 async def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools:
@@ -128,12 +398,6 @@ async def resolve_tools(binding: ToolBinding, ctx: ToolContext) -> ResolvedTools
 # 默认（也是唯一）远程来源是经 Tool Bridge 的 REST 代理（RestMcpProxySource）：
 # Agent Runtime 不直连 Hub Server，工具调用统一由 Tool Bridge 校验令牌并转发。
 # ---------------------------------------------------------------------------
-
-import time  # noqa: E402
-
-import httpx  # noqa: E402
-
-from .. import mcp_tools  # noqa: E402
 
 # 需要提醒模型“执行前先确认”的破坏性工具（与 D4 一致）。
 _DESTRUCTIVE_TOOLS = frozenset({"delete_resume"})
@@ -189,12 +453,31 @@ class RestMcpProxySource:
         ttl: float = 60.0,
         timeout: float = 10.0,
         client: httpx.AsyncClient | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
     ):
         self._ttl = float(ttl)
         self._timeout = float(timeout)
         # 允许注入 httpx.AsyncClient 或等价的 async get(url, headers=..., timeout=...) 实现
         self._client = client
+        merged_headers = dict(headers or {})
+        merged_headers.update(extra_headers or {})
+        self._extra_headers = {str(k): str(v) for k, v in merged_headers.items()}
         self._cache: dict[str, tuple[float, list[ToolSpec]]] = {}
+
+    def _request_headers(self, ctx: ToolContext) -> dict[str, str]:
+        """附加头：来源静态头 < 请求级 Settings/extra；用户 JWT 最后覆盖。"""
+        headers = dict(self._extra_headers)
+        settings = ctx.settings
+        configured = getattr(settings, "mcp_extra_headers", None) if settings is not None else None
+        if isinstance(configured, dict):
+            headers.update({str(k): str(v) for k, v in configured.items()})
+        for key in ("mcp_headers", "mcp_extra_headers"):
+            extra = (ctx.extra or {}).get(key)
+            if isinstance(extra, dict):
+                headers.update({str(k): str(v) for k, v in extra.items()})
+        headers["Authorization"] = f"Bearer {ctx.token}"
+        return headers
 
     async def list_specs(self, ctx: ToolContext) -> list[ToolSpec]:
         origin = _rest_origin(ctx.tool_bridge_url)
@@ -209,7 +492,7 @@ class RestMcpProxySource:
             try:
                 response = await http.get(
                     f"{origin}/api/tools",
-                    headers={"Authorization": f"Bearer {ctx.token}"},
+                    headers=self._request_headers(ctx),
                     timeout=self._timeout,
                 )
             except httpx.HTTPError as e:
@@ -252,12 +535,15 @@ class RestMcpProxySource:
     async def execute(
         self, spec: ToolSpec, arguments: dict[str, Any], ctx: ToolContext
     ) -> Observation:
+        headers = self._request_headers(ctx)
+        extra_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
         ok, payload = await mcp_tools.call_mcp_tool(
             spec.name,
             arguments,
             ctx.token,
             ctx.tool_bridge_url,
             client=self._client,
+            **({"extra_headers": extra_headers} if extra_headers else {}),
         )
         if ok:
             return Observation(
@@ -266,3 +552,16 @@ class RestMcpProxySource:
                 data=payload,
             )
         return Observation(ok=False, text=str(payload))
+
+
+def __getattr__(name: str) -> Any:
+    """延迟导出 OpenAPI 工具源，避免 tools <-> openapi 的循环导入。"""
+    if name in {"OpenApiToolSource", "OpenAPIToolSource", "OpenApiSpecError"}:
+        from . import openapi
+
+        return getattr(openapi, name)
+    if name == "build_openapi_source_from_settings":
+        from . import openapi
+
+        return openapi.build_openapi_source_from_settings
+    raise AttributeError(name)

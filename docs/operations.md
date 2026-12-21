@@ -202,7 +202,22 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_SESSION_REF_TOTAL_CHARS` | Agent Runtime | `8000` | 单条消息所有会话引用合计字符预算（≥1）；超出时从最近消息向前截断 |
 | `AGENT_TERMINAL_TIMEOUT` | Agent Runtime | `30` | 终端命令超时秒数 |
 | `AGENT_TERMINAL_OUTPUT_LIMIT` | Agent Runtime | `65536` | 终端输出截断字节数 |
-| `AGENT_TOOL_CACHE_TTL` | Agent Runtime | `60` | 工具发现缓存秒数 |
+| `AGENT_TOOL_CACHE_TTL` | Agent Runtime | `60` | 只读工具结果缓存 TTL（秒，≤0 关闭）；工具发现缓存仍按 `RestMcpProxySource(ttl=60)` 独立工作 |
+| `AGENT_TOOL_CACHE_MAX_ENTRIES` | Agent Runtime | `256` | 进程内读缓存/幂等缓存的容量上限（LRU，1-4096） |
+| `AGENT_TOOL_TIMEOUT_SECONDS` | Agent Runtime | `60` | 单次工具调用超时（秒）；`ToolSpec.timeout_seconds` 可覆盖，≤0 表示不设超时 |
+| `AGENT_TOOL_MAX_ATTEMPTS` | Agent Runtime | `3` | 只读/显式幂等工具遇到瞬态传输错误或超时的最大尝试次数（1-10）；非幂等写固定 1 次 |
+| `AGENT_TOOL_BACKOFF_BASE_SECONDS` | Agent Runtime | `0.2` | 工具重试指数退避基数（秒） |
+| `AGENT_TOOL_BACKOFF_MAX_SECONDS` | Agent Runtime | `2.0` | 工具重试退避上限（秒） |
+| `AGENT_MCP_EXTRA_HEADERS_JSON` | Agent Runtime | 空 | JSON 对象字符串值映射，附加到发往 Tool Bridge 的请求头；用户 JWT 始终覆盖 `Authorization`；当前 Tool Bridge 不向上游 MCP 转发任意头 |
+| `AGENT_OPENAPI_TOOLS_JSON` | Agent Runtime | 空 | 内联 OpenAPI 3 JSON 文档，注册为 OpenAPI 工具源（与 `_URL` 二选一） |
+| `AGENT_OPENAPI_TOOLS_URL` | Agent Runtime | 空 | OpenAPI 3 文档 URL，按需拉取；当前不实现 OAuth2/外链 `$ref` |
+| `AGENT_OPENAPI_BASE_URL` | Agent Runtime | 空 | 覆盖 OpenAPI `servers[0].url` 的请求基地址 |
+| `AGENT_OPENAPI_AUTH_HEADER` | Agent Runtime | `Authorization` | OpenAPI 认证头名称；`Authorization` 且令牌无 `Bearer ` 前缀时自动补前缀 |
+| `AGENT_OPENAPI_AUTH_TOKEN` | Agent Runtime | 空（回退 `OPENAPI_AUTH_TOKEN`） | OpenAPI 认证令牌（显式配置，不读取用户 JWT） |
+| `AGENT_OPENAPI_HEADERS_JSON` | Agent Runtime | 空 | OpenAPI 请求附加静态头（JSON 对象，字符串值） |
+| `AGENT_OPENAPI_TIMEOUT_SECONDS` | Agent Runtime | `30` | OpenAPI 请求超时（秒） |
+| `AGENT_OPENAPI_ALLOW` | Agent Runtime | 空 | OpenAPI 工具名 allow 列表（逗号分隔，大小写敏感）；别名 `AGENT_OPENAPI_TOOLS_ALLOW` |
+| `AGENT_OPENAPI_DENY` | Agent Runtime | 空 | OpenAPI 工具名 deny 列表（逗号分隔，大小写敏感，优先于 allow）；别名 `AGENT_OPENAPI_TOOLS_DENY` |
 | `AGENT_MAX_DELEGATE_DEPTH` | Agent Runtime | `2` | delegate 最大深度 |
 | `AGENT_APPROVAL_TIMEOUT` | Agent Runtime | `600` | 工具审批等待超时（秒）；超时按拒绝恢复图并继续 |
 | `AGENT_APPROVAL_TOKEN_KEY` | Agent Runtime | 空（回退 `JWT_SECRET`） | 审批等待期间保存用户令牌的 Fernet 加密密钥；决策/超时后清除 |
