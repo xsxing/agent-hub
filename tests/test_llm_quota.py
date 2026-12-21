@@ -249,7 +249,16 @@ async def test_usage_migration_roundtrip(empty_database_url):
     try:
         async with engine.connect() as conn:
             tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+            usage_columns = await conn.run_sync(
+                lambda c: {col["name"] for col in inspect(c).get_columns("llm_usage")}
+            )
+            quota_columns = await conn.run_sync(
+                lambda c: {col["name"] for col in inspect(c).get_columns("usage_quotas")}
+            )
         assert {"llm_usage", "usage_quotas"} <= tables
+        assert "llm_prices" not in tables
+        assert "cost_usd" not in usage_columns
+        assert "cost_limit_usd" not in quota_columns
     finally:
         await engine.dispose()
 
