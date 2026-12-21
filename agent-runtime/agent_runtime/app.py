@@ -172,6 +172,7 @@ from .observability_api import (
     usage_timeseries,
 )
 from .prompt_security import apply_prompt_security, strip_dangerous_controls
+from .prompts import PromptResolver, build_prompts_router, resolve_agent_prompt
 from .quota import (
     QuotaExceeded,
     enforce_quota,
@@ -1127,6 +1128,7 @@ def create_app(
     app.state.auth_provider = HubTokenAuthProvider(app)
     app.state.scheduler = SchedulerWorker(app, poll_seconds=settings.scheduler_poll_seconds)
     app.state.run_agent_turn = None
+    app.state.prompt_resolver = PromptResolver()
     # 审批/超时恢复需要用户令牌，但令牌不落库：进程内按 run/session 暂存。
     # 单进程部署可恢复；多 worker 命中其他进程时降级为明确错误（见风险说明）。
 
@@ -1862,6 +1864,34 @@ def create_app(
             workspace,
         )
 
+    async def _resolve_prompt_for_agent(
+        agent,
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+    ):
+        """按提示词注册表解析生效 system prompt；失败已由解析器降级为 preset。"""
+        resolver = getattr(app.state, "prompt_resolver", None)
+        return await resolve_agent_prompt(
+            session,
+            agent,
+            session_id=session_id,
+            user_id=user["id"],
+            resolver=resolver,
+        )
+
+    async def _resolved_agent_registry(
+        session: AsyncSession,
+        session_id: str,
+        user: dict,
+    ):
+        """为编排子 agent 解析同一会话的提示词版本（缓存命中时开销很小）。"""
+        registry: dict[str, Any] = {}
+        for name, spec in AGENTS.items():
+            resolved_spec, _ = await _resolve_prompt_for_agent(spec, session, session_id, user)
+            registry[name] = resolved_spec
+        return registry
+
     async def _first_user_content(session: AsyncSession, session_id: str) -> str | None:
         """返回会话首条 user 消息正文；没有时返回 None。"""
         return await session.scalar(
@@ -2141,6 +2171,13 @@ def create_app(
             "provider",
             "structured_output_error",
             "structured_retry_count",
+            "prompt_source",
+            "prompt_version_id",
+            "prompt_version",
+            "prompt_variant",
+            "prompt_experiment_id",
+            "prompt_experiment_name",
+            "prompt_fallback_reason",
         ):
             value = diagnostics.get(key)
             if value is not None:
@@ -2343,6 +2380,14 @@ def create_app(
         }
 
         agent = _agent_with_openapi(agent)
+        agent, prompt_diagnostics = await _resolve_prompt_for_agent(
+            agent, session, session_id, user
+        )
+        orchestration_registry = (
+            await _resolved_agent_registry(session, session_id, user)
+            if agent.name == "planning"
+            else AGENTS
+        )
         agent, workspace = _agent_with_workspace(
             agent,
             session_id,
@@ -2658,7 +2703,7 @@ def create_app(
                     gateway,
                     config,
                     ctx,
-                    AGENTS,
+                    orchestration_registry,
                     event_sink=sink,
                     run_id=run_id,
                     checkpointer=app.state.checkpointer,
@@ -2776,6 +2821,10 @@ def create_app(
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
             raise
 
+        if prompt_diagnostics:
+            merged_diagnostics = dict(getattr(result, "diagnostics", None) or {})
+            merged_diagnostics.update(prompt_diagnostics)
+            result.diagnostics = merged_diagnostics
         await _finish_run_with_diagnostics(
             run_store,
             run_id=run_id,
@@ -2910,7 +2959,12 @@ def create_app(
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
         spec = _agent_with_openapi(spec)
-        agent, workspace = _agent_with_workspace(spec, session_id, user, session_row.workspace_id)
+        resolved_spec, prompt_diagnostics = await _resolve_prompt_for_agent(
+            spec, session, session_id, user
+        )
+        agent, workspace = _agent_with_workspace(
+            resolved_spec, session_id, user, session_row.workspace_id
+        )
         bound_skills = (
             requested_skills
             if requested_skills is not None
@@ -2928,6 +2982,7 @@ def create_app(
             workspace,
             [skill.id for skill in bound_skills],
             [kb.id for kb in bound_kbs],
+            prompt_diagnostics,
         )
 
     async def _resume_run(
@@ -2945,8 +3000,13 @@ def create_app(
         session_row = await session.get(ChatSession, session_id)
         if session_row is None:
             _http_error(404, "not_found", "会话不存在")
-        agent, workspace, skill_ids, kb_ids = await _agent_for_session(
+        agent, workspace, skill_ids, kb_ids, prompt_diagnostics = await _agent_for_session(
             agent_name, session, session_id, user
+        )
+        orchestration_registry = (
+            await _resolved_agent_registry(session, session_id, user)
+            if agent.name == "planning"
+            else AGENTS
         )
         override = {
             "model": session_row.model_override,
@@ -3051,7 +3111,7 @@ def create_app(
                     gateway,
                     config,
                     ctx,
-                    AGENTS,
+                    orchestration_registry,
                     resume_value,
                     event_sink=sink,
                     run_id=run_id,
@@ -3166,6 +3226,10 @@ def create_app(
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
             raise
 
+        if prompt_diagnostics:
+            merged_diagnostics = dict(getattr(result, "diagnostics", None) or {})
+            merged_diagnostics.update(prompt_diagnostics)
+            result.diagnostics = merged_diagnostics
         await _finish_run_with_diagnostics(
             run_store,
             run_id=run_id,
@@ -5047,6 +5111,7 @@ def create_app(
     # 资产路由：鉴权依赖只挂在写端点；签名读取（GET /api/assets/<token>）必须公开，
     # 因此这里不能传全局 dependencies。
     app.include_router(build_assets_router(get_current_user))
+    app.include_router(build_prompts_router(get_current_user, get_admin_user))
 
     # ------------------------------------------------------------------
     # 用量与配额 API

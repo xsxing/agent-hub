@@ -44,7 +44,7 @@
    │
    ▼
 gateway/nginx :8080
-   ├── /api/auth/*、/api/admin/*、/api/model-config/{options,providers} ──▶ hub-server :8001
+   ├── /api/auth/*、/api/admin/*（除 observability/usage/quotas/prices/prompts）、/api/model-config/{options,providers} ──▶ hub-server :8001
    ├── /mcp、/sse、/messages/（MCP）──────────────────────────────────────▶ hub-server :8001
    └── 其余 /api ────────────────────────────────────────────────────────▶ agent-runtime :8003
                                                                              │

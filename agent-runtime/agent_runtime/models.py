@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Identity,
@@ -738,4 +739,96 @@ class AuditLog(Base):
     __table_args__ = (
         Index("ix_audit_logs_created_at", "created_at"),
         Index("ix_audit_logs_user_id", "user_id"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 提示词版本化、发布、A/B 实验与回滚（变更 J）
+# ---------------------------------------------------------------------------
+
+
+class PromptVersion(Base):
+    """某个 agent 的一份 system prompt 版本（草稿/已发布/已归档）。
+
+    同一 agent 内版本号唯一；部分唯一索引保证同一 agent 最多一个
+    ``published`` 版本。发布新版本会先把旧发布版本置为 ``archived``，
+    回滚等价于把历史版本重新发布。
+    """
+
+    __tablename__ = "prompt_versions"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    agent_name: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    system_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="draft")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    label: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("agent_name", "version", name="uq_prompt_versions_agent_version"),
+        CheckConstraint(
+            "status IN ('draft', 'published', 'archived')",
+            name="ck_prompt_versions_status",
+        ),
+        Index(
+            "uq_prompt_versions_published_per_agent",
+            "agent_name",
+            unique=True,
+            postgresql_where=text("status = 'published'"),
+        ),
+        Index("ix_prompt_versions_agent_status", "agent_name", "status"),
+    )
+
+
+class PromptExperiment(Base):
+    """某个 agent 的 A/B 提示词实验：按 session/user 确定性分流到两个版本。
+
+    ``traffic_b_percent`` 为 0..100 的整数百分比（进入变体 B 的流量占比）；
+    部分唯一索引保证同一 agent 最多一个 ``active`` 实验。
+    """
+
+    __tablename__ = "prompt_experiments"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    agent_name: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    variant_a_version_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("prompt_versions.id"), nullable=False
+    )
+    variant_b_version_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("prompt_versions.id"), nullable=False
+    )
+    traffic_b_percent: Mapped[int] = mapped_column(Integer, nullable=False, server_default="50")
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="draft")
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'active', 'stopped')",
+            name="ck_prompt_experiments_status",
+        ),
+        CheckConstraint(
+            "traffic_b_percent >= 0 AND traffic_b_percent <= 100",
+            name="ck_prompt_experiments_traffic",
+        ),
+        Index(
+            "uq_prompt_experiments_active_per_agent",
+            "agent_name",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+        Index("ix_prompt_experiments_agent_status", "agent_name", "status"),
     )

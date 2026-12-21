@@ -44,7 +44,7 @@ cd deploy && docker compose up -d --no-build gateway
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面）与 MCP（`/mcp`、`/sse`、`/messages/`） | 8080 |
 
-后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、其余 `/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，`/api/admin/observability/*`、`/api/admin/usage/*`、`/api/admin/quotas/*`、`/api/admin/prices/*` 与其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露；`/metrics` 只在 agent-runtime 内部端口暴露，gateway 显式返回 404，需要抓取时在 compose 网络内直连 `agent-runtime:8000/metrics`。
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、其余 `/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，`/api/admin/observability/*`、`/api/admin/usage/*`、`/api/admin/quotas/*`、`/api/admin/prices/*`、`/api/admin/prompts/*` 与其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露；`/metrics` 只在 agent-runtime 内部端口暴露，gateway 显式返回 404，需要抓取时在 compose 网络内直连 `agent-runtime:8000/metrics`。
 
 Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 8000 端口提供 MCP（`/mcp`、`/sse`、`/messages/`）与 FastAPI `/api`、`/health`。gateway/nginx 对 MCP 路径关闭 `proxy_buffering`/缓存并把读写超时放大到 3600s（SSE 长连接）；MCP 客户端可经 gateway `http://<主机>:8080/mcp` 访问，或本地直连 Hub Server `:8001/mcp`。数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime 容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按 `volume-subpath=<user_id>/workspaces/<workspace_id>` 只把当前工作区目录挂进工作区容器，同工作区的会话共享挂载，其他工作区不可见。
 
@@ -122,9 +122,9 @@ uv run python scripts/cleanup_agent_data.py
 
 > compose 的工作区在命名卷 `agent-runtime-workspaces` 内；脚本默认清理 `AGENT_WORKSPACE_ROOT` 指向的宿主机目录。要清理容器卷内工作区，需把 `AGENT_WORKSPACE_ROOT` 指向可访问的宿主机路径，或在容器内运行同一脚本。
 
-## 管理员配置（/settings、/users）
+## 管理员配置（/settings、/prompts、/users）
 
-顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「用户管理」「记忆」「退出登录」，普通用户看不到两个管理项，非管理员访问由路由守卫送回 `/agents/chat`。
+顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「提示词版本」「观测与成本」「用户管理」「记忆」「退出登录」，普通用户看不到管理项，非管理员访问由路由守卫送回 `/agents/chat`。
 
 ### /settings（管理员）
 
@@ -139,6 +139,10 @@ uv run python scripts/cleanup_agent_data.py
 - 保存成功即对所有用户与新建会话生效。
 
 > 截图位：`docs/screenshots/settings.png`（待补）
+
+### /prompts（管理员）
+
+提示词版本与 A/B 实验管理（Agent Runtime）：按 agent 展示当前发布版本与活动实验，支持从文本或 preset 创建草稿、编辑/删除草稿、发布、回滚（重新发布历史版本）以及创建/启动/停止/删除实验。发布/回滚自动归档旧发布版本并停止该 agent 的活动实验；启动/停止/发布后对应 agent 的运行时提示词缓存立即失效。管理操作写入 `audit_logs`（`prompt.*`）。多 worker 部署下其他进程的缓存最迟 5 秒（TTL）后更新；直接改库不会触发其他进程缓存失效。
 
 ### /users（管理员）
 

@@ -142,6 +142,16 @@ async function onLogout() {
                 <span>模型配置</span>
               </router-link>
               <router-link
+                to="/prompts"
+                class="user-menu-item"
+                :class="{ active: route.path === '/prompts' }"
+                role="menuitem"
+                @click="closeMenu"
+              >
+                <span class="menu-icon" aria-hidden="true">✎</span>
+                <span>提示词版本</span>
+              </router-link>
+              <router-link
                 to="/observability"
                 class="user-menu-item"
                 :class="{ active: route.path === '/observability' }"

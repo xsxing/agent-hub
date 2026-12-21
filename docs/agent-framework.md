@@ -558,6 +558,20 @@ Markdown 标题提取，取不到用 URL。
 - **OpenAPI 3 自动注册**：`framework/openapi.py`（`OpenApiToolSource`，兼容导入 `framework/openapi_tools.py`）解析 OpenAPI 3 JSON（dict 或字符串），每个 operation 生成 `ToolSpec`：名称取 `operationId`（非法字符归一为 `_`），缺失时取 `<method>_<path>`；`description` 取 `description`/`summary`；path/query/header 参数与 JSON requestBody 的 object 属性合并为单个 JSON Schema（非 object body 使用独立 `body` 字段）；`version` 取 `x-tool-version` 或 `info.version`。GET 标记 `read_only=True`、`destructive=False`，非 GET 标记 `destructive=True`、`read_only=False`（因而默认需要审批、不并发、不缓存）。执行使用 `httpx.AsyncClient`（可注入 `MockTransport` 测试）拼接 `servers[0].url` 或 `openapi_base_url`，替换 path 参数、附加 query/header、仅非 GET 发送 JSON body，并使用显式 `auth_token`/`auth_header`、`headers` 或 Settings 的 `AGENT_OPENAPI_AUTH_*`/`AGENT_OPENAPI_HEADERS_JSON`；用户 JWT 不会自动作为 OpenAPI 令牌。HTTP ≥400 与缺参返回可读 `Observation(ok=False)`，网络传输错误交给运行时重试映射；结果按 `untrusted` 数据块封装。注册方式：设置 `AGENT_OPENAPI_TOOLS_JSON`（内联 JSON）或 `AGENT_OPENAPI_TOOLS_URL`（延迟拉取），可配合 `AGENT_OPENAPI_ALLOW`/`AGENT_OPENAPI_DENY`（逗号分隔，大小写敏感）；应用启动后把工具源追加到各 agent 的 `ToolBinding`，仍受既有 allow/deny 过滤。也可由部署代码设置 `app.config["OPENAPI_TOOL_SOURCE"]` 注入已构造的源（测试/自定义传输）。限制：不实现 OAuth2 授权码流程、外链 `$ref`、非 JSON 请求体（multipart/form）与复杂 query 序列化；仅在当前进程内发现与执行。
 - **MCP 凭据透传**：既有链路保持为 `ToolContext.token`（用户 JWT）→ `RestMcpProxySource` 的 `Authorization: Bearer <token>` → Tool Bridge `/api/tools` 与 `/api/tools/<name>/call` → Tool Bridge 以同一令牌调用 Hub Server MCP；令牌按 `(MCP URL, sha256(token))` 隔离会话池，不写入日志。可选附加静态头：`RestMcpProxySource(extra_headers=...)`、`ToolContext.extra["mcp_headers"]` 与 Settings `mcp_extra_headers`（`AGENT_MCP_EXTRA_HEADERS_JSON`，JSON 对象且值均为字符串）会合并到发往 Tool Bridge 的请求头；`Authorization` 始终由用户 JWT 覆盖，静态头不能冒充或替换用户身份。当前 Tool Bridge 只把用户 JWT 转发给上游 MCP Server，不转发任意附加头；因此这些静态头仅用于 Tool Bridge/前置代理扩展，不支持为第三方 MCP 配置全局 OAuth 或每用户独立上游凭据；需要时应在 Tool Bridge/Hub Server 侧做显式、受审计的凭据管理，也不要把全局令牌写入共享配置。
 
+### 3.16 提示词版本化、发布、A/B 实验与回滚
+
+- **数据模型**：`prompt_versions`（`id, agent_name, version, system_prompt, status(draft|published|archived), notes, label, created_by, created_at, published_at, archived_at`；`(agent_name, version)` 唯一，部分唯一索引保证每 agent 最多一个 `published`）与 `prompt_experiments`（`id, agent_name, name, variant_a_version_id, variant_b_version_id, traffic_b_percent(0..100), status(draft|active|stopped), created_by, created_at, updated_at`；部分唯一索引保证每 agent 最多一个 `active`）。迁移 revision `f2a3b4c5d6e7`（基于 `e1f2a3b4c5d6`），支持 downgrade 回滚。
+- **运行时解析（`agent_runtime/prompts/registry.py`）**：每次运行在 workspace/knowledge/skills/web_search/security 提示词组装**之前**解析一次生效 system prompt：
+  1. 存在 `active` 实验：按 `sha256("<experiment_id>:<session_id 或 user:<user_id>>")` 前 8 字节大端对 100 取模，小于 `traffic_b_percent` 取变体 B，否则 A；同一会话（优先）或用户在同一实验内结果稳定；
+  2. 否则存在 `published` 版本：使用该版本正文；
+  3. 否则回退 preset `AgentSpec.system_prompt`。
+  只替换 `system_prompt`，其余 AgentSpec 字段仍来自 preset；编排（`planning`）为子 agent 使用同一会话解析后的注册表。
+- **诊断与可观测性**：解析结果以 `prompt_source`（`preset`/`published`/`experiment`）、`prompt_version_id`、`prompt_version`、`prompt_variant`、`prompt_experiment_id`、`prompt_experiment_name` 写入 `AgentResult.diagnostics`，再由 `_finish_run_with_diagnostics` 合并进 `agent_runs.metrics`；同步/流式/审批恢复路径一致。
+- **缓存与降级**：`PromptResolver` 按 agent 缓存快照（默认 TTL 5 秒），管理 API 的发布/回滚/实验启停会立即失效对应 agent 缓存；多 worker 其他进程最迟 TTL 后生效。查询包在 SAVEPOINT 中，数据库异常时记录 warning 并回退 preset（fail-open），诊断标记 `prompt_fallback_reason="db_error"`，不阻塞对话。
+- **状态机与发布/回滚**：草稿可编辑/删除；发布目标版本会把旧发布版本归档；发布/回滚会自动停止该 agent 的 active 实验，确保切换立即生效。回滚等价于重新发布历史版本；没有独立回滚表。
+- **实验校验**：变体必须存在、属于同一 agent、互不相同且不能是草稿（`published`/`archived` 可用）；`traffic_b_percent` 必须为 0..100 整数；仅允许一个 active，冲突返回 409。停止实验后运行时回到当前 `published` 版本。
+- **管理 API 与审计**：`/api/admin/prompts*`（仅管理员）；登录用户只读 `/api/prompts`（仅元数据，不含正文）。版本创建/编辑/删除/发布/回滚与实验增删改/启停均写入 `audit_logs`（`prompt.version_*` / `prompt.experiment_*`），`detail` 不包含提示词正文。前端管理员菜单「提示词版本」页 `/prompts` 提供草稿、发布/回滚、实验启停操作。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
@@ -591,6 +605,8 @@ Markdown 标题提取，取不到用 URL。
 | `audit_logs`（Agent Runtime 库） | 治理审计：`user_id`、`actor_type`、`action`、`resource_type`/`resource_id`、`detail` JSONB；索引 `created_at`、`user_id` |
 | `audit_logs`（Hub Server 库） | Hub Server 治理审计（模型配置保存/轮换、用户角色变更/删除）；索引 `created_at`、`user_id` |
 | `model_configs.api_key_secondary_cipher` | 模型备用 Key 密文（Fernet，可空），仅用于无停机轮换；运行期默认使用主 Key |
+| `prompt_versions` | 提示词版本：按 `(agent_name, version)` 唯一，状态 draft/published/archived，部分唯一索引保证每 agent 最多一个 published；记录 notes/label、创建者与发布/归档时间 |
+| `prompt_experiments` | A/B 实验：两个变体版本外键、`traffic_b_percent`（0..100 约束）、状态 draft/active/stopped，部分唯一索引保证每 agent 最多一个 active |
 
 `sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，

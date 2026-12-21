@@ -204,6 +204,17 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | PUT | `/api/admin/quotas/global` | 管理员：设置全局默认配额 `{period:"daily"\|"monthly", token_limit?, cost_limit_usd?}`（null=不限） |
 | PUT | `/api/admin/quotas/users/<user_id>` | 管理员：设置用户配额覆盖（body 同上） |
 | GET / PUT | `/api/admin/prices` | 管理员：读取/设置模型单价（每百万 token：`provider, model, input_per_1m, output_per_1m, cache_hit_per_1m?`） |
+| GET | `/api/admin/prompts` | 管理员：提示词总览 `{agents:[{agent_name,title,description,preset_system_prompt,versions_count,published_version,active_experiment}]}` |
+| GET / POST | `/api/admin/prompts/<agent_name>/versions` | 管理员：版本列表（升序）/ 新建草稿版本（body `{system_prompt?, from_preset?, notes?, label?}`；缺省复制 preset；版本号按 agent 自增）；写入 `prompt.version_created` 审计日志 |
+| PATCH / DELETE | `/api/admin/prompts/<agent_name>/versions/<version>` | 管理员：编辑/删除草稿版本（非 draft 返回 409）；写入 `prompt.version_updated` / `prompt.version_deleted` 审计日志 |
+| POST | `/api/admin/prompts/<agent_name>/versions/<version>/publish` | 管理员：发布目标版本（旧发布版本转 archived，自动停止该 agent active 实验）；写入 `prompt.version_published` 审计日志 |
+| POST | `/api/admin/prompts/<agent_name>/versions/<version>/rollback` | 管理员：回滚（重新发布历史版本，语义同 publish）；写入 `prompt.version_rollback` 审计日志 |
+| POST | `/api/admin/prompts/<agent_name>/rollback` | 管理员：回滚 body `{version}`，等价于 `.../versions/<version>/rollback` |
+| GET / POST | `/api/admin/prompts/<agent_name>/experiments` | 管理员：实验列表（可选 `status=draft\|active\|stopped`）/ 创建草稿实验 `{name, variant_a_version_id, variant_b_version_id, traffic_b_percent, ...}`（也接受 `variant_a_version`/`variant_b_version` 版本号）；写入 `prompt.experiment_created` 审计日志 |
+| GET / PATCH / DELETE | `/api/admin/prompts/<agent_name>/experiments/<id>` | 管理员：实验详情 / 修改非 active 实验 / 删除非 active 实验 |
+| POST | `/api/admin/prompts/<agent_name>/experiments/<id>/start` | 管理员：启动实验（同一 agent 仅允许一个 active；冲突 409 `experiment_active_exists`）；写入 `prompt.experiment_started` 审计日志 |
+| POST | `/api/admin/prompts/<agent_name>/experiments/<id>/stop` | 管理员：停止 active 实验（停止后运行时回退到当前发布版本）；写入 `prompt.experiment_stopped` 审计日志 |
+| GET | `/api/prompts`、`/api/prompts/<agent_name>` | 登录用户只读：agent 当前发布版本与活动实验元数据（不含提示词正文） |
 | GET | `/api/admin/usage/summary` | 管理员：用量聚合 `from`/`to`（ISO 8601，默认近 30 天）与 `group_by=user\|workspace\|agent\|model` |
 | GET | `/api/admin/feedback/export` | 管理员：导出反馈为 JSONL 评测用例；`format=jsonl`（默认，其他值 400）、`rating=up\|down`、`from`/`to`（ISO 8601，`[from, to)`），返回 `application/x-ndjson; charset=utf-8` |
 | GET | `/api/admin/observability/overview` | 管理员：运行/延迟/token/费用/工具/审批/重试与 fallback 概览，`from`/`to` 可选（默认近 30 天 UTC，非法 400） |
@@ -262,7 +273,11 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 - Agent Runtime（`audit_logs`，本服务库）记录：`quota.updated`、`price.updated`、
   `api_key.created`、`api_key.revoked`、`workspace.member_added`、
-  `workspace.member_removed`。`GET /api/admin/audit-logs` 仅管理员可读。
+  `workspace.member_removed`、`prompt.version_created`、`prompt.version_updated`、
+  `prompt.version_deleted`、`prompt.version_published`、`prompt.version_rollback`、
+  `prompt.experiment_created`、`prompt.experiment_updated`、
+  `prompt.experiment_deleted`、`prompt.experiment_started`、
+  `prompt.experiment_stopped`。`GET /api/admin/audit-logs` 仅管理员可读。
 - Hub Server（`audit_logs`，Hub 库）记录：`model_config.saved`、
   `model_config.key_rotated`、`user.role_changed`、`user.deleted`。
   `GET /api/admin/audit-logs` 仅管理员可读。
@@ -408,6 +423,20 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 ```
 
 `input.messages` 只包含被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，不含错误回答本身）；被反馈回答文本放在 `metadata.bad_answer`，便于评测 harness 重放同一输入并比较新回答。导出不包含 reasoning、技能快照、工具参数或令牌等敏感/非对话字段。`rating` 仅允许 `up`/`down`，`from`/`to` 非法或 `to <= from` 返回 400。
+
+#### 提示词版本化与 A/B 实验
+
+每个 agent（`chat`/`resume`/`general`/`planner`/`executor`/`planning` 等注册表内启用的 agent）可维护多份 system prompt 版本，版本号按 agent 从 1 自增，同一 `(agent_name, version)` 唯一；同一 agent 最多一个 `published` 版本、最多一个 `active` 实验（数据库部分唯一索引兜底）。
+
+- **版本状态**：`draft` → `published` → `archived`。新建为 `draft`（可 `PATCH` 正文/`label`/`notes`，可 `DELETE`）；`published`/`archived` 不可编辑或删除（409 `version_not_draft`）。发布目标版本时当前发布版本自动转 `archived`，并自动停止该 agent 的 active 实验；回滚等价于重新发布历史版本（`POST .../versions/<version>/rollback` 或 `POST .../rollback`）。
+- **版本对象**：`{id, agent_name, version, system_prompt, status, notes, label, created_by, created_at, published_at, archived_at}`；`created_by` 为创建者 user id，时间戳为 ISO 8601。
+- **实验状态**：`draft` → `active` → `stopped`；`draft`/`stopped` 可 `PATCH`/`DELETE`，`active` 不可修改/删除（409 `experiment_active`），需先 `stop`。启动时校验：两个变体版本存在、属于同一 agent、均非 `draft`（必须是已发布过的 `published`/`archived` 版本）、互不相同；`traffic_b_percent` 为 `0..100` 整数；同一 agent 已有 active 时返回 409 `experiment_active_exists`。创建/修改草稿也做同样校验（非法 400 `invalid_request`）。
+- **实验对象**：`{id, agent_name, name, variant_a_version_id, variant_b_version_id, variant_a_version, variant_b_version, traffic_b_percent, status, created_by, created_at, updated_at}`。
+- **运行时优先级与分组**：有 active 实验时按 `sha256("<experiment_id>:<session_id 或 user:<user_id>>")` 取 8 字节大端整数对 100 取模，小于 `traffic_b_percent` 进入变体 B，否则 A；同一会话在同一实验内稳定命中同一变体（会话优先，缺失时退回用户 id）。无 active 实验且存在 `published` 版本时使用该版本；否则回退 preset `AgentSpec.system_prompt`。解析在 workspace/knowledge/skills/web_search 提示词拼接与安全策略之前完成，既有组装顺序不变。
+- **可观测性**：每次运行的 `agent_runs.metrics` 与 `AgentResult.diagnostics` 记录 `prompt_source`（`preset`/`published`/`experiment`）、`prompt_version_id`、`prompt_version`、`prompt_variant`（`a`/`b`，仅实验）、`prompt_experiment_id`、`prompt_experiment_name`；数据库读取失败时记录 `prompt_fallback_reason="db_error"` 并降级 preset（fail-open，记 warning 日志，不阻塞对话）。
+- **缓存**：解析快照按 agent 在进程内缓存（默认 TTL 5 秒）；通过管理 API 发布/回滚/实验启停后立即失效对应 agent 缓存。多 worker 部署下其他进程最迟在 TTL 后看到变更；直接改库不会触发其他进程失效。
+- **权限**：`/api/admin/prompts*` 仅管理员（非管理员 403）；`/api/prompts`、`/api/prompts/<agent_name>` 登录用户可读，仅返回元数据（版本号/标签/状态/时间，不含 `system_prompt` 正文）。
+- **Web Console**：管理员菜单新增「提示词版本」页 `/prompts`（`meta.admin`），按 agent 管理草稿/发布/回滚与实验启停。
 
 #### 异步与主动执行（定时任务、Webhook、批量运行）
 

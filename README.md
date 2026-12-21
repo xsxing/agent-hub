@@ -183,7 +183,7 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 - `/agents/chat`：统一对话（工作区、会话、模型/思考等级、技能/知识库绑定与联网搜索开关）。
 - `/resume`：简历工作台。
 - `/skills`、`/knowledge`、`/knowledge/tasks`：技能、知识库与入库任务中心。
-- `/settings`、`/users`：管理员模型配置与用户管理。
+- `/settings`、`/prompts`、`/users`：管理员模型配置、提示词版本/AB 实验与用户管理。
 
 ### 聊天 / 简历的联网搜索
 
