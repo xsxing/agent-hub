@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildChatBody } from "./agent";
 
 describe("buildChatBody", () => {
@@ -135,5 +135,79 @@ describe("buildChatBody", () => {
       response_schema: schema,
       structured_retries: 2,
     });
+  });
+});
+
+describe("session experience API helpers", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("builds search query parameters and encodings", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ items: [], total: 0 }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { searchSessions } = await import("./agent");
+
+    await searchSessions({
+      q: "退款政策",
+      workspace_id: "w 1",
+      agent: "chat",
+      limit: 10,
+      offset: 20,
+    });
+
+    const url = fetchMock.mock.calls[0][0];
+    expect(url).toBe(
+      "/api/sessions/search?q=%E9%80%80%E6%AC%BE%E6%94%BF%E7%AD%96&workspace_id=w+1&agent=chat&limit=10&offset=20"
+    );
+    vi.unstubAllGlobals();
+  });
+
+  it("downloads session exports and fetches public shared transcripts without auth", async () => {
+    const blob = new Blob(["# title"], { type: "text/markdown" });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'attachment; filename="session.md"' },
+        blob: async () => blob,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ messages: [] }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const { exportSession, getSharedSession, createShareLink } = await import(
+      "./agent"
+    );
+
+    const exported = await exportSession("chat", "s/1", "md");
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/agents/chat/chat/s%2F1/export?format=md"
+    );
+    expect(exported).toEqual({ blob, filename: "session.md" });
+
+    const shared = await getSharedSession("tok/1");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/shared/sessions/tok%2F1");
+    expect(fetchMock.mock.calls[1][1].headers).toEqual({});
+    expect(shared).toEqual({ messages: [] });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ id: 1, token: "t", url: "/shared/t" }),
+    });
+    await createShareLink("chat", "s1", 24);
+    expect(fetchMock.mock.calls[2][1].method).toBe("POST");
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({
+      expires_in_hours: 24,
+    });
+    vi.unstubAllGlobals();
   });
 });

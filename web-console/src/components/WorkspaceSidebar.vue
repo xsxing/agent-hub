@@ -5,8 +5,11 @@
 // - 工作区文件抽屉入口
 // - 窄屏（<=900px）折叠为抽屉，通过浮动按钮展开
 //
-// 纯展示组件：数据与动作由页面通过 props / emits 注入。
-import { computed, ref, watch } from "vue";
+// 纯展示组件：数据与动作由页面通过 props / emits 注入；会话搜索在侧栏内
+// 使用防抖组合式函数调用 GET /api/sessions/search，点击结果沿用 open-session。
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { searchSessions } from "../api/agent";
+import { useSessionSearch } from "../composables/useSessionSearch";
 
 const props = defineProps({
   workspaces: { type: Array, default: () => [] },
@@ -72,13 +75,46 @@ const emptyLabel = computed(() =>
   showAll.value ? "当前工作区还没有会话" : "当前 agent 还没有会话"
 );
 
+// 会话搜索：300ms 防抖，按当前工作区 + 当前 agent 范围（“全部”时不限 agent）。
+const {
+  query: searchQuery,
+  results: searchResults,
+  total: searchTotal,
+  loading: searchLoading,
+  error: searchError,
+  active: searchActive,
+  retry: retrySearch,
+  clear: clearSearch,
+  dispose: disposeSearch,
+} = useSessionSearch({
+  search: searchSessions,
+  getWorkspaceId: () => props.selectedId,
+  getAgent: () => (showAll.value ? "" : props.agent),
+});
+
+onBeforeUnmount(disposeSearch);
+
 watch(
   () => props.selectedId,
   () => {
     renaming.value = false;
     menuOpen.value = false;
+    if (searchActive.value) clearSearch();
   }
 );
+
+watch(
+  () => props.agent,
+  () => {
+    if (searchActive.value) clearSearch();
+  }
+);
+
+function setShowAll(value) {
+  if (showAll.value === value) return;
+  showAll.value = value;
+  if (searchActive.value) retrySearch();
+}
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -388,82 +424,166 @@ function onRename(session, event) {
         <button
           type="button"
           :class="{ active: !showAll }"
-          @click="showAll = false"
+          @click="setShowAll(false)"
         >
           当前 agent
         </button>
         <button
           type="button"
           :class="{ active: showAll }"
-          @click="showAll = true"
+          @click="setShowAll(true)"
         >
           全部
         </button>
       </div>
 
-      <div v-if="sessionsError" class="ws-error" role="alert">
-        {{ sessionsError }}
-      </div>
-      <div
-        v-else-if="loadingSessions && sessions.length === 0"
-        class="hint"
-      >
-        会话加载中…
-      </div>
-      <div v-else-if="visibleSessions.length === 0" class="ws-empty">
-        <div class="ws-empty-icon" aria-hidden="true">✦</div>
-        <p>{{ emptyLabel }}，点击上方「+ 新建会话」开始。</p>
-      </div>
-
-      <ul v-else class="ws-session-list">
-        <li
-          v-for="session in visibleSessions"
-          :key="session.sessionId"
-          class="ws-session"
-          :class="{ active: session.sessionId === activeSessionId }"
+      <form class="ws-search" role="search" @submit.prevent="retrySearch">
+        <input
+          v-model="searchQuery"
+          type="search"
+          class="ws-search-input"
+          maxlength="200"
+          placeholder="搜索会话标题或内容…"
+          aria-label="搜索会话"
+          autocomplete="off"
+          @keydown.esc="clearSearch"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          class="ws-search-clear"
+          aria-label="清除搜索"
+          title="清除搜索"
+          @click="clearSearch"
         >
-          <button
-            type="button"
-            class="ws-session-open"
-            :disabled="busy"
-            @click="onOpenSession(session)"
-          >
-            <span class="ws-session-top">
-              <span
-                v-if="showAll"
-                class="ws-agent-badge"
-                :class="agentClass(session.agent)"
-              >
-                {{ agentLabel(session.agent) }}
-              </span>
-              <span class="ws-session-time">
-                {{ formatTime(session.updatedAt || session.createdAt) }}
-              </span>
-            </span>
-            <span class="ws-session-title">{{ session.title }}</span>
+          ×
+        </button>
+      </form>
+
+      <template v-if="searchActive">
+        <div
+          v-if="searchLoading && searchResults.length === 0"
+          class="hint"
+          role="status"
+        >
+          搜索中…
+        </div>
+        <div v-else-if="searchError" class="ws-error" role="alert">
+          <span>{{ searchError }}</span>
+          <button type="button" class="link-btn" @click="retrySearch">
+            重试
           </button>
-          <div class="ws-session-actions">
+        </div>
+        <div v-else-if="searchResults.length === 0" class="ws-empty ws-search-empty">
+          <p>未找到匹配的会话。</p>
+        </div>
+        <ul v-else class="ws-session-list ws-search-list" aria-label="搜索结果">
+          <li
+            v-for="result in searchResults"
+            :key="result.sessionId"
+            class="ws-session ws-search-item"
+            :class="{ active: result.sessionId === activeSessionId }"
+          >
             <button
               type="button"
-              class="ws-session-action"
+              class="ws-session-open"
               :disabled="busy"
-              title="重命名会话标题"
-              @click="onRename(session, $event)"
+              @click="onOpenSession(result)"
             >
-              改名
+              <span class="ws-session-top">
+                <span
+                  class="ws-agent-badge"
+                  :class="agentClass(result.agent)"
+                >
+                  {{ agentLabel(result.agent) }}
+                </span>
+                <span class="ws-session-time">
+                  {{ formatTime(result.updatedAt) }}
+                </span>
+              </span>
+              <span class="ws-session-title">{{ result.title }}</span>
+              <span v-if="result.snippet" class="ws-search-snippet">
+                {{ result.snippet }}
+              </span>
+              <span v-if="result.matchCount > 0" class="ws-search-count">
+                命中 {{ result.matchCount }} 处
+              </span>
             </button>
+          </li>
+        </ul>
+        <div
+          v-if="searchTotal > searchResults.length && !searchError"
+          class="hint ws-search-total"
+        >
+          共 {{ searchTotal }} 条结果，显示前 {{ searchResults.length }} 条
+        </div>
+      </template>
+
+      <template v-else>
+        <div v-if="sessionsError" class="ws-error" role="alert">
+          {{ sessionsError }}
+        </div>
+        <div
+          v-else-if="loadingSessions && sessions.length === 0"
+          class="hint"
+        >
+          会话加载中…
+        </div>
+        <div v-else-if="visibleSessions.length === 0" class="ws-empty">
+          <div class="ws-empty-icon" aria-hidden="true">✦</div>
+          <p>{{ emptyLabel }}，点击上方「+ 新建会话」开始。</p>
+        </div>
+
+        <ul v-else class="ws-session-list">
+          <li
+            v-for="session in visibleSessions"
+            :key="session.sessionId"
+            class="ws-session"
+            :class="{ active: session.sessionId === activeSessionId }"
+          >
             <button
               type="button"
-              class="ws-session-action"
+              class="ws-session-open"
               :disabled="busy"
-              title="移动到其他工作区"
-              @click="onMove(session, $event)"
+              @click="onOpenSession(session)"
             >
-              移动
+              <span class="ws-session-top">
+                <span
+                  v-if="showAll"
+                  class="ws-agent-badge"
+                  :class="agentClass(session.agent)"
+                >
+                  {{ agentLabel(session.agent) }}
+                </span>
+                <span class="ws-session-time">
+                  {{ formatTime(session.updatedAt || session.createdAt) }}
+                </span>
+              </span>
+              <span class="ws-session-title">{{ session.title }}</span>
             </button>
-          </div>
-        </li>
-      </ul>
+            <div class="ws-session-actions">
+              <button
+                type="button"
+                class="ws-session-action"
+                :disabled="busy"
+                title="重命名会话标题"
+                @click="onRename(session, $event)"
+              >
+                改名
+              </button>
+              <button
+                type="button"
+                class="ws-session-action"
+                :disabled="busy"
+                title="移动到其他工作区"
+                @click="onMove(session, $event)"
+              >
+                移动
+              </button>
+            </div>
+          </li>
+        </ul>
+      </template>
     </template>
 
     <footer class="ws-foot">
@@ -763,6 +883,67 @@ function onRename(session, event) {
   background: var(--brand-50, #eef4ff);
   color: var(--brand-700, #1f4fc4);
   font-weight: 600;
+}
+
+.ws-search {
+  position: relative;
+  margin: 0 12px 8px;
+}
+
+.ws-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 30px 0 10px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 9px;
+  background: var(--surface, #fff);
+  color: var(--text, #1f2329);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.ws-search-input:focus {
+  border-color: var(--brand-500, #3370ff);
+  box-shadow: 0 0 0 3px var(--brand-100, #dbe8ff);
+}
+
+.ws-search-clear {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted, #8a919f);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.ws-search-clear:hover {
+  background: var(--brand-50, #eef4ff);
+  color: var(--brand-600, #245bdb);
+}
+
+.ws-search-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary, #5b6472);
+  font-size: 11.5px;
+  line-height: 1.5;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.ws-search-count {
+  color: var(--text-muted, #8a919f);
+  font-size: 10.5px;
+}
+
+.ws-search-total {
+  text-align: center;
 }
 
 .ws-session-time {

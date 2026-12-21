@@ -24,6 +24,7 @@ import {
   restoreCheckpoint as restoreAgentCheckpoint,
 } from "../api/agent";
 import { normalizeSkillSnapshot, resolveTurnSkills } from "../turnSkills";
+import { normalizeCitations } from "../citations";
 
 /**
  * @param {object} options
@@ -241,6 +242,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           m && typeof m === "object" && m.structured_output !== undefined
             ? m.structured_output
             : null,
+        citations: normalizeCitations(m && m.citations),
         created_at: m && m.created_at,
       };
     });
@@ -433,6 +435,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
               : null,
           trust: typeof item.trust === "string" ? item.trust : "",
           source: typeof item.source === "string" ? item.source : "",
+          citations: normalizeCitations(item.citations),
           created_at: item.created_at || item.created || "",
           restorable:
             item.restorable !== false && item.can_restore !== false,

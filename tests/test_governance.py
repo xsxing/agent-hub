@@ -24,6 +24,7 @@ from alembic.config import Config
 from tests.conftest import AGENT_INI, SERVER_INI, alembic_upgrade, login, register
 from tests.fakes import FakeGateway
 
+AGENT_HEAD_REVISION = "f2b3c4d5e6a7"
 AGENT_GOVERNANCE_REVISION = "e1f2a3b4c5d6"
 AGENT_PREVIOUS_REVISION = "d9e0f1a2b3c4"
 HUB_GOVERNANCE_REVISION = "d0e1f2a3b4c5"

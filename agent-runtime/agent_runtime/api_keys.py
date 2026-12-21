@@ -31,6 +31,7 @@ MAX_API_KEY_NAME_LENGTH = 100
 _PATH_SCOPES = (
     ("/api/workspaces", "workspaces"),
     ("/api/agents", "chat"),
+    ("/api/sessions", "chat"),
     ("/api/usage", "usage"),
     ("/api/assets", "workspaces"),
     ("/api/resume", "chat"),

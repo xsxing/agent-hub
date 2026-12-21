@@ -4,7 +4,7 @@ import MessageBubble from "./MessageBubble.vue";
 
 const MarkdownViewStub = {
   name: "MarkdownView",
-  props: ["text", "workspaceId"],
+  props: ["text", "workspaceId", "citations", "citationKey"],
   template: "<div class='markdown-stub' />",
 };
 
@@ -276,5 +276,48 @@ describe("MessageBubble", () => {
     const images = wrapper.findComponent(UserImageAttachmentsStub);
     expect(images.exists()).toBe(true);
     expect(images.props("attachments")).toEqual(attachments);
+  });
+});
+
+describe("MessageBubble 引用来源", () => {
+  it("passes citations to MarkdownView and renders the source list", () => {
+    const citations = [
+      {
+        index: 1,
+        filename: "refund.md",
+        heading_path: "退款",
+        content: "商品完好可退",
+        score: 0.9,
+      },
+    ];
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "答案 [1]",
+      citations,
+      citationKey: "msg-42",
+      messageId: 42,
+    });
+
+    const markdown = wrapper.findComponent(MarkdownViewStub);
+    expect(markdown.props("citations")).toEqual(citations);
+    expect(markdown.props("citationKey")).toBe("msg-42");
+    const source = wrapper.find("#citation-msg-42-1");
+    expect(source.exists()).toBe(true);
+    expect(source.attributes("tabindex")).toBe("-1");
+    expect(source.text()).toContain("《refund.md》");
+  });
+
+  it("does not render sources for user messages or empty citations", () => {
+    const citations = [{ index: 1, filename: "a.md", content: "A" }];
+    expect(
+      mountBubble({ role: "user", content: "[1]", citations }).find(
+        ".citation-sources"
+      ).exists()
+    ).toBe(false);
+    expect(
+      mountBubble({ role: "assistant", content: "answer", citations: [] }).find(
+        ".citation-sources"
+      ).exists()
+    ).toBe(false);
   });
 });

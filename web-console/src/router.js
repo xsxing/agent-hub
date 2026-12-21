@@ -11,12 +11,20 @@ import SettingsView from "./views/SettingsView.vue";
 import MemoryView from "./views/MemoryView.vue";
 import ObservabilityView from "./views/ObservabilityView.vue";
 import PromptsView from "./views/PromptsView.vue";
+import SharedSessionView from "./views/SharedSessionView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: "/", redirect: "/agents/chat" },
     { path: "/login", name: "login", component: LoginView },
+    // 公开只读分享页：无鉴权布局，令牌即能力（后端校验撤销/过期）
+    {
+      path: "/shared/:token",
+      name: "shared-session",
+      component: SharedSessionView,
+      meta: { public: true },
+    },
     // 聊天与助手已合并：/chat 兼容重定向到统一对话页
     { path: "/chat", redirect: "/agents/chat" },
     { path: "/resume", name: "resume", component: ResumeView },
@@ -38,7 +46,8 @@ const router = createRouter({
 // - 已登录访问 /login → 跳 /chat
 router.beforeEach((to) => {
   const auth = useAuthStore();
-  if (to.path !== "/login" && !auth.accessToken) {
+  const isPublic = Boolean(to.meta && to.meta.public === true);
+  if (to.path !== "/login" && !isPublic && !auth.accessToken) {
     return { path: "/login", query: { redirect: to.fullPath } };
   }
   // 管理员页面：非管理员重定向到统一对话页

@@ -17,6 +17,7 @@ vi.mock("vue-router", () => ({
 vi.mock("../api/agent", () => ({
   listAgents: vi.fn(),
   renameSession: vi.fn(),
+  searchSessions: vi.fn(),
 }));
 
 vi.mock("../api/workspaces", () => ({

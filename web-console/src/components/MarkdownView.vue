@@ -4,16 +4,20 @@
 //
 // 安全：不可信文本仍走 markdown.js 的统一入口（DOMPurify hook 只放行签名地址）。
 // 签名失败只降级为 alt 文本，不向界面抛错；过期前 30 秒内复用模块级缓存。
-import { onMounted, ref, watch } from "vue";
+import { nextTick, onMounted, ref, watch } from "vue";
 import { renderMarkdown } from "../markdown";
 import { extractImageRefs, rewriteImageRefs } from "../trustedImages";
 import { signAssetRefs } from "../api/assets";
 import { useAuthStore } from "../stores/auth";
+import { enhanceCitationMarkers, handleCitationClick } from "../citations";
 
 const props = defineProps({
   text: { type: String, default: "" },
   workspaceId: { type: String, default: "" },
   assetsOnly: { type: Boolean, default: false },
+  // 该条回答的来源列表；非空时把正文中的 [n] 变为可点击引用链接。
+  citations: { type: Array, default: () => [] },
+  citationKey: { type: String, default: "msg" },
 });
 
 const auth = useAuthStore();
@@ -29,6 +33,7 @@ const SIGN_BATCH_SIZE = 50;
 const urlCache = new Map();
 
 const html = ref("");
+const rootEl = ref(null);
 // 递增代号：watch 触发的新一轮渲染会作废旧响应，避免竞态覆盖。
 let generation = 0;
 
@@ -57,6 +62,8 @@ async function update() {
   let refs = extractImageRefs(text);
   // assetsOnly：只处理用户上传的资产引用，忽略 workspace: 引用。
   if (props.assetsOnly) refs = refs.filter((ref) => ref.startsWith("asset://"));
+  // 未登录（如公开只读分享页）不发起签名请求，避免 401 触发登录跳转；图片降级为 alt。
+  if (!auth || !auth.accessToken) refs = [];
 
   const urlByRef = {};
   const missing = [];
@@ -88,14 +95,43 @@ async function update() {
 
   if (current !== generation) return;
   html.value = renderMarkdown(rewriteImageRefs(text, urlByRef));
+  await nextTick();
+  if (current !== generation) return;
+  enhanceCitationMarkers(rootEl.value, {
+    citationKey: props.citationKey,
+    citations: props.citations,
+  });
+}
+
+async function refreshCitations() {
+  await nextTick();
+  const el = rootEl.value;
+  if (!el) return;
+  // 引用列表/消息 key 变化时重置已注入的链接，避免旧锚点残留。
+  if (el.querySelector("a.citation-link")) {
+    const rendered = html.value;
+    html.value = "";
+    await nextTick();
+    html.value = rendered;
+    await nextTick();
+  }
+  enhanceCitationMarkers(rootEl.value, {
+    citationKey: props.citationKey,
+    citations: props.citations,
+  });
+}
+
+function onClick(event) {
+  handleCitationClick(event);
 }
 
 onMounted(update);
 watch(() => [props.text, props.workspaceId, props.assetsOnly], update);
+watch(() => [props.citations, props.citationKey], refreshCitations);
 </script>
 
 <template>
-  <div class="md" v-html="html"></div>
+  <div ref="rootEl" class="md" v-html="html" @click="onClick"></div>
 </template>
 
 <style scoped>
@@ -148,5 +184,25 @@ watch(() => [props.text, props.workspaceId, props.assetsOnly], update);
   max-width: 100%;
   height: auto;
   border-radius: 8px;
+}
+
+.md :deep(.citation-link) {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--brand-50, #eef4ff);
+  color: var(--brand-600, #245bdb);
+  font-size: 0.9em;
+  font-weight: 600;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+.md :deep(.citation-link:hover),
+.md :deep(.citation-link:focus-visible) {
+  background: var(--brand-100, #dbe8ff);
+  outline: 2px solid var(--brand-200, #c7d9ff);
+  outline-offset: 1px;
 }
 </style>

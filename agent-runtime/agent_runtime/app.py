@@ -69,6 +69,7 @@ from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
 from .checkpoints.resume_snapshot import collect_resumes, restore_resumes
+from .citations import attach_citations, citations_from_event_payload, load_citation_batches
 from .config_forward_proxy import ConfigFetchError, fetch_backend_config
 from .context import (
     compress_context,
@@ -189,10 +190,27 @@ from .quota import (
     usage_summary,
 )
 from .scheduler import AuthServiceError, SchedulerWorker, TokenExpiredError
+from .session_export import (
+    EXPORT_FORMATS,
+    build_session_export,
+    render_export_json,
+    render_export_markdown,
+    safe_export_filename,
+)
 from .session_refs import (
     SessionReferenceError,
     render_session_references,
     resolve_session_references,
+)
+from .session_search import SessionSearchError, search_sessions
+from .session_share_links import (
+    ShareLinkError,
+    build_public_transcript,
+    create_share_link,
+    list_share_links,
+    resolve_share_token,
+    revoke_share_link,
+    share_link_payload,
 )
 from .session_titles import generate_session_title
 from .skills.api import router as skills_router
@@ -354,6 +372,25 @@ def _strip_session_references(content: str, session_ids: set[str]) -> str:
 def _redacted_reasoning(result: Any) -> str:
     """运行结果的思考内容；持久化与下发前过滤凭据，无思考时返回空串。"""
     return redact_secrets(getattr(result, "reasoning", "") or "")
+
+
+def _tool_result_extra_state(event: Any) -> dict[str, Any]:
+    """工具结果 checkpoint 的最小状态：来源/信任与知识库引用元数据。"""
+    state: dict[str, Any] = {
+        "tool": getattr(event, "tool_name", None),
+        "trust": getattr(event, "trust", "unknown"),
+        "source": getattr(event, "source", None),
+    }
+    citations = citations_from_event_payload(
+        {
+            "kind": getattr(event, "kind", None),
+            "tool_name": getattr(event, "tool_name", None),
+            "meta": getattr(event, "meta", None) or {},
+        }
+    )
+    if citations:
+        state["citations"] = citations
+    return state
 
 
 def _extension_event(payload: dict[str, Any]) -> Any | None:
@@ -879,6 +916,14 @@ class ResourcesBody(BaseModel):
     web_search_provider: str | None = None
 
 
+class ShareLinkBody(BaseModel):
+    """创建只读分享链接；过期小时数由服务层统一校验并返回 400。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expires_in_hours: Any = None
+
+
 class ResumeContentBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -1269,6 +1314,18 @@ def create_app(
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
+    @app.get("/api/shared/sessions/{token}")
+    async def shared_session_view(
+        token: str,
+        session: AsyncSession = Depends(get_session),
+    ):
+        """公开只读分享页：无鉴权，令牌即持有者能力；无效/撤销/过期统一 404。"""
+        resolved = await resolve_share_token(session, token)
+        if resolved is None:
+            _http_error(404, "share_not_found", "分享链接不存在或已失效")
+        link, chat_row = resolved
+        return await build_public_transcript(session, chat_row=chat_row, link=link)
+
     async def _session_access(
         session: AsyncSession,
         session_id: str,
@@ -1298,6 +1355,8 @@ def create_app(
         rows = await list_messages(session_id, session=session)
         assistant_ids = [row["id"] for row in rows if row["role"] == "assistant"]
         feedback = await feedback_map(session, user_id=user_id, message_ids=assistant_ids)
+        citation_batches = await load_citation_batches(session, session_id)
+        citations = attach_citations(rows, citation_batches)
         payload: list[dict[str, Any]] = []
         for row in rows:
             item: dict[str, Any] = {
@@ -1314,6 +1373,8 @@ def create_app(
             }
             if row["role"] == "assistant":
                 item["feedback"] = feedback.get(row["id"])
+                if citations.get(row["id"]):
+                    item["citations"] = citations[row["id"]]
             payload.append(item)
         return payload
 
@@ -2711,11 +2772,7 @@ def create_app(
                     run_id=run_id,
                     skill_ids=bound_skill_ids,
                     kb_ids=bound_kb_ids,
-                    extra_state={
-                        "tool": event.tool_name,
-                        "trust": getattr(event, "trust", "unknown"),
-                        "source": getattr(event, "source", None),
-                    },
+                    extra_state=_tool_result_extra_state(event),
                 )
 
         async def extension_sink(event: dict[str, Any]) -> None:
@@ -3111,11 +3168,7 @@ def create_app(
                     run_id=run_id,
                     skill_ids=skill_ids,
                     kb_ids=kb_ids,
-                    extra_state={
-                        "tool": event.tool_name,
-                        "trust": getattr(event, "trust", "unknown"),
-                        "source": getattr(event, "source", None),
-                    },
+                    extra_state=_tool_result_extra_state(event),
                 )
 
         async def extension_sink(event: dict[str, Any]) -> None:
@@ -4168,6 +4221,44 @@ def create_app(
         await require_workspace_access(session, workspace_id, user["id"], min_role=ROLE_VIEWER)
         return await _workspace_sessions_payload(session, workspace_id, limit, offset)
 
+    @app.get("/api/sessions/search")
+    async def sessions_search(
+        q: str = Query(default=""),
+        workspace_id: str | None = Query(default=None),
+        agent: str | None = Query(default=None),
+        start: str | None = Query(default=None, alias="from"),
+        end: str | None = Query(default=None, alias="to"),
+        limit: int = Query(default=20, ge=1, le=50),
+        offset: int = Query(default=0, ge=0),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """搜索当前用户可访问的会话（自有 + 共享工作区成员）。"""
+        agent_name = agent.strip() if isinstance(agent, str) and agent.strip() else None
+        if agent_name is not None and get_agent(agent_name) is None:
+            _http_error(400, "invalid_agent", f"agent 不存在：{agent_name}")
+        start_at = _parse_optional_time(start)
+        end_at = _parse_optional_time(end)
+        if start_at is not None and end_at is not None and end_at <= start_at:
+            _http_error(400, "invalid_request", "to 必须晚于 from")
+        workspace_filter = (
+            workspace_id.strip() if isinstance(workspace_id, str) and workspace_id.strip() else None
+        )
+        try:
+            return await search_sessions(
+                session,
+                user_id=user["id"],
+                query=q,
+                workspace_id=workspace_filter,
+                agent=agent_name,
+                start=start_at,
+                end=end_at,
+                limit=limit,
+                offset=offset,
+            )
+        except SessionSearchError as exc:
+            _http_error(400, exc.code, str(exc))
+
     @app.get("/api/workspaces/{workspace_id}/files")
     async def workspace_files_list(
         workspace_id: str,
@@ -4391,6 +4482,127 @@ def create_app(
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+
+    @app.get("/api/agents/{agent_name}/chat/{session_id}/export")
+    async def agent_session_export(
+        agent_name: str,
+        session_id: str,
+        format: str = Query(default="md"),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """导出会话（viewer+）：Markdown 或 JSON，附件下载，文本脱敏。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if format not in EXPORT_FORMATS:
+            _http_error(400, "invalid_format", "format 只能是 md 或 json")
+        if await _owned_session(session, session_id, agent.name, user) is None:
+            _http_error(404, "not_found", "会话不存在")
+        data = await build_session_export(session, session_id=session_id, user_id=user["id"])
+        filename = safe_export_filename(agent.name, session_id, format)
+        headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+        if format == "md":
+            return Response(
+                render_export_markdown(data),
+                media_type="text/markdown; charset=utf-8",
+                headers=headers,
+            )
+        return Response(
+            render_export_json(data),
+            media_type="application/json; charset=utf-8",
+            headers=headers,
+        )
+
+    @app.post("/api/agents/{agent_name}/chat/{session_id}/share-links")
+    async def agent_share_link_create(
+        agent_name: str,
+        session_id: str,
+        request: Request,
+        body: ShareLinkBody | None = None,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """创建只读分享链接（editor+）；明文令牌只在本次响应返回一次。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if (
+            await _session_access(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
+            _http_error(404, "not_found", "会话不存在")
+        try:
+            row, token = await create_share_link(
+                session,
+                session_id=session_id,
+                created_by=user["id"],
+                expires_in_hours=body.expires_in_hours if body is not None else None,
+            )
+        except ShareLinkError as exc:
+            _http_error(400, exc.code, str(exc))
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="session_share_link.created",
+            resource_type="session_share_link",
+            resource_id=row.id,
+            detail={
+                "session_id": session_id,
+                "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            },
+        )
+        return share_link_payload(row, token=token)
+
+    @app.get("/api/agents/{agent_name}/chat/{session_id}/share-links")
+    async def agent_share_links_list(
+        agent_name: str,
+        session_id: str,
+        include_revoked: bool = Query(default=False),
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """列出会话分享链接（viewer+，脱敏：不含明文或哈希）；默认仅未撤销。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if await _owned_session(session, session_id, agent.name, user) is None:
+            _http_error(404, "not_found", "会话不存在")
+        rows = await list_share_links(session, session_id, include_revoked=include_revoked)
+        return [share_link_payload(row) for row in rows]
+
+    @app.delete("/api/agents/{agent_name}/chat/{session_id}/share-links/{link_id}")
+    async def agent_share_link_revoke(
+        agent_name: str,
+        session_id: str,
+        link_id: int,
+        request: Request,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """撤销分享链接（editor+，幂等）。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if (
+            await _session_access(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
+            _http_error(404, "not_found", "会话不存在")
+        row = await revoke_share_link(session, session_id=session_id, link_id=link_id)
+        if row is None:
+            _http_error(404, "not_found", "分享链接不存在")
+        await _commit_audit(
+            session,
+            request,
+            user_id=user["id"],
+            action="session_share_link.revoked",
+            resource_type="session_share_link",
+            resource_id=row.id,
+            detail={"session_id": session_id},
+        )
+        return share_link_payload(row)
 
     @app.patch("/api/agents/{agent_name}/chat/{session_id}/title")
     async def agent_session_rename_title(

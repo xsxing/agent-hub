@@ -832,3 +832,39 @@ class PromptExperiment(Base):
         ),
         Index("ix_prompt_experiments_agent_status", "agent_name", "status"),
     )
+
+
+# ---------------------------------------------------------------------------
+# 会话体验（变更 K）：只读分享链接
+# ---------------------------------------------------------------------------
+
+
+class SessionShareLink(Base):
+    """会话只读分享链接；只保存令牌的 SHA-256 哈希，明文仅在创建响应返回一次。
+
+    链接是持有者能力（bearer capability）：创建时校验 editor+ 权限，之后不再
+    随工作区权限变化重新校验；可通过撤销、过期或删除父会话失效（父会话删除
+    由 FK CASCADE 级联删除本表行）。
+    """
+
+    __tablename__ = "session_share_links"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_by: Mapped[int] = mapped_column(Integer, nullable=False)
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_session_share_links_token_hash"),
+        Index("ix_session_share_links_session_id", "session_id"),
+        Index("ix_session_share_links_created_by", "created_by"),
+    )

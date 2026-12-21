@@ -7,6 +7,7 @@ import SkillPicker from "./SkillPicker.vue";
 import KnowledgePicker from "./KnowledgePicker.vue";
 import WebSearchToggle from "./WebSearchToggle.vue";
 import WebSearchProviderSelect from "./WebSearchProviderSelect.vue";
+import SessionActions from "./SessionActions.vue";
 
 const props = defineProps({
   kind: { type: String, required: true },
@@ -125,6 +126,12 @@ watch(
       </div>
     </div>
     </div>
+
+    <SessionActions
+      :agent="agent"
+      :session-id="sessionId"
+      :disabled="disabled"
+    />
 
     <button
       type="button"

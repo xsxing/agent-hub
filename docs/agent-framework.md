@@ -373,6 +373,9 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
   每标题软配额（默认 3/2）与内容 hash 去重，再按需送自托管 TEI/Infinity 交叉编码器重排。返回
   `[n] 《文件名》§标题（片段，相关度）`，并把结构化片段写入 `ToolResultEvent.meta.chunks`，
   `meta.retrieval` 携带 `mode` / `rerank` / `score_kind` / `exhaustive` / `candidates`。
+  `citations.py` 把 `meta.chunks` 归一化为 `[{index, filename, heading_path, seq, content, score}]`
+  （清理危险控制字符、复用 `redact_secrets`、正文最多 1200 字符），按事件时间归属到对应的
+  assistant 消息：消息历史、checkpoint 公开视图、导出与公开分享都复用同一份最小引用元数据。
   `AGENT_RERANK_PROVIDER` 选择 `tei`（默认）或 `infinity`，同一模型下排序效果一致；
   可选 `AGENT_RERANK_BASE_URL` 为空时跳过重排（`rerank=disabled`）；重排不可达/超时降级为
   融合结果（`rerank=unavailable`）；`AGENT_KB_EXHAUSTIVE_RERANK_MAX_CHUNKS` >0 且重排可用时，
@@ -595,6 +598,23 @@ Markdown 标题提取，取不到用 URL。
 - **结果与行为**：校验结果写入 `diagnostics.citations = {required, ok, missing, cited, sources, retried}`，同步/SSE payload 带 `citations`，`agent_runs.metrics` 持久化同一份元数据，并累计 `citation_checks_total{agent,required,ok}`；缺少引用时写 `citations_missing` 事件（不包含回答原文）。`warn` 模式不改回答；`strict` 模式在存在来源且 `AGENT_CITATIONS_RETRIES`（默认 1，范围 0..3）仍有额度时追加一条中文纠正指令 `HumanMessage` 重试，成功或耗尽后清理重试消息（与结构化输出重试一致）；重试耗尽仍缺少时在回复末尾追加固定中文提示「[引用校验] 回答中未检测到与检索来源匹配的引用，相关内容可能未基于检索结果。」。结构化输出（启用 `response_schema`）时只记录校验结果与事件，不追加提示/重试以免破坏 JSON。
 - **开关与回滚**：`AGENT_CITATIONS_MODE=off` 完全关闭校验；`AGENT_CITATIONS_REQUIRE_FOR_TOOLS=false` 关闭“工具检索自动要求”，仍可通过请求/agent 显式开启。
 
+### 3.18 会话体验：搜索、导出、分享与引用跳转（变更 K）
+
+- **后端模块**：
+  - `session_search.py`：在“自有工作区 + 共享成员工作区（viewer/editor）”内搜索会话；标题或消息内容 `ILIKE`（对 `%`/`_`/`\` 做字面转义），标题命中优先、其次 `updated_at desc`；返回上下文 `snippet`（危险控制字符清理 + `redact_secrets`）与 `match_count`（命中消息数 + 标题命中 1）。空查询固定 400 `invalid_query`，`limit` 1..50、`offset` >=0；不依赖全文索引扩展。
+  - `session_export.py`：Markdown/JSON 导出共享构建与渲染；输出会话元数据、user/assistant 消息、可选 reasoning/结构化输出、当前用户反馈、引用来源与工具事件摘要；所有文本统一复用 `redact_secrets`，工具参数/结果截断为摘要；下载文件名仅使用安全 ASCII 字符。
+  - `session_share_links.py` + `session_share_links` 表（revision `f2b3c4d5e6a7`，基于 `e1f2a3b4c5d6`）：只存令牌 SHA-256 哈希，支持过期、撤销与父会话级联删除；公开 transcript 只输出 user/assistant 的 `role/content/created_at` 与 `citations`，不输出 reasoning、工具消息/参数、审批细节、事件、指标或内部 id。链接是持有者能力：创建时校验 editor+，之后不再随工作区权限变化重查；工作区成员变化不会自动吊销，需显式撤销/过期/删除会话。
+- **引用元数据**：知识库 `search_knowledge` 的 `ToolResultEvent.meta.chunks` 经 `citations.py` 归一化后：
+  - 写入工具结果 checkpoint 的 `state.citations`（`GET .../checkpoints` 返回 `citations` 字段）；
+  - 在 `GET .../messages` 中作为 assistant 消息的 `citations` 返回（无引用时省略字段，保持既有响应兼容）；
+  - 导出与公开分享复用同一映射。同一条 assistant 消息若多次检索，按出现顺序合并去重并重新编号（模型引用编号通常对应最近一次检索，属于已知限制）。
+- **前端**：
+  - 会话侧栏集成搜索框（`useSessionSearch` 300ms 防抖、请求代次防竞态），按当前工作区与 agent/全部范围调用 `/api/sessions/search`，展示标题、上下文片段与命中次数；清空搜索或按 Esc 恢复普通会话列表，点击结果沿用 `open-session` 导航。
+  - 会话头部 `ChatControlsBar` 增加 `SessionActions`：导出菜单（Markdown/JSON 经 `requestBlob` 下载）与只读分享弹窗 `ShareDialog`（可选有效期、创建后一次性复制、脱敏列表含已撤销状态、撤销）。明文链接仅在创建时显示一次。
+  - 引用跳转：`MessageBubble` 在 assistant 回答下方渲染 `CitationSources`（每项带 `id="citation-<key>-<n>"` 与 `tabindex=-1`）；`MarkdownView` 将正文中的 `[n]`（仅当存在对应来源，跳过代码块与已有链接）替换为 `a.citation-link`，点击滚动、聚焦并短暂高亮对应来源（`citations.js` 纯函数 + DOM 辅助）。
+  - 公开分享页：路由 `/shared/:token` 标记 `meta.public`，跳过登录守卫且不渲染登录态顶栏；`SharedSessionView` 以只读布局展示标题、元信息、消息与引用来源，404/失效统一提示“分享链接不存在或已失效”。
+- **权限与校验**：搜索按工作区角色隔离且 admin 无隐式访问；导出 viewer+；创建/撤销分享 editor+；无访问/跨用户/agent kind 不匹配统一 404（不泄漏存在性）；非法参数 400/422。分享创建与撤销写入 `audit_logs`（`session_share_link.created` / `session_share_link.revoked`，不含令牌）。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
@@ -625,6 +645,7 @@ Markdown 标题提取，取不到用 URL。
 | `batch_jobs` / `batch_items` | 批量运行批次与条目：条目状态/run_id/result/error/options |
 | `workspace_members` | 工作区共享成员：`(workspace_id, user_id)` 主键/唯一，`role` 为 editor/viewer，随工作区级联删除 |
 | `api_keys` | 服务 API Key：`key_hash` 唯一、`prefix`（明文前 8 位）、`scopes` JSONB、创建时 `username`/`role` 快照、`last_used_at`/`revoked_at` |
+| `session_share_links` | 会话只读分享链接：`session_id` 外键级联删除、`created_by`、`token_hash` 唯一（仅哈希，无明文）、`expires_at`/`revoked_at`/`created_at`；索引 `session_id`、`created_by`（revision `f2b3c4d5e6a7`） |
 | `audit_logs`（Agent Runtime 库） | 治理审计：`user_id`、`actor_type`、`action`、`resource_type`/`resource_id`、`detail` JSONB；索引 `created_at`、`user_id` |
 | `audit_logs`（Hub Server 库） | Hub Server 治理审计（模型配置保存/轮换、用户角色变更/删除）；索引 `created_at`、`user_id` |
 | `model_configs.api_key_secondary_cipher` | 模型备用 Key 密文（Fernet，可空），仅用于无停机轮换；运行期默认使用主 Key |
@@ -749,6 +770,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - 上下文压缩：模型 `context_window` 预算 + 旧工具结果清理 + 结构化累计摘要；在下一次模型调用前按阈值
   自动执行，无需用户操作。`GET .../context` 继续返回占用、阈值与 active 摘要；系统不提供手动压缩接口或按钮。
 - 上下文窗口优先取供应商 `/models` 的 `context_window`（兼容 `context_length` 等扩展字段），其次已知模型/供应商预设，最后保守默认值；设置页不再要求手填，只读展示自动值。
+- 会话体验（变更 K）：会话搜索 `GET /api/sessions/search`、导出 `GET /api/agents/<name>/chat/<sid>/export?format=md|json`、只读分享链接 CRUD 与公开 `GET /api/shared/sessions/<token>`；引用来源在消息/`checkpoint`/导出/公开分享中统一暴露为 `citations`，前端支持 `[n]` 标记跳转到来源锚点。详见 [`api-reference.md`](api-reference.md#会话搜索导出与只读分享变更-k) 与 §3.15。
 
 ### 3.13 异步与主动执行（定时任务、Webhook、批量运行）
 

@@ -16,9 +16,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from dataclasses import dataclass, field
 from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .models import AgentEvent
+from .session_text import sanitize_plain_text
 
 CITATIONS_MISSING_WARNING = (
     "\n\n[引用校验] 回答中未检测到与检索来源匹配的引用，相关内容可能未基于检索结果。"
@@ -223,3 +230,142 @@ __all__ = [
     "citation_correction_instruction",
     "extract_citation_sources",
 ]
+
+
+# ---------------------------------------------------------------------------
+# 知识库引用元数据（供消息历史、导出与公开分享渲染/引用跳转）
+# ---------------------------------------------------------------------------
+
+KNOWLEDGE_TOOL_NAME = "search_knowledge"
+MAX_CITATION_CONTENT = 1200
+
+
+def normalize_citations(raw_chunks: Any) -> list[dict[str, Any]]:
+    """把检索片段归一化为 [{index, filename, heading_path, seq, content, score}]。"""
+    if not isinstance(raw_chunks, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for chunk in raw_chunks:
+        if not isinstance(chunk, dict):
+            continue
+        filename = sanitize_plain_text(chunk.get("filename"), max_chars=200).strip()
+        heading_path = sanitize_plain_text(chunk.get("heading_path"), max_chars=300).strip()
+        content = sanitize_plain_text(chunk.get("content"), max_chars=MAX_CITATION_CONTENT).strip()
+        if not filename and not content:
+            continue
+        seq = chunk.get("seq")
+        score = chunk.get("score")
+        item: dict[str, Any] = {
+            "index": len(result) + 1,
+            "filename": filename,
+            "heading_path": heading_path,
+            "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else None,
+            "content": content,
+            "score": (
+                round(float(score), 4)
+                if isinstance(score, (int, float)) and not isinstance(score, bool)
+                else None
+            ),
+        }
+        result.append(item)
+    return result
+
+
+def citations_from_event_payload(payload: Any) -> list[dict[str, Any]]:
+    """从 tool_result 事件 payload 提取知识库引用；非知识工具返回空列表。"""
+    if not isinstance(payload, dict):
+        return []
+    if payload.get("kind") not in (None, "tool_result"):
+        return []
+    if payload.get("tool_name") != KNOWLEDGE_TOOL_NAME:
+        return []
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        return []
+    return normalize_citations(meta.get("chunks"))
+
+
+async def load_citation_batches(
+    session: AsyncSession,
+    session_id: str,
+    *,
+    since: dt.datetime | None = None,
+) -> list[tuple[dt.datetime, list[dict[str, Any]]]]:
+    """按事件顺序返回 (created_at, citations) 批次；``since`` 可限定时间下界。"""
+    conditions = [
+        AgentEvent.session_id == session_id,
+        AgentEvent.kind == "tool_result",
+    ]
+    if since is not None:
+        conditions.append(AgentEvent.created_at >= since)
+    rows = (
+        await session.scalars(select(AgentEvent).where(*conditions).order_by(AgentEvent.id))
+    ).all()
+    batches: list[tuple[dt.datetime, list[dict[str, Any]]]] = []
+    for row in rows:
+        citations = citations_from_event_payload(row.payload)
+        if citations:
+            created = row.created_at or dt.datetime.min.replace(tzinfo=dt.UTC)
+            batches.append((created, citations))
+    return batches
+
+
+def attach_citations(
+    messages: list[dict[str, Any]],
+    batches: list[tuple[dt.datetime, list[dict[str, Any]]]],
+) -> dict[int, list[dict[str, Any]]]:
+    """把引用批次归属到 assistant 消息 id。
+
+    规则：每条工具结果事件归属到时间上不早于它的第一条 assistant 消息；
+    若之后没有 assistant（例如仍在运行或数据被截断），归属到最近的
+    assistant 消息。同一条消息收到多批来源时按出现顺序合并并重新编号，
+    保证前端锚点 id 唯一。
+    """
+    if not messages or not batches:
+        return {}
+    assistants = [
+        row for row in messages if row.get("role") == "assistant" and row.get("id") is not None
+    ]
+    if not assistants:
+        return {}
+    collected: dict[int, list[dict[str, Any]]] = {}
+    for created_at, citations in sorted(batches, key=lambda pair: pair[0]):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=dt.UTC)
+        target = None
+        for row in assistants:
+            row_time = row.get("created_at")
+            if isinstance(row_time, str):
+                try:
+                    row_time = dt.datetime.fromisoformat(row_time)
+                except ValueError:
+                    row_time = None
+            if isinstance(row_time, dt.datetime):
+                if row_time.tzinfo is None:
+                    row_time = row_time.replace(tzinfo=dt.UTC)
+                if row_time >= created_at:
+                    target = row
+                    break
+        if target is None:
+            target = assistants[-1]
+        collected.setdefault(int(target["id"]), []).extend(citations)
+
+    merged: dict[int, list[dict[str, Any]]] = {}
+    for message_id, items in collected.items():
+        seen: set[tuple[str, Any, str]] = set()
+        normalized: list[dict[str, Any]] = []
+        for item in items:
+            key = (
+                str(item.get("filename") or ""),
+                item.get("seq"),
+                str(item.get("content") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            copy = dict(item)
+            copy["index"] = len(normalized) + 1
+            normalized.append(copy)
+        if normalized:
+            merged[message_id] = normalized
+    return merged

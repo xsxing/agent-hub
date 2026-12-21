@@ -177,7 +177,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 ### Agent Runtime
 
-所有接口除 `/health` 与内部指标端点 `/metrics` 外都要求认证：登录用户的 `Authorization: Bearer <access_token>`，或服务 API Key（`Authorization: Bearer ak_...` / `X-API-Key: ak_...`，见下文「服务 API Key」）。
+所有接口除 `/health`、内部指标端点 `/metrics`、公开只读分享 `GET /api/shared/sessions/<token>` 与 Webhook 触发端点（使用独立密钥，见下文）外都要求认证：登录用户的 `Authorization: Bearer <access_token>`，或服务 API Key（`Authorization: Bearer ak_...` / `X-API-Key: ak_...`，见下文「服务 API Key」）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -186,9 +186,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?, require_citations?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；`require_citations` 见「输出安全与引用校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/403/409 语义与同步端点一致（已有会话需 editor+） |
 | GET | `/api/agents/<name>/chat/<sid>` | 成员可读：会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
+| GET | `/api/agents/<name>/chat/<sid>/export?format=md\|json` | viewer+ 可导出只读会话；默认 `md`，非法格式 400 `invalid_format`；返回附件下载（`Content-Disposition: attachment; filename="agent-hub-<agent>-<sid8>.<ext>"`）；Markdown/JSON 含会话元数据、user/assistant 消息、可选 reasoning/结构化输出、当前用户反馈、引用来源与工具事件摘要；文本统一脱敏；`resume` 会话走同一路径 |
+| POST | `/api/agents/<name>/chat/<sid>/share-links` | 仅 editor+：创建只读分享链接 `{expires_in_hours?}`（1..720 整数或 null=永不过期）；响应含一次性明文 `token` 与 `url`（`/shared/<token>`）、`id/session_id/created_by/created_at/expires_at/revoked_at/active`；库中只存 SHA-256 哈希；写入 `session_share_link.created` 审计日志 |
+| GET | `/api/agents/<name>/chat/<sid>/share-links` | viewer+：列出该会话的分享链接（脱敏，不含 `token`/`token_hash`；默认只返回未撤销项，`?include_revoked=true` 含已撤销项；每项带 `active` 与 `expires_at`），按创建时间倒序 |
+| DELETE | `/api/agents/<name>/chat/<sid>/share-links/<id>` | 仅 editor+：撤销分享链接（幂等，置 `revoked_at`）；写入 `session_share_link.revoked` 审计日志；不存在或不属于该会话 404 |
+| GET | `/api/shared/sessions/<token>` | **无鉴权**：公开只读 transcript（会话标题、agent、创建/更新时间、user/assistant 的 `role/content/created_at` 与 assistant 引用来源）；不包含 reasoning、工具消息/参数、审批细节、事件、指标或工作区/用户/消息 id；无效/撤销/过期/父会话删除统一 404 `share_not_found` |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 仅源会话与目标工作区均为 editor+：移动会话到 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 仅 editor+：手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，无访问/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；若该回答前有 `search_knowledge` 检索，还附带 `citations: [{index, filename, heading_path, seq, content, score}]`（无引用时省略）；用户/工具消息不含 feedback/citations |
 | PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对可访问会话中的 assistant 消息操作，否则 404 |
 | DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
@@ -221,7 +226,8 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/admin/observability/tools` | 管理员：按工具的成功/失败次数、失败率与平均耗时（`duration_ms` 缺失时平均耗时为 null） |
 | GET | `/api/admin/usage/timeseries` | 管理员：按 UTC 日期（`interval=day`）与 `group_by=model\|agent\|user` 聚合 token/费用/调用次数 |
 | GET | `/metrics` | Prometheus 文本指标（无鉴权；**仅供内部端口抓取，gateway 显式 404，不可对外暴露**；`AGENT_METRICS_ENABLED=false` 时 404） |
-| GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间与是否可回退 |
+| GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间、是否可回退，以及 `citations`（工具结果为知识库检索时的引用元数据，旧 checkpoint 为空数组） |
+| GET | `/api/sessions/search` | 搜索当前用户可访问的会话（自有 + 共享工作区成员）：`q`（必填，trim 后 1..200 字符，空/超长 400 `invalid_query`）、`workspace_id?`、`agent?`（不存在 400 `invalid_agent`）、`from?`/`to?`（ISO 8601，按 `updated_at` 过滤 `[from, to)`）、`limit`（1..50，默认 20）、`offset`（>=0）；返回 `{items,total,limit,offset,query}`，每项 `{session_id, agent, workspace_id, title, snippet, match_count, updated_at}`；访问范围遵守工作区成员权限，admin 无隐式访问 |
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
 | POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve\|reject, reason?}`，恢复图并返回统一 run 结果 |
@@ -445,6 +451,56 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 - **缓存**：解析快照按 agent 在进程内缓存（默认 TTL 5 秒）；通过管理 API 发布/回滚/实验启停后立即失效对应 agent 缓存。多 worker 部署下其他进程最迟在 TTL 后看到变更；直接改库不会触发其他进程失效。
 - **权限**：`/api/admin/prompts*` 仅管理员（非管理员 403）；`/api/prompts`、`/api/prompts/<agent_name>` 登录用户可读，仅返回元数据（版本号/标签/状态/时间，不含 `system_prompt` 正文）。
 - **Web Console**：管理员菜单新增「提示词版本」页 `/prompts`（`meta.admin`），按 agent 管理草稿/发布/回滚与实验启停。
+
+#### 会话搜索、导出与只读分享（变更 K）
+
+**会话搜索 `GET /api/sessions/search`**
+
+- 认证：登录令牌或服务 API Key（`chat` 作用域，路径前缀 `/api/sessions` 归入 `chat`）。
+- 访问范围：当前用户拥有的工作区 + `workspace_members`（viewer/editor）加入的共享工作区中的会话；admin 不因角色获得隐式访问。非成员会话不会出现在结果或 `total` 中。
+- 参数：`q` 必填（trim 后 1..200 字符；空、全空白、超长返回 400 `invalid_query`）；`workspace_id` 可选（过滤到指定工作区，无访问时结果为空而非 404）；`agent` 可选（已注册 agent 名，否则 400 `invalid_agent`）；`from`/`to` 可选 ISO 8601，按会话 `updated_at` 过滤 `[from, to)`，非法或 `to <= from` 返回 400；`limit` 1..50 默认 20、`offset` >=0（越界由 FastAPI 返回 422）。
+- 匹配：标题（`sessions.title`）或消息内容（`messages.content`）不区分大小写的 `ILIKE`；查询中的 `%`、`_`、`\` 按字面转义，不依赖额外全文索引扩展。
+- 排序：标题命中优先（`title_matched`），其次 `updated_at desc`、`session_id asc`。`total` 是分页前命中总数。
+- 响应：`{"items": [...], "total": n, "limit": 20, "offset": 0, "query": "..."}`；每项：
+  - `session_id` / `agent` / `workspace_id` / `title` / `updated_at`；
+  - `title` 优先已存标题，缺失回退首条 user 消息（压缩空白截断 80 字符）；
+  - `snippet`：首条命中消息中围绕首个命中的上下文（约 60 字符半径、最长 280 字符、纯文本，清理控制/双向/零宽字符并复用 `redact_secrets`）；仅标题命中时取标题；
+  - `match_count`：命中消息条数 + 标题命中（1）。
+- 空查询选择：**返回 400 `invalid_query`**（不返回全量最近会话），避免侧栏误触发大范围扫描。
+
+**会话导出 `GET /api/agents/<name>/chat/<sid>/export`**
+
+- 权限：viewer 及以上（含共享工作区成员）只读导出；无访问/不存在/agent kind 不匹配 404；`resume` 会话使用同一路径（`agent_name=resume`）。
+- `format` 取 `md`（默认）或 `json`，其他值 400 `invalid_format`。响应为附件下载，`Content-Disposition: attachment; filename="agent-hub-<agent>-<sid8>.<md|json>"`（文件名仅安全 ASCII 字符）。
+- Markdown：标题、会话元数据、user/assistant 消息正文、可选「思考过程」、可选结构化输出、当前用户反馈、参考来源、工具与事件摘要。
+- JSON：`{"session": {session_id, agent, workspace_id, title, created_at, updated_at}, "exported_at", "messages": [...], "events": [...]}`。`messages` 仅含 user/assistant；assistant 可带 `reasoning`、`structured_output`、`feedback`（仅当前用户视角）、`citations`。`events` 汇总 `tool_call` / `tool_result` / `approval_requested` / `approval_resolved` / `error` / `handoff` 与工具消息摘要（工具参数/结果截断为脱敏摘要）。
+- 脱敏：消息、思考、反馈备注、结构化输出和事件摘要统一复用 `redact_secrets`（Bearer/Authorization、`sk-...`、键值对密钥、中文“密码/令牌”等）；不包含审批令牌或运行内部加密字段。
+
+**只读分享链接**
+
+- 数据表 `session_share_links`（Alembic revision `f2b3c4d5e6a7`，基于 `e1f2a3b4c5d6`）：`id` 自增、`session_id` 外键 `sessions.session_id ON DELETE CASCADE`、`created_by`、`token_hash` 唯一、`expires_at`/`revoked_at` 可空、`created_at`。令牌为 `secrets.token_urlsafe(32)`，库中仅存 SHA-256 哈希。
+- 创建 `POST .../share-links`：需要 editor 及以上（owner 含在内）；body `{"expires_in_hours"?: 1..720 | null}`（非法 400 `invalid_request`，省略/null 表示永不过期）。响应返回**一次性**明文 `token` 与 `url`（`/shared/<token>`），以及 `id/session_id/created_by/created_at/expires_at/revoked_at/active`。列表与后续接口只返回脱敏视图，不返回明文或哈希。
+- 列表 `GET .../share-links`：viewer+ 可读，按 `created_at desc, id desc` 排序；默认仅返回未撤销链接，`?include_revoked=true` 额外返回已撤销记录；两种视图都只返回脱敏字段与 `active` 状态（已过期链接 `active=false`）。
+- 撤销 `DELETE .../share-links/<id>`：editor+；幂等设置 `revoked_at`；不存在或不属于该会话 404。
+- 公开访问 `GET /api/shared/sessions/<token>`：**无鉴权**，按令牌哈希查找并 `hmac.compare_digest` 校验；有效时返回：
+  ```json
+  {
+    "session": {"title": "...", "agent": "chat", "created_at": "...", "updated_at": "..."},
+    "title": "...",
+    "agent": "chat",
+    "created_at": "...",
+    "updated_at": "...",
+    "expires_at": null,
+    "messages": [
+      {"role": "user", "content": "...", "created_at": "..."},
+      {"role": "assistant", "content": "...", "created_at": "...",
+       "citations": [{"index": 1, "filename": "...", "heading_path": "...", "seq": 1, "content": "...", "score": 0.9}]}
+    ]
+  }
+  ```
+  顶层 `title`/`agent`/`created_at`/`updated_at` 与 `session` 内字段一致，便于调用方直接读取。
+  无效、已撤销、已过期或父会话已删除统一返回 404 `share_not_found`（不区分原因）。
+- 隐私与权限口径：公开 transcript **只包含 user/assistant 的 `role/content/created_at` 与引用来源**；不包含 reasoning、工具消息、工具参数、审批细节、事件、指标、技能/图片附件元数据、工作区/用户/消息 id；正文与标题清理危险控制字符并复用 `redact_secrets`。链接是**持有者能力（bearer capability）**：创建时校验 editor+，之后工作区成员变化不会自动吊销已有链接，只能通过撤销、过期或删除会话（FK 级联）失效；创建/撤销需要登录用户或具备 `chat` 作用域的 API Key。
 
 #### 异步与主动执行（定时任务、Webhook、批量运行）
 

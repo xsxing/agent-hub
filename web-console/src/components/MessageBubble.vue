@@ -9,6 +9,7 @@ import UserMessageText from "./UserMessageText.vue";
 import UserImageAttachments from "./UserImageAttachments.vue";
 import LoadedSkills from "./LoadedSkills.vue";
 import MessageFeedback from "./MessageFeedback.vue";
+import CitationSources from "./CitationSources.vue";
 
 const props = defineProps({
   role: { type: String, required: true }, // "user" | "assistant"
@@ -29,6 +30,9 @@ const props = defineProps({
   sessionId: { type: String, default: "" },
   messageId: { type: [Number, String], default: null },
   feedback: { type: Object, default: null },
+  // 知识库引用来源元数据；与 citationKey 一起生成唯一锚点 id。
+  citations: { type: Array, default: () => [] },
+  citationKey: { type: String, default: "" },
 });
 
 const emit = defineEmits(["open-file", "feedback-updated"]);
@@ -36,6 +40,11 @@ const emit = defineEmits(["open-file", "feedback-updated"]);
 const isUser = computed(() => props.role === "user");
 const hasContent = computed(
   () => typeof props.content === "string" && props.content.trim() !== ""
+);
+const resolvedCitationKey = computed(
+  () =>
+    props.citationKey ||
+    (props.messageId != null ? `msg-${props.messageId}` : "assistant")
 );
 </script>
 
@@ -66,7 +75,18 @@ const hasContent = computed(
         :workspace-id="workspaceId"
       />
       <!-- assistant：Markdown（可信图片签名 + marked + DOMPurify 消毒） -->
-      <MarkdownView v-if="!isUser" :text="content" :workspace-id="workspaceId" />
+      <MarkdownView
+        v-if="!isUser"
+        :text="content"
+        :workspace-id="workspaceId"
+        :citations="citations"
+        :citation-key="resolvedCitationKey"
+      />
+      <CitationSources
+        v-if="!isUser"
+        :citations="citations"
+        :citation-key="resolvedCitationKey"
+      />
       <MessageFeedback
         v-if="!isUser && messageId != null && !streaming && agent && sessionId"
         :agent="agent"

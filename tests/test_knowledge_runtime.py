@@ -619,3 +619,82 @@ async def test_chat_knowledge_tool_call_returns_citations(
     assert tool_result["tool_name"] == "search_knowledge"
     assert tool_result["meta"]["chunks"]
     assert tool_result["meta"]["chunks"][0]["filename"] == "refund.md"
+
+
+async def test_citations_exposed_on_messages_checkpoints_export_and_share(
+    agent_client, agent_gateway, keyword_embedding, token
+):
+    """知识库检索来源：消息/checkpoint/导出/公开分享都带最小结构化引用元数据。"""
+    kb = await create_kb(agent_client, token)
+    await upload(agent_client, token, kb["id"])
+    agent_gateway.script.append(
+        (
+            "",
+            [
+                {
+                    "name": "search_knowledge",
+                    "arguments": {"query": "退款"},
+                    "id": "call-cite-1",
+                }
+            ],
+        )
+    )
+    agent_gateway.script.append(("根据退款政策，商品完好可退 [1]。", []))
+    response = await agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "退款政策是什么？", "kb_ids": [kb["id"]]},
+        headers=auth(token),
+    )
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+
+    # 1. 消息接口：assistant 消息附带来源；user 消息不附带
+    messages = (
+        await agent_client.get(
+            f"/api/agents/general/chat/{session_id}/messages", headers=auth(token)
+        )
+    ).json()
+    assert [row["role"] for row in messages] == ["user", "assistant"]
+    assert "citations" not in messages[0]
+    citations = messages[1]["citations"]
+    assert citations
+    assert citations[0]["index"] == 1
+    assert citations[0]["filename"] == "refund.md"
+    assert "退款" in citations[0]["content"]
+    assert "score" in citations[0]
+
+    # 2. checkpoint 列表：工具结果步骤带同一组引用（带稳定锚点所需的 index）
+    checkpoints = (
+        await agent_client.get(
+            f"/api/agents/general/chat/{session_id}/checkpoints", headers=auth(token)
+        )
+    ).json()
+    tool_cp = next(cp for cp in checkpoints if cp["stage"] == "tool_result")
+    assert tool_cp["citations"][0]["filename"] == "refund.md"
+    assert tool_cp["citations"][0]["index"] == 1
+
+    # 3. 导出 Markdown 包含来源小节
+    exported = await agent_client.get(
+        f"/api/agents/general/chat/{session_id}/export",
+        params={"format": "md"},
+        headers=auth(token),
+    )
+    assert exported.status_code == 200, exported.text
+    assert "参考来源" in exported.text
+    assert "refund.md" in exported.text
+    assert "[1]" in exported.text
+
+    # 4. 公开分享 transcript 附带同一来源并保留内容
+    created = await agent_client.post(
+        f"/api/agents/general/chat/{session_id}/share-links",
+        json={},
+        headers=auth(token),
+    )
+    assert created.status_code == 200, created.text
+    token_value = created.json()["token"]
+    public = await agent_client.get(f"/api/shared/sessions/{token_value}")
+    assert public.status_code == 200, public.text
+    transcript = public.json()
+    assistant = next(row for row in transcript["messages"] if row["role"] == "assistant")
+    assert assistant["citations"][0]["filename"] == "refund.md"
+    assert "[1]" in assistant["content"]

@@ -1071,6 +1071,8 @@ onMounted(() => {
             :session-id="sessionId"
             :message-id="m.id"
             :feedback="m.feedback"
+            :citations="m.citations"
+            :citation-key="m.id != null ? 'msg-' + m.id : 'msg-' + i"
             @open-file="openFile"
             @feedback-updated="applyFeedback(m.id, $event)"
           />

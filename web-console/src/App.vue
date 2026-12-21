@@ -12,7 +12,10 @@ const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 
-const showBar = computed(() => route.path !== "/login");
+// 登录页与公开分享页不渲染登录态顶栏（分享页自带只读页头）。
+const showBar = computed(
+  () => route.path !== "/login" && route.meta?.public !== true
+);
 const username = computed(() => (auth.user && auth.user.username) || "");
 const isAdmin = computed(() => (auth.user && auth.user.role) === "admin");
 const userInitial = computed(() =>

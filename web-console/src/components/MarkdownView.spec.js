@@ -3,7 +3,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 
 vi.mock("../api/assets", () => ({ signAssetRefs: vi.fn() }));
 vi.mock("../stores/auth", () => ({
-  useAuthStore: () => ({ user: { id: 7 } }),
+  useAuthStore: () => ({ user: { id: 7 }, accessToken: "test-token" }),
 }));
 
 import { signAssetRefs } from "../api/assets";
@@ -83,5 +83,31 @@ describe("MarkdownView", () => {
 
     expect(signAssetRefs).toHaveBeenCalledWith(undefined, ["asset://spec-asset"]);
     expect(wrapper.find("img").exists()).toBe(false);
+  });
+
+  it("turns citation markers into anchor links and updates when citations change", async () => {
+    const wrapper = mount(MarkdownView, {
+      props: {
+        text: "答案 [1] 与 `[1]`",
+        citations: [{ index: 1, filename: "a.md", content: "A" }],
+        citationKey: "msg-3",
+      },
+    });
+    await flushPromises();
+    await flushPromises();
+
+    const link = wrapper.find("a.citation-link");
+    expect(link.exists()).toBe(true);
+    expect(link.attributes("href")).toBe("#citation-msg-3-1");
+    expect(link.text()).toBe("[1]");
+    expect(wrapper.find("code").text()).toBe("[1]");
+
+    await wrapper.setProps({
+      citations: [{ index: 2, filename: "b.md", content: "B" }],
+    });
+    await flushPromises();
+    await flushPromises();
+    expect(wrapper.find("a.citation-link").exists()).toBe(false);
+    expect(wrapper.text()).toContain("[1]");
   });
 });

@@ -122,6 +122,14 @@ uv run python scripts/cleanup_agent_data.py
 
 > compose 的工作区在命名卷 `agent-runtime-workspaces` 内；脚本默认清理 `AGENT_WORKSPACE_ROOT` 指向的宿主机目录。要清理容器卷内工作区，需把 `AGENT_WORKSPACE_ROOT` 指向可访问的宿主机路径，或在容器内运行同一脚本。
 
+### 会话搜索、导出与只读分享（变更 K）
+
+- **迁移**：Agent Runtime 新迁移 revision `f2b3c4d5e6a7`（`add session_share_links`，基于 `e1f2a3b4c5d6`）创建 `session_share_links` 表；已有部署需执行 `uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head`（或 compose 的迁移服务）后再启动新代码。
+- **分享链接语义**：令牌为 `secrets.token_urlsafe(32)`，数据库只存 SHA-256 哈希；明文仅在创建响应返回一次。链接是**持有者能力**：创建时校验 editor+，之后工作区成员变更不会自动吊销，需要显式 `DELETE .../share-links/<id>`、等待过期或删除父会话（外键级联删除）。请把链接视为敏感凭据，不要发到不受控渠道。
+- **过期与清理**：已过期但未撤销的链接行仍保留在表中供审计/列表查看；公开访问统一 404。清理过期会话/会话级联删除时，关联分享链接由 `ON DELETE CASCADE` 一并删除；`scripts/cleanup_agent_data.py` 删除过期会话时同样生效。
+- **公开入口**：`GET /api/shared/sessions/<token>` 无鉴权，经 gateway `/api` 前缀直达 Agent Runtime；gateway/nginx 无需额外配置。公开页路由 `/shared/:token` 由前端静态资源提供（SPA fallback），不显示登录态顶栏。
+- **导出**：仅 viewer+ 可调用；生成内容在服务端完成脱敏（不含审批令牌/内部字段），响应为附件下载。搜索/导出/分享不需要新增环境变量。
+
 ## 管理员配置（/settings、/prompts、/users）
 
 顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「提示词版本」「观测与成本」「用户管理」「记忆」「退出登录」，普通用户看不到管理项，非管理员访问由路由守卫送回 `/agents/chat`。
@@ -514,6 +522,8 @@ docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
 - 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**，由 `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制；chat/resume 也可按配置启用。开启后不再在 agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的隔离容器内执行：`--network none`（无网络）、只读根文件系统 + tmpfs、非 root、cap-drop、no-new-privileges，并限制 pids/内存/CPU/超时/输出；容器只挂当前工作区目录，不能访问其他工作区或宿主文件系统。仍需注意：`sandbox` 服务挂载 `/var/run/docker.sock`（高权限），且这是单机 Docker 容器隔离，不是 VM/Firecracker 级多租户隔离；生产启用前应完成网络/文件系统/资源隔离的安全验证。关闭时 sandbox 不创建任何工作区容器。
 - 工作区文件浏览（列表/上传/下载/删除）不依赖工作区工具开关；开关关闭时 agent 只是没有 Terminal/FileEditor/Glob/Grep，用户仍可在侧栏管理工作区文件。
 - `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS` 定期运行 `scripts/cleanup_agent_data.py`；清理不会删除仍存在的用户工作区目录。
+- 会话分享链接是持有者能力且明文仅在创建时返回一次；工作区成员权限变化不会自动吊销已创建链接，需由 editor+ 手动撤销或等待过期。搜索使用数据库 `ILIKE`（无全文索引扩展），超大历史量下按标题/内容模糊匹配性能有限；引用编号在单轮多次 `search_knowledge` 合并时按出现顺序重新编号，跳转以最终来源列表为准。
+- 会话导出包含当前用户视角的反馈与当前会话事件摘要；导出文本复用 `redact_secrets`，但无法保证识别所有自定义敏感格式，分享/导出前请自行确认内容。
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。
 - 聊天消息与简历正文会发送到 DeepSeek 的第三方 API（`https://api.deepseek.com`），由此产生的内容与费用自担；不要在对话里粘贴敏感个人信息，或自行换成内网模型（替换点在 `agent-runtime/agent_runtime/deepseek.py`）。
 - 图片仅支持受信任引用：工作区图片用 `![说明](workspace:/相对路径)`、作品图用 `![说明](asset://<id>)`，由前端解析为短期签名 URL；外部图片 URL、data URI、表单、样式等标签仍会被前端移除（DOMPurify FORBID_TAGS），简历正文以纯文本排版展示。简历图片通过预览中的插入点上传并写成 `asset://` 引用，保存后进入 Markdown 正文。

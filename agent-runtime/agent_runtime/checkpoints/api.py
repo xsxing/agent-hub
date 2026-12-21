@@ -54,6 +54,7 @@ class RestoreBody(BaseModel):
 
 def _public(row: dict) -> dict:
     state = row.get("state") or {}
+    citations = state.get("citations")
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -61,6 +62,7 @@ def _public(row: dict) -> dict:
         "stage": state.get("stage"),
         "trust": state.get("trust"),
         "source": state.get("source"),
+        "citations": citations if isinstance(citations, list) else [],
         "created_at": row["created_at"],
         "message_id": row["message_id"],
         "event_id": row["event_id"],

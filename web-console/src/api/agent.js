@@ -1,5 +1,5 @@
 // 后端 API 封装：会话与简历接口（路径相对同源，dev 走 vite 代理，部署走 nginx）
-import { ApiError, extractError, request } from "../api";
+import { ApiError, extractError, request, requestBlob } from "../api";
 import { useAuthStore } from "../stores/auth";
 import { SseParser } from "../sse";
 
@@ -435,4 +435,71 @@ export function renameSession(agent, sessionId, title) {
     method: "PATCH",
     body: { title },
   });
+}
+
+// —— 变更 K：会话搜索、导出、只读分享链接 ——
+
+function enc(value) {
+  return encodeURIComponent(value === null || value === undefined ? "" : String(value));
+}
+
+/** GET /api/sessions/search → {items, total, limit, offset, query} */
+export function searchSessions(params = {}) {
+  const query = new URLSearchParams();
+  const text = typeof params.q === "string" ? params.q : "";
+  if (text.trim()) query.set("q", text);
+  const workspaceId = params.workspace_id ?? params.workspaceId;
+  if (typeof workspaceId === "string" && workspaceId) {
+    query.set("workspace_id", workspaceId);
+  }
+  if (typeof params.agent === "string" && params.agent) {
+    query.set("agent", params.agent);
+  }
+  for (const key of ["from", "to"]) {
+    if (typeof params[key] === "string" && params[key]) query.set(key, params[key]);
+  }
+  if (Number.isInteger(params.limit)) query.set("limit", String(params.limit));
+  if (Number.isInteger(params.offset)) query.set("offset", String(params.offset));
+  const suffix = query.toString();
+  return request(`/api/sessions/search${suffix ? `?${suffix}` : ""}`);
+}
+
+/** GET .../export?format=md|json → {blob, filename}（附件下载） */
+export function exportSession(agent, sessionId, format = "md") {
+  return requestBlob(
+    `/api/agents/${enc(agent)}/chat/${enc(sessionId)}/export?format=${enc(format)}`
+  );
+}
+
+/** POST .../share-links body `{expires_in_hours?}` → 含一次性明文 token 与 url */
+export function createShareLink(agent, sessionId, expiresInHours = null) {
+  const body = {};
+  if (expiresInHours !== null && expiresInHours !== undefined) {
+    body.expires_in_hours = expiresInHours;
+  }
+  return request(
+    `/api/agents/${enc(agent)}/chat/${enc(sessionId)}/share-links`,
+    { method: "POST", body }
+  );
+}
+
+/** GET .../share-links → 脱敏列表（不含 token / hash）；默认仅未撤销 */
+export function listShareLinks(agent, sessionId, { includeRevoked = false } = {}) {
+  const query = includeRevoked ? "?include_revoked=true" : "";
+  return request(
+    `/api/agents/${enc(agent)}/chat/${enc(sessionId)}/share-links${query}`
+  );
+}
+
+/** DELETE .../share-links/<id> → 已撤销的脱敏链接 */
+export function revokeShareLink(agent, sessionId, linkId) {
+  return request(
+    `/api/agents/${enc(agent)}/chat/${enc(sessionId)}/share-links/${enc(linkId)}`,
+    { method: "DELETE" }
+  );
+}
+
+/** GET /api/shared/sessions/<token> → 公开只读 transcript（无需鉴权） */
+export function getSharedSession(token) {
+  return request(`/api/shared/sessions/${enc(token)}`, { auth: false });
 }

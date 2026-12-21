@@ -36,6 +36,12 @@ vi.mock("../api/agent", () => ({
   listCheckpoints: vi.fn(),
   restoreCheckpoint: vi.fn(),
   renameSession: vi.fn(),
+  searchSessions: vi.fn(),
+  exportSession: vi.fn(),
+  createShareLink: vi.fn(),
+  listShareLinks: vi.fn(),
+  revokeShareLink: vi.fn(),
+  getSharedSession: vi.fn(),
 }));
 
 vi.mock("../api/workspaces", () => ({
