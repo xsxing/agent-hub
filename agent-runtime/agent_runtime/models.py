@@ -5,6 +5,7 @@
 """
 
 import datetime as dt
+from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    Numeric,
     Text,
     UniqueConstraint,
     func,
@@ -358,4 +360,85 @@ class SessionSummary(Base):
             postgresql_where=text("active"),
         ),
         Index("ix_session_summaries_session_version", "session_id", "version"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 用量账本、配额与价格（变更 A）
+# ---------------------------------------------------------------------------
+
+
+class LlmUsage(Base):
+    """一次运行中按模型聚合的模型用量；用于配额统计与成本看板。"""
+
+    __tablename__ = "llm_usage"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    workspace_id: Mapped[str] = mapped_column(Text, nullable=False)
+    session_id: Mapped[str] = mapped_column(Text, nullable=False)
+    run_id: Mapped[str] = mapped_column(Text, nullable=False)
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    completion_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(14, 6), nullable=False, server_default=text("0")
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_llm_usage_user_created", "user_id", "created_at"),
+        Index("ix_llm_usage_workspace_created", "workspace_id", "created_at"),
+        Index("ix_llm_usage_run_id", "run_id"),
+    )
+
+
+class UsageQuota(Base):
+    """用户级用量配额；user_id 为 NULL 表示全局默认。"""
+
+    __tablename__ = "usage_quotas"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    period: Mapped[str] = mapped_column(Text, nullable=False)
+    token_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cost_limit_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "period", name="uq_usage_quotas_user_period"),
+        Index(
+            "uq_usage_quotas_global_period",
+            "period",
+            unique=True,
+            postgresql_where=text("user_id IS NULL"),
+        ),
+    )
+
+
+class LlmPrice(Base):
+    """按 (provider, model) 配置的模型单价（每百万 token，美元）。"""
+
+    __tablename__ = "llm_prices"
+
+    provider: Mapped[str] = mapped_column(Text, primary_key=True)
+    model: Mapped[str] = mapped_column(Text, primary_key=True)
+    input_per_1m: Mapped[Decimal] = mapped_column(
+        Numeric(14, 6), nullable=False, server_default=text("0")
+    )
+    output_per_1m: Mapped[Decimal] = mapped_column(
+        Numeric(14, 6), nullable=False, server_default=text("0")
+    )
+    cache_hit_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
