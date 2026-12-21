@@ -35,6 +35,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
+from ..citations import (
+    CITATIONS_MISSING_WARNING,
+    CitationCheckResult,
+    CitationSource,
+    check_citations,
+    citation_correction_instruction,
+    extract_citation_sources,
+)
+from ..context.summary import redact_secrets
 from ..context.tokens import content_to_text
 from ..observability import (
     record_llm_call,
@@ -44,6 +53,13 @@ from ..observability import (
     record_tool_call,
     span,
 )
+from ..output_safety import (
+    OutputSafetyConfig,
+    build_streaming_redactor,
+    process_output,
+    redact_data,
+    redact_output,
+)
 from ..sink_policy import evaluate_sink
 from .llm import LLMConfig, LLMGateway
 from .llm_adapter import LLMGatewayChatModel, build_llm_gateway_model, message_text
@@ -51,10 +67,13 @@ from .models import (
     AgentResult,
     AgentSpec,
     AssistantMessageEvent,
+    CitationsMissingEvent,
     ErrorEvent,
     Event,
     FinishEvent,
     Observation,
+    OutputBlockedEvent,
+    OutputRedactedEvent,
     ToolCallEvent,
     ToolResultEvent,
     Usage,
@@ -134,6 +153,13 @@ class AgentGraphState(TypedDict, total=False):
     structured_output_error: str | None
     structured_retry_count: int
     structured_retry_pending: bool
+    # 引用校验：本轮工具返回的来源、是否已重试与校验元数据。
+    citation_sources: list[dict[str, Any]]
+    citation_retry_count: int
+    citation_retry_pending: bool
+    citations: dict[str, Any] | None
+    # 输出安全元数据（拦截/脱敏/降级）。
+    output_safety: dict[str, Any]
 
 
 class AgentInterrupted(Exception):
@@ -192,6 +218,7 @@ class _GraphRuntime:
     # 运行开始时计算的稳定前缀摘要（工具 + 静态 system + 模型/供应商），
     # 供应用层与上一次运行比较，识别缓存重置原因。
     prefix_signature: str | None = None
+    output_config: OutputSafetyConfig | None = None
 
 
 def build_messages(
@@ -641,6 +668,11 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "structured_output_error": None,
         "structured_retry_count": 0,
         "structured_retry_pending": False,
+        "citation_sources": [],
+        "citation_retry_count": 0,
+        "citation_retry_pending": False,
+        "citations": None,
+        "output_safety": {},
     }
 
 
@@ -651,6 +683,214 @@ def _structured_retry_removals(run_id: str, count: int) -> list[RemoveMessage]:
         removals.append(RemoveMessage(id=f"structured-retry-assistant:{run_id}:{index}"))
         removals.append(RemoveMessage(id=f"structured-retry:{run_id}:{index}"))
     return removals
+
+
+def _citation_retry_removals(run_id: str, count: int) -> list[RemoveMessage]:
+    """构造需从图状态移除的引用重试尝试与纠正指令。"""
+    removals: list[RemoveMessage] = []
+    for index in range(1, max(0, count) + 1):
+        removals.append(RemoveMessage(id=f"citation-retry-assistant:{run_id}:{index}"))
+        removals.append(RemoveMessage(id=f"citation-retry:{run_id}:{index}"))
+    return removals
+
+
+def _output_config(runtime: _GraphRuntime) -> OutputSafetyConfig:
+    if runtime.output_config is not None:
+        return runtime.output_config
+    return OutputSafetyConfig.from_settings(runtime.ctx.settings)
+
+
+def _citation_source_dict(source: CitationSource) -> dict[str, Any]:
+    return {
+        "tool": source.tool,
+        "index": source.index,
+        "label": source.label,
+        "filename": source.filename,
+        "title": source.title,
+        "url": source.url,
+    }
+
+
+def _citation_sources_from_state(state: AgentGraphState) -> list[CitationSource]:
+    sources: list[CitationSource] = []
+    for item in state.get("citation_sources") or []:
+        if not isinstance(item, dict):
+            continue
+        sources.append(
+            CitationSource(
+                tool=str(item.get("tool") or ""),
+                index=item.get("index") if isinstance(item.get("index"), int) else None,
+                label=str(item.get("label") or ""),
+                filename=item.get("filename") if isinstance(item.get("filename"), str) else None,
+                title=item.get("title") if isinstance(item.get("title"), str) else None,
+                url=item.get("url") if isinstance(item.get("url"), str) else None,
+            )
+        )
+    return sources
+
+
+def _citation_mode(runtime: _GraphRuntime) -> str:
+    mode = str(getattr(runtime.ctx.settings, "citation_mode", "warn") or "warn").lower()
+    return mode if mode in ("off", "warn", "strict") else "warn"
+
+
+def _citation_required(runtime: _GraphRuntime, sources: list[CitationSource]) -> bool:
+    extra = runtime.ctx.extra or {}
+    override = extra.get("require_citations")
+    if override is not None:
+        return bool(override)
+    if runtime.agent.require_citations:
+        return True
+    if bool(getattr(runtime.ctx.settings, "citation_require_for_tools", True)) and sources:
+        return True
+    return False
+
+
+def _redact_observation(runtime: _GraphRuntime, observation: Observation) -> Observation:
+    """可选：工具观察在进入模型上下文前脱敏（默认关闭）。"""
+    config = _output_config(runtime)
+    if not (config.enabled and config.redaction_enabled and config.redact_tool_observations):
+        return observation
+    if not observation.text and not observation.meta and observation.data is None:
+        return observation
+    redacted_text = redact_output(observation.text, config.redaction_categories)
+    redacted_meta = (
+        redact_data(observation.meta, config.redaction_categories)
+        if observation.meta
+        else observation.meta
+    )
+    redacted_data = (
+        redact_data(observation.data, config.redaction_categories)
+        if observation.data is not None
+        else observation.data
+    )
+    if (
+        not redacted_text.changed
+        and redacted_meta == observation.meta
+        and redacted_data == observation.data
+    ):
+        return observation
+    update: dict[str, Any] = {
+        "text": redacted_text.text,
+        "data": redacted_data,
+    }
+    if isinstance(redacted_meta, dict):
+        update["meta"] = redacted_meta
+    return observation.model_copy(update=update)
+
+
+async def _emit_assistant_message(
+    runtime: _GraphRuntime,
+    content: str,
+    reasoning: str,
+) -> None:
+    await _emit(
+        runtime,
+        AssistantMessageEvent(
+            session_id=runtime.ctx.session_id,
+            run_id=runtime.run_id,
+            agent=runtime.agent.name,
+            parent_run_id=runtime.parent_run_id,
+            content=content,
+            reasoning=_redacted_event_reasoning(runtime, reasoning),
+        ),
+    )
+
+
+def _redacted_event_reasoning(runtime: _GraphRuntime, reasoning: str) -> str:
+    """事件里的思考内容先按旧凭据规则脱敏，再补 PII 脱敏。"""
+    if not reasoning:
+        return ""
+    text = redact_secrets(reasoning)
+    config = _output_config(runtime)
+    if config.enabled and config.redaction_enabled:
+        text = redact_output(text, config.redaction_categories).text
+    return text
+
+
+async def _sanitize_output(
+    runtime: _GraphRuntime,
+    text: str,
+) -> tuple[str, dict[str, Any], list[Event]]:
+    """对最终回复执行输出安全流水线，并构造对应事件（不写入事件流）。"""
+    config = _output_config(runtime)
+    if not config.enabled or not text:
+        return text, {}, []
+    result = await process_output(
+        text,
+        config,
+        context={
+            "session_id": runtime.ctx.session_id,
+            "run_id": runtime.run_id,
+            "agent": runtime.agent.name,
+            "user_id": runtime.ctx.user_id,
+        },
+    )
+    events: list[Event] = []
+    if result.blocked:
+        events.append(
+            OutputBlockedEvent(
+                session_id=runtime.ctx.session_id,
+                run_id=runtime.run_id,
+                agent=runtime.agent.name,
+                parent_run_id=runtime.parent_run_id,
+                action=result.action,
+                reasons=list(result.reasons),
+                categories=list(result.categories),
+            )
+        )
+    elif result.redacted:
+        events.append(
+            OutputRedactedEvent(
+                session_id=runtime.ctx.session_id,
+                run_id=runtime.run_id,
+                agent=runtime.agent.name,
+                parent_run_id=runtime.parent_run_id,
+                categories=list(result.categories),
+                count=len(result.categories),
+            )
+        )
+    return result.reply, dict(result.metadata), events
+
+
+async def _emit_events(runtime: _GraphRuntime, events: Iterable[Event]) -> None:
+    for event in events:
+        await _emit(runtime, event)
+
+
+def _citation_missing_event(
+    runtime: _GraphRuntime,
+    result: CitationCheckResult,
+    *,
+    retried: bool,
+) -> CitationsMissingEvent:
+    return CitationsMissingEvent(
+        session_id=runtime.ctx.session_id,
+        run_id=runtime.run_id,
+        agent=runtime.agent.name,
+        parent_run_id=runtime.parent_run_id,
+        required=result.required,
+        ok=result.ok,
+        missing=list(result.missing),
+        cited=list(result.cited),
+        sources=len(result.sources),
+        retried=retried,
+    )
+
+
+def _with_citation_retried(
+    result: CitationCheckResult,
+    *,
+    retried: bool,
+) -> CitationCheckResult:
+    return CitationCheckResult(
+        required=result.required,
+        ok=result.ok,
+        missing=list(result.missing),
+        cited=list(result.cited),
+        sources=list(result.sources),
+        retried=retried,
+    )
 
 
 def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
@@ -689,6 +929,11 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         provider = runtime.config.provider
         requested_model = runtime.config.model
         call_started = time.monotonic()
+        stream_redactor = (
+            build_streaming_redactor(_output_config(runtime))
+            if runtime.token_sink is not None
+            else None
+        )
         with span(
             "llm.call",
             provider=provider,
@@ -706,8 +951,19 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     async for chunk in runtime.model.astream(messages):
                         text = message_text(chunk)
                         if text:
-                            await _maybe_await(runtime.token_sink(text, runtime.agent.name))
+                            if stream_redactor is not None:
+                                cleaned = stream_redactor.feed(text)
+                                if cleaned:
+                                    await _maybe_await(
+                                        runtime.token_sink(cleaned, runtime.agent.name)
+                                    )
+                            else:
+                                await _maybe_await(runtime.token_sink(text, runtime.agent.name))
                         accumulated = chunk if accumulated is None else accumulated + chunk
+                    if stream_redactor is not None:
+                        tail = stream_redactor.flush()
+                        if tail:
+                            await _maybe_await(runtime.token_sink(tail, runtime.agent.name))
                     if accumulated is None:
                         message = AIMessage(content="")
                     else:
@@ -807,32 +1063,27 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         last_text = content or state.get("last_text", "")
         # 思考内容与正文严格分离：只累计模型元数据中的 reasoning，不混入 reply。
         reasoning = _append_reasoning(state.get("reasoning") or "", _message_reasoning(message))
-        await _emit(
-            runtime,
-            AssistantMessageEvent(
-                session_id=runtime.ctx.session_id,
-                run_id=runtime.run_id,
-                agent=runtime.agent.name,
-                parent_run_id=runtime.parent_run_id,
-                content=content,
-                reasoning=reasoning,
-            ),
-        )
         updates: dict[str, Any] = {
             "messages": [message],
             "metrics": metrics,
             "last_text": last_text,
             "reasoning": reasoning,
             "structured_retry_pending": False,
+            "citation_retry_pending": False,
         }
+        output_cfg = _output_config(runtime)
         # 流式运行期间客户端断开时，取消标记可能在本次模型调用进行中写入；
         # 模型返回后立刻收尾，避免继续执行工具或再发起后续模型调用。
         if await _is_cancelled(runtime):
+            final_reply, safety_meta, safety_events = await _sanitize_output(runtime, last_text)
+            await _emit_assistant_message(runtime, final_reply, reasoning)
+            await _emit_events(runtime, safety_events)
             updates.update(
                 cancel_requested=True,
                 pending_tool_calls=[],
-                reply=last_text,
+                reply=final_reply,
                 stop_reason="cancelled",
+                output_safety=safety_meta,
             )
             return updates
         usage = (message.response_metadata or {}).get("gateway_usage") or {}
@@ -841,24 +1092,100 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             updates["last_prompt_tokens"] = response_prompt_tokens
             updates["context_tokens"] = response_prompt_tokens
         tool_calls = _assistant_tool_calls(message)
+        if tool_calls:
+            event_content = content
+            if output_cfg.enabled and output_cfg.redaction_enabled and content:
+                event_content = redact_output(content, output_cfg.redaction_categories).text
+            await _emit_assistant_message(runtime, event_content, reasoning)
+            if state.get("phase") == "final":
+                final_reply, safety_meta, safety_events = await _sanitize_output(
+                    runtime, LOOP_CAP_TEXT
+                )
+                await _emit_events(runtime, safety_events)
+                updates.update(
+                    reply=final_reply,
+                    stop_reason="loop_cap",
+                    pending_tool_calls=[],
+                    output_safety=safety_meta,
+                )
+                return updates
+            iterations = int(state.get("loop_iterations") or 0) + 1
+            updates.update(pending_tool_calls=tool_calls, loop_iterations=iterations)
+            return updates
         if not tool_calls:
             schema = runtime.agent.response_schema
             if schema is not None:
                 validation = validate_structured_output(content, schema)
                 retry_count = int(state.get("structured_retry_count") or 0)
                 if validation.valid:
-                    removals = _structured_retry_removals(runtime.run_id, retry_count)
-                    updates.update(
-                        messages=[*removals, message],
-                        reply=content,
-                        stop_reason="completed",
-                        pending_tool_calls=[],
-                        structured_output=validation.data,
-                        structured_output_error=None,
-                        structured_retry_pending=False,
+                    final_reply, safety_meta, safety_events = await _sanitize_output(
+                        runtime, content
                     )
+                    if safety_meta.get("blocked"):
+                        structured_value: Any | None = None
+                    elif safety_meta.get("action") == "redact":
+                        try:
+                            structured_value = json.loads(final_reply)
+                        except Exception:  # noqa: BLE001 - 回退为递归脱敏
+                            structured_value = redact_data(
+                                validation.data,
+                                output_cfg.redaction_categories
+                                if output_cfg.enabled and output_cfg.redaction_enabled
+                                else (),
+                            )
+                    else:
+                        structured_value = redact_data(
+                            validation.data,
+                            output_cfg.redaction_categories
+                            if output_cfg.enabled and output_cfg.redaction_enabled
+                            else (),
+                        )
+                    citations_payload: dict[str, Any] | None = None
+                    citation_missing: CitationsMissingEvent | None = None
+                    citation_mode = _citation_mode(runtime)
+                    citation_sources = _citation_sources_from_state(state)
+                    if citation_mode != "off" and (
+                        _citation_required(runtime, citation_sources) or citation_sources
+                    ):
+                        required = _citation_required(runtime, citation_sources)
+                        check_result = _with_citation_retried(
+                            check_citations(final_reply, citation_sources, required=required),
+                            retried=bool(int(state.get("citation_retry_count") or 0)),
+                        )
+                        citations_payload = check_result.to_dict()
+                        if check_result.required and not check_result.ok:
+                            citation_missing = _citation_missing_event(
+                                runtime, check_result, retried=check_result.retried
+                            )
+                    removals = _structured_retry_removals(runtime.run_id, retry_count)
+                    final_message = (
+                        message.model_copy(update={"content": final_reply})
+                        if final_reply != content
+                        else message
+                    )
+                    await _emit_assistant_message(runtime, final_reply, reasoning)
+                    await _emit_events(runtime, safety_events)
+                    if citation_missing is not None:
+                        await _emit(runtime, citation_missing)
+                    update: dict[str, Any] = {
+                        "messages": [*removals, final_message],
+                        "reply": final_reply,
+                        "stop_reason": "completed",
+                        "pending_tool_calls": [],
+                        "structured_output": structured_value,
+                        "structured_output_error": None,
+                        "structured_retry_pending": False,
+                        "output_safety": safety_meta,
+                    }
+                    if citations_payload is not None:
+                        update["citations"] = citations_payload
+                    updates.update(update)
                     return updates
                 errors = list(validation.errors)
+                event_content = content
+                if output_cfg.enabled and output_cfg.redaction_enabled and content:
+                    event_content = redact_output(content, output_cfg.redaction_categories).text
+                await _emit_assistant_message(runtime, event_content, reasoning)
                 if retry_count < runtime.agent.structured_retries:
                     retry_count += 1
                     invalid_attempt = message.model_copy(
@@ -889,13 +1216,83 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     structured_retry_pending=False,
                 )
                 return updates
-            updates.update(reply=content, stop_reason="completed", pending_tool_calls=[])
+            # 普通文本最终回复：先做引用校验（strict 可重试一次），再做输出安全。
+            citation_mode = _citation_mode(runtime)
+            citation_sources = _citation_sources_from_state(state)
+            citation_result: CitationCheckResult | None = None
+            citation_required = _citation_required(runtime, citation_sources)
+            if citation_mode != "off" and (citation_required or citation_sources):
+                citation_result = check_citations(
+                    content, citation_sources, required=citation_required
+                )
+            citation_retry_count = int(state.get("citation_retry_count") or 0)
+            citation_retries = max(
+                0, int(getattr(runtime.ctx.settings, "citation_retries", 1) or 0)
+            )
+            if (
+                citation_result is not None
+                and citation_result.required
+                and not citation_result.ok
+                and citation_mode == "strict"
+                and citation_sources
+                and citation_retry_count < citation_retries
+            ):
+                event_content = content
+                if output_cfg.enabled and output_cfg.redaction_enabled and content:
+                    event_content = redact_output(content, output_cfg.redaction_categories).text
+                await _emit_assistant_message(runtime, event_content, reasoning)
+                next_retry = citation_retry_count + 1
+                invalid_attempt = message.model_copy(
+                    update={"id": f"citation-retry-assistant:{runtime.run_id}:{next_retry}"}
+                )
+                correction = HumanMessage(
+                    content=citation_correction_instruction(citation_sources),
+                    id=f"citation-retry:{runtime.run_id}:{next_retry}",
+                )
+                updates.update(
+                    messages=[invalid_attempt, correction],
+                    pending_tool_calls=[],
+                    citation_retry_count=next_retry,
+                    citation_retry_pending=True,
+                )
+                return updates
+            retried = citation_retry_count > 0
+            reply_source = content
+            citation_missing_event: CitationsMissingEvent | None = None
+            if citation_result is not None:
+                citation_result = _with_citation_retried(citation_result, retried=retried)
+                if citation_result.required and not citation_result.ok:
+                    if citation_mode == "strict":
+                        reply_source = content + CITATIONS_MISSING_WARNING
+                    citation_missing_event = _citation_missing_event(
+                        runtime, citation_result, retried=retried
+                    )
+            final_reply, safety_meta, safety_events = await _sanitize_output(runtime, reply_source)
+            await _emit_assistant_message(runtime, final_reply, reasoning)
+            await _emit_events(runtime, safety_events)
+            if citation_missing_event is not None:
+                await _emit(runtime, citation_missing_event)
+            removals = (
+                _citation_retry_removals(runtime.run_id, citation_retry_count) if retried else []
+            )
+            final_message = (
+                message.model_copy(update={"content": final_reply})
+                if final_reply != content
+                else message
+            )
+            if removals or final_message is not message:
+                updates["messages"] = [*removals, final_message]
+            updates.update(
+                messages=updates["messages"],
+                reply=final_reply,
+                stop_reason="completed",
+                pending_tool_calls=[],
+                citation_retry_pending=False,
+                output_safety=safety_meta,
+            )
+            if citation_result is not None:
+                updates["citations"] = citation_result.to_dict()
             return updates
-        if state.get("phase") == "final":
-            updates.update(reply=LOOP_CAP_TEXT, stop_reason="loop_cap", pending_tool_calls=[])
-            return updates
-        iterations = int(state.get("loop_iterations") or 0) + 1
-        updates.update(pending_tool_calls=tool_calls, loop_iterations=iterations)
         return updates
 
     async def begin_final(state: AgentGraphState) -> dict[str, Any]:
@@ -950,6 +1347,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     blocked=blocked,
                 ) as tool_span:
                     result_observation, result_executed = await action()
+                    result_observation = _redact_observation(runtime, result_observation)
                     duration_ms = max(0.0, (time.monotonic() - started) * 1000.0)
                     tool_span.set_attribute("ok", result_observation.ok)
                     tool_span.set_attribute("duration_ms", round(duration_ms, 3))
@@ -1107,6 +1505,11 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             "approval": None,
             "diagnostics": diagnostics,
         }
+        new_sources = extract_citation_sources(name, observation)
+        if new_sources:
+            existing_sources = list(state.get("citation_sources") or [])
+            existing_sources.extend(_citation_source_dict(item) for item in new_sources)
+            updates["citation_sources"] = existing_sources
         if cancel:
             updates.update(cancel_requested=True, stop_reason="cancelled", pending_tool_calls=[])
         return updates
@@ -1142,6 +1545,8 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         if state.get("stop_reason"):
             return "finish"
         if state.get("structured_retry_pending"):
+            return "model"
+        if state.get("citation_retry_pending"):
             return "model"
         return "execute_tools" if state.get("pending_tool_calls") else "finish"
 
@@ -1483,6 +1888,7 @@ def _make_runtime(
         reasoning_sink=reasoning_sink,
         usage_sink=usage_sink,
         extension_sink=extra.get("event_extension_sink"),
+        output_config=OutputSafetyConfig.from_settings(ctx.settings),
     )
 
 
@@ -1573,6 +1979,12 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
         diagnostics["structured_output_error"] = structured_error
     if state.get("structured_retry_count"):
         diagnostics["structured_retry_count"] = int(state.get("structured_retry_count") or 0)
+    safety_meta = state.get("output_safety")
+    if safety_meta:
+        diagnostics["output_safety"] = dict(safety_meta)
+    citations_meta = state.get("citations")
+    if citations_meta:
+        diagnostics["citations"] = dict(citations_meta)
     return AgentResult(
         reply=reply,
         reasoning=state.get("reasoning") or "",
@@ -1958,6 +2370,7 @@ __all__ = [
     "AgentGraphState",
     "AgentInterrupted",
     "LOOP_CAP_TEXT",
+    "QUOTA_CAP_TEXT",
     "ReasoningSink",
     "build_messages",
     "resume",

@@ -127,13 +127,18 @@ class SummaryParseError(SummaryError):
 
 
 def redact_secrets(text: str) -> str:
-    """移除常见的令牌 / API Key / 密码 / 认证头。"""
+    """移除常见的令牌 / API Key / 密码 / 认证头与 PII（复用输出脱敏规则）。"""
     if not text:
         return text
     result = text
     for _ in range(2):
         for pattern, replacement in _REDACTION_PATTERNS:
             result = pattern.sub(replacement, result)
+    # 复用输出安全模块的扩展脱敏规则（JWT、ak_、邮箱、手机号、身份证、银行卡等）；
+    # 已生成的 [REDACTED] 占位符不会被二次替换。
+    from ..output_safety import redact_output
+
+    result = redact_output(result).text
     return result
 
 

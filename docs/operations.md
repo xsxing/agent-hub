@@ -232,6 +232,22 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_SINK_POLICY_ALLOWED_DOMAINS` | Agent Runtime | 空 | 出口域名 allow 列表（逗号分隔）；为空表示不限制 |
 | `AGENT_SINK_POLICY_DENIED_DOMAINS` | Agent Runtime | 空 | 出口域名 deny 列表（逗号分隔），优先于 allow |
 | `AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS` | Agent Runtime | `2048` | 搜索查询长度上限，超限升级审批 |
+| `AGENT_OUTPUT_SAFETY_ENABLED` | Agent Runtime | `true` | 输出安全总开关（脱敏 + 审核 + 流式脱敏）；关闭后不做输出处理但引用校验仍按自身开关执行 |
+| `AGENT_OUTPUT_MODERATION_ENABLED` | Agent Runtime | `true` | 输出审核检查开关（禁用词/模式、密钥探测、长度、外部审核）；关闭时脱敏仍生效 |
+| `AGENT_OUTPUT_MODERATION_ACTION` | Agent Runtime | `block` | 审核动作：`block`（替换为安全拒绝文案）/ `redact`（替换/截断）/ `warn`（仅记录） |
+| `AGENT_OUTPUT_BLOCKLIST_TERMS` | Agent Runtime | 空 | 输出禁用词，逗号分隔，大小写不敏感 |
+| `AGENT_OUTPUT_BLOCKLIST_PATTERNS` | Agent Runtime | 空 | 输出禁用正则，换行（或字面量 `\n`）分隔；启动时校验合法性 |
+| `AGENT_OUTPUT_MAX_CHARS` | Agent Runtime | `0` | 输出长度上限（字符）；`0` = 不限制 |
+| `AGENT_OUTPUT_MODERATION_ENDPOINT` | Agent Runtime | 空 | 可选外部审核端点 `http(s)` URL；`POST {"text", session_id?, run_id?, agent?, user_id?}`，返回 `{"flagged": bool, "categories"?, "reason"?}` |
+| `AGENT_OUTPUT_MODERATION_API_KEY` | Agent Runtime | 空 | 外部审核端点 Bearer 令牌（仅经 `Authorization` 发送，不落日志） |
+| `AGENT_OUTPUT_MODERATION_TIMEOUT` | Agent Runtime | `5` | 外部审核超时秒数（≥0.1） |
+| `AGENT_OUTPUT_MODERATION_FAILURE_MODE` | Agent Runtime | `open` | 外部审核超时/异常策略：`open` 降级放行并标记 degraded；`closed` 拦截回复 |
+| `AGENT_OUTPUT_REDACTION_ENABLED` | Agent Runtime | `true` | 输出 PII/密钥脱敏总开关 |
+| `AGENT_OUTPUT_REDACTION_CATEGORIES` | Agent Runtime | `api_key,jwt,password,email,phone,cn_id,credit_card` | 启用的脱敏类别（逗号分隔）；`none` 表示全部关闭 |
+| `AGENT_OUTPUT_REDACT_TOOL_OBSERVATIONS` | Agent Runtime | `false` | 是否在工具观察进入模型上下文/事件前也执行脱敏 |
+| `AGENT_CITATIONS_MODE` | Agent Runtime | `warn` | 引用校验模式：`off` / `warn`（只记录事件与元数据）/ `strict`（重试一次，仍缺失追加提示） |
+| `AGENT_CITATIONS_REQUIRE_FOR_TOOLS` | Agent Runtime | `true` | 当知识库/搜索工具返回来源时自动要求引用（请求/agent 可用 `require_citations` 覆盖） |
+| `AGENT_CITATIONS_RETRIES` | Agent Runtime | `1` | `strict` 模式引用纠正重试次数（0..3） |
 | `AGENT_MEMORY_ENABLED` | Agent Runtime | `true` | 是否允许 memory 注入与提炼的总开关（用户可在页面关闭） |
 | `AGENT_MEMORY_EXTRACTION_ENABLED` | Agent Runtime | `true` | 是否在成功 run 后后台提炼 memory |
 | `AGENT_CONTEXT_WINDOW` | Agent Runtime | 空 | 覆盖模型上下文窗口（token）；为空时用模型配置/供应商预设/保守默认值 |

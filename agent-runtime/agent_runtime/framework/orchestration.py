@@ -151,7 +151,14 @@ def _merge_diagnostics(
         for reason in item.get("cache_reset_reasons") or []:
             if isinstance(reason, str) and reason not in reasons:
                 reasons.append(reason)
-        for key in ("prefix_signature", "memory_signature", "model", "provider"):
+        for key in (
+            "prefix_signature",
+            "memory_signature",
+            "model",
+            "provider",
+            "output_safety",
+            "citations",
+        ):
             if merged.get(key) is None and item.get(key) is not None:
                 merged[key] = item[key]
     if reasons:

@@ -130,6 +130,9 @@ EventKind = Literal[
     "checkpoint_created",
     "context_compressed",
     "memory_updated",
+    "output_blocked",
+    "output_redacted",
+    "citations_missing",
 ]
 
 
@@ -299,6 +302,8 @@ class AgentSpec(BaseModel):
     response_schema: dict[str, Any] | None = None
     # 校验失败后追加纠正指令重试的次数；默认 1，0 表示不重试。
     structured_retries: int = DEFAULT_STRUCTURED_RETRIES
+    # 是否要求最终回答包含可核验引用；默认 False，使用知识库/搜索工具时由全局配置决定。
+    require_citations: bool = False
 
     @field_validator("name")
     @classmethod
@@ -472,6 +477,35 @@ class MemoryUpdatedEvent(_EventBase):
     memory_ids: list[str] = Field(default_factory=list)
 
 
+class OutputBlockedEvent(_EventBase):
+    """最终回复被输出安全策略拦截；只记录安全元数据，不包含命中内容。"""
+
+    kind: Literal["output_blocked"] = "output_blocked"
+    action: str = "block"
+    reasons: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+
+
+class OutputRedactedEvent(_EventBase):
+    """最终回复经过脱敏（密钥/PII/禁用词替换）；只记录类别与次数。"""
+
+    kind: Literal["output_redacted"] = "output_redacted"
+    categories: list[str] = Field(default_factory=list)
+    count: int = 0
+
+
+class CitationsMissingEvent(_EventBase):
+    """引用校验未通过（warn 模式或 strict 重试耗尽）。"""
+
+    kind: Literal["citations_missing"] = "citations_missing"
+    required: bool = True
+    ok: bool = False
+    missing: list[str] = Field(default_factory=list)
+    cited: list[str] = Field(default_factory=list)
+    sources: int = 0
+    retried: bool = False
+
+
 Event = Annotated[
     UserMessageEvent
     | AssistantMessageEvent
@@ -484,7 +518,10 @@ Event = Annotated[
     | ApprovalResolvedEvent
     | CheckpointCreatedEvent
     | ContextCompressedEvent
-    | MemoryUpdatedEvent,
+    | MemoryUpdatedEvent
+    | OutputBlockedEvent
+    | OutputRedactedEvent
+    | CitationsMissingEvent,
     Field(discriminator="kind"),
 ]
 

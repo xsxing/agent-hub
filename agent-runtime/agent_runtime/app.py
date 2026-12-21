@@ -163,6 +163,8 @@ from .observability import (
     init_tracing,
     metrics_payload,
     record_approval,
+    record_citation_check,
+    record_output_safety,
     shutdown_tracing,
     span,
 )
@@ -799,6 +801,8 @@ class ChatBody(BaseModel):
     # 结构化输出：可选 JSON Schema（≤8KB）与校验失败后的纠正重试次数（默认 1）。
     response_schema: dict[str, Any] | None = None
     structured_retries: int | None = None
+    # 本轮是否强制要求引用校验；None 沿用 agent/全局默认（工具检索来源默认校验）。
+    require_citations: bool | None = None
 
     @field_validator("message")
     @classmethod
@@ -2178,11 +2182,75 @@ def create_app(
             "prompt_experiment_id",
             "prompt_experiment_name",
             "prompt_fallback_reason",
+            "output_safety",
+            "citations",
         ):
             value = diagnostics.get(key)
             if value is not None:
                 metrics[key] = value
         await run_store.finish(run_id, result.stop_reason, metrics)
+
+    def _result_metadata_fields(result: Any) -> dict[str, Any]:
+        """把输出安全/引用校验元数据放进同步响应与 SSE done 载荷。"""
+        diagnostics = getattr(result, "diagnostics", None) or {}
+        fields: dict[str, Any] = {}
+        if isinstance(diagnostics.get("output_safety"), dict):
+            fields["output_safety"] = diagnostics["output_safety"]
+        if isinstance(diagnostics.get("citations"), dict):
+            fields["citations"] = diagnostics["citations"]
+        return fields
+
+    def _record_output_safety_metrics(agent_name: str, result: Any) -> None:
+        diagnostics = getattr(result, "diagnostics", None) or {}
+        enabled = bool(settings.metrics_enabled)
+        safety = diagnostics.get("output_safety")
+        if isinstance(safety, dict) and safety:
+            record_output_safety(
+                agent_name,
+                str(safety.get("action") or "none"),
+                safety.get("categories") or (),
+                enabled=enabled,
+            )
+        citations = diagnostics.get("citations")
+        if isinstance(citations, dict) and citations:
+            record_citation_check(
+                agent_name,
+                bool(citations.get("required")),
+                bool(citations.get("ok")),
+                enabled=enabled,
+            )
+
+    async def _record_output_safety_audit(
+        *,
+        user_id: int,
+        agent_name: str,
+        session_id: str,
+        run_id: str,
+        result: Any,
+    ) -> None:
+        diagnostics = getattr(result, "diagnostics", None) or {}
+        safety = diagnostics.get("output_safety")
+        if not isinstance(safety, dict) or not safety.get("blocked"):
+            return
+        try:
+            async with app.state.sessionmaker() as audit_session:
+                record_audit(
+                    audit_session,
+                    user_id=user_id,
+                    actor_type="user",
+                    action="output.blocked",
+                    resource_type="session",
+                    resource_id=session_id,
+                    detail={
+                        "agent": agent_name,
+                        "run_id": run_id,
+                        "categories": list(safety.get("categories") or []),
+                        "reasons": list(safety.get("reasons") or []),
+                    },
+                )
+                await audit_session.commit()
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响聊天
+            logger.warning("写入输出拦截审计失败 (%s)", type(exc).__name__)
 
     async def _run_agent_turn(
         agent_name: str,
@@ -2620,6 +2688,11 @@ def create_app(
                 "structured_output_error": None,
                 "structured_retry_count": 0,
                 "structured_retry_pending": False,
+                "citation_sources": [],
+                "citation_retry_count": 0,
+                "citation_retry_pending": False,
+                "citations": None,
+                "output_safety": {},
             }
         event_store = EventStore(session)
 
@@ -2696,6 +2769,8 @@ def create_app(
                 ctx.extra["quota_guard"] = quota_guard
             if resolved_web_search is not None:
                 ctx.extra["web_search"] = resolved_web_search
+            if body.require_citations is not None:
+                ctx.extra["require_citations"] = bool(body.require_citations)
             if agent.name == "planning":
                 result = await run_orchestrated(
                     agent,
@@ -2832,6 +2907,14 @@ def create_app(
             result=result,
             config=config,
         )
+        _record_output_safety_metrics(agent.name, result)
+        await _record_output_safety_audit(
+            user_id=user["id"],
+            agent_name=agent.name,
+            session_id=session_id,
+            run_id=run_id,
+            result=result,
+        )
         await _record_usage_for_run(
             session,
             user_id=user["id"],
@@ -2895,6 +2978,7 @@ def create_app(
             payload["structured_output"] = structured_output
         if structured_output_error:
             payload["structured_output_error"] = structured_output_error
+        payload.update(_result_metadata_fields(result))
 
         if result.stop_reason not in ("error", "cancelled", "structured_output_invalid"):
             try:
@@ -3238,6 +3322,14 @@ def create_app(
             config=config,
         )
         assert config is not None
+        _record_output_safety_metrics(agent.name, result)
+        await _record_output_safety_audit(
+            user_id=user["id"],
+            agent_name=agent.name,
+            session_id=session_id,
+            run_id=run_id,
+            result=result,
+        )
         await _record_usage_for_run(
             session,
             user_id=user["id"],
@@ -3302,6 +3394,7 @@ def create_app(
             payload["structured_output"] = structured_output
         if structured_output_error:
             payload["structured_output_error"] = structured_output_error
+        payload.update(_result_metadata_fields(result))
 
         if result.stop_reason not in ("error", "cancelled", "structured_output_invalid"):
             try:
@@ -3378,6 +3471,11 @@ def create_app(
             }
             if assistant_row is not None and assistant_row.get("structured_output") is not None:
                 payload["structured_output"] = assistant_row["structured_output"]
+            metrics = run.get("metrics") if isinstance(run, dict) else None
+            if isinstance(metrics, dict):
+                for key in ("output_safety", "citations"):
+                    if isinstance(metrics.get(key), dict):
+                        payload[key] = metrics[key]
             return payload
         return None
 

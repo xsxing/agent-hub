@@ -108,6 +108,16 @@ tool_batch_duration_seconds = Histogram(
     ["mode"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
 )
+output_safety_total = Counter(
+    "output_safety_total",
+    "输出安全检查与脱敏次数（action: block / redact / warn；category 为命中类别）",
+    ["agent", "action", "category"],
+)
+citation_checks_total = Counter(
+    "citation_checks_total",
+    "引用校验次数（required 与结果 ok）",
+    ["agent", "required", "ok"],
+)
 
 
 def _label(value: Any, default: str = "unknown") -> str:
@@ -285,6 +295,52 @@ def record_tokens(
                 )
     except Exception:  # noqa: BLE001
         logger.debug("记录 token 指标失败", exc_info=True)
+
+
+def record_output_safety(
+    agent: str,
+    action: str,
+    categories: Any = (),
+    *,
+    enabled: bool = True,
+) -> None:
+    """记录一次输出安全动作（拦截/脱敏/告警）；按类别计数。"""
+    if not enabled:
+        return
+    try:
+        agent_label = _label(agent)
+        action_label = _label(action)
+        items = [str(item) for item in categories or () if str(item)]
+        if not items:
+            items = ["none"]
+        for category in items:
+            output_safety_total.labels(
+                agent=agent_label,
+                action=action_label,
+                category=_label(category),
+            ).inc()
+    except Exception:  # noqa: BLE001 - 指标失败不影响业务
+        logger.debug("记录输出安全指标失败", exc_info=True)
+
+
+def record_citation_check(
+    agent: str,
+    required: bool,
+    ok: bool,
+    *,
+    enabled: bool = True,
+) -> None:
+    """记录一次引用校验结果。"""
+    if not enabled:
+        return
+    try:
+        citation_checks_total.labels(
+            agent=_label(agent),
+            required="true" if required else "false",
+            ok="true" if ok else "false",
+        ).inc()
+    except Exception:  # noqa: BLE001
+        logger.debug("记录引用校验指标失败", exc_info=True)
 
 
 def metrics_payload() -> bytes:

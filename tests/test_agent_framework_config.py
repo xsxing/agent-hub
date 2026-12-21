@@ -79,6 +79,22 @@ def _clear(monkeypatch):
         "AGENT_SINK_POLICY_ALLOWED_DOMAINS",
         "AGENT_SINK_POLICY_DENIED_DOMAINS",
         "AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS",
+        "AGENT_OUTPUT_SAFETY_ENABLED",
+        "AGENT_OUTPUT_MODERATION_ENABLED",
+        "AGENT_OUTPUT_MODERATION_ACTION",
+        "AGENT_OUTPUT_BLOCKLIST_TERMS",
+        "AGENT_OUTPUT_BLOCKLIST_PATTERNS",
+        "AGENT_OUTPUT_MAX_CHARS",
+        "AGENT_OUTPUT_MODERATION_ENDPOINT",
+        "AGENT_OUTPUT_MODERATION_API_KEY",
+        "AGENT_OUTPUT_MODERATION_TIMEOUT",
+        "AGENT_OUTPUT_MODERATION_FAILURE_MODE",
+        "AGENT_OUTPUT_REDACTION_ENABLED",
+        "AGENT_OUTPUT_REDACTION_CATEGORIES",
+        "AGENT_OUTPUT_REDACT_TOOL_OBSERVATIONS",
+        "AGENT_CITATIONS_MODE",
+        "AGENT_CITATIONS_REQUIRE_FOR_TOOLS",
+        "AGENT_CITATIONS_RETRIES",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -564,4 +580,99 @@ def test_sink_policy_search_limit_must_be_at_least_64(monkeypatch):
     _clear(monkeypatch)
     monkeypatch.setenv("AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS", "63")
     with pytest.raises(ConfigError, match="AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS"):
+        Settings.from_env()
+
+
+def test_output_safety_and_citation_defaults(monkeypatch):
+    _clear(monkeypatch)
+    settings = Settings.from_env()
+    assert settings.output_safety_enabled is True
+    assert settings.output_moderation_enabled is True
+    assert settings.output_moderation_action == "block"
+    assert settings.output_blocklist_terms == ()
+    assert settings.output_blocklist_patterns == ()
+    assert settings.output_max_chars == 0
+    assert settings.output_moderation_endpoint == ""
+    assert settings.output_moderation_api_key == ""
+    assert settings.output_moderation_timeout == 5.0
+    assert settings.output_moderation_failure_mode == "open"
+    assert settings.output_redaction_enabled is True
+    assert settings.output_redaction_categories == (
+        "api_key",
+        "jwt",
+        "password",
+        "email",
+        "phone",
+        "cn_id",
+        "credit_card",
+    )
+    assert settings.output_redact_tool_observations is False
+    assert settings.citation_mode == "warn"
+    assert settings.citation_require_for_tools is True
+    assert settings.citation_retries == 1
+
+
+def test_output_safety_and_citation_from_env(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_OUTPUT_SAFETY_ENABLED", "false")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_ENABLED", "false")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_ACTION", "redact")
+    monkeypatch.setenv("AGENT_OUTPUT_BLOCKLIST_TERMS", "违禁词, BadWord")
+    monkeypatch.setenv("AGENT_OUTPUT_BLOCKLIST_PATTERNS", r"secret-\d+\nfoo\s+bar")
+    monkeypatch.setenv("AGENT_OUTPUT_MAX_CHARS", "100")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_ENDPOINT", "https://mod.example/check")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_API_KEY", "mod-key")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_TIMEOUT", "2.5")
+    monkeypatch.setenv("AGENT_OUTPUT_MODERATION_FAILURE_MODE", "closed")
+    monkeypatch.setenv("AGENT_OUTPUT_REDACTION_ENABLED", "false")
+    monkeypatch.setenv("AGENT_OUTPUT_REDACTION_CATEGORIES", "Email,Phone")
+    monkeypatch.setenv("AGENT_OUTPUT_REDACT_TOOL_OBSERVATIONS", "true")
+    monkeypatch.setenv("AGENT_CITATIONS_MODE", "STRICT")
+    monkeypatch.setenv("AGENT_CITATIONS_REQUIRE_FOR_TOOLS", "false")
+    monkeypatch.setenv("AGENT_CITATIONS_RETRIES", "2")
+    settings = Settings.from_env()
+    assert settings.output_safety_enabled is False
+    assert settings.output_moderation_enabled is False
+    assert settings.output_moderation_action == "redact"
+    assert settings.output_blocklist_terms == ("违禁词", "BadWord")
+    assert settings.output_blocklist_patterns == (r"secret-\d+", r"foo\s+bar")
+    assert settings.output_max_chars == 100
+    assert settings.output_moderation_endpoint == "https://mod.example/check"
+    assert settings.output_moderation_api_key == "mod-key"
+    assert settings.output_moderation_timeout == 2.5
+    assert settings.output_moderation_failure_mode == "closed"
+    assert settings.output_redaction_enabled is False
+    assert settings.output_redaction_categories == ("email", "phone")
+    assert settings.output_redact_tool_observations is True
+    assert settings.citation_mode == "strict"
+    assert settings.citation_require_for_tools is False
+    assert settings.citation_retries == 2
+
+
+def test_output_redaction_categories_none_disables_all(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("AGENT_OUTPUT_REDACTION_CATEGORIES", "none")
+    assert Settings.from_env().output_redaction_categories == ()
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("AGENT_OUTPUT_MODERATION_ACTION", "drop"),
+        ("AGENT_OUTPUT_MODERATION_FAILURE_MODE", "retry"),
+        ("AGENT_CITATIONS_MODE", "always"),
+        ("AGENT_OUTPUT_MODERATION_ENDPOINT", "ftp://mod.example/check"),
+        ("AGENT_OUTPUT_MODERATION_ENDPOINT", "not-a-url"),
+        ("AGENT_OUTPUT_MODERATION_TIMEOUT", "0"),
+        ("AGENT_OUTPUT_MAX_CHARS", "-1"),
+        ("AGENT_OUTPUT_BLOCKLIST_PATTERNS", "("),
+        ("AGENT_OUTPUT_REDACTION_CATEGORIES", "email,unknown"),
+        ("AGENT_CITATIONS_RETRIES", "4"),
+        ("AGENT_CITATIONS_RETRIES", "-1"),
+    ],
+)
+def test_output_safety_and_citation_invalid_values(monkeypatch, name, value):
+    _clear(monkeypatch)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError, match=name):
         Settings.from_env()

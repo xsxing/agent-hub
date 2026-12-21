@@ -183,7 +183,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力；含 `tools`（名称数组，兼容旧客户端）、`tool_versions`（`{工具名: version}`，仅列出声明了版本的工具有值）、`tool_specs`（`{name, description, version, source, destructive, read_only, idempotent, parameters}` 元数据数组）与 `capabilities` |
 | POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区需要 editor 及以上角色（非成员 404、viewer 403），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?, require_citations?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；`require_citations` 见「输出安全与引用校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/403/409 语义与同步端点一致（已有会话需 editor+） |
 | GET | `/api/agents/<name>/chat/<sid>` | 成员可读：会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 仅源会话与目标工作区均为 editor+：移动会话到 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
@@ -382,6 +382,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 - **重试耗尽**：`stop_reason="structured_output_invalid"`（运行记录 `agent_runs.status` 使用同名终态），`reply` 为可读提示"模型输出不符合要求的 JSON Schema，未能生成结构化结果。"，`structured_output_error` 返回校验错误摘要（同步响应、SSE `done` 与运行 `metrics` 中均有），assistant 消息仍写入历史但 `structured_output` 为 `null`；不再生成标题/建议动作/memory/自动 checkpoint。流式运行中失败尝试的文本增量已下发且不回滚。
 - **流式与模型要求**：流式请求与非流式共用同一校验/重试路径；流式 `done` 帧包含 `stop_reason` 与结构化字段。需要模型支持 JSON 输出约束时请选择对应能力模型；即使模型不支持原生 `response_format`，本地校验也会保证最终结果符合 Schema 或明确失败。
 
+#### 输出安全与引用校验
+
+所有对话（同步、流式、简历、编排子运行与异步任务复用同一运行管线）的最终回复在返回/落库前会经过输出安全流水线与引用校验，规则详见 [`agent-framework.md`](agent-framework.md#315-输出安全内容审核pii密钥脱敏与引用强制校验)：
+
+- **输出脱敏与审核**：默认按类别脱敏 API Key（`sk-`/`ak_`/`Bearer`）、JWT、密码/密钥赋值、邮箱、手机号、中国身份证号与通过 Luhn 的银行卡号，占位符为 `[REDACTED_EMAIL]` / `[REDACTED_API_KEY]` 等；禁用词/模式与长度上限默认采用 `block`（回复替换为固定中文拒绝文案、`stop_reason` 仍为 `completed`），也可通过环境变量改为 `redact`（命中词替换为 `[REDACTED_BLOCKED]`）或 `warn`（仅记录）；可选外部审核端点支持 `open`/`closed` 失败模式。响应与 SSE `done` 会带 `output_safety: {blocked, action, redacted, categories, reasons, degraded?}`（无命中时省略）；历史消息 `reply`/`messages.content` 与事件 `assistant_message`/`tool_result` 只保存安全文本；拦截/脱敏会写 `output_blocked` / `output_redacted` 事件与 `agent_runs.metrics.output_safety`，拦截另写 `audit_logs`（`action="output.blocked"`）并计 `output_safety_total` 指标。
+- **流式**：`delta` 在下发前经增量脱敏（密钥/PII 不会因分片泄漏），正常结束时 `delta` 拼接等于脱敏后的 `reply`；审核 `block` 只能在回复结束后判定，已下发的增量无法撤回，但 `done`/历史只保存拒绝文案（禁用词字面量在流式阶段即替换为 `[REDACTED_BLOCKED]`，正则禁用模式仅最终生效）。
+- **引用校验**：`AGENT_CITATIONS_MODE` 默认 `warn`；本轮使用知识库/联网搜索工具返回来源、或请求 `require_citations: true` / agent 声明 `require_citations` 时执行。响应与 `done` 带 `citations: {required, ok, missing, cited, sources, retried}`（同时写入 `agent_runs.metrics.citations`）；未通过时写 `citations_missing` 事件并计 `citation_checks_total` 指标。`warn` 不改回复；`strict` 先追加纠正指令重试一次，仍缺失则在回复末尾追加固定提示（结构化输出模式不追加）。请求 `require_citations: false` 可对单次请求关闭自动校验。
+
 #### 会话用量
 
 `GET /api/agents/<name>/chat/<sid>/usage` 聚合会话内所有运行：
@@ -454,11 +462,11 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | 事件 | 数据 | 说明 |
 |---|---|---|
 | `meta` | `{run_id, session_id}` | 首个数据事件；新会话首 token 前即可据此取消 |
-| `delta` | `{agent, text}` | 助手文本增量；按到达顺序拼接后等于最终 `reply` |
+| `delta` | `{agent, text}` | 助手文本增量；下发前已做密钥/PII 增量脱敏；正常完成时拼接后等于脱敏后的 `reply`（最终审核 `block` 时 `done.reply` 为拒绝文案，已发增量不回滚） |
 | `reasoning` | `{agent, text}` | 推理模型的思考内容增量；与正文 `delta` 严格分开 |
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
-| `done` | `{run_id, session_id, status: "completed", reply, reasoning, stop_reason, suggested_actions?, structured_output?, structured_output_error?}` | 终止帧（含 `stop_reason=structured_output_invalid` 的结构化输出失败）；`reasoning` 为完整思考内容；结构化字段见「结构化输出校验」 |
+| `done` | `{run_id, session_id, status: "completed", reply, reasoning, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?}` | 终止帧（含 `stop_reason=structured_output_invalid` 的结构化输出失败）；`reasoning` 为完整思考内容；结构化字段见「结构化输出校验」，安全/引用字段见「输出安全与引用校验」 |
 | `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
 
 每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning` 与 `tool_status` 不写入事件表；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。

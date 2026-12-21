@@ -151,7 +151,9 @@ agent-runtime/agent_runtime/
   `llm_retries_total{provider,model}`、`llm_fallbacks_total{provider,model}`、
   `tool_calls_total{tool,ok}`、`tool_call_duration_seconds{tool}`、
   `approvals_total{decision}`（`approve` / `reject` / `cancel`）、
-  `tokens_total{provider,model,kind}`（`prompt` / `completion` / `cached`）。
+  `tokens_total{provider,model,kind}`（`prompt` / `completion` / `cached`）、
+  `output_safety_total{agent,action,category}`（输出拦截/脱敏/告警，按命中类别计数）与
+  `citation_checks_total{agent,required,ok}`（引用校验结果）。
 - **管理 API**（管理员，复用 `get_admin_user`；时间参数 ISO 8601，默认近 30 天 UTC，
   非法或 `to <= from` 返回 400）：
   - `GET /api/admin/observability/overview?from=&to=`：运行状态计数、错误率、
@@ -572,13 +574,34 @@ Markdown 标题提取，取不到用 URL。
 - **实验校验**：变体必须存在、属于同一 agent、互不相同且不能是草稿（`published`/`archived` 可用）；`traffic_b_percent` 必须为 0..100 整数；仅允许一个 active，冲突返回 409。停止实验后运行时回到当前 `published` 版本。
 - **管理 API 与审计**：`/api/admin/prompts*`（仅管理员）；登录用户只读 `/api/prompts`（仅元数据，不含正文）。版本创建/编辑/删除/发布/回滚与实验增删改/启停均写入 `audit_logs`（`prompt.version_*` / `prompt.experiment_*`），`detail` 不包含提示词正文。前端管理员菜单「提示词版本」页 `/prompts` 提供草稿、发布/回滚、实验启停操作。
 
+### 3.17 输出安全（内容审核、PII/密钥脱敏）与引用强制校验
+
+模块 `agent_runtime/output_safety.py` 与 `agent_runtime/citations.py`；在 `model_node` 生成最终回复/流式增量时统一执行，覆盖同步、SSE、简历与编排子运行。
+
+#### 输出安全流水线
+
+- **处理顺序**：先按启用类别做确定性脱敏（PII/密钥），再执行审核检查（禁用词/模式、密钥探测、长度上限、可选外部审核端点），最后按 `AGENT_OUTPUT_MODERATION_ACTION`（`block` / `redact` / `warn`，默认 `block`）决定最终回复。`AGENT_OUTPUT_SAFETY_ENABLED=false` 时整条流水线与流式脱敏关闭；`AGENT_OUTPUT_MODERATION_ENABLED=false` 只关闭审核，脱敏仍生效。
+- **内置脱敏类别**（`AGENT_OUTPUT_REDACTION_CATEGORIES`，逗号分隔；默认全部启用；`none` 表示全关；`AGENT_OUTPUT_REDACTION_ENABLED=false` 总关）：`api_key`（`sk-`、`ak_`、`Bearer`、`Authorization` 头）、`jwt`（`eyJ...` 三段）、`password`（`password: ...`、JSON 键值、环境变量式 `*_API_KEY=`、中文 `密码：` 等，保留键名只替换值）、`email`、`phone`（大陆手机号与带国际区号格式）、`cn_id`（18 位身份证号）、`credit_card`（13–19 位且通过 Luhn 校验）。占位符为 `[REDACTED_<CATEGORY>]`（如 `[REDACTED_EMAIL]`、`[REDACTED_API_KEY]`、`[REDACTED_PASSWORD]`、`[REDACTED_CN_ID]`、`[REDACTED_CREDIT_CARD]`）。URL 内的邮箱/电话/证件/卡号不脱敏；普通代码、日期与版本号不会被误伤；重复脱敏幂等。
+- **审核检查**：`AGENT_OUTPUT_BLOCKLIST_TERMS`（逗号分隔，大小写不敏感）与 `AGENT_OUTPUT_BLOCKLIST_PATTERNS`（换行或字面量 `\n` 分隔的正则，启动时 fail fast 校验）；密钥探测（默认由脱敏直接替换；当对应类别脱敏被关闭时升级为审核违例）；`AGENT_OUTPUT_MAX_CHARS`（默认 0 = 不限制）；可选外部审核端点 `AGENT_OUTPUT_MODERATION_ENDPOINT`（`POST {"text", session_id?, run_id?, agent?, user_id?}`，期望 `{"flagged": bool, "categories"?: [...], "reason"?: str}`，可选 `AGENT_OUTPUT_MODERATION_API_KEY` 以 `Authorization: Bearer` 发送，超时 `AGENT_OUTPUT_MODERATION_TIMEOUT` 默认 5 秒）。外部端点收到的是脱敏后的文本。
+- **失败模式**：外部审核超时/网络/响应异常时，`AGENT_OUTPUT_MODERATION_FAILURE_MODE=open`（默认）降级放行并在元数据标记 `degraded=true`；`closed` 强制拦截整段回复。内部确定性检查不依赖网络。
+- **动作语义**：`block`（默认）用固定中文文案「抱歉，该回复因包含不合适或敏感内容，已被安全策略拦截。」替换回复，运行仍以 `stop_reason="completed"` 结束；`redact` 用 `[REDACTED_BLOCKED]` 替换禁用词/模式命中并执行脱敏/截断；`warn` 保留回复仅记录元数据与原因。事件只记录安全标签（`output_blocked` / `output_redacted`，含 `categories`、`reasons`，不含命中原文本）；`output_safety` 元数据写入 `AgentResult.diagnostics`、同步响应与 SSE `done`、`agent_runs.metrics`；拦截同时写入 `audit_logs`（`action="output.blocked"`，`resource_type="session"`，仅记录 agent/run/类别/原因标签）并累计 `output_safety_total`。事件 `assistant_message` 与 `tool_result` 不落敏感原文；`AGENT_OUTPUT_REDACT_TOOL_OBSERVATIONS=true`（默认 false）时工具观察在进入模型上下文前也做脱敏（文本/meta/data）。
+- **流式语义与权衡**：`model_node` 的正文增量经 `StreamingRedactor` 做确定性脱敏后再下发：尾部可能继续增长的 ASCII token、数字/电话/卡号链、敏感关键字前缀与禁用词前缀会短暂回退缓冲，保证密钥/PII 不被分片切开泄漏；正常流结束时 `flush()` 输出尾部，因此已脱敏文本的增量拼接与最终 `reply` 一致。审核 `block` 只能在完整回复后判定，**已下发的增量无法撤回**（与结构化输出失败一致）；禁用词字面量会在流式阶段被替换为 `[REDACTED_BLOCKED]`，正则禁用模式仅在最终判定阶段生效。`done`/历史/`messages` 只保存最终拒绝文案、脱敏后文本与安全元数据。`reasoning` 事件在写入事件流前经旧凭据规则 + PII 脱敏，`messages.reasoning` 与响应保持原有凭据脱敏行为。
+
+#### 引用强制校验
+
+- **触发条件**：`AGENT_CITATIONS_MODE`（`off` / `warn` 默认 / `strict`）。`require_citations` 可在 `ChatBody`（单次请求，`true`/`false` 可覆盖）或 `AgentSpec` 上声明；未显式声明时，`AGENT_CITATIONS_REQUIRE_FOR_TOOLS=true`（默认）且本轮 `search_knowledge` / `web_search` / `read_url` 返回了来源才要求引用。无来源且未显式要求时不校验。
+- **来源提取**：`execute_tools` 从 `Observation.meta` 提取并存入图状态 `citation_sources`：知识库按 `chunks` 顺序生成 `[n] 文件名`；`web_search` 取 `results[].url/title`；`read_url` 取返回 URL。审批恢复后从 checkpoint 沿用同一来源集合。
+- **可接受格式**：知识库来源接受编号引用 `[n]`、`【n】`、`[1,2]`、`[1-2]` 或 `《文件名》`；联网来源必须出现工具实际返回的原始 URL（通常为 Markdown 链接），编造 URL 不算引用。
+- **结果与行为**：校验结果写入 `diagnostics.citations = {required, ok, missing, cited, sources, retried}`，同步/SSE payload 带 `citations`，`agent_runs.metrics` 持久化同一份元数据，并累计 `citation_checks_total{agent,required,ok}`；缺少引用时写 `citations_missing` 事件（不包含回答原文）。`warn` 模式不改回答；`strict` 模式在存在来源且 `AGENT_CITATIONS_RETRIES`（默认 1，范围 0..3）仍有额度时追加一条中文纠正指令 `HumanMessage` 重试，成功或耗尽后清理重试消息（与结构化输出重试一致）；重试耗尽仍缺少时在回复末尾追加固定中文提示「[引用校验] 回答中未检测到与检索来源匹配的引用，相关内容可能未基于检索结果。」。结构化输出（启用 `response_schema`）时只记录校验结果与事件，不追加提示/重试以免破坏 JSON。
+- **开关与回滚**：`AGENT_CITATIONS_MODE=off` 完全关闭校验；`AGENT_CITATIONS_REQUIRE_FOR_TOOLS=false` 关闭“工具检索自动要求”，仍可通过请求/agent 显式开启。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
 |---|---|
 | `workspaces` | 用户可见的一级工作区：`(user_id, name)` 唯一、部分唯一索引保证每用户一个 `is_default` |
 | `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
-| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory 扩展事件） |
+| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory/输出安全 `output_blocked`/`output_redacted`/`citations_missing` 事件） |
 | `agent_checkpoints` | 产品级 checkpoint：LangGraph thread/checkpoint id、消息/事件游标与领域快照 |
 | `agent_approvals` | 工具审批：pending/approved/rejected/expired/cancelled、暂停 thread、加密令牌 |
 | `session_summaries` | 上下文摘要：每会话一条 active、版本与覆盖游标 |
@@ -699,7 +722,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - **鉴权是透传的**：agent 自己不签发令牌，登录用户请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
 - **服务 API Key**：脚本可使用 `Authorization: Bearer ak_...` 或 `X-API-Key: ak_...`；agent 只查自己的 `api_keys` 表（SHA-256 哈希）并刷新 `last_used_at`，用户身份取创建时快照（`username`/`role`），不访问 Hub Server。作用域限制按路径前缀执行（`chat`/`workspaces`/`usage`/`*`）；API Key 不能管理 API Key 自身。依赖用户 JWT 透传的模型配置拉取与工具调用在 API Key 下没有登录令牌，因此脚本场景应优先使用 Agent Runtime 自有接口，完整聊天/工具链路使用登录令牌（详见 [`api-reference.md`](api-reference.md#服务-api-keyagent-runtime)）。
 - **工作区共享**：`workspace_members` 支持 editor/viewer 共享；权限校验集中在 `workspaces.permissions`，覆盖工作区、会话、消息、文件、聊天/流式运行、审批/checkpoint/上下文与会话引用。共享工作区文件目录仍按所有者布局；非成员统一 404，成员角色不足 403。
-- **治理审计**：Agent Runtime 的配额/价格变更、成员增删、API Key 创建/撤销写入本库 `audit_logs`；Hub Server 的模型配置保存/轮换、用户角色变更/删除写入 Hub 库 `audit_logs`；两边管理端均提供 `GET /api/admin/audit-logs` 过滤查询，`detail` 不含密钥/令牌明文。
+- **治理审计**：Agent Runtime 的配额/价格变更、成员增删、API Key 创建/撤销与输出拦截（`output.blocked`）写入本库 `audit_logs`；Hub Server 的模型配置保存/轮换、用户角色变更/删除写入 Hub 库 `audit_logs`；两边管理端均提供 `GET /api/admin/audit-logs` 过滤查询，`detail` 不含密钥/令牌明文。
 - **工具执行经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
 - **模型配置**：优先用 `/settings` 保存的全局配置（存 Hub Server 的库，单份）；未配置时回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按“全局配置 + 会话覆盖”解析（经 Tool Bridge 转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **模型密钥轮换**：Hub Server `model_configs` 增加可空备用密钥密文（`api_key_secondary_cipher`），保存配置可写只读的 `secondary_api_key`，管理端脱敏视图展示主/备掩码与 `has_secondary_key`/`active_key_source`。`POST /api/admin/model-config/rotate-key` 可把备用 Key 提升为主 Key，或接受 `new_api_key` 直接替换；运行期仍只返回主 Key，主 Key 缺失/解密失败时才降级使用备用 Key。任何接口与审计日志均不返回/记录明文。

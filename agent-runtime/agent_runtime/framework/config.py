@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_runtime.assets.signing import derive_signing_key
+from agent_runtime.output_safety import REDACTION_CATEGORIES
 
 
 class ConfigError(ValueError):
@@ -68,6 +70,14 @@ def _env_names(name: str, default: tuple[str, ...], *, alias: str | None = None)
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _env_tuple(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """逗号分隔列表，保留大小写（用于禁用词等）。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
 def _env_json_object(name: str) -> dict[str, str]:
     """解析 JSON 对象环境变量（值必须是字符串），空值返回空 dict。"""
     raw = os.environ.get(name)
@@ -85,6 +95,15 @@ def _env_json_object(name: str) -> dict[str, str]:
             raise ConfigError(f"{name} 的键和值都必须是字符串")
         result[key] = value
     return result
+
+
+def _env_patterns(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """换行分隔的正则列表；同时接受字面量 ``\n`` 作为分隔符。"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.replace("\\n", "\n")
+    return tuple(part.strip() for part in normalized.splitlines() if part.strip())
 
 
 def _env_float(
@@ -277,6 +296,26 @@ class Settings:
     sink_policy_denied_domains: tuple[str, ...] = ()
     sink_policy_search_max_query_chars: int = 2048
 
+    # 输出安全：审核（禁用词/模式/密钥/长度/可选外部端点）与 PII/密钥脱敏。
+    output_safety_enabled: bool = True
+    output_moderation_enabled: bool = True
+    output_moderation_action: str = "block"
+    output_blocklist_terms: tuple[str, ...] = ()
+    output_blocklist_patterns: tuple[str, ...] = ()
+    output_max_chars: int = 0
+    output_moderation_endpoint: str = ""
+    output_moderation_api_key: str = ""
+    output_moderation_timeout: float = 5.0
+    output_moderation_failure_mode: str = "open"
+    output_redaction_enabled: bool = True
+    output_redaction_categories: tuple[str, ...] = REDACTION_CATEGORIES
+    output_redact_tool_observations: bool = False
+
+    # 引用强制校验：知识库/搜索工具返回来源后校验最终回答是否引用。
+    citation_mode: str = "warn"
+    citation_require_for_tools: bool = True
+    citation_retries: int = 1
+
     @classmethod
     def from_env(cls) -> Settings:
         asset_signing_key = _env_str("AGENT_ASSET_SIGNING_KEY", cls.asset_signing_key)
@@ -345,6 +384,74 @@ class Settings:
         if not openapi_auth_token:
             # 允许使用通用变量名；显式 AGENT_ 前缀优先。
             openapi_auth_token = _env_str("OPENAPI_AUTH_TOKEN", cls.openapi_auth_token)
+        output_moderation_action = (
+            _env_str("AGENT_OUTPUT_MODERATION_ACTION", cls.output_moderation_action).strip().lower()
+        )
+        if output_moderation_action not in ("block", "redact", "warn"):
+            raise ConfigError(
+                "AGENT_OUTPUT_MODERATION_ACTION 只能是 block/redact/warn，"
+                f"收到 {output_moderation_action!r}"
+            )
+        output_moderation_failure_mode = (
+            _env_str(
+                "AGENT_OUTPUT_MODERATION_FAILURE_MODE",
+                cls.output_moderation_failure_mode,
+            )
+            .strip()
+            .lower()
+        )
+        if output_moderation_failure_mode not in ("open", "closed"):
+            raise ConfigError(
+                "AGENT_OUTPUT_MODERATION_FAILURE_MODE 只能是 open/closed，"
+                f"收到 {output_moderation_failure_mode!r}"
+            )
+        output_moderation_endpoint = _env_str(
+            "AGENT_OUTPUT_MODERATION_ENDPOINT", cls.output_moderation_endpoint
+        ).strip()
+        if output_moderation_endpoint:
+            parsed = urlsplit(output_moderation_endpoint)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ConfigError(
+                    "AGENT_OUTPUT_MODERATION_ENDPOINT 必须是 http(s) URL，"
+                    f"收到 {output_moderation_endpoint!r}"
+                )
+        output_blocklist_patterns = _env_patterns(
+            "AGENT_OUTPUT_BLOCKLIST_PATTERNS", cls.output_blocklist_patterns
+        )
+        for pattern in output_blocklist_patterns:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ConfigError(
+                    f"AGENT_OUTPUT_BLOCKLIST_PATTERNS 包含非法正则: {pattern!r} ({exc})"
+                ) from None
+        output_max_chars = _env_int("AGENT_OUTPUT_MAX_CHARS", cls.output_max_chars, minimum=0)
+        output_moderation_timeout = _env_float(
+            "AGENT_OUTPUT_MODERATION_TIMEOUT",
+            cls.output_moderation_timeout,
+            minimum=0.1,
+        )
+        redaction_categories = _env_list(
+            "AGENT_OUTPUT_REDACTION_CATEGORIES", cls.output_redaction_categories
+        )
+        if redaction_categories == ("none",):
+            redaction_categories = ()
+        invalid_categories = [
+            category for category in redaction_categories if category not in REDACTION_CATEGORIES
+        ]
+        if invalid_categories:
+            raise ConfigError(
+                "AGENT_OUTPUT_REDACTION_CATEGORIES 包含未知类别: "
+                f"{', '.join(invalid_categories)}；可选 {', '.join(REDACTION_CATEGORIES)} 或 none"
+            )
+        citation_mode = _env_str("AGENT_CITATIONS_MODE", cls.citation_mode).strip().lower()
+        if citation_mode not in ("off", "warn", "strict"):
+            raise ConfigError(
+                f"AGENT_CITATIONS_MODE 只能是 off/warn/strict，收到 {citation_mode!r}"
+            )
+        citation_retries = _env_int(
+            "AGENT_CITATIONS_RETRIES", cls.citation_retries, minimum=0, maximum=3
+        )
 
         return cls(
             workspace_root=_env_str("AGENT_WORKSPACE_ROOT", cls.workspace_root),
@@ -633,4 +740,35 @@ class Settings:
                 cls.sink_policy_search_max_query_chars,
                 minimum=64,
             ),
+            output_safety_enabled=_env_bool(
+                "AGENT_OUTPUT_SAFETY_ENABLED", cls.output_safety_enabled
+            ),
+            output_moderation_enabled=_env_bool(
+                "AGENT_OUTPUT_MODERATION_ENABLED", cls.output_moderation_enabled
+            ),
+            output_moderation_action=output_moderation_action,
+            output_blocklist_terms=_env_tuple(
+                "AGENT_OUTPUT_BLOCKLIST_TERMS", cls.output_blocklist_terms
+            ),
+            output_blocklist_patterns=output_blocklist_patterns,
+            output_max_chars=output_max_chars,
+            output_moderation_endpoint=output_moderation_endpoint,
+            output_moderation_api_key=_env_str(
+                "AGENT_OUTPUT_MODERATION_API_KEY", cls.output_moderation_api_key
+            ),
+            output_moderation_timeout=output_moderation_timeout,
+            output_moderation_failure_mode=output_moderation_failure_mode,
+            output_redaction_enabled=_env_bool(
+                "AGENT_OUTPUT_REDACTION_ENABLED", cls.output_redaction_enabled
+            ),
+            output_redaction_categories=redaction_categories,
+            output_redact_tool_observations=_env_bool(
+                "AGENT_OUTPUT_REDACT_TOOL_OBSERVATIONS",
+                cls.output_redact_tool_observations,
+            ),
+            citation_mode=citation_mode,
+            citation_require_for_tools=_env_bool(
+                "AGENT_CITATIONS_REQUIRE_FOR_TOOLS", cls.citation_require_for_tools
+            ),
+            citation_retries=citation_retries,
         )
