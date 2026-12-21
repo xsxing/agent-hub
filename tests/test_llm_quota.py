@@ -5,7 +5,7 @@ import datetime as dt
 
 import pytest
 from agent_runtime.framework.agent import QUOTA_CAP_TEXT, run
-from agent_runtime.framework.llm import LLMConfig, LLMResponse
+from agent_runtime.framework.llm import LLMConfig, LLMGatewayError, LLMResponse
 from agent_runtime.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
 from agent_runtime.framework.quota import QuotaGuard
 from agent_runtime.framework.tools import StaticToolSource, ToolContext
@@ -23,11 +23,12 @@ from agent_runtime.quota import (
 )
 from alembic import command
 from alembic.config import Config as AlembicConfig
+from asgi_lifespan import LifespanManager
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from tests.asgi_utils import alembic_upgrade_async
-from tests.conftest import AGENT_INI
+from tests.asgi_utils import alembic_upgrade_async, async_client
+from tests.conftest import AGENT_INI, login, register
 from tests.fakes import FakeGateway
 
 PREVISION = "d7e8f9a0b1c2"
@@ -451,3 +452,286 @@ async def test_run_records_model_usage_metrics():
             "calls": 1,
         }
     }
+
+
+# ---------------------------------------------------------------------------
+# Task 8: 应用层接线、配额 API、错误映射与用量落账
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def agent_gateway():
+    return FakeGateway()
+
+
+@pytest.fixture
+async def tokens(client):
+    await register(client, "quotaadmin")
+    await register(client, "quotauser")
+    admin = await login(client, "quotaadmin")
+    user = await login(client, "quotauser")
+    return {
+        "admin": admin["access_token"],
+        "user": user["access_token"],
+        "user_id": user["user"]["id"],
+    }
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def _set_user_quota(agent_client, tokens, **body):
+    return await agent_client.put(
+        f"/api/admin/quotas/users/{tokens['user_id']}",
+        json={"period": "daily", "token_limit": None, "cost_limit_usd": None, **body},
+        headers=_auth(tokens["admin"]),
+    )
+
+
+async def test_quota_exceeded_returns_429_and_sse_error(agent_client, tokens):
+    r = await _set_user_quota(agent_client, tokens, token_limit=0)
+    assert r.status_code == 200, r.text
+
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "quota_exceeded"
+
+    stream = await agent_client.post(
+        "/api/agents/chat/chat/stream",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert stream.status_code == 200
+    assert "quota_exceeded" in stream.text
+
+
+async def test_successful_run_records_usage_and_usage_me(agent_client, agent_gateway, tokens):
+    agent_gateway.script.append(
+        LLMResponse(
+            content="好的",
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "cache_hit_tokens": 2},
+            model="deepseek-chat",
+        )
+    )
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 200, response.text
+
+    usage = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
+    assert usage["daily"]["tokens_used"] == 15
+    assert usage["monthly"]["tokens_used"] == 15
+    assert usage["daily"]["cost_used"] == 0.0
+    assert usage["daily"]["resets_at"]
+    assert usage["daily"]["token_limit"] is None
+
+
+async def test_admin_quota_api_requires_admin_and_roundtrips(agent_client, tokens):
+    forbidden = await agent_client.get("/api/admin/quotas", headers=_auth(tokens["user"]))
+    assert forbidden.status_code == 403
+
+    r = await agent_client.put(
+        "/api/admin/quotas/global",
+        json={"period": "daily", "token_limit": 1000, "cost_limit_usd": None},
+        headers=_auth(tokens["admin"]),
+    )
+    assert r.status_code == 200, r.text
+    r = await _set_user_quota(agent_client, tokens, token_limit=50)
+    assert r.status_code == 200, r.text
+
+    quotas = (await agent_client.get("/api/admin/quotas", headers=_auth(tokens["admin"]))).json()[
+        "quotas"
+    ]
+    assert any(row["user_id"] is None and row["token_limit"] == 1000 for row in quotas)
+    assert any(row["user_id"] == tokens["user_id"] and row["token_limit"] == 50 for row in quotas)
+
+    me = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
+    assert me["daily"]["token_limit"] == 50
+
+    bad = await agent_client.put(
+        "/api/admin/quotas/global",
+        json={"period": "weekly", "token_limit": 1000},
+        headers=_auth(tokens["admin"]),
+    )
+    assert bad.status_code in (400, 422)
+
+
+async def test_admin_prices_and_usage_summary(agent_client, agent_gateway, tokens):
+    r = await agent_client.put(
+        "/api/admin/prices",
+        json={
+            "provider": "injected",
+            "model": "deepseek-chat",
+            "input_per_1m": 10,
+            "output_per_1m": 20,
+            "cache_hit_per_1m": 1,
+        },
+        headers=_auth(tokens["admin"]),
+    )
+    assert r.status_code == 200, r.text
+    prices = (await agent_client.get("/api/admin/prices", headers=_auth(tokens["admin"]))).json()[
+        "prices"
+    ]
+    assert prices[0]["model"] == "deepseek-chat"
+
+    agent_gateway.script.append(
+        LLMResponse(
+            content="ok",
+            usage={"prompt_tokens": 1000, "completion_tokens": 500, "cache_hit_tokens": 200},
+            model="deepseek-chat",
+        )
+    )
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 200, response.text
+
+    me = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
+    assert me["daily"]["cost_used"] == pytest.approx(0.0182)
+
+    summary = (
+        await agent_client.get(
+            "/api/admin/usage/summary",
+            params={"group_by": "model"},
+            headers=_auth(tokens["admin"]),
+        )
+    ).json()
+    rows = {row["group"]: row for row in summary["rows"]}
+    assert rows["deepseek-chat"]["prompt_tokens"] == 1000
+    assert rows["deepseek-chat"]["cost_usd"] == pytest.approx(0.0182)
+
+    bad = await agent_client.put(
+        "/api/admin/prices",
+        json={
+            "provider": "deepseek",
+            "model": "m",
+            "input_per_1m": -1,
+            "output_per_1m": 0,
+        },
+        headers=_auth(tokens["admin"]),
+    )
+    assert bad.status_code == 400
+
+
+async def test_quota_exceeded_mid_run_stops_before_next_model_call(
+    agent_client, agent_gateway, tokens, monkeypatch
+):
+    from agent_runtime.framework.tools import RestMcpProxySource
+
+    async def list_specs(self, ctx):
+        return [ToolSpec(name="echo", description="echo")]
+
+    async def execute(self, spec, args, ctx):
+        return Observation(ok=True, text="pong")
+
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", list_specs)
+    monkeypatch.setattr(RestMcpProxySource, "execute", execute)
+
+    agent_gateway.script.append(
+        LLMResponse(
+            content="",
+            tool_calls=[{"name": "echo", "arguments": {}, "id": "c1"}],
+            usage={"prompt_tokens": 20, "completion_tokens": 0},
+            model="deepseek-chat",
+        )
+    )
+    agent_gateway.script.append(LLMResponse(content="不应被调用", model="deepseek-chat"))
+    r = await _set_user_quota(agent_client, tokens, token_limit=10)
+    assert r.status_code == 200, r.text
+
+    response = await agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "执行"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == QUOTA_CAP_TEXT
+    assert len(agent_gateway.seen) == 1
+
+
+async def test_llm_timeout_maps_to_504(agent_client, agent_gateway, tokens, monkeypatch):
+    async def raise_timeout(*args, **kwargs):
+        raise LLMGatewayError("timeout", "模型调用超时", retryable=True)
+
+    monkeypatch.setattr(agent_gateway, "chat", raise_timeout)
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 504
+    assert response.json()["detail"]["code"] == "llm_timeout"
+
+
+class _FallbackInnerGateway:
+    """生产网关路径的测试替身：主模型失败、备用模型成功。"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def chat(self, messages, tools, config):
+        self.calls.append(config.model)
+        if config.model == "deepseek-chat":
+            raise LLMGatewayError("api", "503", status_code=503)
+        return LLMResponse(content="来自备用模型", usage={"prompt_tokens": 3}, model=config.model)
+
+    async def stream_chat(self, messages, tools, config):  # pragma: no cover - 本用例走非流式
+        raise NotImplementedError
+
+
+async def test_production_gateway_wraps_resilience_and_uses_fallback(
+    monkeypatch, live_server, agent_database_url, client
+):
+    import agent_runtime.app as app_module
+
+    async def fake_backend(tool_bridge_url, token, timeout=5.0, *, client=None):
+        return {
+            "provider": "deepseek",
+            "base_url": "https://api.deepseek.com",
+            "api_key": "sk-test",
+            "model": "deepseek-chat",
+            "supports_effort": True,
+            "fallback_models": ["deepseek-reasoner"],
+        }
+
+    inner = _FallbackInnerGateway()
+    monkeypatch.setattr(app_module, "fetch_backend_config", fake_backend, raising=False)
+    import agent_runtime.config_forward_proxy as proxy_module
+
+    monkeypatch.setattr(proxy_module, "fetch_backend_config", fake_backend)
+    monkeypatch.setattr(app_module, "LitellmGateway", lambda: inner)
+    monkeypatch.setenv("AGENT_LLM_MAX_ATTEMPTS", "1")
+    monkeypatch.setenv("AGENT_LLM_BACKOFF_BASE_SECONDS", "0")
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    monkeypatch.setenv("HUB_SERVER_URL", live_server)
+    monkeypatch.setenv("AGENT_RUNTIME_DATABASE_URL", agent_database_url)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake")
+    monkeypatch.setenv("AGENT_APPROVAL_TOKEN_KEY", "test-approval-key-0123456789abcdef")
+    app = app_module.create_app(
+        llm_gateway=None, checkpointer=InMemorySaver(), store=InMemoryStore()
+    )
+
+    await register(client, "fbuser")
+    tokens = await login(client, "fbuser")
+    async with LifespanManager(app):
+        async with async_client(app) as agent_client:
+            response = await agent_client.post(
+                "/api/agents/chat/chat",
+                json={"message": "你好"},
+                headers=_auth(tokens["access_token"]),
+            )
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "来自备用模型"
+    assert inner.calls == ["deepseek-chat", "deepseek-reasoner"]

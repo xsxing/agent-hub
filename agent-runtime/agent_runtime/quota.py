@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import LlmPrice, LlmUsage, UsageQuota
@@ -253,6 +253,8 @@ async def record_usage(
                 created_at=created_at,
             )
         )
+    # 同一 run 可能因审批暂停/恢复多次落账（每次携带累计值），先清除旧行保证幂等。
+    await session.execute(delete(LlmUsage).where(LlmUsage.run_id == run_id))
     session.add_all(records)
     await session.commit()
     return records

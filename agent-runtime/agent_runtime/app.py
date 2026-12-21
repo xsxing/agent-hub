@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -86,6 +87,8 @@ from .framework.models import (
 )
 from .framework.orchestration import _add_usage, resume_orchestrated, run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
+from .framework.quota import QuotaGuard
+from .framework.resilience import ResilientGateway
 from .framework.tools import ToolContext, resolve_tools
 from .framework.workspace import (
     Workspace,
@@ -120,6 +123,19 @@ from .model_config import ModelConfigError, merge
 from .models import AgentEvent, ChatSession, Message, SessionSummary
 from .models import Workspace as WorkspaceRow
 from .prompt_security import apply_prompt_security, strip_dangerous_controls
+from .quota import (
+    QuotaExceeded,
+    enforce_quota,
+    list_prices,
+    list_quotas,
+    load_price_map,
+    load_quota_snapshot,
+    period_bounds,
+    record_usage,
+    set_price,
+    set_quota,
+    usage_summary,
+)
 from .session_refs import (
     SessionReferenceError,
     render_session_references,
@@ -441,6 +457,15 @@ async def get_current_user(
     return user
 
 
+async def get_admin_user(user: dict = Depends(get_current_user)) -> dict:
+    """管理员依赖：非 admin 角色返回 403。"""
+    if user.get("role") != "admin":
+        raise HTTPException(
+            status_code=403, detail={"code": "forbidden", "message": "需要管理员权限"}
+        )
+    return user
+
+
 def _is_uuid(value: str) -> bool:
     """是否为规范 UUID 字符串（草稿会话 id / 粘贴附件目录使用）。"""
     try:
@@ -595,6 +620,24 @@ class ResumeContentBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     content: str
+
+
+class QuotaBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    period: str
+    token_limit: int | None = None
+    cost_limit_usd: float | None = None
+
+
+class PriceBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    provider: str
+    model: str
+    input_per_1m: float | None = None
+    output_per_1m: float | None = None
+    cache_hit_per_1m: float | None = None
 
 
 class ModelConfigBody(BaseModel):
@@ -845,6 +888,16 @@ def create_app(
     @app.exception_handler(LLMGatewayError)
     @app.exception_handler(DeepseekError)
     async def _deepseek_failed(request: Request, exc: Exception):
+        if getattr(exc, "kind", None) == "timeout":
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "detail": {
+                        "code": "llm_timeout",
+                        "message": "AI 服务响应超时，请稍后再试",
+                    }
+                },
+            )
         return JSONResponse(
             status_code=502,
             content={
@@ -975,7 +1028,15 @@ def create_app(
             supports_effort=backend.get("supports_effort") is not False,
             fallback_models=effective.fallback_models,
         )
-        return LitellmGateway(), config, backend
+        resilient = ResilientGateway(
+            LitellmGateway(),
+            timeout_s=settings.llm_timeout_seconds,
+            max_attempts=settings.llm_max_attempts,
+            backoff_base_s=settings.llm_backoff_base_seconds,
+            backoff_max_s=settings.llm_backoff_max_seconds,
+            fallback_enabled=settings.llm_fallback_enabled,
+        )
+        return resilient, config, backend
 
     def _budget_config(config: LLMConfig, backend: dict | None) -> dict[str, Any]:
         """压缩预算配置：透传 Hub Server 的 context_window，测试可用环境变量覆盖。"""
@@ -993,6 +1054,87 @@ def create_app(
             "model": config.model,
             "context_window": window,
         }
+
+    async def _build_quota_guard(session: AsyncSession, user: dict) -> QuotaGuard | None:
+        """配额预检并构造本次运行守卫；超限抛 429 quota_exceeded。"""
+        if not settings.quota_enforcement_enabled:
+            return None
+        try:
+            snapshot = await enforce_quota(session, user["id"])
+        except QuotaExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "quota_exceeded",
+                    "message": str(exc),
+                    "dimension": exc.dimension,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                    "resets_at": exc.resets_at.isoformat(),
+                },
+            ) from None
+        prices = await load_price_map(session)
+        return QuotaGuard.from_snapshot(snapshot, prices)
+
+    async def _record_usage_for_run(
+        session: AsyncSession,
+        *,
+        user_id: int,
+        workspace_id: str,
+        session_id: str,
+        run_id: str,
+        agent_name: str,
+        metrics: Any,
+        config: LLMConfig,
+    ) -> None:
+        """把一次运行的模型用量写入账本；记账失败只记日志，不掩盖原始结果。"""
+        data = (
+            metrics.model_dump(mode="json")
+            if hasattr(metrics, "model_dump")
+            else dict(metrics or {})
+        )
+        model_usage = data.get("model_usage")
+        rows: list[dict[str, Any]] = []
+        if isinstance(model_usage, dict) and model_usage:
+            for model, detail in model_usage.items():
+                if not isinstance(detail, dict):
+                    continue
+                rows.append(
+                    {
+                        "provider": config.provider,
+                        "model": str(model),
+                        "prompt_tokens": int(detail.get("prompt_tokens") or 0),
+                        "completion_tokens": int(detail.get("completion_tokens") or 0),
+                        "cached_tokens": int(detail.get("cached_tokens") or 0),
+                    }
+                )
+        else:
+            prompt = int(data.get("prompt_tokens") or 0)
+            completion = int(data.get("completion_tokens") or 0)
+            if prompt or completion:
+                rows.append(
+                    {
+                        "provider": config.provider,
+                        "model": config.model,
+                        "prompt_tokens": prompt,
+                        "completion_tokens": completion,
+                        "cached_tokens": int(data.get("cache_hit_tokens") or 0),
+                    }
+                )
+        if not rows:
+            return
+        try:
+            await record_usage(
+                session,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                session_id=session_id,
+                run_id=run_id,
+                agent=agent_name,
+                rows=rows,
+            )
+        except Exception:  # noqa: BLE001 - 记账失败不影响运行结果
+            logger.exception("写入模型用量账本失败 run_id=%s", run_id)
 
     async def _ensure_thread(session: AsyncSession, session_id: str) -> str:
         row = await session.get(ChatSession, session_id)
@@ -1897,6 +2039,18 @@ def create_app(
             for row in history_rows
         ]
 
+        quota_guard = await _build_quota_guard(session, user)
+        collected_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+
+        async def tracked_usage(delta: Usage, agent_name: str) -> None:
+            collected_usage["prompt_tokens"] += int(delta.prompt_tokens or 0)
+            collected_usage["completion_tokens"] += int(delta.completion_tokens or 0)
+            collected_usage["cache_hit_tokens"] += int(delta.cache_hit_tokens or 0)
+            if usage_sink is not None:
+                outcome = usage_sink(delta, agent_name)
+                if inspect.isawaitable(outcome):
+                    await outcome
+
         run_store = RunStore(session)
         try:
             run_id = await run_store.start(session_id, agent.name)
@@ -2025,6 +2179,8 @@ def create_app(
                     "context_influenced": bool(body.file_refs or body.session_refs),
                 },
             )
+            if quota_guard is not None:
+                ctx.extra["quota_guard"] = quota_guard
             if resolved_web_search is not None:
                 ctx.extra["web_search"] = resolved_web_search
             if agent.name == "planning":
@@ -2042,7 +2198,7 @@ def create_app(
                     input_state=input_state,
                     token_sink=token_sink,
                     reasoning_sink=reasoning_sink,
-                    usage_sink=usage_sink,
+                    usage_sink=tracked_usage,
                 )
             else:
                 result = await run_agent_runtime(
@@ -2059,7 +2215,7 @@ def create_app(
                     input_state=input_state,
                     token_sink=token_sink,
                     reasoning_sink=reasoning_sink,
-                    usage_sink=usage_sink,
+                    usage_sink=tracked_usage,
                 )
         except AgentInterrupted as exc:
             # 等待审批：run 保持 running（会话继续互斥），不写 assistant 消息。
@@ -2103,6 +2259,16 @@ def create_app(
                     "arguments_summary": exc.arguments_summary or {},
                 }
             )
+            await _record_usage_for_run(
+                session,
+                user_id=user["id"],
+                workspace_id=session_row.workspace_id,
+                session_id=session_id,
+                run_id=run_id,
+                agent_name=agent.name,
+                metrics=getattr(exc, "state", None) or collected_usage,
+                config=config,
+            )
             return {
                 "run_id": run_id,
                 "session_id": session_id,
@@ -2111,11 +2277,31 @@ def create_app(
             }
         except asyncio.CancelledError:
             # 流式连接断开/进程取消：确保运行记录离开 running，避免会话永久 409。
+            await _record_usage_for_run(
+                session,
+                user_id=user["id"],
+                workspace_id=session_row.workspace_id,
+                session_id=session_id,
+                run_id=run_id,
+                agent_name=agent.name,
+                metrics=collected_usage,
+                config=config,
+            )
             with suppress(Exception):
                 await run_store.finish(run_id, "cancelled")
             raise
         except Exception:
             # 事件已尽量落库；运行记录必须离开 running，避免会话永久 409
+            await _record_usage_for_run(
+                session,
+                user_id=user["id"],
+                workspace_id=session_row.workspace_id,
+                session_id=session_id,
+                run_id=run_id,
+                agent_name=agent.name,
+                metrics=collected_usage,
+                config=config,
+            )
             try:
                 await run_store.finish(run_id, "error")
             except Exception:  # noqa: BLE001 - 保留原始异常
@@ -2127,6 +2313,16 @@ def create_app(
             run_id=run_id,
             session_id=session_id,
             result=result,
+            config=config,
+        )
+        await _record_usage_for_run(
+            session,
+            user_id=user["id"],
+            workspace_id=session_row.workspace_id,
+            session_id=session_id,
+            run_id=run_id,
+            agent_name=agent.name,
+            metrics=result.metrics,
             config=config,
         )
         reasoning = _redacted_reasoning(result)
@@ -2297,6 +2493,8 @@ def create_app(
         async def cancel_check() -> bool:
             return await RunStore(session).is_cancelled(run_id)
 
+        quota_guard = await _build_quota_guard(session, user)
+        config: LLMConfig | None = None
         run_store = RunStore(session)
         try:
             gateway, config, backend = await _gateway_for(agent, override, token)
@@ -2335,6 +2533,8 @@ def create_app(
                     "event_extension_sink": extension_sink,
                 },
             )
+            if quota_guard is not None:
+                ctx.extra["quota_guard"] = quota_guard
             if resolved_web_search is not None:
                 ctx.extra["web_search"] = resolved_web_search
             if agent.name == "planning":
@@ -2404,6 +2604,17 @@ def create_app(
                     "arguments_summary": exc.arguments_summary or {},
                 }
             )
+            if config is not None:
+                await _record_usage_for_run(
+                    session,
+                    user_id=user["id"],
+                    workspace_id=session_row.workspace_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    agent_name=agent.name,
+                    metrics=getattr(exc, "state", None) or {},
+                    config=config,
+                )
             return {
                 "run_id": run_id,
                 "session_id": session_id,
@@ -2411,6 +2622,17 @@ def create_app(
                 "approval": _approval_payload(approval),
             }
         except Exception:
+            if config is not None:
+                await _record_usage_for_run(
+                    session,
+                    user_id=user["id"],
+                    workspace_id=session_row.workspace_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    agent_name=agent.name,
+                    metrics={},
+                    config=config,
+                )
             try:
                 await run_store.finish(run_id, "error")
             except Exception:  # noqa: BLE001 - 保留原始异常
@@ -2422,6 +2644,17 @@ def create_app(
             run_id=run_id,
             session_id=session_id,
             result=result,
+            config=config,
+        )
+        assert config is not None
+        await _record_usage_for_run(
+            session,
+            user_id=user["id"],
+            workspace_id=session_row.workspace_id,
+            session_id=session_id,
+            run_id=run_id,
+            agent_name=agent.name,
+            metrics=result.metrics,
             config=config,
         )
         reasoning = _redacted_reasoning(result)
@@ -4008,6 +4241,164 @@ def create_app(
     # 资产路由：鉴权依赖只挂在写端点；签名读取（GET /api/assets/<token>）必须公开，
     # 因此这里不能传全局 dependencies。
     app.include_router(build_assets_router(get_current_user))
+
+    # ------------------------------------------------------------------
+    # 用量与配额 API
+    # ------------------------------------------------------------------
+
+    @app.get("/api/usage/me")
+    async def usage_me(
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        snapshot = await load_quota_snapshot(session, user["id"])
+        bounds = period_bounds()
+        return {
+            "user_id": user["id"],
+            "daily": {
+                "tokens_used": snapshot.daily_tokens_used,
+                "cost_used": snapshot.daily_cost_used,
+                "token_limit": snapshot.daily_token_limit,
+                "cost_limit": snapshot.daily_cost_limit,
+                "resets_at": bounds["daily"][1].isoformat(),
+            },
+            "monthly": {
+                "tokens_used": snapshot.monthly_tokens_used,
+                "cost_used": snapshot.monthly_cost_used,
+                "token_limit": snapshot.monthly_token_limit,
+                "cost_limit": snapshot.monthly_cost_limit,
+                "resets_at": bounds["monthly"][1].isoformat(),
+            },
+        }
+
+    def _validate_quota_body(body: QuotaBody) -> None:
+        if body.period not in ("daily", "monthly"):
+            _http_error(400, "invalid_request", "period 只能是 daily 或 monthly")
+        if body.token_limit is not None and body.token_limit < 0:
+            _http_error(400, "invalid_request", "token_limit 不能为负数")
+        if body.cost_limit_usd is not None and body.cost_limit_usd < 0:
+            _http_error(400, "invalid_request", "cost_limit_usd 不能为负数")
+
+    @app.get("/api/admin/quotas")
+    async def admin_quotas_list(
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return {"quotas": await list_quotas(session)}
+
+    @app.put("/api/admin/quotas/global")
+    async def admin_quota_global(
+        body: QuotaBody,
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        _validate_quota_body(body)
+        row = await set_quota(session, None, body.period, body.token_limit, body.cost_limit_usd)
+        return {
+            "user_id": None,
+            "period": row.period,
+            "token_limit": row.token_limit,
+            "cost_limit_usd": (
+                float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
+            ),
+        }
+
+    @app.put("/api/admin/quotas/users/{user_id}")
+    async def admin_quota_user(
+        user_id: int,
+        body: QuotaBody,
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        _validate_quota_body(body)
+        row = await set_quota(session, user_id, body.period, body.token_limit, body.cost_limit_usd)
+        return {
+            "user_id": user_id,
+            "period": row.period,
+            "token_limit": row.token_limit,
+            "cost_limit_usd": (
+                float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
+            ),
+        }
+
+    @app.get("/api/admin/prices")
+    async def admin_prices_list(
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        return {"prices": await list_prices(session)}
+
+    @app.put("/api/admin/prices")
+    async def admin_price_set(
+        body: PriceBody,
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        provider = (body.provider or "").strip()
+        model = (body.model or "").strip()
+        if not provider or not model:
+            _http_error(400, "invalid_request", "provider 与 model 必填")
+        input_price = 0.0 if body.input_per_1m is None else body.input_per_1m
+        output_price = 0.0 if body.output_per_1m is None else body.output_per_1m
+        for value, name in (
+            (input_price, "input_per_1m"),
+            (output_price, "output_per_1m"),
+            (body.cache_hit_per_1m, "cache_hit_per_1m"),
+        ):
+            if value is not None and value < 0:
+                _http_error(400, "invalid_request", f"{name} 不能为负数")
+        await set_price(
+            session,
+            provider,
+            model,
+            input_price,
+            output_price,
+            body.cache_hit_per_1m,
+        )
+        return {
+            "provider": provider,
+            "model": model,
+            "input_per_1m": input_price,
+            "output_per_1m": output_price,
+            "cache_hit_per_1m": body.cache_hit_per_1m,
+        }
+
+    def _parse_summary_time(raw: str | None, default: dt.datetime) -> dt.datetime:
+        if raw is None or not raw.strip():
+            return default
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(text)
+        except ValueError:
+            _http_error(400, "invalid_request", "时间参数必须是 ISO 8601 格式")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.UTC)
+        return parsed.astimezone(dt.UTC)
+
+    @app.get("/api/admin/usage/summary")
+    async def admin_usage_summary(
+        group_by: str = Query("model"),
+        start: str | None = Query(None, alias="from"),
+        end: str | None = Query(None, alias="to"),
+        _admin: dict = Depends(get_admin_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        if group_by not in ("user", "workspace", "agent", "model"):
+            _http_error(400, "invalid_request", "group_by 只能是 user/workspace/agent/model")
+        now = dt.datetime.now(dt.UTC)
+        start_at = _parse_summary_time(start, now - dt.timedelta(days=30))
+        end_at = _parse_summary_time(end, now)
+        if end_at <= start_at:
+            _http_error(400, "invalid_request", "to 必须晚于 from")
+        rows = await usage_summary(session, start=start_at, end=end_at, group_by=group_by)
+        return {
+            "group_by": group_by,
+            "from": start_at.isoformat(),
+            "to": end_at.isoformat(),
+            "rows": rows,
+        }
 
     return app
 

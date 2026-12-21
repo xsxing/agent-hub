@@ -31,8 +31,23 @@ from ..models import AgentEvent, AgentFile, AgentRun
 from .models import Event, Usage
 
 #: 运行状态；running 之外的都视为终态
-RUN_STATUSES = ("running", "completed", "loop_cap", "cancelled", "error", "handoff")
-TERMINAL_STATUSES = ("completed", "loop_cap", "cancelled", "error", "handoff")
+RUN_STATUSES = (
+    "running",
+    "completed",
+    "loop_cap",
+    "cancelled",
+    "error",
+    "handoff",
+    "quota_exceeded",
+)
+TERMINAL_STATUSES = (
+    "completed",
+    "loop_cap",
+    "cancelled",
+    "error",
+    "handoff",
+    "quota_exceeded",
+)
 
 #: Event 是判别联合，读取时用它反序列化 JSONB payload
 _EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
