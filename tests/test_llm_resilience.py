@@ -12,6 +12,7 @@ import httpx2
 import litellm
 import openai
 import pytest
+from agent_runtime.framework.config import ConfigError, Settings
 from agent_runtime.framework.llm import (
     LitellmGateway,
     LLMConfig,
@@ -516,3 +517,62 @@ async def test_stream_empty_success_is_error():
     assert info.value.kind == "api"
     assert info.value.retryable is False
     assert len(inner.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Task 4: Settings reliability config
+# ---------------------------------------------------------------------------
+
+
+_LLM_ENV_NAMES = (
+    "AGENT_LLM_TIMEOUT_SECONDS",
+    "AGENT_LLM_MAX_ATTEMPTS",
+    "AGENT_LLM_BACKOFF_BASE_SECONDS",
+    "AGENT_LLM_BACKOFF_MAX_SECONDS",
+    "AGENT_LLM_FALLBACK_ENABLED",
+    "AGENT_QUOTA_ENFORCEMENT_ENABLED",
+)
+
+
+def test_settings_llm_defaults(monkeypatch):
+    for name in _LLM_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings.from_env()
+    assert settings.llm_timeout_seconds == 60.0
+    assert settings.llm_max_attempts == 3
+    assert settings.llm_backoff_base_seconds == 0.5
+    assert settings.llm_backoff_max_seconds == 8.0
+    assert settings.llm_fallback_enabled is True
+    assert settings.quota_enforcement_enabled is True
+
+
+def test_settings_llm_env_overrides(monkeypatch):
+    monkeypatch.setenv("AGENT_LLM_TIMEOUT_SECONDS", "12.5")
+    monkeypatch.setenv("AGENT_LLM_MAX_ATTEMPTS", "5")
+    monkeypatch.setenv("AGENT_LLM_BACKOFF_BASE_SECONDS", "0.25")
+    monkeypatch.setenv("AGENT_LLM_BACKOFF_MAX_SECONDS", "4")
+    monkeypatch.setenv("AGENT_LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("AGENT_QUOTA_ENFORCEMENT_ENABLED", "0")
+    settings = Settings.from_env()
+    assert settings.llm_timeout_seconds == 12.5
+    assert settings.llm_max_attempts == 5
+    assert settings.llm_backoff_base_seconds == 0.25
+    assert settings.llm_backoff_max_seconds == 4.0
+    assert settings.llm_fallback_enabled is False
+    assert settings.quota_enforcement_enabled is False
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("AGENT_LLM_MAX_ATTEMPTS", "0"),
+        ("AGENT_LLM_MAX_ATTEMPTS", "11"),
+        ("AGENT_LLM_TIMEOUT_SECONDS", "-1"),
+        ("AGENT_LLM_FALLBACK_ENABLED", "maybe"),
+        ("AGENT_QUOTA_ENFORCEMENT_ENABLED", "maybe"),
+    ],
+)
+def test_settings_llm_env_invalid(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError):
+        Settings.from_env()

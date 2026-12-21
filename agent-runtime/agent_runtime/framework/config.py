@@ -198,6 +198,15 @@ class Settings:
     prompt_security_approval_floor: bool = True
     approval_detail_max_chars: int = 8192
 
+    # 模型调用可靠性：超时、重试退避与同供应商备用模型 fallback。
+    llm_timeout_seconds: float = 60.0
+    llm_max_attempts: int = 3
+    llm_backoff_base_seconds: float = 0.5
+    llm_backoff_max_seconds: float = 8.0
+    llm_fallback_enabled: bool = True
+    # 租户用量配额：关闭后仍记录 llm_usage，但不拦截运行。
+    quota_enforcement_enabled: bool = True
+
     # 工具 sink 策略：执行前的确定性 allow/require_approval/block。
     sink_policy_enabled: bool = True
     sink_policy_allowed_domains: tuple[str, ...] = ()
@@ -430,6 +439,25 @@ class Settings:
                 "AGENT_APPROVAL_DETAIL_MAX_CHARS",
                 cls.approval_detail_max_chars,
                 minimum=256,
+            ),
+            llm_timeout_seconds=_env_float(
+                "AGENT_LLM_TIMEOUT_SECONDS", cls.llm_timeout_seconds, minimum=0.0
+            ),
+            llm_max_attempts=_env_int(
+                "AGENT_LLM_MAX_ATTEMPTS",
+                cls.llm_max_attempts,
+                minimum=1,
+                maximum=10,
+            ),
+            llm_backoff_base_seconds=_env_float(
+                "AGENT_LLM_BACKOFF_BASE_SECONDS", cls.llm_backoff_base_seconds, minimum=0.0
+            ),
+            llm_backoff_max_seconds=_env_float(
+                "AGENT_LLM_BACKOFF_MAX_SECONDS", cls.llm_backoff_max_seconds, minimum=0.0
+            ),
+            llm_fallback_enabled=_env_bool("AGENT_LLM_FALLBACK_ENABLED", cls.llm_fallback_enabled),
+            quota_enforcement_enabled=_env_bool(
+                "AGENT_QUOTA_ENFORCEMENT_ENABLED", cls.quota_enforcement_enabled
             ),
             sink_policy_enabled=_env_bool("AGENT_SINK_POLICY_ENABLED", cls.sink_policy_enabled),
             sink_policy_allowed_domains=_env_list(
