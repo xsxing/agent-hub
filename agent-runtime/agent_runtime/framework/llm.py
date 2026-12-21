@@ -676,7 +676,7 @@ class LitellmGateway:
             iterator,
             first_chunk,
             started=started,
-            model=model,
+            model=config.model,
             classify=classify,
             api_key=config.api_key,
             prefix="模型流式调用失败",

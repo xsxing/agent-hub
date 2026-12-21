@@ -437,6 +437,21 @@ def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
             return None
         return float(current.get(key) or 0.0) - float(previous.get(key) or 0.0)
 
+    prev_models = previous.get("model_usage") or {}
+    cur_models = current.get("model_usage") or {}
+    model_usage: dict[str, dict[str, int]] = {}
+    if isinstance(cur_models, dict):
+        for model, detail in cur_models.items():
+            if not isinstance(detail, dict):
+                continue
+            prev_detail = prev_models.get(model) if isinstance(prev_models, dict) else None
+            prev_detail = prev_detail if isinstance(prev_detail, dict) else {}
+            delta_detail = {
+                key: int(detail.get(key) or 0) - int(prev_detail.get(key) or 0)
+                for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls")
+            }
+            if any(delta_detail.values()):
+                model_usage[str(model)] = delta_detail
     return Usage(
         prompt_tokens=delta_int("prompt_tokens"),
         completion_tokens=delta_int("completion_tokens"),
@@ -446,6 +461,7 @@ def _usage_delta(previous: dict[str, Any], current: dict[str, Any]) -> Usage:
         cache_hit_tokens=delta_int("cache_hit_tokens"),
         cache_miss_tokens=delta_int("cache_miss_tokens"),
         cache_write_tokens=delta_int("cache_write_tokens"),
+        model_usage=model_usage,
     )
 
 
@@ -1154,6 +1170,7 @@ async def resume(
     checkpointer: Any | None = None,
     thread_id: str | None = None,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> AgentResult:
     """用 ``Command(resume=resume_value)`` 恢复暂停在同一 thread 上的图。
 
@@ -1179,6 +1196,7 @@ async def resume(
         run_id=run_id,
         parent_run_id=parent_run_id,
         reasoning_sink=reasoning_sink,
+        usage_sink=usage_sink,
     )
     try:
         await _prepare_runtime(runtime)

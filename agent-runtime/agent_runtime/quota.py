@@ -215,8 +215,13 @@ async def record_usage(
     agent: str,
     rows: list[dict[str, Any]],
     now: dt.datetime | None = None,
+    replace_run: bool = True,
 ) -> list[LlmUsage]:
-    """按模型写入用量账本并计算费用；空 rows 直接返回。"""
+    """按模型写入用量账本并计算费用；空 rows 直接返回。
+
+    ``replace_run=True`` 时先清除同一 run_id 的旧行（暂停/恢复写入累计值，
+    保持幂等）；异常/取消路径用 ``False`` 追加恢复后的增量行，避免覆盖暂停前用量。
+    """
     if not rows:
         return []
     created_at = _utc_now(now)
@@ -254,7 +259,8 @@ async def record_usage(
             )
         )
     # 同一 run 可能因审批暂停/恢复多次落账（每次携带累计值），先清除旧行保证幂等。
-    await session.execute(delete(LlmUsage).where(LlmUsage.run_id == run_id))
+    if replace_run:
+        await session.execute(delete(LlmUsage).where(LlmUsage.run_id == run_id))
     session.add_all(records)
     await session.commit()
     return records

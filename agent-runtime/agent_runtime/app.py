@@ -511,6 +511,45 @@ def _usage_snapshot(baseline: dict[str, Any], live: Usage) -> dict[str, Any]:
     return snapshot
 
 
+def _merge_usage_into_collected(collected: dict[str, Any], delta: Usage) -> None:
+    """把一次模型调用的增量用量合并进运行级 collected_usage（含逐模型明细）。"""
+    for key, source in (
+        ("prompt_tokens", "prompt_tokens"),
+        ("completion_tokens", "completion_tokens"),
+        ("cache_hit_tokens", "cache_hit_tokens"),
+    ):
+        collected[key] = int(collected.get(key) or 0) + int(getattr(delta, source) or 0)
+    for model, detail in (delta.model_usage or {}).items():
+        if not isinstance(detail, dict):
+            continue
+        entry = collected.setdefault("model_usage", {}).setdefault(
+            str(model),
+            {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0},
+        )
+        for field in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls"):
+            entry[field] = int(entry.get(field) or 0) + int(detail.get(field) or 0)
+
+
+def _merge_aux_usage(collected: dict[str, Any], model: str, usage: dict[str, Any] | None) -> None:
+    """把压缩/摘要等辅助模型调用的 usage 合并进 collected_usage。"""
+    if not isinstance(usage, dict):
+        return
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    cached = int(usage.get("cache_hit_tokens") or 0)
+    collected["prompt_tokens"] = int(collected.get("prompt_tokens") or 0) + prompt
+    collected["completion_tokens"] = int(collected.get("completion_tokens") or 0) + completion
+    collected["cache_hit_tokens"] = int(collected.get("cache_hit_tokens") or 0) + cached
+    entry = collected.setdefault("model_usage", {}).setdefault(
+        str(model),
+        {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0},
+    )
+    entry["prompt_tokens"] = int(entry.get("prompt_tokens") or 0) + prompt
+    entry["completion_tokens"] = int(entry.get("completion_tokens") or 0) + completion
+    entry["cached_tokens"] = int(entry.get("cached_tokens") or 0) + cached
+    entry["calls"] = int(entry.get("calls") or 0) + 1
+
+
 def _cache_reset_reasons(
     previous: dict[str, Any] | None,
     current: dict[str, Any],
@@ -1086,6 +1125,7 @@ def create_app(
         agent_name: str,
         metrics: Any,
         config: LLMConfig,
+        replace_run: bool = True,
     ) -> None:
         """把一次运行的模型用量写入账本；记账失败只记日志，不掩盖原始结果。"""
         data = (
@@ -1093,6 +1133,9 @@ def create_app(
             if hasattr(metrics, "model_dump")
             else dict(metrics or {})
         )
+        # 兼容直接传入 AgentGraphState：其 metrics 字段才是运行指标。
+        if isinstance(data.get("metrics"), dict) and not data.get("model_usage"):
+            data = data["metrics"]
         model_usage = data.get("model_usage")
         rows: list[dict[str, Any]] = []
         if isinstance(model_usage, dict) and model_usage:
@@ -1132,6 +1175,7 @@ def create_app(
                 run_id=run_id,
                 agent=agent_name,
                 rows=rows,
+                replace_run=replace_run,
             )
         except Exception:  # noqa: BLE001 - 记账失败不影响运行结果
             logger.exception("写入模型用量账本失败 run_id=%s", run_id)
@@ -1598,6 +1642,8 @@ def create_app(
         run_id: str,
         skill_ids: list[str] | None,
         kb_ids: list[str] | None,
+        quota_guard: QuotaGuard | None = None,
+        on_aux_usage=None,
     ):
         """prepare_context 节点钩子：memory 注入 + 读取摘要 + 压缩。
 
@@ -1640,7 +1686,14 @@ def create_app(
                 summary = None
 
             async def llm_call(prompt: list[dict[str, Any]]) -> Any:
+                if quota_guard is not None and quota_guard.exceeded():
+                    raise RuntimeError("quota exceeded")
                 response = await gateway.chat(prompt, None, config)
+                actual_model = response.model or config.model
+                if quota_guard is not None:
+                    quota_guard.consume(actual_model, config.provider, response.usage)
+                if on_aux_usage is not None:
+                    on_aux_usage(actual_model, response.usage)
                 return response.content
 
             result = await compress_context(
@@ -1822,6 +1875,9 @@ def create_app(
             if kb_ids and not agent_spec.knowledge_enabled:
                 _http_error(400, "knowledge_not_supported", "该 agent 不支持知识库")
             return await resolve_kb_ids(session, kb_ids, user, settings)
+
+        # 配额预检放在会话/工作区创建之前：超限请求不留下空会话。
+        quota_guard = await _build_quota_guard(session, user)
 
         requested_skills = (
             await _resolve_skills(body.skill_ids) if body.skill_ids is not None else None
@@ -2039,13 +2095,14 @@ def create_app(
             for row in history_rows
         ]
 
-        quota_guard = await _build_quota_guard(session, user)
-        collected_usage = {"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+        collected_usage: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_hit_tokens": 0,
+        }
 
         async def tracked_usage(delta: Usage, agent_name: str) -> None:
-            collected_usage["prompt_tokens"] += int(delta.prompt_tokens or 0)
-            collected_usage["completion_tokens"] += int(delta.completion_tokens or 0)
-            collected_usage["cache_hit_tokens"] += int(delta.cache_hit_tokens or 0)
+            _merge_usage_into_collected(collected_usage, delta)
             if usage_sink is not None:
                 outcome = usage_sink(delta, agent_name)
                 if inspect.isawaitable(outcome):
@@ -2158,6 +2215,8 @@ def create_app(
                 run_id=run_id,
                 skill_ids=bound_skill_ids,
                 kb_ids=bound_kb_ids,
+                quota_guard=quota_guard,
+                on_aux_usage=lambda model, usage: _merge_aux_usage(collected_usage, model, usage),
             )
             ctx = ToolContext(
                 token=token,
@@ -2266,7 +2325,7 @@ def create_app(
                 session_id=session_id,
                 run_id=run_id,
                 agent_name=agent.name,
-                metrics=getattr(exc, "state", None) or collected_usage,
+                metrics=(getattr(exc, "state", None) or {}).get("metrics") or collected_usage,
                 config=config,
             )
             return {
@@ -2343,7 +2402,9 @@ def create_app(
             reasoning=reasoning or None,
             suggested_actions=(suggested_actions if result.stop_reason == "completed" else None),
         )
-        if result.stop_reason not in ("error", "cancelled"):
+        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
+            quota_guard is not None and quota_guard.exceeded()
+        ):
             await _maybe_generate_session_title(
                 session=session,
                 session_id=session_id,
@@ -2392,15 +2453,18 @@ def create_app(
                 {"role": "assistant", "content": result.reply},
             ]
         )
-        _schedule_memory_ingest(
-            user=user,
-            session_id=session_id,
-            run_id=run_id,
-            messages=memory_messages,
-            gateway=gateway,
-            config=config,
-            extension_sink=extension_sink,
-        )
+        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
+            quota_guard is not None and quota_guard.exceeded()
+        ):
+            _schedule_memory_ingest(
+                user=user,
+                session_id=session_id,
+                run_id=run_id,
+                messages=memory_messages,
+                gateway=gateway,
+                config=config,
+                extension_sink=extension_sink,
+            )
 
         return payload
 
@@ -2493,7 +2557,22 @@ def create_app(
         async def cancel_check() -> bool:
             return await RunStore(session).is_cancelled(run_id)
 
-        quota_guard = await _build_quota_guard(session, user)
+        try:
+            quota_guard = await _build_quota_guard(session, user)
+        except HTTPException:
+            final_status = "cancelled" if resume_value.get("decision") == "cancel" else "error"
+            with suppress(Exception):
+                await RunStore(session).finish(run_id, final_status)
+            raise
+        collected_usage: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_hit_tokens": 0,
+        }
+
+        async def tracked_usage(delta: Usage, agent_name: str) -> None:
+            _merge_usage_into_collected(collected_usage, delta)
+
         config: LLMConfig | None = None
         run_store = RunStore(session)
         try:
@@ -2513,6 +2592,8 @@ def create_app(
                 run_id=run_id,
                 skill_ids=skill_ids,
                 kb_ids=kb_ids,
+                quota_guard=quota_guard,
+                on_aux_usage=lambda model, usage: _merge_aux_usage(collected_usage, model, usage),
             )
             ctx = ToolContext(
                 token=token,
@@ -2549,6 +2630,7 @@ def create_app(
                     run_id=run_id,
                     thread_id=thread_id,
                     checkpointer=app.state.checkpointer,
+                    usage_sink=tracked_usage,
                 )
             else:
                 result = await resume_agent_runtime(
@@ -2562,6 +2644,7 @@ def create_app(
                     run_id=run_id,
                     thread_id=thread_id,
                     checkpointer=app.state.checkpointer,
+                    usage_sink=tracked_usage,
                 )
         except AgentInterrupted as exc:
             paused_thread = exc.thread_id or thread_id
@@ -2612,7 +2695,7 @@ def create_app(
                     session_id=session_id,
                     run_id=run_id,
                     agent_name=agent.name,
-                    metrics=getattr(exc, "state", None) or {},
+                    metrics=(getattr(exc, "state", None) or {}).get("metrics") or collected_usage,
                     config=config,
                 )
             return {
@@ -2621,6 +2704,22 @@ def create_app(
                 "status": "requires_approval",
                 "approval": _approval_payload(approval),
             }
+        except asyncio.CancelledError:
+            if config is not None:
+                await _record_usage_for_run(
+                    session,
+                    user_id=user["id"],
+                    workspace_id=session_row.workspace_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    agent_name=agent.name,
+                    metrics=collected_usage,
+                    config=config,
+                    replace_run=False,
+                )
+            with suppress(Exception):
+                await run_store.finish(run_id, "cancelled")
+            raise
         except Exception:
             if config is not None:
                 await _record_usage_for_run(
@@ -2630,8 +2729,9 @@ def create_app(
                     session_id=session_id,
                     run_id=run_id,
                     agent_name=agent.name,
-                    metrics={},
+                    metrics=collected_usage,
                     config=config,
+                    replace_run=False,
                 )
             try:
                 await run_store.finish(run_id, "error")
@@ -2677,7 +2777,9 @@ def create_app(
                     suggested_actions if result.stop_reason == "completed" else None
                 ),
             )
-            if result.stop_reason not in ("error", "cancelled"):
+            if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
+                quota_guard is not None and quota_guard.exceeded()
+            ):
                 await _maybe_generate_session_title(
                     session=session,
                     session_id=session_id,
@@ -2717,15 +2819,18 @@ def create_app(
                 logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
 
         history_rows = await list_messages(session_id, session=session)
-        _schedule_memory_ingest(
-            user=user,
-            session_id=session_id,
-            run_id=run_id,
-            messages=[{"role": row["role"], "content": row["content"]} for row in history_rows],
-            gateway=gateway,
-            config=config,
-            extension_sink=extension_sink,
-        )
+        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
+            quota_guard is not None and quota_guard.exceeded()
+        ):
+            _schedule_memory_ingest(
+                user=user,
+                session_id=session_id,
+                run_id=run_id,
+                messages=[{"role": row["role"], "content": row["content"]} for row in history_rows],
+                gateway=gateway,
+                config=config,
+                extension_sink=extension_sink,
+            )
         return payload
 
     async def _completed_or_pending(
@@ -2796,6 +2901,10 @@ def create_app(
                     return existing
                 _http_error(409, "approval_decided", "审批已处理")
 
+            if decision == "approve":
+                # 配额预检必须在写审批状态之前：失败时审批保持 pending、run 保持暂停，
+                # 不会出现「审批已通过但 run 卡在 running」。
+                await _build_quota_guard(session, user)
             expected = "approved" if decision == "approve" else "rejected"
             decided = await ApprovalStore(session).decide(
                 session_id,

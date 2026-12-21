@@ -76,7 +76,7 @@ class ResilientGateway:
         base = min(self._backoff_base_s * (2 ** (attempt - 1)), self._backoff_max_s)
         delay = base + max(0.0, float(self._rng()))
         if retry_after is not None:
-            delay = max(delay, float(retry_after))
+            delay = min(max(delay, float(retry_after)), self._backoff_max_s)
         return delay
 
     async def chat(

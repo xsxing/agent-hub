@@ -303,8 +303,21 @@ async def save_config(
     preset = get_preset(provider_id)
     row = await get_config(session) or ModelConfig()
     old_provider = (row.provider or derive_provider(row.base_url)) if row.base_url else None
+    same_endpoint = old_provider in (None, provider_id) and (
+        not row.base_url or row.base_url == resolved_base_url
+    )
     if row.api_key_cipher and old_provider and old_provider != provider_id and not api_key:
         raise invalid_request("更换供应商后请重新填写 API Key")
+    cleaned_fallbacks = parse_fallback_models(fallback_models, model)
+    if cleaned_fallbacks:
+        allowed = {item["id"] for item in preset_models(provider_id)}
+        if same_endpoint:
+            allowed |= {item["id"] for item in await stored_model_options(session)}
+        unknown = [name for name in cleaned_fallbacks if name not in allowed]
+        if unknown:
+            raise invalid_request(
+                "fallback_models 包含当前供应商不可用的模型: " + ", ".join(unknown)
+            )
     if row.base_url and row.base_url != resolved_base_url:
         # 换了供应商：之前拉取的模型列表不再可信，等管理员重新测试连接
         row.model_options = None
@@ -315,7 +328,6 @@ async def save_config(
     row.model = model
     row.reasoning_effort = (reasoning_effort or None) if preset["supports_effort"] else None  # type: ignore[assignment]
     row.context_window = context_window
-    cleaned_fallbacks = parse_fallback_models(fallback_models, model)
     row.fallback_models = (
         json.dumps(cleaned_fallbacks, ensure_ascii=False) if cleaned_fallbacks else None
     )

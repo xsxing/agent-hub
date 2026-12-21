@@ -106,6 +106,17 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
             return None
         return (x or 0) + (y or 0)
 
+    model_usage: dict[str, dict[str, int]] = {}
+    for source in (a.model_usage or {}, b.model_usage or {}):
+        for model, detail in source.items():
+            if not isinstance(detail, dict):
+                continue
+            entry = model_usage.setdefault(
+                str(model),
+                {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0, "calls": 0},
+            )
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "calls"):
+                entry[key] = int(entry.get(key) or 0) + int(detail.get(key) or 0)
     return Usage(
         prompt_tokens=add(a.prompt_tokens, b.prompt_tokens),
         completion_tokens=add(a.completion_tokens, b.completion_tokens),
@@ -115,6 +126,7 @@ def _add_usage(a: Usage, b: Usage) -> Usage:
         cache_hit_tokens=add(a.cache_hit_tokens, b.cache_hit_tokens),
         cache_miss_tokens=add(a.cache_miss_tokens, b.cache_miss_tokens),
         cache_write_tokens=add(a.cache_write_tokens, b.cache_write_tokens),
+        model_usage=model_usage,
     )
 
 
@@ -207,6 +219,10 @@ async def run_orchestrated(
         return f"{base_thread}:{target.name}:{depth}:{run_id}:{child_seq['n']}"
 
     def child_ctx(target: AgentSpec, depth: int) -> ToolContext:
+        child_extra: dict[str, Any] = {"orchestration": budget, "depth": depth}
+        guard = (ctx.extra or {}).get("quota_guard")
+        if guard is not None:
+            child_extra["quota_guard"] = guard
         return ToolContext(
             token=ctx.token,
             tool_bridge_url=ctx.tool_bridge_url,
@@ -220,7 +236,7 @@ async def run_orchestrated(
             db_session=ctx.db_session,
             settings=ctx.settings,
             app_config=ctx.app_config,
-            extra={"orchestration": budget, "depth": depth},
+            extra=child_extra,
         )
 
     async def delegate(target_name: str, task: str, parent_ctx: ToolContext) -> Observation:
@@ -552,6 +568,7 @@ async def _finalize_orchestration(
     event_sink: Callable[[Any], Awaitable[None] | None] | None,
     child_reply: str,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> AgentResult | None:
     """子 agent 审批恢复后，从父 checkpoint 继续完整编排工作流。
 
@@ -617,6 +634,7 @@ async def _finalize_orchestration(
             thread_id=f"{base_thread}:final:{run_id}",
             input_state=state,
             reasoning_sink=reasoning_sink,
+            usage_sink=usage_sink,
         )
     except AgentInterrupted:
         raise
@@ -637,6 +655,7 @@ async def resume_orchestrated(
     thread_id: str | None = None,
     checkpointer: Any | None = None,
     reasoning_sink: ReasoningSink | None = None,
+    usage_sink: UsageSink | None = None,
 ) -> AgentResult:
     """恢复编排运行中暂停的图。
 
@@ -663,6 +682,7 @@ async def resume_orchestrated(
         checkpointer=checkpointer,
         thread_id=thread_id or base_thread,
         reasoning_sink=reasoning_sink,
+        usage_sink=usage_sink,
     )
     if depth == 0:
         return result
@@ -679,6 +699,7 @@ async def resume_orchestrated(
         event_sink=event_sink,
         child_reply=result.reply,
         reasoning_sink=reasoning_sink,
+        usage_sink=usage_sink,
     )
     if final is None:
         return result

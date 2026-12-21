@@ -576,3 +576,70 @@ def test_settings_llm_env_invalid(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(ConfigError):
         Settings.from_env()
+
+
+# ---------------------------------------------------------------------------
+# Final review fixes F9/F10
+# ---------------------------------------------------------------------------
+
+
+async def test_chat_retry_after_is_capped_by_backoff_max():
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    inner = ScriptedGateway(
+        [
+            LLMGatewayError("api", "429", status_code=429, retry_after=100.0),
+            LLMResponse(content="ok", model="deepseek-chat"),
+        ]
+    )
+    gateway = _resilient(
+        inner,
+        max_attempts=2,
+        backoff_base_s=0.5,
+        backoff_max_s=8.0,
+        sleep=fake_sleep,
+        rng=lambda: 0.0,
+    )
+
+    await gateway.chat([], None, _config())
+    assert sleeps == [8.0]
+
+
+async def test_litellm_stream_fallback_model_is_raw_config_model(monkeypatch):
+    class FakeStream:
+        def __init__(self):
+            self._chunks = iter(
+                [
+                    types.SimpleNamespace(
+                        choices=[
+                            types.SimpleNamespace(
+                                delta=types.SimpleNamespace(
+                                    content="hi", reasoning_content=None, tool_calls=None
+                                )
+                            )
+                        ],
+                        usage=None,
+                    )
+                ]
+            )
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+    async def fake_acompletion(**kwargs):
+        return FakeStream()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    events = [event async for event in LitellmGateway().stream_chat([], None, _config())]
+    final = events[-1].response
+    assert final is not None
+    assert final.model == "deepseek-chat"

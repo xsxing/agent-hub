@@ -153,3 +153,64 @@ async def test_fallback_models_migration_roundtrip(empty_database_url):
         assert "fallback_models" not in columns
     finally:
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Final review fix F7: validate against provider models / clear on provider change
+# ---------------------------------------------------------------------------
+
+
+async def test_fallback_models_unknown_for_provider_rejected(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    r = await client.post(
+        CFG_URL,
+        json={
+            "provider": "deepseek",
+            "api_key": "sk-fallback-123456",
+            "model": "deepseek-chat",
+            "fallback_models": ["not-a-deepseek-model"],
+        },
+        headers=bearer(admin_tokens),
+    )
+    assert r.status_code == 400
+    assert "fallback_models" in r.json()["detail"]["message"]
+
+
+async def test_fallback_models_cleared_or_rejected_on_provider_change(client, admin_and_user):
+    admin_tokens, _ = admin_and_user
+    base = {
+        "provider": "deepseek",
+        "api_key": "sk-fallback-123456",
+        "model": "deepseek-chat",
+        "fallback_models": ["deepseek-reasoner"],
+    }
+    r = await client.post(CFG_URL, json=base, headers=bearer(admin_tokens))
+    assert r.status_code == 200, r.json()
+
+    # 换供应商但遗留旧 fallback 列表：拒绝
+    r = await client.post(
+        CFG_URL,
+        json={
+            "provider": "glm",
+            "api_key": "sk-glm-123456",
+            "model": "glm-4.6",
+            "fallback_models": ["deepseek-reasoner"],
+        },
+        headers=bearer(admin_tokens),
+    )
+    assert r.status_code == 400
+
+    # 换供应商且不提交旧列表：清空 fallback_models
+    r = await client.post(
+        CFG_URL,
+        json={
+            "provider": "glm",
+            "api_key": "sk-glm-123456",
+            "model": "glm-4.6",
+        },
+        headers=bearer(admin_tokens),
+    )
+    assert r.status_code == 200, r.json()
+    assert r.json()["fallback_models"] == []
+    current = (await client.get(CURRENT_URL, headers=bearer(admin_tokens))).json()
+    assert current["fallback_models"] == []

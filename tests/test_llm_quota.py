@@ -3,10 +3,18 @@
 import asyncio
 import datetime as dt
 
+import agent_runtime.app as app_module
 import pytest
 from agent_runtime.framework.agent import QUOTA_CAP_TEXT, run
 from agent_runtime.framework.llm import LLMConfig, LLMGatewayError, LLMResponse
-from agent_runtime.framework.models import AgentSpec, Observation, ToolBinding, ToolSpec
+from agent_runtime.framework.models import (
+    AgentSpec,
+    Observation,
+    ToolBinding,
+    ToolSpec,
+    Usage,
+)
+from agent_runtime.framework.orchestration import _add_usage, run_orchestrated
 from agent_runtime.framework.quota import QuotaGuard
 from agent_runtime.framework.tools import StaticToolSource, ToolContext
 from agent_runtime.quota import (
@@ -735,3 +743,255 @@ async def test_production_gateway_wraps_resilience_and_uses_fallback(
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "来自备用模型"
     assert inner.calls == ["deepseek-chat", "deepseek-reasoner"]
+
+
+# ---------------------------------------------------------------------------
+# Final review fixes F1-F6, F8, F14
+# ---------------------------------------------------------------------------
+
+
+def _patch_rest_tools(monkeypatch, specs, *, execute=None):
+    from agent_runtime.framework.tools import RestMcpProxySource
+
+    async def list_specs(self, ctx):
+        return list(specs)
+
+    async def default_execute(self, spec, args, ctx):
+        return Observation(ok=True, text="ok")
+
+    monkeypatch.setattr(RestMcpProxySource, "list_specs", list_specs)
+    monkeypatch.setattr(RestMcpProxySource, "execute", execute or default_execute)
+
+
+async def _start_approval(agent_client, agent_gateway, tokens, monkeypatch, *, usage=None):
+    _patch_rest_tools(
+        monkeypatch,
+        [ToolSpec(name="update_order", description="更新订单", destructive=True)],
+    )
+    agent_gateway.script.append(
+        LLMResponse(
+            content="",
+            tool_calls=[{"name": "update_order", "arguments": {}, "id": "c1"}],
+            usage=usage or {"prompt_tokens": 10, "completion_tokens": 0},
+            model="deepseek-chat",
+        )
+    )
+    response = await agent_client.post(
+        "/api/agents/general/chat",
+        json={"message": "更新"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "requires_approval"
+    return body
+
+
+async def test_review_f1_orchestration_child_inherits_quota_guard():
+    planner = AgentSpec(name="planner", title="计划", system_prompt="p")
+    executor = AgentSpec(name="executor", title="执行", system_prompt="e")
+    registry = {"planner": planner, "executor": executor}
+    gateway = FakeGateway(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "delegate",
+                        "arguments": {"agent": "executor", "task": "做"},
+                        "id": "d1",
+                    }
+                ],
+                usage={"prompt_tokens": 150, "completion_tokens": 0},
+                model="deepseek-chat",
+            )
+        ]
+    )
+    guard = QuotaGuard(daily_remaining_tokens=100)
+    messages = [
+        {"role": "system", "content": "p"},
+        {"role": "user", "content": "请完成任务"},
+    ]
+    result = await run_orchestrated(
+        planner,
+        messages,
+        gateway,
+        CONFIG,
+        _ctx({"quota_guard": guard}),
+        registry,
+        run_id="r-quota",
+    )
+    assert result.stop_reason == "quota_exceeded"
+    # 父模型消耗 150 后超限；delegate 子 agent 不得再发起模型调用。
+    assert len(gateway.seen) == 1
+    assert guard.daily_tokens_used == 150
+
+
+def test_review_f2_add_usage_merges_model_usage():
+    total = _add_usage(
+        Usage(
+            prompt_tokens=10,
+            model_usage={
+                "m1": {"prompt_tokens": 10, "completion_tokens": 1, "cached_tokens": 0, "calls": 1}
+            },
+        ),
+        Usage(
+            prompt_tokens=20,
+            model_usage={
+                "m1": {"prompt_tokens": 20, "completion_tokens": 2, "cached_tokens": 1, "calls": 2},
+                "m2": {"prompt_tokens": 5, "completion_tokens": 0, "cached_tokens": 0, "calls": 1},
+            },
+        ),
+    )
+    assert total.model_usage == {
+        "m1": {"prompt_tokens": 30, "completion_tokens": 3, "cached_tokens": 1, "calls": 3},
+        "m2": {"prompt_tokens": 5, "completion_tokens": 0, "cached_tokens": 0, "calls": 1},
+    }
+
+
+async def test_review_f3_approval_pause_records_usage(
+    agent_client, agent_gateway, tokens, monkeypatch
+):
+    await _start_approval(
+        agent_client,
+        agent_gateway,
+        tokens,
+        monkeypatch,
+        usage={"prompt_tokens": 30, "completion_tokens": 5},
+    )
+    me = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
+    assert me["daily"]["tokens_used"] == 35
+
+
+async def test_review_f4_resume_error_records_post_resume_usage(
+    agent_client, agent_gateway, tokens, monkeypatch
+):
+    pending = await _start_approval(
+        agent_client,
+        agent_gateway,
+        tokens,
+        monkeypatch,
+        usage={"prompt_tokens": 10, "completion_tokens": 0},
+    )
+
+    async def fake_resume(agent, gateway, config, ctx, resume_value, **kwargs):
+        sink = kwargs.get("usage_sink")
+        if sink is not None:
+            await sink(
+                Usage(
+                    prompt_tokens=20,
+                    completion_tokens=5,
+                    model_usage={
+                        "backup-model": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 5,
+                            "cached_tokens": 0,
+                            "calls": 1,
+                        }
+                    },
+                ),
+                agent.name,
+            )
+        raise RuntimeError("resume boom")
+
+    monkeypatch.setattr(app_module, "resume_agent_runtime", fake_resume)
+    with pytest.raises(RuntimeError, match="resume boom"):
+        await agent_client.post(
+            f"/api/agents/general/chat/{pending['session_id']}/approvals/{pending['approval']['id']}",
+            json={"decision": "approve"},
+            headers=_auth(tokens["user"]),
+        )
+    me = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
+    assert me["daily"]["tokens_used"] == 35
+    summary = (
+        await agent_client.get(
+            "/api/admin/usage/summary",
+            params={"group_by": "model"},
+            headers=_auth(tokens["admin"]),
+        )
+    ).json()["rows"]
+    assert any(row["group"] == "backup-model" for row in summary)
+
+
+async def test_review_f5_quota_rejection_on_approve_does_not_strand_run(
+    agent_client, agent_gateway, tokens, monkeypatch
+):
+    pending = await _start_approval(agent_client, agent_gateway, tokens, monkeypatch)
+    r = await _set_user_quota(agent_client, tokens, token_limit=10)
+    assert r.status_code == 200, r.text
+
+    denied = await agent_client.post(
+        f"/api/agents/general/chat/{pending['session_id']}/approvals/{pending['approval']['id']}",
+        json={"decision": "approve"},
+        headers=_auth(tokens["user"]),
+    )
+    assert denied.status_code == 429
+    assert denied.json()["detail"]["code"] == "quota_exceeded"
+
+    # 审批仍为 pending：放开配额后可再次批准并完成，不会 409/卡 running。
+    r = await _set_user_quota(agent_client, tokens, token_limit=10000)
+    assert r.status_code == 200, r.text
+    agent_gateway.script.append(LLMResponse(content="完成", model="deepseek-chat"))
+    ok = await agent_client.post(
+        f"/api/agents/general/chat/{pending['session_id']}/approvals/{pending['approval']['id']}",
+        json={"decision": "approve"},
+        headers=_auth(tokens["user"]),
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "completed"
+
+
+async def test_review_f6_error_path_records_actual_model(
+    agent_client, agent_gateway, tokens, monkeypatch
+):
+    async def broken_execute(self, spec, args, ctx):
+        raise RuntimeError("tool boom")
+
+    _patch_rest_tools(
+        monkeypatch,
+        [ToolSpec(name="echo", description="echo")],
+        execute=broken_execute,
+    )
+    agent_gateway.script.append(
+        LLMResponse(
+            content="",
+            tool_calls=[{"name": "echo", "arguments": {}, "id": "c1"}],
+            usage={"prompt_tokens": 42, "completion_tokens": 0},
+            model="backup-model",
+        )
+    )
+    with pytest.raises(RuntimeError, match="tool boom"):
+        await agent_client.post(
+            "/api/agents/general/chat",
+            json={"message": "执行"},
+            headers=_auth(tokens["user"]),
+        )
+    summary = (
+        await agent_client.get(
+            "/api/admin/usage/summary",
+            params={"group_by": "model"},
+            headers=_auth(tokens["admin"]),
+        )
+    ).json()["rows"]
+    rows = {row["group"]: row for row in summary}
+    assert "backup-model" in rows
+    assert rows["backup-model"]["prompt_tokens"] == 42
+
+
+async def test_review_f14_quota_reject_does_not_create_session(agent_client, tokens):
+    r = await _set_user_quota(agent_client, tokens, token_limit=0)
+    assert r.status_code == 200, r.text
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={"message": "你好"},
+        headers=_auth(tokens["user"]),
+    )
+    assert response.status_code == 429
+    workspaces = (await agent_client.get("/api/workspaces", headers=_auth(tokens["user"]))).json()
+    default = next(w for w in workspaces if w["is_default"])
+    sessions = (
+        await agent_client.get(
+            f"/api/workspaces/{default['id']}/sessions", headers=_auth(tokens["user"])
+        )
+    ).json()
+    assert sessions == []
