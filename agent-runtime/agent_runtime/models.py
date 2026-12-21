@@ -5,7 +5,6 @@
 """
 
 import datetime as dt
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
@@ -18,7 +17,6 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
-    Numeric,
     Text,
     UniqueConstraint,
     func,
@@ -398,9 +396,6 @@ class LlmUsage(Base):
         Integer, nullable=False, server_default=text("0")
     )
     cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
-    cost_usd: Mapped[Decimal] = mapped_column(
-        Numeric(14, 6), nullable=False, server_default=text("0")
-    )
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -422,7 +417,6 @@ class UsageQuota(Base):
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     period: Mapped[str] = mapped_column(Text, nullable=False)
     token_limit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    cost_limit_usd: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
@@ -468,25 +462,6 @@ class MessageFeedback(Base):
         UniqueConstraint("message_id", "user_id", name="uq_message_feedback_message_user"),
         Index("ix_message_feedback_user_created", "user_id", "created_at"),
         Index("ix_message_feedback_session_id", "session_id"),
-    )
-
-
-class LlmPrice(Base):
-    """按 (provider, model) 配置的模型单价（每百万 token，美元）。"""
-
-    __tablename__ = "llm_prices"
-
-    provider: Mapped[str] = mapped_column(Text, primary_key=True)
-    model: Mapped[str] = mapped_column(Text, primary_key=True)
-    input_per_1m: Mapped[Decimal] = mapped_column(
-        Numeric(14, 6), nullable=False, server_default=text("0")
-    )
-    output_per_1m: Mapped[Decimal] = mapped_column(
-        Numeric(14, 6), nullable=False, server_default=text("0")
-    )
-    cache_hit_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(14, 6), nullable=True)
-    updated_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
 

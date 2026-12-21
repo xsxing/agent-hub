@@ -39,7 +39,6 @@ const OVERVIEW = {
   error_rate: 1 / 12,
   latency_ms: { avg: 1500, p95: 2400 },
   tokens: { prompt: 1200, completion: 300, cached: 100 },
-  cost_usd: 0.1234,
   tools: [
     {
       tool: "search",
@@ -60,7 +59,6 @@ const MODEL_ROWS = [
     group: "deepseek-chat",
     prompt_tokens: 1000,
     completion_tokens: 250,
-    cost_usd: 0.1,
     calls: 4,
   },
   {
@@ -68,7 +66,6 @@ const MODEL_ROWS = [
     group: "deepseek-chat",
     prompt_tokens: 200,
     completion_tokens: 50,
-    cost_usd: 0.0234,
     calls: 2,
   },
 ];
@@ -79,8 +76,7 @@ const AGENT_ROWS = [
     group: "chat",
     prompt_tokens: 1200,
     completion_tokens: 300,
-    cost_usd: 0.1234,
-    calls: 6,
+      calls: 6,
   },
 ];
 
@@ -120,15 +116,13 @@ describe("ObservabilityView", () => {
     );
 
     const text = wrapper.text();
-    expect(text).toContain("观测与成本");
+    expect(text).toContain("观测与用量");
     expect(text).toContain("总运行");
     expect(text).toContain("12");
     expect(text).toContain("错误率");
     expect(text).toContain("8.3%");
     expect(text).toContain("平均延迟");
     expect(text).toContain("1.50 s");
-    expect(text).toContain("总费用");
-    expect(text).toContain("$0.1234");
     expect(text).toContain("重试 / Fallback");
     expect(text).toContain("3 / 1");
     expect(text).toContain("工具失败率");
@@ -136,7 +130,7 @@ describe("ObservabilityView", () => {
     expect(text).toContain("chat");
     expect(text).toContain("search");
     expect(text).toContain("每日 Token");
-    expect(text).toContain("每日费用（USD）");
+    expect(text).not.toContain("费用");
 
     wrapper.unmount();
   });
@@ -179,7 +173,6 @@ describe("ObservabilityView", () => {
       error_rate: 0,
       latency_ms: { avg: null, p95: null },
       tokens: { prompt: 0, completion: 0, cached: 0 },
-      cost_usd: 0,
       tools: [],
       approvals: { approved: 0, rejected: 0, cancelled: 0 },
       llm_retries: 0,

@@ -9,11 +9,9 @@ import { useAuthStore } from "../stores/auth";
 import { useModelStore } from "../stores/model";
 import { getAdminModelConfig, saveAdminModelConfig, testModelConnection } from "../api/model";
 import {
-  getAdminPrices,
   getAdminQuotas,
   getMyUsage,
   getUsageSummary,
-  saveAdminPrice,
   setGlobalQuota,
   setUserQuota,
 } from "../api/quota";
@@ -250,41 +248,27 @@ async function onSave() {
   }
 }
 
-// --- 配额与计费（管理员） ---
+// --- 用量与配额（管理员） ---
 const quotaLoading = ref(false);
 const quotaMessage = ref("");
 const quotaError = ref("");
 const quotas = ref([]);
-const prices = ref([]);
 const summaryRows = ref([]);
 const myUsage = ref(null);
-const globalDaily = ref({ tokenLimit: "", costLimit: "" });
-const globalMonthly = ref({ tokenLimit: "", costLimit: "" });
-const userQuotaForm = ref({ userId: "", period: "daily", tokenLimit: "", costLimit: "" });
-const priceForm = ref({
-  provider: "",
-  model: "",
-  inputPer1m: "",
-  outputPer1m: "",
-  cacheHitPer1m: "",
-});
-
-function fmtUsd(value) {
-  return `$${Number(value || 0).toFixed(4)}`;
-}
+const globalDaily = ref({ tokenLimit: "" });
+const globalMonthly = ref({ tokenLimit: "" });
+const userQuotaForm = ref({ userId: "", period: "daily", tokenLimit: "" });
 
 async function loadQuotaData() {
   quotaError.value = "";
   quotaLoading.value = true;
   try {
-    const [quotaData, priceData, summary, usage] = await Promise.all([
+    const [quotaData, summary, usage] = await Promise.all([
       getAdminQuotas(),
-      getAdminPrices(),
       getUsageSummary({ groupBy: "model" }),
       getMyUsage(),
     ]);
     quotas.value = quotaData.quotas || [];
-    prices.value = priceData.prices || [];
     summaryRows.value = summary.rows || [];
     myUsage.value = usage;
     const globalDailyRow = quotas.value.find(
@@ -293,14 +277,8 @@ async function loadQuotaData() {
     const globalMonthlyRow = quotas.value.find(
       (row) => row.user_id === null && row.period === "monthly"
     );
-    globalDaily.value = {
-      tokenLimit: globalDailyRow?.token_limit ?? "",
-      costLimit: globalDailyRow?.cost_limit_usd ?? "",
-    };
-    globalMonthly.value = {
-      tokenLimit: globalMonthlyRow?.token_limit ?? "",
-      costLimit: globalMonthlyRow?.cost_limit_usd ?? "",
-    };
+    globalDaily.value = { tokenLimit: globalDailyRow?.token_limit ?? "" };
+    globalMonthly.value = { tokenLimit: globalMonthlyRow?.token_limit ?? "" };
   } catch (error) {
     quotaError.value = msg(error, "加载配额数据失败");
   } finally {
@@ -334,22 +312,6 @@ async function onSaveUserQuota() {
     await loadQuotaData();
   } catch (error) {
     quotaError.value = msg(error, "保存用户配额失败");
-  }
-}
-
-async function onSavePrice() {
-  quotaError.value = "";
-  quotaMessage.value = "";
-  if (!priceForm.value.provider || !priceForm.value.model) {
-    quotaError.value = "请填写供应商与模型名";
-    return;
-  }
-  try {
-    await saveAdminPrice(priceForm.value);
-    quotaMessage.value = "模型单价已保存";
-    await loadQuotaData();
-  } catch (error) {
-    quotaError.value = msg(error, "保存单价失败");
   }
 }
 
@@ -486,9 +448,9 @@ onMounted(async () => {
 
     <section class="quota-section">
       <header class="page-head">
-        <h2>配额与计费</h2>
+        <h2>用量与配额</h2>
         <p class="subtitle">
-          按用户统计日/月 token 与费用；未配置单价时费用按 0 计，仅 token 限额生效。
+          按用户统计日/月 token 用量；未配置限额时不拦截请求。
         </p>
       </header>
       <div v-if="quotaError" class="error-bar" role="alert">{{ quotaError }}</div>
@@ -500,14 +462,10 @@ onMounted(async () => {
           <div class="quota-row">
             <span class="label">每日 Token 上限</span>
             <input v-model="globalDaily.tokenLimit" type="number" min="0" placeholder="不限" />
-            <span class="label">每日费用上限（USD）</span>
-            <input v-model="globalDaily.costLimit" type="number" min="0" step="0.01" placeholder="不限" />
           </div>
           <div class="quota-row">
             <span class="label">每月 Token 上限</span>
             <input v-model="globalMonthly.tokenLimit" type="number" min="0" placeholder="不限" />
-            <span class="label">每月费用上限（USD）</span>
-            <input v-model="globalMonthly.costLimit" type="number" min="0" step="0.01" placeholder="不限" />
           </div>
           <button type="button" class="btn btn-primary" @click="onSaveGlobalQuota">
             保存全局配额
@@ -523,47 +481,19 @@ onMounted(async () => {
               <option value="monthly">每月</option>
             </select>
             <input v-model="userQuotaForm.tokenLimit" type="number" min="0" placeholder="Token 上限" />
-            <input v-model="userQuotaForm.costLimit" type="number" min="0" step="0.01" placeholder="费用上限 USD" />
           </div>
           <button type="button" class="btn btn-secondary" @click="onSaveUserQuota">
             保存用户配额
           </button>
           <table v-if="quotas.length" class="quota-table">
             <thead>
-              <tr><th>用户</th><th>周期</th><th>Token 上限</th><th>费用上限</th></tr>
+              <tr><th>用户</th><th>周期</th><th>Token 上限</th></tr>
             </thead>
             <tbody>
               <tr v-for="row in quotas" :key="`${row.user_id ?? 'global'}-${row.period}`">
                 <td>{{ row.user_id === null ? "全局默认" : row.user_id }}</td>
                 <td>{{ row.period === "daily" ? "每日" : "每月" }}</td>
                 <td>{{ row.token_limit ?? "不限" }}</td>
-                <td>{{ row.cost_limit_usd === null ? "不限" : fmtUsd(row.cost_limit_usd) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="quota-card">
-          <h3>模型单价（每百万 token）</h3>
-          <div class="quota-row">
-            <input v-model="priceForm.provider" placeholder="供应商（如 deepseek）" />
-            <input v-model="priceForm.model" placeholder="模型名" />
-            <input v-model="priceForm.inputPer1m" type="number" min="0" step="0.01" placeholder="输入单价" />
-            <input v-model="priceForm.outputPer1m" type="number" min="0" step="0.01" placeholder="输出单价" />
-            <input v-model="priceForm.cacheHitPer1m" type="number" min="0" step="0.01" placeholder="缓存命中单价" />
-          </div>
-          <button type="button" class="btn btn-secondary" @click="onSavePrice">保存单价</button>
-          <table v-if="prices.length" class="quota-table">
-            <thead>
-              <tr><th>供应商</th><th>模型</th><th>输入</th><th>输出</th><th>缓存命中</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in prices" :key="`${row.provider}-${row.model}`">
-                <td>{{ row.provider }}</td>
-                <td>{{ row.model }}</td>
-                <td>{{ row.input_per_1m }}</td>
-                <td>{{ row.output_per_1m }}</td>
-                <td>{{ row.cache_hit_per_1m ?? "同输入" }}</td>
               </tr>
             </tbody>
           </table>
@@ -573,22 +503,21 @@ onMounted(async () => {
           <h3>近 30 天用量（按模型）</h3>
           <table v-if="summaryRows.length" class="quota-table">
             <thead>
-              <tr><th>模型</th><th>输入 Token</th><th>输出 Token</th><th>费用</th></tr>
+              <tr><th>模型</th><th>输入 Token</th><th>输出 Token</th></tr>
             </thead>
             <tbody>
               <tr v-for="row in summaryRows" :key="row.group">
                 <td>{{ row.group }}</td>
                 <td>{{ row.prompt_tokens }}</td>
                 <td>{{ row.completion_tokens }}</td>
-                <td>{{ fmtUsd(row.cost_usd) }}</td>
               </tr>
             </tbody>
           </table>
           <p v-else class="help">暂无用量记录。</p>
           <h3>我的当前用量</h3>
           <p v-if="myUsage" class="help">
-            今日：{{ myUsage.daily.tokens_used }} tokens / {{ fmtUsd(myUsage.daily.cost_used) }}；
-            本月：{{ myUsage.monthly.tokens_used }} tokens / {{ fmtUsd(myUsage.monthly.cost_used) }}
+            今日：{{ myUsage.daily.tokens_used }} tokens；
+            本月：{{ myUsage.monthly.tokens_used }} tokens
           </p>
         </div>
       </div>

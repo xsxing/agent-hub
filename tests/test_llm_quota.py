@@ -20,12 +20,10 @@ from agent_runtime.framework.tools import StaticToolSource, ToolContext
 from agent_runtime.quota import (
     QuotaExceeded,
     enforce_quota,
-    list_prices,
     list_quotas,
     load_quota_snapshot,
     period_bounds,
     record_usage,
-    set_price,
     set_quota,
     usage_summary,
 )
@@ -77,11 +75,9 @@ async def test_empty_snapshot_is_zero_and_unlimited(agent_db):
     assert snap.daily_tokens_used == 0
     assert snap.monthly_tokens_used == 0
     assert snap.daily_token_limit is None
-    assert snap.monthly_cost_limit is None
 
 
-async def test_record_usage_cost_calculation(agent_db):
-    await set_price(agent_db, "deepseek", "deepseek-chat", 10.0, 20.0, 1.0)
+async def test_record_usage_stores_token_fields(agent_db):
     now = dt.datetime(2026, 12, 21, 12, 0, tzinfo=dt.UTC)
     rows = await record_usage(
         agent_db,
@@ -102,29 +98,10 @@ async def test_record_usage_cost_calculation(agent_db):
         now=now,
     )
     assert len(rows) == 1
-    assert float(rows[0].cost_usd) == pytest.approx(0.0182)
+    assert rows[0].prompt_tokens == 1000
+    assert rows[0].completion_tokens == 500
+    assert rows[0].cached_tokens == 200
     assert rows[0].created_at == now
-
-
-async def test_record_usage_without_price_costs_zero(agent_db):
-    rows = await record_usage(
-        agent_db,
-        user_id=7,
-        workspace_id="ws-1",
-        session_id="s-1",
-        run_id="r-1",
-        agent="chat",
-        rows=[
-            {
-                "provider": "deepseek",
-                "model": "unknown-model",
-                "prompt_tokens": 100,
-                "completion_tokens": 50,
-                "cached_tokens": 0,
-            }
-        ],
-    )
-    assert float(rows[0].cost_usd) == 0.0
 
 
 async def test_snapshot_aggregates_day_and_month_separately(agent_db):
@@ -166,8 +143,8 @@ async def test_snapshot_aggregates_day_and_month_separately(agent_db):
 
 
 async def test_quota_priority_user_overrides_global(agent_db):
-    await set_quota(agent_db, None, "daily", 1000, None)
-    await set_quota(agent_db, 5, "daily", 50, None)
+    await set_quota(agent_db, None, "daily", 1000)
+    await set_quota(agent_db, 5, "daily", 50)
 
     global_snap = await load_quota_snapshot(agent_db, 6)
     assert global_snap.daily_token_limit == 1000
@@ -180,16 +157,15 @@ async def test_quota_priority_user_overrides_global(agent_db):
 
 
 async def test_set_quota_upserts_same_user_and_period(agent_db):
-    await set_quota(agent_db, 3, "daily", 100, None)
-    await set_quota(agent_db, 3, "daily", 200, 1.5)
+    await set_quota(agent_db, 3, "daily", 100)
+    await set_quota(agent_db, 3, "daily", 200)
     rows = await list_quotas(agent_db)
     assert len(rows) == 1
     assert rows[0]["token_limit"] == 200
-    assert rows[0]["cost_limit_usd"] == pytest.approx(1.5)
 
 
 async def test_enforce_quota_raises_at_limit(agent_db):
-    await set_quota(agent_db, 1, "daily", 100, None)
+    await set_quota(agent_db, 1, "daily", 100)
     await record_usage(
         agent_db,
         user_id=1,
@@ -218,47 +194,10 @@ async def test_enforce_quota_raises_at_limit(agent_db):
 
 
 async def test_enforce_quota_zero_limit_blocks_immediately(agent_db):
-    await set_quota(agent_db, 2, "monthly", 0, None)
+    await set_quota(agent_db, 2, "monthly", 0)
     with pytest.raises(QuotaExceeded) as info:
         await enforce_quota(agent_db, 2)
     assert info.value.dimension == "monthly_tokens"
-
-
-async def test_enforce_quota_cost_limit(agent_db):
-    await set_price(agent_db, "deepseek", "m", 1000.0, 0.0, None)
-    await set_quota(agent_db, 9, "daily", None, 0.5)
-    await record_usage(
-        agent_db,
-        user_id=9,
-        workspace_id="ws",
-        session_id="s",
-        run_id="r",
-        agent="chat",
-        rows=[
-            {
-                "provider": "deepseek",
-                "model": "m",
-                "prompt_tokens": 1000,  # 1000 * 1000 / 1e6 = 1.0 > 0.5
-                "completion_tokens": 0,
-                "cached_tokens": 0,
-            }
-        ],
-    )
-    with pytest.raises(QuotaExceeded) as info:
-        await enforce_quota(agent_db, 9)
-    assert info.value.dimension == "daily_cost"
-
-
-async def test_prices_list_and_upsert(agent_db):
-    await set_price(agent_db, "deepseek", "m", 1.0, 2.0, None)
-    await set_price(agent_db, "deepseek", "m", 3.0, 4.0, 0.5)
-    prices = await list_prices(agent_db)
-    assert len(prices) == 1
-    row = prices[0]
-    assert row["provider"] == "deepseek"
-    assert row["model"] == "m"
-    assert row["input_per_1m"] == pytest.approx(3.0)
-    assert row["cache_hit_per_1m"] == pytest.approx(0.5)
 
 
 async def test_usage_summary_group_by_model_and_user(agent_db):
@@ -310,7 +249,7 @@ async def test_usage_migration_roundtrip(empty_database_url):
     try:
         async with engine.connect() as conn:
             tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
-        assert {"llm_usage", "usage_quotas", "llm_prices"} <= tables
+        assert {"llm_usage", "usage_quotas"} <= tables
     finally:
         await engine.dispose()
 
@@ -319,7 +258,7 @@ async def test_usage_migration_roundtrip(empty_database_url):
     try:
         async with engine.connect() as conn:
             tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
-        assert {"llm_usage", "usage_quotas", "llm_prices"}.isdisjoint(tables)
+        assert {"llm_usage", "usage_quotas"}.isdisjoint(tables)
     finally:
         await engine.dispose()
 
@@ -375,13 +314,10 @@ def test_quota_guard_remaining_zero_exceeds():
     assert guard.exceeded() is True
 
 
-def test_quota_guard_consume_tracks_tokens_and_cost():
+def test_quota_guard_consume_tracks_tokens():
     guard = QuotaGuard(
         daily_remaining_tokens=100,
         monthly_remaining_tokens=1000,
-        daily_remaining_cost=1.0,
-        monthly_remaining_cost=10.0,
-        prices={("deepseek", "m"): (10.0, 20.0, None)},
     )
     guard.consume(
         "m",
@@ -391,15 +327,12 @@ def test_quota_guard_consume_tracks_tokens_and_cost():
     assert guard.daily_tokens_used == 150
     assert guard.monthly_tokens_used == 150
     assert guard.daily_remaining_tokens == -50
-    assert guard.daily_cost_used == pytest.approx(0.002)
-    assert guard.daily_remaining_cost == pytest.approx(0.998)
     assert guard.exceeded() is True
 
 
-def test_quota_guard_unknown_model_cost_zero():
-    guard = QuotaGuard(daily_remaining_tokens=1000, prices={})
+def test_quota_guard_under_limit_does_not_exceed():
+    guard = QuotaGuard(daily_remaining_tokens=1000)
     guard.consume("m", "deepseek", {"prompt_tokens": 10, "completion_tokens": 5})
-    assert guard.daily_cost_used == 0.0
     assert guard.daily_tokens_used == 15
     assert guard.exceeded() is False
 
@@ -492,7 +425,7 @@ def _auth(token):
 async def _set_user_quota(agent_client, tokens, **body):
     return await agent_client.put(
         f"/api/admin/quotas/users/{tokens['user_id']}",
-        json={"period": "daily", "token_limit": None, "cost_limit_usd": None, **body},
+        json={"period": "daily", "token_limit": None, **body},
         headers=_auth(tokens["admin"]),
     )
 
@@ -536,7 +469,6 @@ async def test_successful_run_records_usage_and_usage_me(agent_client, agent_gat
     usage = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
     assert usage["daily"]["tokens_used"] == 15
     assert usage["monthly"]["tokens_used"] == 15
-    assert usage["daily"]["cost_used"] == 0.0
     assert usage["daily"]["resets_at"]
     assert usage["daily"]["token_limit"] is None
 
@@ -547,7 +479,7 @@ async def test_admin_quota_api_requires_admin_and_roundtrips(agent_client, token
 
     r = await agent_client.put(
         "/api/admin/quotas/global",
-        json={"period": "daily", "token_limit": 1000, "cost_limit_usd": None},
+        json={"period": "daily", "token_limit": 1000},
         headers=_auth(tokens["admin"]),
     )
     assert r.status_code == 200, r.text
@@ -571,24 +503,7 @@ async def test_admin_quota_api_requires_admin_and_roundtrips(agent_client, token
     assert bad.status_code in (400, 422)
 
 
-async def test_admin_prices_and_usage_summary(agent_client, agent_gateway, tokens):
-    r = await agent_client.put(
-        "/api/admin/prices",
-        json={
-            "provider": "injected",
-            "model": "deepseek-chat",
-            "input_per_1m": 10,
-            "output_per_1m": 20,
-            "cache_hit_per_1m": 1,
-        },
-        headers=_auth(tokens["admin"]),
-    )
-    assert r.status_code == 200, r.text
-    prices = (await agent_client.get("/api/admin/prices", headers=_auth(tokens["admin"]))).json()[
-        "prices"
-    ]
-    assert prices[0]["model"] == "deepseek-chat"
-
+async def test_admin_usage_summary_and_quota_validation(agent_client, agent_gateway, tokens):
     agent_gateway.script.append(
         LLMResponse(
             content="ok",
@@ -604,7 +519,8 @@ async def test_admin_prices_and_usage_summary(agent_client, agent_gateway, token
     assert response.status_code == 200, response.text
 
     me = (await agent_client.get("/api/usage/me", headers=_auth(tokens["user"]))).json()
-    assert me["daily"]["cost_used"] == pytest.approx(0.0182)
+    assert me["daily"]["tokens_used"] == 1500
+    assert "cost_used" not in me["daily"]
 
     summary = (
         await agent_client.get(
@@ -615,16 +531,11 @@ async def test_admin_prices_and_usage_summary(agent_client, agent_gateway, token
     ).json()
     rows = {row["group"]: row for row in summary["rows"]}
     assert rows["deepseek-chat"]["prompt_tokens"] == 1000
-    assert rows["deepseek-chat"]["cost_usd"] == pytest.approx(0.0182)
+    assert "cost_usd" not in rows["deepseek-chat"]
 
     bad = await agent_client.put(
-        "/api/admin/prices",
-        json={
-            "provider": "deepseek",
-            "model": "m",
-            "input_per_1m": -1,
-            "output_per_1m": 0,
-        },
+        "/api/admin/quotas/global",
+        json={"period": "daily", "token_limit": -1},
         headers=_auth(tokens["admin"]),
     )
     assert bad.status_code == 400

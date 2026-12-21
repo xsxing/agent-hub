@@ -595,7 +595,7 @@ async def test_agent_audit_logging_and_admin_list(client, agent_client):
 
     global_quota = await agent_client.put(
         "/api/admin/quotas/global",
-        json={"period": "daily", "token_limit": 1000, "cost_limit_usd": 1.5},
+        json={"period": "daily", "token_limit": 1000},
         headers=admin_h,
     )
     assert global_quota.status_code == 200, global_quota.text
@@ -605,18 +605,6 @@ async def test_agent_audit_logging_and_admin_list(client, agent_client):
         headers=admin_h,
     )
     assert user_quota.status_code == 200, user_quota.text
-    price = await agent_client.put(
-        "/api/admin/prices",
-        json={
-            "provider": "deepseek",
-            "model": "deepseek-chat",
-            "input_per_1m": 0.5,
-            "output_per_1m": 1.0,
-        },
-        headers=admin_h,
-    )
-    assert price.status_code == 200, price.text
-
     # API Key 创建/撤销事件
     key_response = await agent_client.post(
         "/api/api-keys", json={"name": "audited-key", "scopes": ["usage"]}, headers=alice_h
@@ -645,10 +633,9 @@ async def test_agent_audit_logging_and_admin_list(client, agent_client):
     body = logs_response.json()
     logs = body["logs"]
     actions = [item["action"] for item in logs]
-    assert body["total"] >= 7
+    assert body["total"] >= 6
     for expected in (
         "quota.updated",
-        "price.updated",
         "api_key.created",
         "api_key.revoked",
         "workspace.member_added",
@@ -671,12 +658,11 @@ async def test_agent_audit_logging_and_admin_list(client, agent_client):
 
     # 过滤条件
     by_action = await agent_client.get(
-        "/api/admin/audit-logs", params={"action": "price.updated"}, headers=admin_h
+        "/api/admin/audit-logs", params={"action": "quota.updated"}, headers=admin_h
     )
     assert by_action.status_code == 200
-    assert [item["action"] for item in by_action.json()["logs"]] == ["price.updated"]
-    assert by_action.json()["total"] == 1
-    assert by_action.json()["logs"][0]["resource_id"] == "deepseek:deepseek-chat"
+    assert {item["action"] for item in by_action.json()["logs"]} == {"quota.updated"}
+    assert by_action.json()["total"] == 2
 
     by_resource = await agent_client.get(
         "/api/admin/audit-logs", params={"resource_type": "api_key"}, headers=admin_h

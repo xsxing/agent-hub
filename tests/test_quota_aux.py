@@ -53,7 +53,7 @@ async def test_auxiliary_calls_skipped_after_quota_exceeded(
 
     r = await agent_client.put(
         f"/api/admin/quotas/users/{tokens['user_id']}",
-        json={"period": "daily", "token_limit": 10, "cost_limit_usd": None},
+        json={"period": "daily", "token_limit": 10},
         headers=_auth(tokens["token"]),
     )
     assert r.status_code == 200, r.text

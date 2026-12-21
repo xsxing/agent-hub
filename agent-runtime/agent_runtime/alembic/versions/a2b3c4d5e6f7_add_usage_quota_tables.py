@@ -1,10 +1,10 @@
-"""add llm_usage, usage_quotas and llm_prices
+"""add llm_usage and usage_quotas
 
 Revision ID: a2b3c4d5e6f7
 Revises: d7e8f9a0b1c2
 Create Date: 2026-12-21
 
-模型用量账本、用户级配额与模型单价表。
+模型用量账本与用户级 token 配额表。
 """
 from collections.abc import Sequence
 
@@ -31,7 +31,6 @@ def upgrade() -> None:
         sa.Column("prompt_tokens", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("completion_tokens", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("cached_tokens", sa.Integer(), server_default=sa.text("0"), nullable=False),
-        sa.Column("cost_usd", sa.Numeric(14, 6), server_default=sa.text("0"), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -52,7 +51,6 @@ def upgrade() -> None:
         sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("period", sa.Text(), nullable=False),
         sa.Column("token_limit", sa.BigInteger(), nullable=True),
-        sa.Column("cost_limit_usd", sa.Numeric(14, 6), nullable=True),
         sa.Column(
             "updated_at",
             sa.DateTime(timezone=True),
@@ -70,25 +68,8 @@ def upgrade() -> None:
         postgresql_where=sa.text("user_id IS NULL"),
     )
 
-    op.create_table(
-        "llm_prices",
-        sa.Column("provider", sa.Text(), nullable=False),
-        sa.Column("model", sa.Text(), nullable=False),
-        sa.Column("input_per_1m", sa.Numeric(14, 6), server_default=sa.text("0"), nullable=False),
-        sa.Column("output_per_1m", sa.Numeric(14, 6), server_default=sa.text("0"), nullable=False),
-        sa.Column("cache_hit_per_1m", sa.Numeric(14, 6), nullable=True),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.text("now()"),
-            nullable=False,
-        ),
-        sa.PrimaryKeyConstraint("provider", "model"),
-    )
-
 
 def downgrade() -> None:
-    op.drop_table("llm_prices")
     op.drop_index("uq_usage_quotas_global_period", table_name="usage_quotas")
     op.drop_table("usage_quotas")
     op.drop_index("ix_llm_usage_run_id", table_name="llm_usage")

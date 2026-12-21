@@ -179,13 +179,10 @@ from .prompts import PromptResolver, build_prompts_router, resolve_agent_prompt
 from .quota import (
     QuotaExceeded,
     enforce_quota,
-    list_prices,
     list_quotas,
-    load_price_map,
     load_quota_snapshot,
     period_bounds,
     record_usage,
-    set_price,
     set_quota,
     usage_summary,
 )
@@ -935,17 +932,6 @@ class QuotaBody(BaseModel):
 
     period: str
     token_limit: int | None = None
-    cost_limit_usd: float | None = None
-
-
-class PriceBody(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    provider: str
-    model: str
-    input_per_1m: float | None = None
-    output_per_1m: float | None = None
-    cache_hit_per_1m: float | None = None
 
 
 class FeedbackBody(BaseModel):
@@ -1461,8 +1447,7 @@ def create_app(
                     "resets_at": exc.resets_at.isoformat(),
                 },
             ) from None
-        prices = await load_price_map(session)
-        return QuotaGuard.from_snapshot(snapshot, prices)
+        return QuotaGuard.from_snapshot(snapshot)
 
     async def _record_usage_for_run(
         session: AsyncSession,
@@ -5438,16 +5423,12 @@ def create_app(
             "user_id": user["id"],
             "daily": {
                 "tokens_used": snapshot.daily_tokens_used,
-                "cost_used": snapshot.daily_cost_used,
                 "token_limit": snapshot.daily_token_limit,
-                "cost_limit": snapshot.daily_cost_limit,
                 "resets_at": bounds["daily"][1].isoformat(),
             },
             "monthly": {
                 "tokens_used": snapshot.monthly_tokens_used,
-                "cost_used": snapshot.monthly_cost_used,
                 "token_limit": snapshot.monthly_token_limit,
-                "cost_limit": snapshot.monthly_cost_limit,
                 "resets_at": bounds["monthly"][1].isoformat(),
             },
         }
@@ -5526,8 +5507,6 @@ def create_app(
             _http_error(400, "invalid_request", "period 只能是 daily 或 monthly")
         if body.token_limit is not None and body.token_limit < 0:
             _http_error(400, "invalid_request", "token_limit 不能为负数")
-        if body.cost_limit_usd is not None and body.cost_limit_usd < 0:
-            _http_error(400, "invalid_request", "cost_limit_usd 不能为负数")
 
     @app.get("/api/admin/quotas")
     async def admin_quotas_list(
@@ -5544,14 +5523,11 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         _validate_quota_body(body)
-        row = await set_quota(session, None, body.period, body.token_limit, body.cost_limit_usd)
+        row = await set_quota(session, None, body.period, body.token_limit)
         payload = {
             "user_id": None,
             "period": row.period,
             "token_limit": row.token_limit,
-            "cost_limit_usd": (
-                float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
-            ),
         }
         await _commit_audit(
             session,
@@ -5573,14 +5549,11 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         _validate_quota_body(body)
-        row = await set_quota(session, user_id, body.period, body.token_limit, body.cost_limit_usd)
+        row = await set_quota(session, user_id, body.period, body.token_limit)
         payload = {
             "user_id": user_id,
             "period": row.period,
             "token_limit": row.token_limit,
-            "cost_limit_usd": (
-                float(row.cost_limit_usd) if row.cost_limit_usd is not None else None
-            ),
         }
         await _commit_audit(
             session,
@@ -5589,59 +5562,6 @@ def create_app(
             action="quota.updated",
             resource_type="quota",
             resource_id=str(user_id),
-            detail=payload,
-        )
-        return payload
-
-    @app.get("/api/admin/prices")
-    async def admin_prices_list(
-        _admin: dict = Depends(get_admin_user),
-        session: AsyncSession = Depends(get_session),
-    ):
-        return {"prices": await list_prices(session)}
-
-    @app.put("/api/admin/prices")
-    async def admin_price_set(
-        body: PriceBody,
-        request: Request,
-        admin: dict = Depends(get_admin_user),
-        session: AsyncSession = Depends(get_session),
-    ):
-        provider = (body.provider or "").strip()
-        model = (body.model or "").strip()
-        if not provider or not model:
-            _http_error(400, "invalid_request", "provider 与 model 必填")
-        input_price = 0.0 if body.input_per_1m is None else body.input_per_1m
-        output_price = 0.0 if body.output_per_1m is None else body.output_per_1m
-        for value, name in (
-            (input_price, "input_per_1m"),
-            (output_price, "output_per_1m"),
-            (body.cache_hit_per_1m, "cache_hit_per_1m"),
-        ):
-            if value is not None and value < 0:
-                _http_error(400, "invalid_request", f"{name} 不能为负数")
-        await set_price(
-            session,
-            provider,
-            model,
-            input_price,
-            output_price,
-            body.cache_hit_per_1m,
-        )
-        payload = {
-            "provider": provider,
-            "model": model,
-            "input_per_1m": input_price,
-            "output_per_1m": output_price,
-            "cache_hit_per_1m": body.cache_hit_per_1m,
-        }
-        await _commit_audit(
-            session,
-            request,
-            user_id=admin["id"],
-            action="price.updated",
-            resource_type="price",
-            resource_id=f"{provider}:{model}",
             detail=payload,
         )
         return payload

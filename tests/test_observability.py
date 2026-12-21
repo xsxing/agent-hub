@@ -40,7 +40,7 @@ from agent_runtime.observability import (
     shutdown_tracing,
     span,
 )
-from agent_runtime.quota import record_usage, set_price
+from agent_runtime.quota import record_usage
 from agent_runtime.workspaces.service import ensure_default_workspace
 from asgi_lifespan import LifespanManager
 from langchain_core.messages import AIMessage
@@ -950,8 +950,6 @@ async def test_overview_aggregates_runs_usage_tools_and_approvals(agent_client, 
         )
     await agent_db.commit()
 
-    await set_price(agent_db, "deepseek", "m1", 10.0, 20.0, 1.0)
-    await set_price(agent_db, "deepseek", "m2", 10.0, 20.0, None)
     await record_usage(
         agent_db,
         user_id=user_id,
@@ -1080,7 +1078,6 @@ async def test_overview_aggregates_runs_usage_tools_and_approvals(agent_client, 
         "completion": 550,
         "cached": 200,
     }
-    assert data["cost_usd"] == pytest.approx(0.0202)
     assert data["llm_retries"] == 2
     assert data["llm_fallbacks"] == 1
     assert data["approvals"] == {
@@ -1166,8 +1163,6 @@ async def test_usage_timeseries_groups_by_utc_day_and_dimension(agent_client, ag
     )
     await agent_db.commit()
 
-    await set_price(agent_db, "deepseek", "m1", 10.0, 20.0, 1.0)
-    await set_price(agent_db, "deepseek", "m2", 10.0, 20.0, None)
     day1 = dt.datetime(2026, 12, 20, 23, 30, tzinfo=dt.UTC)
     day2 = dt.datetime(2026, 12, 21, 0, 30, tzinfo=dt.UTC)
     await record_usage(
@@ -1247,11 +1242,9 @@ async def test_usage_timeseries_groups_by_utc_day_and_dimension(agent_client, ag
     assert rows[0]["prompt_tokens"] == 300
     assert rows[0]["completion_tokens"] == 150
     assert rows[0]["calls"] == 2
-    assert rows[0]["cost_usd"] == pytest.approx(0.006)
     assert rows[1]["prompt_tokens"] == 50
     assert rows[1]["completion_tokens"] == 25
     assert rows[1]["calls"] == 1
-    assert rows[1]["cost_usd"] == pytest.approx(0.001)
 
     by_agent = (
         await agent_client.get(

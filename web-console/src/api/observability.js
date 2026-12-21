@@ -1,4 +1,4 @@
-// 管理观测与成本看板 API（Agent Runtime /api/admin/observability/*、usage/timeseries）
+// 管理观测与用量看板 API（Agent Runtime /api/admin/observability/*、usage/timeseries）
 import { request } from "../api";
 
 function withRange(path, { from = "", to = "" } = {}) {

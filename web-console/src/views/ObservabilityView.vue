@@ -1,5 +1,5 @@
 <script setup>
-// 管理员「观测与成本」看板：指标卡 + 按天趋势 + 成本/工具/状态明细。
+// 管理员「观测与用量」看板：指标卡 + 按天趋势 + 用量/工具/状态明细。
 // 所有数据来自 Agent Runtime 管理聚合接口；非管理员由路由守卫与页面双重拦截。
 import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -16,8 +16,6 @@ import {
   formatMs,
   formatNumber,
   formatPercent,
-  formatUsd,
-  formatUsdTick,
   rangeForDays,
   toolSummary,
 } from "../observabilityFormat";
@@ -130,12 +128,6 @@ const cards = computed(() => [
     sub: `缓存命中 ${formatNumber(tokens.value.cached || 0)}`,
   },
   {
-    key: "cost",
-    label: "总费用",
-    value: formatUsd(overview.value?.cost_usd || 0),
-    sub: "区间内 llm_usage 费用",
-  },
-  {
     key: "resilience",
     label: "重试 / Fallback",
     value: `${formatNumber(overview.value?.llm_retries || 0)} / ${formatNumber(
@@ -163,16 +155,8 @@ const tokenPoints = computed(() =>
     )}`,
   }))
 );
-const costPoints = computed(() =>
-  dailyRows.value.map((day) => ({
-    label: day.date,
-    value: day.cost_usd,
-    detail: `${formatNumber(day.calls)} 次调用`,
-  }))
-);
-
-const modelCostRows = computed(() => aggregateByGroup(modelRows.value));
-const agentCostRows = computed(() => aggregateByGroup(agentRows.value));
+const modelUsageRows = computed(() => aggregateByGroup(modelRows.value));
+const agentUsageRows = computed(() => aggregateByGroup(agentRows.value));
 const statusRows = computed(() =>
   STATUS_LABELS.map(([key, label]) => ({
     key,
@@ -185,7 +169,6 @@ const hasData = computed(
   () =>
     Number(runs.value.total || 0) > 0 ||
     totalTokens.value > 0 ||
-    Number(overview.value?.cost_usd || 0) > 0 ||
     tools.value.length > 0 ||
     dailyRows.value.length > 0
 );
@@ -195,7 +178,7 @@ const hasData = computed(
   <main class="observability-page">
     <header class="page-head">
       <div>
-        <h2>观测与成本</h2>
+        <h2>观测与用量</h2>
         <p class="subtitle">
           运行、模型调用、工具与审批的可观测性概览；数据来源于 agent_runs / agent_events / llm_usage 聚合。
         </p>
@@ -249,37 +232,27 @@ const hasData = computed(
           :tick-formatter="formatCompact"
           aria-label="每日 Token 趋势图"
         />
-        <TrendChart
-          title="每日费用（USD）"
-          subtitle="按模型单价计算的每日费用"
-          :points="costPoints"
-          :value-formatter="(value) => formatUsd(value)"
-          :tick-formatter="formatUsdTick"
-          aria-label="每日费用趋势图"
-        />
       </section>
 
-      <section class="tables-grid" aria-label="成本明细">
+      <section class="tables-grid" aria-label="用量明细">
         <div class="panel">
-          <h3>按模型成本</h3>
+          <h3>按模型用量</h3>
           <div class="table-wrap">
-            <table v-if="modelCostRows.length" class="data-table">
+            <table v-if="modelUsageRows.length" class="data-table">
               <thead>
                 <tr>
                   <th scope="col">模型</th>
                   <th scope="col" class="num">输入 Token</th>
                   <th scope="col" class="num">输出 Token</th>
                   <th scope="col" class="num">调用</th>
-                  <th scope="col" class="num">费用</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in modelCostRows" :key="row.group">
+                <tr v-for="row in modelUsageRows" :key="row.group">
                   <td>{{ row.group }}</td>
                   <td class="num">{{ formatNumber(row.prompt_tokens) }}</td>
                   <td class="num">{{ formatNumber(row.completion_tokens) }}</td>
                   <td class="num">{{ formatNumber(row.calls) }}</td>
-                  <td class="num">{{ formatUsd(row.cost_usd) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -288,25 +261,23 @@ const hasData = computed(
         </div>
 
         <div class="panel">
-          <h3>按 Agent 成本</h3>
+          <h3>按 Agent 用量</h3>
           <div class="table-wrap">
-            <table v-if="agentCostRows.length" class="data-table">
+            <table v-if="agentUsageRows.length" class="data-table">
               <thead>
                 <tr>
                   <th scope="col">Agent</th>
                   <th scope="col" class="num">输入 Token</th>
                   <th scope="col" class="num">输出 Token</th>
                   <th scope="col" class="num">调用</th>
-                  <th scope="col" class="num">费用</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in agentCostRows" :key="row.group">
+                <tr v-for="row in agentUsageRows" :key="row.group">
                   <td>{{ row.group }}</td>
                   <td class="num">{{ formatNumber(row.prompt_tokens) }}</td>
                   <td class="num">{{ formatNumber(row.completion_tokens) }}</td>
                   <td class="num">{{ formatNumber(row.calls) }}</td>
-                  <td class="num">{{ formatUsd(row.cost_usd) }}</td>
                 </tr>
               </tbody>
             </table>

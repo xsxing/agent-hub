@@ -110,19 +110,19 @@ agent-runtime/agent_runtime/
   事件前重试/fallback，已输出 token 后失败直接报错，避免重复输出。超时映射 HTTP
   504 `llm_timeout`。
 - **用量账本**：每次运行结束（成功、失败、取消、配额终止、审批暂停）按实际响应
-  模型把 `prompt_tokens` / `completion_tokens` / `cached_tokens` 与费用写入
-  `llm_usage`（同一 `run_id` 幂等覆盖，审批恢复后写入累计值）。费用按
-  `llm_prices` 的 (provider, model) 每百万 token 单价计算，未配置时记 0。
+  模型把 `prompt_tokens` / `completion_tokens` / `cached_tokens` 写入
+  `llm_usage`（同一 `run_id` 幂等覆盖，审批恢复后写入累计值）。只统计 token，
+  不估算费用。
 - **租户配额**：`usage_quotas` 支持全局默认（`user_id IS NULL`）与按用户覆盖，
-  `period` 为 `daily`/`monthly`（UTC 自然边界），可分别限制 token 与费用美元上限。
+  `period` 为 `daily`/`monthly`（UTC 自然边界），限制 token 用量。
   运行前预检超限返回 429 `quota_exceeded`；运行中由 `ctx.extra["quota_guard"]`
   在每次模型调用前检查，超限返回 `stop_reason="quota_exceeded"` 并终止。并发运行
   允许少量软超限。默认不限配额（`AGENT_QUOTA_ENFORCEMENT_ENABLED=true` 但无配额行
   时不拦截）。
 - **管理入口**：`/settings` 模型配置区可多选备用模型；管理页新增「配额与计费」面板
-  （全局默认/用户覆盖、模型单价、近 30 天用量与个人当前用量）。
+  （全局默认/用户覆盖与近 30 天用量）。
 
-### 3.0.2 可观测性（Tracing / Metrics）与成本看板
+### 3.0.2 可观测性（Tracing / Metrics）与用量看板
 
 - **配置**：
   - `AGENT_OTEL_ENABLED`（默认 `false`）：是否启用 OpenTelemetry tracing；关闭时
@@ -157,18 +157,18 @@ agent-runtime/agent_runtime/
 - **管理 API**（管理员，复用 `get_admin_user`；时间参数 ISO 8601，默认近 30 天 UTC，
   非法或 `to <= from` 返回 400）：
   - `GET /api/admin/observability/overview?from=&to=`：运行状态计数、错误率、
-    平均/P95 延迟、token 与费用总量、工具失败率、审批通过/拒绝/取消、重试与
-    fallback 计数。运行指标按 `agent_runs.started_at` 过滤；token/费用优先取区间内
+    平均/P95 延迟、token 总量、工具失败率、审批通过/拒绝/取消、重试与
+    fallback 计数。运行指标按 `agent_runs.started_at` 过滤；token 优先取区间内
     `llm_usage`；工具来自 `agent_events.kind='tool_result'`；审批来自
     `agent_approvals.decided_at`（`expired` 归入 rejected）。
   - `GET /api/admin/observability/tools?from=&to=`：按工具返回调用/失败次数、失败率
     与平均耗时（事件 payload 带 `duration_ms` 时统计，否则为 null）。
   - `GET /api/admin/usage/timeseries?from=&to=&interval=day&group_by=model|agent|user`：
-    按 UTC 日期分桶的输入/输出 token、费用与调用次数；`calls` 为 `llm_usage` 行数
+    按 UTC 日期分桶的输入/输出 token 与调用次数；`calls` 为 `llm_usage` 行数
     （当前一次运行同一模型合并为一行，作为调用次数近似）。
-- **Web Console**：管理员菜单新增「观测与成本」页 `/observability`（`meta.admin` +
-  后端 403 双重限制）：指标卡、近 7/30 天切换、纯 SVG 每日 Token/费用趋势图
-  （含悬停/键盘 tooltip 与数据表视图）、模型/Agent 成本表、工具失败率表与运行状态分布。
+- **Web Console**：管理员菜单新增「观测与用量」页 `/observability`（`meta.admin` +
+  后端 403 双重限制）：指标卡、近 7/30 天切换、纯 SVG 每日 Token 趋势图
+  （含悬停/键盘 tooltip 与数据表视图）、模型/Agent 用量表、工具失败率表与运行状态分布。
 - **数据保留**：看板与 tracing 不新增外部基础设施；数据沿用现有表与保留清理策略。
 
 ### 3.1 一次 agent 请求
@@ -743,7 +743,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - **鉴权是透传的**：agent 自己不签发令牌，登录用户请求带上 `Authorization: Bearer <access_token>`，由 agent 去 Hub Server `GET /api/auth/me` 换取用户信息，因此浏览器端把 Hub Server 的令牌直接用于 8003 即可。
 - **服务 API Key**：脚本可使用 `Authorization: Bearer ak_...` 或 `X-API-Key: ak_...`；agent 只查自己的 `api_keys` 表（SHA-256 哈希）并刷新 `last_used_at`，用户身份取创建时快照（`username`/`role`），不访问 Hub Server。作用域限制按路径前缀执行（`chat`/`workspaces`/`usage`/`*`）；API Key 不能管理 API Key 自身。依赖用户 JWT 透传的模型配置拉取与工具调用在 API Key 下没有登录令牌，因此脚本场景应优先使用 Agent Runtime 自有接口，完整聊天/工具链路使用登录令牌（详见 [`api-reference.md`](api-reference.md#服务-api-keyagent-runtime)）。
 - **工作区共享**：`workspace_members` 支持 editor/viewer 共享；权限校验集中在 `workspaces.permissions`，覆盖工作区、会话、消息、文件、聊天/流式运行、审批/checkpoint/上下文与会话引用。共享工作区文件目录仍按所有者布局；非成员统一 404，成员角色不足 403。
-- **治理审计**：Agent Runtime 的配额/价格变更、成员增删、API Key 创建/撤销与输出拦截（`output.blocked`）写入本库 `audit_logs`；Hub Server 的模型配置保存/轮换、用户角色变更/删除写入 Hub 库 `audit_logs`；两边管理端均提供 `GET /api/admin/audit-logs` 过滤查询，`detail` 不含密钥/令牌明文。
+- **治理审计**：Agent Runtime 的配额变更、成员增删、API Key 创建/撤销与输出拦截（`output.blocked`）写入本库 `audit_logs`；Hub Server 的模型配置保存/轮换、用户角色变更/删除写入 Hub 库 `audit_logs`；两边管理端均提供 `GET /api/admin/audit-logs` 过滤查询，`detail` 不含密钥/令牌明文。
 - **工具执行经 Tool Bridge**：简历的保存/列表/取详情/删除都经 Tool Bridge `POST /api/tools/<name>/call` 转发到 Hub Server，agent 不直连 Hub Server 的 `/mcp`。
 - **模型配置**：优先用 `/settings` 保存的全局配置（存 Hub Server 的库，单份）；未配置时回退环境变量 `DEEPSEEK_API_KEY` + `deepseek-chat`。每次请求按“全局配置 + 会话覆盖”解析（经 Tool Bridge 转发、5 秒内存缓存），保存后即时生效，无需重启。
 - **模型密钥轮换**：Hub Server `model_configs` 增加可空备用密钥密文（`api_key_secondary_cipher`），保存配置可写只读的 `secondary_api_key`，管理端脱敏视图展示主/备掩码与 `has_secondary_key`/`active_key_source`。`POST /api/admin/model-config/rotate-key` 可把备用 Key 提升为主 Key，或接受 `new_api_key` 直接替换；运行期仍只返回主 Key，主 Key 缺失/解密失败时才降级使用备用 Key。任何接口与审计日志均不返回/记录明文。

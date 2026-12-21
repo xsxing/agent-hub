@@ -199,7 +199,7 @@ audit_logs / model_configs          （Hub Server 库：模型配置管理与治
   审批/checkpoint/上下文。成员按整数 `user_id` 添加，当前不跨服务校验 Hub 用户存在性；
   管理员可管理任意工作区成员但不获得工作区内容隐式访问。
 - **审计日志**：Agent Runtime 与 Hub Server 各有 `audit_logs` 表与 `GET
-  /api/admin/audit-logs`（仅管理员）。Agent Runtime 记录配额/价格变更、工作区成员增删、
+  /api/admin/audit-logs`（仅管理员）。Agent Runtime 记录配额变更、工作区成员增删、
   API Key 创建/撤销；Hub Server 记录模型配置保存/Key 轮换、用户角色变更/删除。`detail`
   只含结构化元数据，不含密钥/令牌明文。
 - **模型密钥轮换**：`model_configs.api_key_secondary_cipher` 保存备用 Key 密文；管理端可写

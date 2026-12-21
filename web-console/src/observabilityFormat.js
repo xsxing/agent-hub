@@ -20,20 +20,6 @@ function trimZero(number) {
   return String(Number(number.toFixed(1)));
 }
 
-export function formatUsd(value, digits = 4) {
-  const number = Number(value);
-  if (value === null || value === undefined || !Number.isFinite(number)) return "—";
-  return `$${number.toFixed(digits)}`;
-}
-
-export function formatUsdTick(value) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return "—";
-  if (Math.abs(number) >= 1) return `$${number.toFixed(2)}`;
-  if (number === 0) return "$0";
-  return `$${Number(number.toPrecision(2))}`;
-}
-
 export function formatPercent(rate, digits = 1) {
   const number = Number(rate);
   if (rate === null || rate === undefined || !Number.isFinite(number)) return "—";
@@ -65,23 +51,20 @@ export function aggregateDaily(rows = []) {
       prompt_tokens: 0,
       completion_tokens: 0,
       tokens: 0,
-      cost_usd: 0,
       calls: 0,
     };
     const prompt = Number(row.prompt_tokens) || 0;
     const completion = Number(row.completion_tokens) || 0;
-    const cost = Number(row.cost_usd) || 0;
     bucket.prompt_tokens += prompt;
     bucket.completion_tokens += completion;
     bucket.tokens += prompt + completion;
-    bucket.cost_usd += cost;
     bucket.calls += Number(row.calls) || 0;
     buckets.set(date, bucket);
   }
   return [...buckets.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
-/** 把 timeseries 行按模型/agent/用户聚合（成本表）。 */
+/** 把 timeseries 行按模型/agent/用户聚合（用量表）。 */
 export function aggregateByGroup(rows = []) {
   const buckets = new Map();
   for (const row of rows || []) {
@@ -90,18 +73,16 @@ export function aggregateByGroup(rows = []) {
       group: row.group ?? "unknown",
       prompt_tokens: 0,
       completion_tokens: 0,
-      cost_usd: 0,
       calls: 0,
     };
     bucket.prompt_tokens += Number(row.prompt_tokens) || 0;
     bucket.completion_tokens += Number(row.completion_tokens) || 0;
-    bucket.cost_usd += Number(row.cost_usd) || 0;
     bucket.calls += Number(row.calls) || 0;
     buckets.set(key, bucket);
   }
   return [...buckets.values()].sort(
     (a, b) =>
-      b.cost_usd - a.cost_usd ||
+      b.prompt_tokens + b.completion_tokens - (a.prompt_tokens + a.completion_tokens) ||
       String(a.group).localeCompare(String(b.group))
   );
 }

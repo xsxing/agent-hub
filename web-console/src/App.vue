@@ -162,7 +162,7 @@ async function onLogout() {
                 @click="closeMenu"
               >
                 <span class="menu-icon" aria-hidden="true">▤</span>
-                <span>观测与成本</span>
+                <span>观测与用量</span>
               </router-link>
               <router-link
                 to="/users"

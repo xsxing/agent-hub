@@ -3,7 +3,7 @@ llm_usage / agent_approvals），不依赖外部 TSDB。
 
 约定：
 - 时间区间为 ``[start, end)``，调用方负责校验并转成 UTC；
-- 运行指标来自 ``agent_runs``（按 ``started_at`` 过滤），费用与 token 总量
+- 运行指标来自 ``agent_runs``（按 ``started_at`` 过滤），token 总量
   优先使用 ``llm_usage``（按 ``created_at`` 过滤），无数值时回退运行指标；
 - 工具指标来自 ``agent_events`` 的 ``tool_result`` 事件；
 - 审批指标来自 ``agent_approvals`` 的 ``decided_at``，``expired`` 归入 rejected。
@@ -123,7 +123,7 @@ async def observability_overview(
     start: dt.datetime,
     end: dt.datetime,
 ) -> dict[str, Any]:
-    """聚合区间内的运行、延迟、token/费用、工具与审批概览。"""
+    """聚合区间内的运行、延迟、token、工具与审批概览。"""
     run_window = (AgentRun.started_at >= start, AgentRun.started_at < end)
     status_rows = await session.execute(
         select(AgentRun.status, func.count(AgentRun.id))
@@ -178,7 +178,6 @@ async def observability_overview(
                 func.coalesce(func.sum(LlmUsage.prompt_tokens), 0),
                 func.coalesce(func.sum(LlmUsage.completion_tokens), 0),
                 func.coalesce(func.sum(LlmUsage.cached_tokens), 0),
-                func.coalesce(func.sum(LlmUsage.cost_usd), 0),
             ).where(LlmUsage.created_at >= start, LlmUsage.created_at < end)
         )
     ).one()
@@ -191,7 +190,6 @@ async def observability_overview(
         prompt_tokens = run_prompt
         completion_tokens = run_completion
         cached_tokens = run_cached
-    cost_usd = round(_to_float(usage_row[4]) or 0.0, 6)
 
     approval_rows = await session.execute(
         select(AgentApproval.status, func.count(AgentApproval.id))
@@ -244,7 +242,6 @@ async def observability_overview(
             "completion": completion_tokens,
             "cached": cached_tokens,
         },
-        "cost_usd": cost_usd,
         "tools": await _tool_stats(session, start=start, end=end),
         "approvals": approvals,
         "llm_retries": llm_retries,
@@ -277,7 +274,6 @@ async def usage_timeseries(
             group_column.label("group"),
             func.coalesce(func.sum(LlmUsage.prompt_tokens), 0).label("prompt_tokens"),
             func.coalesce(func.sum(LlmUsage.completion_tokens), 0).label("completion_tokens"),
-            func.coalesce(func.sum(LlmUsage.cost_usd), 0).label("cost_usd"),
             func.count(LlmUsage.id).label("calls"),
         )
         .where(LlmUsage.created_at >= start, LlmUsage.created_at < end)
@@ -285,7 +281,7 @@ async def usage_timeseries(
         .order_by(bucket, group_column)
     )
     result: list[dict[str, Any]] = []
-    for bucket_value, group, prompt, completion, cost, calls in rows.all():
+    for bucket_value, group, prompt, completion, calls in rows.all():
         if isinstance(bucket_value, dt.datetime):
             date_text = bucket_value.strftime("%Y-%m-%d")
         else:
@@ -300,7 +296,6 @@ async def usage_timeseries(
                 "group": group_value,
                 "prompt_tokens": _to_int(prompt),
                 "completion_tokens": _to_int(completion),
-                "cost_usd": round(_to_float(cost) or 0.0, 6),
                 "calls": _to_int(calls),
             }
         )

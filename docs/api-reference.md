@@ -200,15 +200,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
 | GET | `/api/agents/<name>/chat/<sid>/usage` | 会话 token/缓存/耗时聚合；含缓存命中/未命中/写入 token、命中率与重置原因汇总 |
-| GET | `/api/usage/me` | 登录用户：当前交易日/月已用 token 与费用、限额与重置时间 |
+| GET | `/api/usage/me` | 登录用户：当前交易日/月已用 token、限额与重置时间 |
 | POST | `/api/api-keys` | 登录用户创建服务 API Key `{name, scopes?}`；明文 `ak_...` 仅在本次响应的 `key` 字段返回一次，其余字段 `{id, name, prefix, scopes, created_at, last_used_at, revoked_at}`；缺省作用域 `["*"]`，可选 `chat`/`workspaces`/`usage`；写入 `api_key.created` 审计日志 |
 | GET | `/api/api-keys` | 登录用户列出自己的 API Key（脱敏：只含 `prefix`，不含明文/哈希）；默认只返回未撤销，`?include_revoked=true` 含已撤销记录 |
 | DELETE | `/api/api-keys/<id>` | 登录用户撤销自己的 API Key（管理员可撤销任意用户的 Key）；设置 `revoked_at` 幂等；返回 `{revoked, revoked_at}`；写入 `api_key.revoked` 审计日志（撤销他人 Key 时 detail 含 `owner_user_id`）。不存在或非本人 404 |
 | GET | `/api/admin/audit-logs` | 管理员：查询 Agent Runtime 审计日志；过滤参数同 Hub Server；返回 `{"logs": [...], "total": n}` |
 | GET | `/api/admin/quotas` | 管理员：配额列表（全局默认 + 用户覆盖） |
-| PUT | `/api/admin/quotas/global` | 管理员：设置全局默认配额 `{period:"daily"\|"monthly", token_limit?, cost_limit_usd?}`（null=不限） |
+| PUT | `/api/admin/quotas/global` | 管理员：设置全局默认 token 配额 `{period:"daily"\|"monthly", token_limit?}`（null=不限） |
 | PUT | `/api/admin/quotas/users/<user_id>` | 管理员：设置用户配额覆盖（body 同上） |
-| GET / PUT | `/api/admin/prices` | 管理员：读取/设置模型单价（每百万 token：`provider, model, input_per_1m, output_per_1m, cache_hit_per_1m?`） |
 | GET | `/api/admin/prompts` | 管理员：提示词总览 `{agents:[{agent_name,title,description,preset_system_prompt,versions_count,published_version,active_experiment}]}` |
 | GET / POST | `/api/admin/prompts/<agent_name>/versions` | 管理员：版本列表（升序）/ 新建草稿版本（body `{system_prompt?, from_preset?, notes?, label?}`；缺省复制 preset；版本号按 agent 自增）；写入 `prompt.version_created` 审计日志 |
 | PATCH / DELETE | `/api/admin/prompts/<agent_name>/versions/<version>` | 管理员：编辑/删除草稿版本（非 draft 返回 409）；写入 `prompt.version_updated` / `prompt.version_deleted` 审计日志 |
@@ -222,9 +221,9 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/prompts`、`/api/prompts/<agent_name>` | 登录用户只读：agent 当前发布版本与活动实验元数据（不含提示词正文） |
 | GET | `/api/admin/usage/summary` | 管理员：用量聚合 `from`/`to`（ISO 8601，默认近 30 天）与 `group_by=user\|workspace\|agent\|model` |
 | GET | `/api/admin/feedback/export` | 管理员：导出反馈为 JSONL 评测用例；`format=jsonl`（默认，其他值 400）、`rating=up\|down`、`from`/`to`（ISO 8601，`[from, to)`），返回 `application/x-ndjson; charset=utf-8` |
-| GET | `/api/admin/observability/overview` | 管理员：运行/延迟/token/费用/工具/审批/重试与 fallback 概览，`from`/`to` 可选（默认近 30 天 UTC，非法 400） |
+| GET | `/api/admin/observability/overview` | 管理员：运行/延迟/token/工具/审批/重试与 fallback 概览，`from`/`to` 可选（默认近 30 天 UTC，非法 400） |
 | GET | `/api/admin/observability/tools` | 管理员：按工具的成功/失败次数、失败率与平均耗时（`duration_ms` 缺失时平均耗时为 null） |
-| GET | `/api/admin/usage/timeseries` | 管理员：按 UTC 日期（`interval=day`）与 `group_by=model\|agent\|user` 聚合 token/费用/调用次数 |
+| GET | `/api/admin/usage/timeseries` | 管理员：按 UTC 日期（`interval=day`）与 `group_by=model\|agent\|user` 聚合 token 与调用次数 |
 | GET | `/metrics` | Prometheus 文本指标（无鉴权；**仅供内部端口抓取，gateway 显式 404，不可对外暴露**；`AGENT_METRICS_ENABLED=false` 时 404） |
 | GET | `/api/agents/<name>/chat/<sid>/checkpoints` | 会话 checkpoint 列表：返回类型（自动 / 历史手动）、`stage`（`tool_result` / `before_compression` / `before_approval` / `turn_end`）、标签、创建时间、是否可回退，以及 `citations`（工具结果为知识库检索时的引用元数据，旧 checkpoint 为空数组） |
 | GET | `/api/sessions/search` | 搜索当前用户可访问的会话（自有 + 共享工作区成员）：`q`（必填，trim 后 1..200 字符，空/超长 400 `invalid_query`）、`workspace_id?`、`agent?`（不存在 400 `invalid_agent`）、`from?`/`to?`（ISO 8601，按 `updated_at` 过滤 `[from, to)`）、`limit`（1..50，默认 20）、`offset`（>=0）；返回 `{items,total,limit,offset,query}`，每项 `{session_id, agent, workspace_id, title, snippet, match_count, updated_at}`；访问范围遵守工作区成员权限，admin 无隐式访问 |
@@ -308,7 +307,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 - 运行期 `GET /api/model-config/current` 默认使用主 Key；仅当主 Key 缺失或解密失败时降级
   尝试备用 Key（`JWT_SECRET` 轮换等场景），不改变“运行时只返回一个生效 Key”的契约。
 
-#### 可观测性与成本看板
+#### 可观测性与用量看板
 
 管理看板接口全部要求管理员令牌（非管理员 403），`from`/`to` 为 ISO 8601（缺省近
 30 天 UTC；带时区/无时区均按 UTC 归一，非法或 `to <= from` 返回 400）。
@@ -322,7 +321,6 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
   "error_rate": 0.02,
   "latency_ms": {"avg": 1234.5, "p95": 3456.0},
   "tokens": {"prompt": 120000, "completion": 30000, "cached": 10000},
-  "cost_usd": 1.2345,
   "tools": [{"tool": "search", "calls": 10, "failures": 1, "failure_rate": 0.1, "avg_duration_ms": 120.0}],
   "approvals": {"approved": 5, "rejected": 1, "cancelled": 0},
   "llm_retries": 3,
@@ -332,8 +330,8 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 - 运行状态计数来自 `agent_runs`（`started_at` 在区间内），`error_rate = error / total`；
   `latency_ms` 取运行 `metrics.latency_ms` 的均值与 P95（无数据时为 null）。
-- `tokens` 与 `cost_usd` 优先聚合区间内 `llm_usage`（更准确）；区间内无 `llm_usage`
-  行时回退到 `agent_runs.metrics` 的 token 累计，费用为 0。
+- `tokens` 优先聚合区间内 `llm_usage`（更准确）；区间内无 `llm_usage`
+  行时回退到 `agent_runs.metrics` 的 token 累计。
 - `tools` 来自 `agent_events.kind='tool_result'`；`avg_duration_ms` 仅统计 payload 含
   `duration_ms` 的事件，否则为 null。
 - `approvals` 来自 `agent_approvals.decided_at`（`expired` 计入 rejected，pending 不计）。
@@ -341,7 +339,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 `GET /api/admin/usage/timeseries?from=&to=&interval=day&group_by=model|agent|user`
 返回 `{"group_by", "interval", "from", "to", "rows":[{"date":"YYYY-MM-DD","group":...,
-"prompt_tokens", "completion_tokens", "cost_usd", "calls"}]}`；`date` 为 UTC 自然日，
+"prompt_tokens", "completion_tokens", "calls"}]}`；`date` 为 UTC 自然日，
 `calls` 为 `llm_usage` 行数（当前每 run 每模型合并一行，作为调用次数近似），
 `interval` 仅支持 `day`，`group_by` 仅支持 `model/agent/user`（否则 400）。
 

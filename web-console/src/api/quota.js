@@ -1,21 +1,20 @@
 // 用量与配额 API（Agent Runtime；管理员端点为 /api/admin/*）
 import { request } from "../api";
 
-/** GET /api/usage/me → {daily:{tokens_used,cost_used,token_limit,cost_limit,resets_at}, monthly:{...}} */
+/** GET /api/usage/me → {daily:{tokens_used,token_limit,resets_at}, monthly:{...}} */
 export function getMyUsage() {
   return request("/api/usage/me");
 }
 
-/** GET /api/admin/quotas → {quotas:[{user_id,period,token_limit,cost_limit_usd}]} */
+/** GET /api/admin/quotas → {quotas:[{user_id,period,token_limit}]} */
 export function getAdminQuotas() {
   return request("/api/admin/quotas");
 }
 
-function quotaBody({ period, tokenLimit, costLimit }) {
+function quotaBody({ period, tokenLimit }) {
   return {
     period,
     token_limit: tokenLimit === "" || tokenLimit === null ? null : Number(tokenLimit),
-    cost_limit_usd: costLimit === "" || costLimit === null ? null : Number(costLimit),
   };
 }
 
@@ -33,25 +32,6 @@ export function setUserQuota(userId, payload) {
     method: "PUT",
     body: quotaBody(payload),
   });
-}
-
-/** GET /api/admin/prices */
-export function getAdminPrices() {
-  return request("/api/admin/prices");
-}
-
-/** PUT /api/admin/prices */
-export function saveAdminPrice(payload) {
-  const body = {
-    provider: payload.provider,
-    model: payload.model,
-    input_per_1m: Number(payload.inputPer1m) || 0,
-    output_per_1m: Number(payload.outputPer1m) || 0,
-  };
-  if (payload.cacheHitPer1m !== "" && payload.cacheHitPer1m !== null) {
-    body.cache_hit_per_1m = Number(payload.cacheHitPer1m);
-  }
-  return request("/api/admin/prices", { method: "PUT", body });
 }
 
 /** GET /api/admin/usage/summary?group_by=...&from=...&to=... */
