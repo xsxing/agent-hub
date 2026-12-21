@@ -479,3 +479,175 @@ class LlmPrice(Base):
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+# ---------------------------------------------------------------------------
+# 异步与主动执行（变更 F）：定时任务、Webhook、批量运行
+# ---------------------------------------------------------------------------
+
+
+class ScheduledTask(Base):
+    """用户定义的定时任务；cron 表达式按 UTC 解释，触发时以创建者令牌运行 agent。"""
+
+    __tablename__ = "scheduled_tasks"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    workspace_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    cron_expression: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    # 创建/更新任务时的用户 JWT（Fernet 加密）；到期后运行记为 token_expired
+    encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_scheduled_tasks_enabled_next_run", "enabled", "next_run_at"),
+        Index("ix_scheduled_tasks_user_created", "user_id", "created_at"),
+    )
+
+
+class ScheduledTaskRun(Base):
+    """一次定时任务触发记录；run_id 关联实际执行的 agent_runs。"""
+
+    __tablename__ = "scheduled_task_runs"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    task_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("scheduled_tasks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
+    result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("ix_scheduled_task_runs_task_created", "task_id", "created_at"),)
+
+
+class Webhook(Base):
+    """入站 Webhook：只保存密钥哈希与前缀，明文仅在创建时返回一次。"""
+
+    __tablename__ = "webhooks"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    workspace_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_prefix: Mapped[str] = mapped_column(Text, nullable=False)
+    # 创建者 JWT（Fernet 加密）；触发时以此运行 agent，过期记为 token_expired
+    encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("ix_webhooks_user_created", "user_id", "created_at"),)
+
+
+class WebhookDelivery(Base):
+    """一次 Webhook 触发记录；payload 保存触发时提交的原始消息参数。"""
+
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    webhook_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("webhooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_webhook_deliveries_webhook_created", "webhook_id", "created_at"),
+        Index("ix_webhook_deliveries_status_created", "status", "created_at"),
+    )
+
+
+class BatchJob(Base):
+    """一次批量运行请求；由后台 worker 顺序执行其 items。"""
+
+    __tablename__ = "batch_jobs"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
+    # 创建者 JWT（Fernet 加密），同一批次的 items 共用
+    encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (Index("ix_batch_jobs_user_created", "user_id", "created_at"),)
+
+
+class BatchItem(Base):
+    """批量运行中的一个条目；options 保存除 agent/message/session/workspace 外的消息参数。"""
+
+    __tablename__ = "batch_items"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)  # uuid4
+    batch_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("batch_jobs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    session_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    workspace_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
+    )
+    options: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
+    run_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_batch_items_batch_position", "batch_id", "position"),
+        Index("ix_batch_items_status_created", "status", "created_at"),
+    )

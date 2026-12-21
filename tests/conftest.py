@@ -128,6 +128,22 @@ def configure_session_titles(monkeypatch, session_titles_enabled):
 
 
 @pytest.fixture
+def scheduler_enabled():
+    """是否在测试 app 中启动后台调度 worker；调度专属测试覆盖为 True。"""
+    return False
+
+
+@pytest.fixture(autouse=True)
+def configure_scheduler(monkeypatch, scheduler_enabled):
+    """默认关闭后台调度，避免轮询领取意外创建的定时任务/投递/批量条目。
+
+    调度专属测试可在创建 app 前覆盖 ``scheduler_enabled`` 或显式调用
+    ``app.state.scheduler.run_once()``。
+    """
+    monkeypatch.setenv("AGENT_SCHEDULER_ENABLED", "true" if scheduler_enabled else "false")
+
+
+@pytest.fixture
 def topic_suggestions_enabled():
     """是否在测试 app 中启用 AI 话题推荐；话题推荐专属测试覆盖为 True。"""
     return False

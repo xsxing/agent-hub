@@ -204,6 +204,15 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/agents/<name>/chat/<sid>/checkpoints/<id>/restore` | 回退到 checkpoint（需 `confirm=true`） |
 | GET | `/api/agents/<name>/chat/<sid>/approvals` | 待审批项（`?status=pending`） |
 | POST | `/api/agents/<name>/chat/<sid>/approvals/<id>` | 审批决策 `{decision: approve\|reject, reason?}`，恢复图并返回统一 run 结果 |
+| POST / GET | `/api/scheduled-tasks` | 创建/列出当前用户的定时任务（5 字段 UTC cron）；创建 body `{agent, name, message\|prompt, cron_expression, workspace_id?, enabled?}`，返回任务及 `next_run_at` |
+| GET / PATCH / DELETE | `/api/scheduled-tasks/<id>` | 查看/更新（`name/message/prompt/cron_expression/enabled/agent/workspace_id`，更新会刷新保存的令牌）/删除定时任务 |
+| GET | `/api/scheduled-tasks/<id>/runs` | 定时任务运行记录（`limit/offset`）：`status` queued/running/completed/error/cancelled、`run_id`、`result`、`error`、起止时间 |
+| POST / GET | `/api/webhooks` | 创建/列出当前用户的 Webhook；创建 body `{agent, name, workspace_id?, enabled?}`，**仅创建响应返回一次明文 `secret`**（含 `secret_prefix`）；列表不返回明文与哈希 |
+| GET / DELETE | `/api/webhooks/<id>` | 查看 / 撤销（软删除，置 `revoked_at` 并禁用）Webhook；撤销后触发返回 404 |
+| GET | `/api/webhooks/<id>/deliveries` | Webhook 投递记录（`limit/offset`）：`status`、`run_id`、`error`、时间 |
+| POST | `/api/webhooks/<id>` | **无 JWT**；请求头 `X-Webhook-Secret` 做常数时间哈希校验；body `{message, session_id?, workspace_id?, ...}`（支持 `display_message/skill_ids/kb_ids/file_refs/session_refs/web_search/web_search_provider`）；通过校验后入队返回 202 `{delivery_id, status:"queued"}`；按 Webhook 每分钟限流（429 `rate_limited`） |
+| POST / GET | `/api/batches` | 创建/列出当前用户的批量运行；创建 202，body `{name?, items:[{agent, message, session_id?, workspace_id?, ...}]}`，单批上限默认 20（`AGENT_BATCH_MAX_ITEMS`，超过 400 `batch_too_many`）；列表含各批次条目状态 |
+| GET | `/api/batches/<id>` | 批处理详情：批次 `status`（queued/running/completed/partial/error）、`counts` 与每个条目的 `status/run_id/session_id/result/error` |
 | GET | `/api/agents/<name>/chat/<sid>/context` | 上下文占用、阈值与 active 摘要；压缩在下一次模型调用前自动执行，无手动压缩接口 |
 | GET / POST | `/api/memories` | 当前用户 memory 列表 / 手动新增 |
 | PATCH / DELETE | `/api/memories/<id>` | 编辑/启停 / 删除 |
@@ -302,6 +311,15 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 ```
 
 `input.messages` 只包含被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，不含错误回答本身）；被反馈回答文本放在 `metadata.bad_answer`，便于评测 harness 重放同一输入并比较新回答。导出不包含 reasoning、技能快照、工具参数或令牌等敏感/非对话字段。`rating` 仅允许 `up`/`down`，`from`/`to` 非法或 `to <= from` 返回 400。
+
+#### 异步与主动执行（定时任务、Webhook、批量运行）
+
+定时任务、Webhook 与批量运行由 Agent Runtime 进程内的后台调度 worker 执行（`AGENT_SCHEDULER_ENABLED` 默认 `true`，轮询间隔 `AGENT_SCHEDULER_POLL_SECONDS` 默认 30 秒），无需单独起服务。所有管理接口（除 Webhook 触发端点外）都要求 Bearer JWT 且仅所有者可访问，跨用户统一 404；非法输入统一返回 400 `{detail:{code,message}}`。
+
+- **定时任务**：`cron_expression` 为 5 字段标准 cron（`分 时 日 月 周`，UTC），支持 `*`、`*/n`、`a-b`、`a-b/n`、逗号列表与 `JAN-DEC`/`SUN-SAT` 缩写；星期 0/7 均为周日，日与周同时受限时取并集；不支持 `L/W/#` 与宏。语法非法或不可达（如 `0 0 31 2 *`）返回 400 `invalid_cron`。启用任务会计算下一次 `next_run_at`；更新 cron 或重新启用从当前时间重新起算，禁用后 `next_run_at` 为 `null`。每次触发都会新建一个会话（落到任务指定的工作区，缺省默认工作区）并复用与 `/chat` 相同的运行管线（事件、用量、checkpoint、memory）。
+- **Webhook**：创建时生成 `whsec_` 前缀随机密钥，数据库只保存 SHA-256 哈希与前缀；明文只在创建响应出现一次，遗失需重建。触发端点 `POST /api/webhooks/<id>` 不要求 JWT，但必须带 `X-Webhook-Secret`；缺少/错误返回 401，未知、禁用或已撤销返回 404。触发只写入 `webhook_deliveries` 队列并立即返回 202，worker 领取后执行 agent；投递按 Webhook 每分钟计数限流（`AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE`，默认 60，超限 429 且带 `Retry-After: 60`）。
+- **批量运行**：条目按批次顺序由 worker 串行执行，`session_id` 可让条目续写已有会话，`workspace_id` 校验归属；其余消息参数放在 `options`（响应中可见）。批次状态随条目汇总：全部完成 `completed`、全部失败/取消 `error`、混合终态 `partial`；条目错误不中断后续条目。
+- **令牌有效期与鉴权**：三类异步执行都在创建时保存调用者当前 JWT 的 Fernet 密文（`AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me` 校验用户，因此角色变更即时生效。**JWT 过期后**（Hub Server 默认 30 分钟），后续触发会失败并记录错误码 `token_expired`（`scheduled_task_runs.error` / `webhook_deliveries.error` / `batch_items.error`），任务 `last_status=error`、`last_error=token_expired`；目前没有 refresh token，需重新创建 Webhook/批次，或 PATCH 定时任务（会刷新保存的令牌）。鉴权提供者抽象为 `app.state.auth_provider`，未来接入 API Key 时可直接替换。
 
 #### 流式聊天
 

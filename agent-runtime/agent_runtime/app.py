@@ -47,6 +47,8 @@ from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
 from .approvals.store import ApprovalStore
 from .approvals.tokens import decrypt_token, encrypt_token
 from .assets.api import build_assets_router
+from .automation_api import management_router as automation_router
+from .automation_api import webhook_trigger_router
 from .checkpoints import CheckpointStore
 from .checkpoints import router as checkpoints_router
 from .checkpoints.fork import fork_checkpoint
@@ -159,6 +161,7 @@ from .quota import (
     set_quota,
     usage_summary,
 )
+from .scheduler import AuthServiceError, SchedulerWorker, TokenExpiredError
 from .session_refs import (
     SessionReferenceError,
     render_session_references,
@@ -439,6 +442,29 @@ async def verify_user(
     ):
         raise AuthUnavailable(f"Hub Server响应异常（HTTP {response.status_code}）")
     return body
+
+
+class HubTokenAuthProvider:
+    """后台任务鉴权适配器：把 Hub Server 的 401 与其他异常区分开。
+
+    未来接入 API Key 等凭证时，只需实现 ``resolve_user(token) -> dict`` 并替换
+    ``app.state.auth_provider``，调度 worker 无需改动。
+    """
+
+    def __init__(self, app: Any):
+        self._app = app
+
+    async def resolve_user(self, token: str) -> dict:
+        try:
+            return await verify_user(
+                token,
+                self._app.config["HUB_SERVER_URL"],
+                client=getattr(self._app.state, "http_client", None),
+            )
+        except AuthError as exc:
+            raise TokenExpiredError("token_expired") from exc
+        except AuthUnavailable as exc:
+            raise AuthServiceError("auth_unavailable") from exc
 
 
 _bearer = HTTPBearer(auto_error=False)
@@ -812,6 +838,7 @@ def create_app(
         token = mcp_tools.set_http_client(http_client)
         persistence = None
         sweeper = None
+        scheduler_started = False
         try:
             await ensure_database_ready(engine)
 
@@ -876,8 +903,22 @@ def create_app(
                 app.state.approval_sweeper = sweeper
                 sweeper.start()
 
+            scheduler = getattr(app.state, "scheduler", None)
+            if settings.scheduler_enabled and scheduler is not None:
+                scheduler.start()
+                scheduler_started = True
+                logger.info(
+                    "agent scheduler started (poll=%ss)",
+                    settings.scheduler_poll_seconds,
+                )
+
             yield
         finally:
+            if scheduler_started:
+                scheduler = getattr(app.state, "scheduler", None)
+                if scheduler is not None:
+                    with suppress(Exception):
+                        await scheduler.stop()
             if sweeper is not None:
                 await sweeper.stop()
             tasks: list[asyncio.Task[Any]] = list(getattr(app.state, "memory_tasks", ()) or ())
@@ -920,6 +961,9 @@ def create_app(
     app.state.memory_service = None
     app.state.memory_tasks = set()
     app.state.approval_sweeper = None
+    app.state.auth_provider = HubTokenAuthProvider(app)
+    app.state.scheduler = SchedulerWorker(app, poll_seconds=settings.scheduler_poll_seconds)
+    app.state.run_agent_turn = None
     # 审批/超时恢复需要用户令牌，但令牌不落库：进程内按 run/session 暂存。
     # 单进程部署可恢复；多 worker 命中其他进程时降级为明确错误（见风险说明）。
 
@@ -3325,6 +3369,7 @@ def create_app(
             _, config, backend = await _context_agent_model(agent, session_row, token)
             return await _context_payload_for(session, session_id, config, backend)
 
+    app.state.run_agent_turn = _run_agent_turn
     app.state.decide_approval = _decide_approval
     app.state.expire_approval = _expire_approval
     app.state.restore_checkpoint = _restore_checkpoint
@@ -4486,6 +4531,12 @@ def create_app(
         approvals_router,
         dependencies=[Depends(get_current_user)],
     )
+    app.include_router(
+        automation_router,
+        dependencies=[Depends(get_current_user)],
+    )
+    # Webhook 触发端点不使用 JWT，改为 X-Webhook-Secret 校验。
+    app.include_router(webhook_trigger_router)
     app.include_router(
         checkpoints_router,
         dependencies=[Depends(get_current_user)],

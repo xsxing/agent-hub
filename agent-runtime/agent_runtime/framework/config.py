@@ -173,6 +173,12 @@ class Settings:
     topic_suggestions_timeout: int = 5
     topic_suggestions_max: int = 3
 
+    # 异步与主动执行：内置调度 worker（定时任务 / Webhook 投递 / 批量运行）
+    scheduler_enabled: bool = True
+    scheduler_poll_seconds: float = 30.0
+    batch_max_items: int = 20
+    webhook_rate_limit_per_minute: int = 60
+
     # 可选 embedding 服务；为空时知识库接口返回 503，平台启动不受影响
     embedding_base_url: str = ""
     embedding_api_key: str = ""
@@ -424,6 +430,18 @@ class Settings:
             ),
             topic_suggestions_max=_env_int(
                 "AGENT_TOPIC_SUGGESTIONS_MAX", cls.topic_suggestions_max, minimum=1
+            ),
+            scheduler_enabled=_env_bool("AGENT_SCHEDULER_ENABLED", cls.scheduler_enabled),
+            scheduler_poll_seconds=_env_float(
+                "AGENT_SCHEDULER_POLL_SECONDS", cls.scheduler_poll_seconds, minimum=0.0
+            ),
+            batch_max_items=_env_int(
+                "AGENT_BATCH_MAX_ITEMS", cls.batch_max_items, minimum=1, maximum=100
+            ),
+            webhook_rate_limit_per_minute=_env_int(
+                "AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE",
+                cls.webhook_rate_limit_per_minute,
+                minimum=1,
             ),
             embedding_base_url=_env_str("AGENT_EMBEDDING_BASE_URL", cls.embedding_base_url),
             embedding_api_key=_env_str("AGENT_EMBEDDING_API_KEY", cls.embedding_api_key),

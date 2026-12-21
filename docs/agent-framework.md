@@ -549,6 +549,11 @@ Markdown 标题提取，取不到用 URL。
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
 | `message_feedback` | 用户对 assistant 消息的反馈：`(message_id, user_id)` 唯一、rating/comment、级联随消息/会话删除 |
+| `scheduled_tasks` | 定时任务：5 字段 UTC cron、enabled、加密令牌、next_run_at/last_*；索引 `(enabled, next_run_at)` |
+| `scheduled_task_runs` | 定时任务触发记录：status、run_id、result/error、起止时间 |
+| `webhooks` | 入站 Webhook：密钥哈希 + 前缀、加密令牌、enabled、revoked_at |
+| `webhook_deliveries` | Webhook 投递队列与结果：status、run_id、error、payload |
+| `batch_jobs` / `batch_items` | 批量运行批次与条目：条目状态/run_id/result/error/options |
 
 `sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
@@ -663,6 +668,19 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
   自动执行，无需用户操作。`GET .../context` 继续返回占用、阈值与 active 摘要；系统不提供手动压缩接口或按钮。
 - 上下文窗口优先取供应商 `/models` 的 `context_window`（兼容 `context_length` 等扩展字段），其次已知模型/供应商预设，最后保守默认值；设置页不再要求手填，只读展示自动值。
 
+### 3.13 异步与主动执行（定时任务、Webhook、批量运行）
+
+- **数据模型**：`scheduled_tasks`（用户、agent、可选工作区、名称、message、5 字段 UTC cron、enabled、加密令牌、`next_run_at`/`last_run_at`/`last_status`/`last_error`）、`scheduled_task_runs`（queued/running/completed/error/cancelled、run_id、result、error）、`webhooks`（密钥哈希+前缀、加密令牌、enabled、`revoked_at`）、`webhook_deliveries`（queued/running/completed/error/cancelled、run_id、error、触发 payload）、`batch_jobs` / `batch_items`（批次状态/计数与逐条 run 结果）。迁移 revision：`f8a9b0c1d2e3`（基于 `d9e0f1a2b3c4`）。
+- **cron**：`agent_runtime/cron.py` 自带无依赖的 5 字段解析器（`*`、`*/n`、`a-b`、列表、英文月份/星期缩写；星期 0/7=周日；日与周同时受限取并集），`next_after` 按 UTC 逐分钟推进到下一个匹配点，覆盖月末/年末/闰年（含 2100 非闰年跳转）；语法错误或不可达表达式返回 400 `invalid_cron`。
+- **调度 worker**：`agent_runtime/scheduler.py` 的 `SchedulerWorker` 在 app lifespan 中启动（`AGENT_SCHEDULER_ENABLED` 默认 `true`，轮询 `AGENT_SCHEDULER_POLL_SECONDS` 默认 30 秒；测试默认关闭），生命周期结束取消当前运行并标记 `cancelled`。每轮按顺序：
+  1. `claim_due_tasks`：`SELECT ... FOR UPDATE SKIP LOCKED` 领取 `enabled` 且 `next_run_at <= now` 的任务，立即创建 running 运行记录并把 `next_run_at` 推进到 `now` 之后的下一触发点，多 worker 并发只触发一次；
+  2. 领取 `queued` 的 `webhook_deliveries`；
+  3. 领取 `queued` 的 `batch_items`（按创建时间/位置顺序串行执行，单轮上限 50 条）。
+- **复用运行管线**：`_run_agent_turn` 通过 `app.state.run_agent_turn` 暴露给 worker；worker 用独立会话调用它，因此事件/用量/配额/审批/checkpoint/memory/工具与 HTTP 聊天完全一致。`requires_approval` 在后台记为错误 `requires_approval`（保留 run_id/session_id 供人工处理），令牌过期记为 `token_expired`。
+- **鉴权提供者**：`app.state.auth_provider` 实现 `resolve_user(token) -> dict`；默认 `HubTokenAuthProvider` 在运行前解密令牌并调用 Hub Server `/api/auth/me`，把 401 映射为 `TokenExpiredError`、其他故障映射为 `AuthServiceError`。未来接入 API Key 只需替换该提供者。**限制**：任务/Webhook/批次只保存创建时 JWT 的密文，JWT 过期后触发会失败（`token_expired`）；PATCH 定时任务会刷新令牌，Webhook/批次需重建。
+- **Webhook 安全**：密钥 `whsec_` + `token_urlsafe(32)`，仅创建响应返回明文，落库为 SHA-256 哈希与前缀；触发端点用 `hmac.compare_digest` 常数时间比较，按 Webhook 统计最近 60 秒投递数限流（默认 60，`AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE`）；撤销为软删除，触发返回 404。
+- **API**：`/api/scheduled-tasks`（CRUD + runs）、`/api/webhooks`（CRUD + deliveries + 公开触发 `POST /api/webhooks/<id>`）、`/api/batches`（创建/列表/详情）；完整请求响应见 [`api-reference.md`](api-reference.md)。
+
 ### 用户反馈闭环
 
 - **写入**：`PUT /api/agents/<name>/chat/<sid>/messages/<mid>/feedback` 对当前用户自己会话中的 assistant 消息点赞/点踩（`rating: "up"|"down"`）并附可选 `comment`（trim 后最长 1000 字符，空存 `NULL`）；按 `(message_id, user_id)` upsert，DELETE 幂等撤回。跨用户、跨会话、跨 agent kind 或针对 user 消息统一 404。
@@ -673,6 +691,8 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 
 ## 9. 运维与部署
 
+- 异步与主动执行 worker 内置在 `agent-runtime` 进程（lifespan 启停），不需要额外 compose 服务；
+  多 worker 部署时靠 `FOR UPDATE SKIP LOCKED` 原子领取，`AGENT_SCHEDULER_ENABLED=false` 可只在指定实例关闭轮询。
 - `kb-worker` 是独立 compose 服务（同 Agent Runtime 镜像，入口 `python -m agent_runtime.kb_worker`），不暴露端口；
   平台启动不依赖它，worker 挂掉时任务停留在 queued，恢复后继续领取。
 - worker 启动时及每轮会回收超过 `AGENT_KB_JOB_STALE_SECONDS` 的 running 任务，标记失败并清理切块。

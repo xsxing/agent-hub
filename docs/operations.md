@@ -269,6 +269,10 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_KB_BATCH_MAX_BYTES` | Agent Runtime | `20971520` | 单次异步入库总字节上限（20MB） |
 | `AGENT_KB_WORKER_POLL_SECONDS` | Agent Runtime | `2` | worker 空队列轮询间隔 |
 | `AGENT_KB_JOB_STALE_SECONDS` | Agent Runtime | `1800` | running 任务超过该秒数视为超时并失败 |
+| `AGENT_SCHEDULER_ENABLED` | Agent Runtime | `true` | 是否在 agent-runtime 进程内启动后台调度 worker（定时任务 / Webhook 投递 / 批量运行）；测试默认关闭，可只在指定实例关闭 |
+| `AGENT_SCHEDULER_POLL_SECONDS` | Agent Runtime | `30` | 调度 worker 空队列轮询间隔（秒，可为小数，最小生效值 0.01） |
+| `AGENT_BATCH_MAX_ITEMS` | Agent Runtime | `20` | 单次 `POST /api/batches` 最多条目数（1-100），超出 400 `batch_too_many` |
+| `AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE` | Agent Runtime | `60` | 单个 Webhook 每 60 秒最多触发次数，超出 429 `rate_limited`（带 `Retry-After: 60`） |
 | `AGENT_WEB_SEARCH_ENABLED` | Agent Runtime | `true` | 联网搜索总开关；为 `false` 时所有 provider 都不可用 |
 | `AGENT_WEB_SEARCH_PROVIDER` | Agent Runtime | `auto` | `auto` / `deepseek` / `tavily`。`auto`：DeepSeek 对话模型用 DeepSeek Search/Fetch，其他模型在配置 Tavily Key 时用 Tavily |
 | `AGENT_WEB_SEARCH_DEEPSEEK_API_KEY` | Agent Runtime | 空 | DeepSeek 专用搜索 Key；空则回退 DeepSeek 模型 Key（仅 DeepSeek 对话）或 `DEEPSEEK_API_KEY` |
@@ -292,6 +296,15 @@ uv run python scripts/cleanup_agent_data.py
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_RUNTIME_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的 `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。一次性生成、不要每次重新生成，原因见 [`README.md` 的快速开始](../README.md#方式-b本地三进程--前端)。
+
+## 异步与主动执行（定时任务 / Webhook / 批量运行）
+
+- 定时任务、Webhook 投递与批量运行共用 agent-runtime 内置的 `SchedulerWorker`，随 app lifespan 启停，无独立进程与端口；`AGENT_SCHEDULER_ENABLED=false` 可关闭某个实例的轮询（多实例部署时靠数据库 `FOR UPDATE SKIP LOCKED` 保证同一任务/条目只被一个实例领取）。
+- 三类异步执行都在创建时保存调用者 JWT 的 Fernet 密文（密钥 `AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me`。**JWT 过期后**（默认 30 分钟）后续运行会失败并记录 `token_expired`；定时任务可通过 PATCH 刷新令牌，Webhook / 批次需要重建（见 [`api-reference.md`](api-reference.md)）。轮换加密密钥后旧密文同样无法解密，按 `token_expired` 处理。
+- 定时任务 cron 按 **UTC** 解释；支持 5 字段标准语法（分 时 日 月 周，含 `*/n`、范围、列表、英文缩写），不支持 `L/W/#/@daily`。每次触发新建会话，指定工作区被删除后回退默认工作区。
+- Webhook 明文密钥只在创建响应返回一次；撤销为软删除（`revoked_at`），投递记录保留。触发端点无 JWT，通过 `X-Webhook-Secret` 校验并按 Webhook 每分钟限流。
+- 多实例/进程崩溃时，已领取且处于 running 的后台运行不会自动回收（与代理运行类似，可在后续版本补充 stale 清理）；重启后会继续处理仍为 queued 的投递/批次条目。
+- 发布前执行 `uv run alembic -c agent-runtime/agent_runtime/alembic.ini upgrade head`（变更 F revision `f8a9b0c1d2e3`）。降级会删除六张新表及其中数据。
 
 ## 工作区存储与升级迁移
 
