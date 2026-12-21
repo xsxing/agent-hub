@@ -114,6 +114,8 @@ async def append_message(
     skills: list[dict] | None = None,
     suggested_actions: list[dict] | None = None,
     session_refs: list[dict] | None = None,
+    image_attachments: list[dict] | None = None,
+    structured_output: object | None = None,
 ) -> None:
     """向会话追加一条消息（role: "user"/"assistant"/"tool"）。
 
@@ -124,6 +126,9 @@ async def append_message(
     ``[{action, label, message}]``；不传或非 completed 的消息写 NULL。
     ``session_refs`` 是用户消息的会话引用快照 ``[{session_id, title}]``；
     不传则写 NULL，旧消息与不关心快照的调用方保持兼容。
+    ``image_attachments`` 是用户消息的图片附件元数据
+    ``[{asset_id, mime, size, detail}]``（不存图片内容）；``structured_output``
+    是已通过 schema 校验的助手结构化输出；不传均为 NULL。
     同时刷新 ``sessions.updated_at``：工作区会话列表按最近活动排序。
     """
     if role not in ROLES:
@@ -138,6 +143,8 @@ async def append_message(
                 skills=skills,
                 suggested_actions=suggested_actions,
                 session_refs=session_refs,
+                image_attachments=image_attachments,
+                structured_output=structured_output,
             )
         )
         await db.execute(

@@ -27,6 +27,33 @@ export function buildChatBody(sessionId, message, extra = {}) {
   if (extra && Array.isArray(extra.session_refs) && extra.session_refs.length) {
     body.session_refs = extra.session_refs;
   }
+  // 图片附件：只透传可信资产引用（asset_id 或 asset_token），不透传外部 URL。
+  if (extra && Array.isArray(extra.image_attachments) && extra.image_attachments.length) {
+    const attachments = [];
+    for (const item of extra.image_attachments) {
+      if (!item || typeof item !== "object") continue;
+      const entry = {};
+      if (typeof item.asset_id === "string" && item.asset_id) {
+        entry.asset_id = item.asset_id;
+      } else if (typeof item.asset_token === "string" && item.asset_token) {
+        entry.asset_token = item.asset_token;
+      } else {
+        continue;
+      }
+      if (typeof item.detail === "string" && ["auto", "low", "high"].includes(item.detail)) {
+        entry.detail = item.detail;
+      }
+      attachments.push(entry);
+    }
+    if (attachments.length) body.image_attachments = attachments;
+  }
+  // 结构化输出：透传 response_schema 与可选重试次数。
+  if (extra && extra.response_schema && typeof extra.response_schema === "object") {
+    body.response_schema = extra.response_schema;
+  }
+  if (extra && Number.isInteger(extra.structured_retries)) {
+    body.structured_retries = extra.structured_retries;
+  }
   // 用户消息展示文本：保留 `/skill-name` 调用，模型仍只读剥离后的 message。
   if (
     extra &&

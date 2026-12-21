@@ -3,7 +3,9 @@
 单仓库内的三个后端服务、gateway、工作区沙箱与一个 Web Console，Tool Bridge 通过 MCP 协议调用 Hub Server；数据统一存 PostgreSQL。
 Agent Runtime 基于 LangGraph：agent 由“系统提示词 + 工具集 + 模型配置”声明，模型通过 function calling 自主选择工具；
 状态由 Postgres checkpointer 持久化，支持事件、审批、checkpoint/回退、用户级 memory、
-上下文压缩、工作区工具（按工作区容器隔离执行）与 planner/executor 编排。
+上下文压缩、工作区工具（按工作区容器隔离执行）与 planner/executor 编排；
+支持可信图片资产的多模态聊天输入（内联 data URL 发送给视觉模型、历史按元数据恢复）与
+基于 JSON Schema 的结构化输出校验（OpenAI `response_format` + 本地校验与纠正重试）。
 
 | 目录 | 角色 | 默认端口 |
 |---|---|---|

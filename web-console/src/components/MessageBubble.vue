@@ -6,6 +6,7 @@ import { computed } from "vue";
 import MarkdownView from "./MarkdownView.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
 import UserMessageText from "./UserMessageText.vue";
+import UserImageAttachments from "./UserImageAttachments.vue";
 import LoadedSkills from "./LoadedSkills.vue";
 import MessageFeedback from "./MessageFeedback.vue";
 
@@ -19,6 +20,8 @@ const props = defineProps({
   skillNames: { type: Array, default: () => [] },
   // 用户消息的会话引用快照 [{session_id,title}]。
   sessionRefs: { type: Array, default: () => [] },
+  // 用户消息的图片附件元数据 [{asset_id, mime, size, detail, previewUrl?}]。
+  imageAttachments: { type: Array, default: () => [] },
   // 该轮回答前显示的技能（由 useConversation 从用户消息快照/显式调用推导）。
   turnSkills: { type: Array, default: () => [] },
   // assistant 消息反馈：仅持久化消息（有 id）且非流式时渲染操作区。
@@ -40,7 +43,11 @@ const hasContent = computed(
   <div class="bubble-row" :class="isUser ? 'row-user' : 'row-assistant'">
     <div v-if="!isUser" class="avatar avatar-ai" aria-hidden="true">✦</div>
     <div class="bubble" :class="isUser ? 'bubble-user' : 'bubble-assistant'">
-      <!-- user：纯文本（插值，无注入风险）+ @文件引用 chip -->
+      <!-- user：图片附件 + 纯文本（插值，无注入风险）+ @文件引用 chip -->
+      <UserImageAttachments
+        v-if="isUser && imageAttachments.length"
+        :attachments="imageAttachments"
+      />
       <UserMessageText
         v-if="isUser"
         :text="content"

@@ -6,6 +6,7 @@
 
 import datetime as dt
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -138,6 +139,11 @@ class Message(Base):
     # 用户消息发送时的会话引用快照 [{session_id, title}]；旧消息为 NULL，
     # 只用于历史展示，不参与会话归属或模型上下文。
     session_refs: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
+    # 用户消息携带的图片附件元数据 [{asset_id, mime, size, detail}]；旧消息为 NULL。
+    # 只保存元数据，不落图片内容/base64；模型输入按需从用户资产表读取。
+    image_attachments: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
+    # 助手消息的结构化输出（已通过 response_schema 校验的 JSON 值）；未启用/失败为 NULL。
+    structured_output: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -153,6 +159,8 @@ class Message(Base):
             "skills": self.skills,
             "suggested_actions": self.suggested_actions,
             "session_refs": self.session_refs,
+            "image_attachments": self.image_attachments,
+            "structured_output": self.structured_output,
             "created_at": self.created_at,
         }
 

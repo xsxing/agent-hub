@@ -14,10 +14,12 @@ import FileReferencePicker from "./FileReferencePicker.vue";
 import SuggestedActions from "./SuggestedActions.vue";
 import FilePreviewDrawer from "./FilePreviewDrawer.vue";
 import ComposerAttachments from "./ComposerAttachments.vue";
+import ComposerImages from "./ComposerImages.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
 import { usePasteAttachment } from "../composables/usePasteAttachment";
+import { useImageAttachments } from "../composables/useImageAttachments";
 import { extractSessionRefs, pastedSessionId } from "../fileMention";
 import { useWorkspaceShell } from "../composables/useWorkspaceShell";
 import {
@@ -49,6 +51,7 @@ const props = defineProps({
 const workspaceStore = useWorkspaceStore();
 const draft = ref("");
 const draftInput = ref(null);
+const imageInput = ref(null);
 const pendingFileRefs = ref([]);
 // 粘贴附件的草稿会话 id；首次发送时作为 draft_session_id 交给后端建会话。
 const pasteDraftSessionId = ref("");
@@ -108,6 +111,7 @@ const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
 function buildMessageExtra(sid) {
   return {
     skill_ids: selectedSkillIds.value,
+    image_attachments: buildImageRequest(),
     kb_ids: selectedKbIds.value,
     // 新会话随首条消息提交；已有会话的切换已经 PATCH 到资源接口，
     // 不再重复携带，避免资源尚未读回时把服务端状态覆盖成 false。
@@ -202,6 +206,18 @@ watch(
   },
   { immediate: true }
 );
+
+// 图片附件：选择/粘贴后立即上传为可信资产，发送时只携带 asset_id + detail。
+const {
+  images: pendingImages,
+  pending: imagePending,
+  error: imageError,
+  handleFileInput: handleImageFileInput,
+  handlePaste: handleImagePaste,
+  removeImage: removePendingImage,
+  clearImages: clearPendingImages,
+  buildImageRequest,
+} = useImageAttachments({ sessionId });
 
 // 附件预览抽屉：点击消息中的 `@pasted/...` 卡片打开。
 const filePreview = ref({ open: false, path: "", title: "", sessionId: "" });
@@ -465,11 +481,25 @@ async function onSuggested(action) {
   refreshSessions();
 }
 
+function onComposerPaste(event) {
+  // 剪贴板含图片时同步由图片附件接管（preventDefault）；否则回退到文本粘贴转附件。
+  if (handleImagePaste(event)) return;
+  handlePaste(event);
+}
+
 async function submit() {
   const text = draft.value;
   const hasAttachments = pasteAttachments.value.length > 0;
-  // 粘贴附件上传中不允许发送；只有附件、没有文字时也允许发送。
-  if ((!text.trim() && !hasAttachments) || busy.value || pastePending.value) return;
+  const hasImages = pendingImages.value.length > 0;
+  // 上传中不允许发送；只有附件/图片、没有文字时也允许发送。
+  if (
+    (!text.trim() && !hasAttachments && !hasImages) ||
+    busy.value ||
+    pastePending.value ||
+    imagePending.value
+  ) {
+    return;
+  }
   // 新会话首次发送必须带 workspace_id；工作区尚未就绪时不发送
   // （已有会话由后端按会话所属工作区校验，侧栏故障时仍可继续对话）
   if (!sessionId.value && !workspaceStore.selectedWorkspaceId) {
@@ -483,29 +513,40 @@ async function submit() {
     return;
   }
   skillHint.value = "";
-  // 附件不写入草稿：展示文本由附件标记 + 用户问题组成，输入框只保留问题。
+  // 附件/图片不写入草稿：展示文本由附件标记 + 用户问题组成，输入框只保留问题。
   const bodyText = text.trim();
-  pendingDisplayMessage.value = buildPasteDisplayMessage(bodyText);
+  const fallbackText = !bodyText && hasImages ? "请查看图片。" : "";
+  pendingDisplayMessage.value = buildPasteDisplayMessage(bodyText || fallbackText);
   pendingFileRefs.value = [
     ...new Set([
       ...extractRefs(draft.value),
       ...pasteAttachments.value.map((item) => item.path),
     ]),
   ];
+  // 乐观消息不携带本地 blob 预览：清空输入框会释放 blob URL，改由消息组件
+  // 按已上传的 asset_id 向后端签名获取可信 URL。
+  const imageSnapshot = pendingImages.value.map((item) => {
+    const copy = { ...item };
+    delete copy.previewUrl;
+    return copy;
+  });
   closePicker();
   draft.value = "";
   const modelMessage =
-    result.message || (hasAttachments ? "请查看附件。" : "");
+    result.message ||
+    (hasImages ? "请查看图片。" : hasAttachments ? "请查看附件。" : "");
   try {
     await sendUserMessage(modelMessage, {
       displayText: pendingDisplayMessage.value,
       skills: selectedSkills.value,
       sessionRefs: sessionRefsFromDisplay(pendingDisplayMessage.value),
+      images: imageSnapshot,
     });
   } finally {
     pendingFileRefs.value = [];
     pendingDisplayMessage.value = "";
     clearPasteAttachments();
+    clearPendingImages();
   }
   refreshSessions();
 }
@@ -587,6 +628,7 @@ async function submit() {
           :workspace-id="workspaceStore.selectedWorkspaceId"
           :skill-names="skillNames"
           :session-refs="m.sessionRefs"
+          :image-attachments="m.imageAttachments"
           :turn-skills="m.turnSkills"
           :agent="agent"
           :session-id="sessionId"
@@ -636,6 +678,7 @@ async function submit() {
       <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
     </div>
 
+    <div v-if="imageError" class="error-bar" role="alert">{{ imageError }}</div>
     <div v-if="pasteError" class="error-bar" role="alert">{{ pasteError }}</div>
     <div v-if="pastePending" class="paste-pending" role="status">
       正在上传粘贴附件…
@@ -655,6 +698,11 @@ async function submit() {
       @select="selectSkill"
     />
 
+    <ComposerImages
+      :images="pendingImages"
+      :uploading="imagePending"
+      @remove="removePendingImage"
+    />
     <ComposerAttachments
       :attachments="pasteAttachments"
       @remove="removePasteAttachment"
@@ -679,8 +727,26 @@ async function submit() {
         :disabled="busy"
         @input="handleInput"
         @keydown="onKeydown"
-        @paste="handlePaste"
+        @paste="onComposerPaste"
       ></textarea>
+      <input
+        ref="imageInput"
+        type="file"
+        class="image-file-input"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        multiple
+        @change="handleImageFileInput"
+      />
+      <button
+        type="button"
+        class="btn btn-secondary btn-attach-image"
+        :disabled="busy || pastePending || imagePending"
+        title="添加图片"
+        aria-label="添加图片"
+        @click="imageInput && imageInput.click()"
+      >
+        图片
+      </button>
       <button
         v-if="sending"
         type="button"
@@ -692,10 +758,10 @@ async function submit() {
       <button
         type="button"
         class="btn btn-primary btn-send"
-        :disabled="busy || pastePending || (!draft.trim() && !pasteAttachments.length)"
+        :disabled="busy || pastePending || imagePending || (!draft.trim() && !pasteAttachments.length && !pendingImages.length)"
         @click="submit"
       >
-        {{ pastePending ? "上传中…" : sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
+        {{ pastePending || imagePending ? "上传中…" : sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
       </button>
     </footer>
 
@@ -849,6 +915,14 @@ async function submit() {
   padding: 10px 0 14px;
   border-top: 1px solid #e5e7eb;
   background: #f5f6f8;
+}
+
+.image-file-input {
+  display: none;
+}
+
+.btn-attach-image {
+  flex-shrink: 0;
 }
 
 .composer textarea {

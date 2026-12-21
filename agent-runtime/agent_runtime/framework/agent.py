@@ -19,13 +19,14 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, TypedDict, cast
 
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
+    RemoveMessage,
     SystemMessage,
     ToolMessage,
 )
@@ -34,6 +35,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
+from ..context.tokens import content_to_text
 from ..observability import (
     record_llm_call,
     record_run,
@@ -57,6 +59,12 @@ from .models import (
     Usage,
     UserMessageEvent,
     is_high_risk_tool,
+)
+from .structured_output import (
+    STRUCTURED_OUTPUT_INVALID_TEXT,
+    correction_instruction,
+    openai_response_format,
+    validate_structured_output,
 )
 from .tools import ResolvedTools, ToolContext, resolve_tools
 
@@ -118,6 +126,11 @@ class AgentGraphState(TypedDict, total=False):
     finished: bool
     # 按运行累计的思考内容；多次模型调用之间用空行分隔。
     reasoning: str
+    # 结构化输出：校验通过后的 JSON 值、校验错误与已用纠正重试次数。
+    structured_output: Any | None
+    structured_output_error: str | None
+    structured_retry_count: int
+    structured_retry_pending: bool
 
 
 class AgentInterrupted(Exception):
@@ -180,11 +193,15 @@ class _GraphRuntime:
 
 def build_messages(
     history_rows: Iterable[dict[str, Any]],
-    new_message: str,
+    new_message: str | list[dict[str, Any]],
     system_prompt: str,
     limit: int = 40,
 ) -> list[dict[str, Any]]:
-    """system + 最近 limit 条 user/assistant 历史 + 本次用户消息。"""
+    """system + 最近 limit 条 user/assistant 历史 + 本次用户消息。
+
+    ``new_message`` 与历史行 ``content`` 可以是纯字符串（无图片）或 OpenAI
+    多模态内容块数组；本函数只做结构复制，不解析图片内容。
+    """
     history = [
         {"role": row["role"], "content": row["content"]}
         for row in history_rows
@@ -209,7 +226,9 @@ def _dict_to_message(row: dict[str, Any]) -> BaseMessage:
     而不是追加重复消息。
     """
     role = row.get("role")
-    content = row.get("content") or ""
+    content = row.get("content")
+    if content is None:
+        content = ""
     message_id = row.get("id")
     if role == "system":
         return SystemMessage(content=content, id=message_id)
@@ -615,7 +634,20 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "stop_reason": None,
         "finished": False,
         "reasoning": "",
+        "structured_output": None,
+        "structured_output_error": None,
+        "structured_retry_count": 0,
+        "structured_retry_pending": False,
     }
+
+
+def _structured_retry_removals(run_id: str, count: int) -> list[RemoveMessage]:
+    """构造需从图状态移除的结构化重试消息（无效尝试与纠正指令）。"""
+    removals: list[RemoveMessage] = []
+    for index in range(1, max(0, count) + 1):
+        removals.append(RemoveMessage(id=f"structured-retry-assistant:{run_id}:{index}"))
+        removals.append(RemoveMessage(id=f"structured-retry:{run_id}:{index}"))
+    return removals
 
 
 def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
@@ -788,6 +820,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             "metrics": metrics,
             "last_text": last_text,
             "reasoning": reasoning,
+            "structured_retry_pending": False,
         }
         # 流式运行期间客户端断开时，取消标记可能在本次模型调用进行中写入；
         # 模型返回后立刻收尾，避免继续执行工具或再发起后续模型调用。
@@ -806,6 +839,53 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             updates["context_tokens"] = response_prompt_tokens
         tool_calls = _assistant_tool_calls(message)
         if not tool_calls:
+            schema = runtime.agent.response_schema
+            if schema is not None:
+                validation = validate_structured_output(content, schema)
+                retry_count = int(state.get("structured_retry_count") or 0)
+                if validation.valid:
+                    removals = _structured_retry_removals(runtime.run_id, retry_count)
+                    updates.update(
+                        messages=[*removals, message],
+                        reply=content,
+                        stop_reason="completed",
+                        pending_tool_calls=[],
+                        structured_output=validation.data,
+                        structured_output_error=None,
+                        structured_retry_pending=False,
+                    )
+                    return updates
+                errors = list(validation.errors)
+                if retry_count < runtime.agent.structured_retries:
+                    retry_count += 1
+                    invalid_attempt = message.model_copy(
+                        update={"id": f"structured-retry-assistant:{runtime.run_id}:{retry_count}"}
+                    )
+                    correction = HumanMessage(
+                        content=correction_instruction(errors, schema),
+                        id=f"structured-retry:{runtime.run_id}:{retry_count}",
+                    )
+                    updates.update(
+                        messages=[invalid_attempt, correction],
+                        pending_tool_calls=[],
+                        structured_retry_count=retry_count,
+                        structured_retry_pending=True,
+                    )
+                    return updates
+                removals = _structured_retry_removals(runtime.run_id, retry_count)
+                final_message = message.model_copy(
+                    update={"content": STRUCTURED_OUTPUT_INVALID_TEXT}
+                )
+                updates.update(
+                    messages=[*removals, final_message],
+                    reply=STRUCTURED_OUTPUT_INVALID_TEXT,
+                    stop_reason="structured_output_invalid",
+                    pending_tool_calls=[],
+                    structured_output=None,
+                    structured_output_error="；".join(errors),
+                    structured_retry_pending=False,
+                )
+                return updates
             updates.update(reply=content, stop_reason="completed", pending_tool_calls=[])
             return updates
         if state.get("phase") == "final":
@@ -1039,6 +1119,8 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
     def route_after_model(state: AgentGraphState) -> str:
         if state.get("stop_reason"):
             return "finish"
+        if state.get("structured_retry_pending"):
+            return "model"
         return "execute_tools" if state.get("pending_tool_calls") else "finish"
 
     def route_after_tools(state: AgentGraphState) -> str:
@@ -1061,7 +1143,9 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         "prepare_context", route_after_prepare, {"model": "model", "finish": "finish"}
     )
     builder.add_conditional_edges(
-        "model", route_after_model, {"execute_tools": "execute_tools", "finish": "finish"}
+        "model",
+        route_after_model,
+        {"execute_tools": "execute_tools", "model": "model", "finish": "finish"},
     )
     builder.add_conditional_edges(
         "execute_tools",
@@ -1157,10 +1241,19 @@ def _make_runtime(
     usage_sink: UsageSink | None = None,
 ) -> _GraphRuntime:
     extra = ctx.extra or {}
+    effective_config = config
+    if (
+        agent.response_schema is not None
+        and config.supports_response_format
+        and config.response_format is None
+    ):
+        effective_config = replace(
+            config, response_format=openai_response_format(agent.response_schema)
+        )
     return _GraphRuntime(
         agent=agent,
         gateway=gateway,
-        config=config,
+        config=effective_config,
         ctx=ctx,
         event_sink=event_sink,
         cancel_check=cancel_check,
@@ -1255,6 +1348,11 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
         diagnostics.setdefault("prefix_signature", runtime.prefix_signature)
     diagnostics.setdefault("model", runtime.config.model)
     diagnostics.setdefault("provider", runtime.config.provider)
+    structured_error = state.get("structured_output_error")
+    if structured_error:
+        diagnostics["structured_output_error"] = structured_error
+    if state.get("structured_retry_count"):
+        diagnostics["structured_retry_count"] = int(state.get("structured_retry_count") or 0)
     return AgentResult(
         reply=reply,
         reasoning=state.get("reasoning") or "",
@@ -1263,6 +1361,7 @@ def _to_agent_result(state: AgentGraphState, runtime: _GraphRuntime) -> AgentRes
         stop_reason=state.get("stop_reason") or "completed",  # type: ignore[arg-type]
         metrics=_usage_from_state(state),
         diagnostics=diagnostics,
+        structured_output=state.get("structured_output"),
     )
 
 
@@ -1436,7 +1535,7 @@ async def _run_impl(
                     run_id=run_id,
                     agent=agent.name,
                     parent_run_id=parent_run_id,
-                    content=str(last.get("content", "")),
+                    content=content_to_text(last.get("content", "")),
                 ),
             )
         if await _is_cancelled(runtime):

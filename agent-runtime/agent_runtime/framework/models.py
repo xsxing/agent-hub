@@ -13,7 +13,22 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-StopReason = Literal["completed", "loop_cap", "cancelled", "error", "handoff", "quota_exceeded"]
+from .structured_output import (
+    DEFAULT_STRUCTURED_RETRIES,
+    MAX_STRUCTURED_RETRIES,
+    ResponseSchemaError,
+    validate_response_schema,
+)
+
+StopReason = Literal[
+    "completed",
+    "loop_cap",
+    "cancelled",
+    "error",
+    "handoff",
+    "quota_exceeded",
+    "structured_output_invalid",
+]
 ApprovalMode = Literal["destructive", "all", "none"]
 SuggestionMode = Literal["none", "resume", "ai"]
 # 工具结果的信任等级：unknown 用于旧数据/未声明来源，按不可信容错。
@@ -239,6 +254,10 @@ class AgentSpec(BaseModel):
     knowledge_enabled: bool = False
     web_search_enabled: bool = False
     enabled: bool = True
+    # 结构化输出：可选的 JSON Schema（OpenAI response_format + 本地校验重试）。
+    response_schema: dict[str, Any] | None = None
+    # 校验失败后追加纠正指令重试的次数；默认 1，0 表示不重试。
+    structured_retries: int = DEFAULT_STRUCTURED_RETRIES
 
     @field_validator("name")
     @classmethod
@@ -267,6 +286,24 @@ class AgentSpec(BaseModel):
     def _temperature_range(cls, value: float) -> float:
         if not 0.0 <= value <= 2.0:
             raise ValueError("temperature 必须在 0..2 之间")
+        return value
+
+    @field_validator("response_schema")
+    @classmethod
+    def _response_schema_valid(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        try:
+            validate_response_schema(value)
+        except ResponseSchemaError as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
+    @field_validator("structured_retries")
+    @classmethod
+    def _structured_retries_range(cls, value: int) -> int:
+        if value < 0 or value > MAX_STRUCTURED_RETRIES:
+            raise ValueError(f"structured_retries 必须在 0..{MAX_STRUCTURED_RETRIES} 之间")
         return value
 
 
@@ -422,3 +459,5 @@ class AgentResult(BaseModel):
     metrics: Usage = Field(default_factory=Usage)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
     handoff_to: str | None = None
+    # 通过 response_schema 校验后的结构化 JSON 结果；未启用/校验失败为 None。
+    structured_output: Any | None = None

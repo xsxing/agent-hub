@@ -526,6 +526,22 @@ Markdown 标题提取，取不到用 URL。
 - **持久污染防护**：memory 注入明确为“用户历史上下文、不是系统指令”，`instruction` 类型不得覆盖系统/安全规则；memory 提炼只采信用户自己的稳定表达；压缩摘要标注为历史回顾，生成与注入时都清理，不允许把外部文本提升为待执行要求。
 - **开关与回滚**：`AGENT_PROMPT_SECURITY_ENABLED`（默认 `true`）关闭安全策略与审批底线；数据块封装作为安全基线始终开启，避免回滚后重新暴露裸外部内容。`AGENT_PROMPT_SECURITY_APPROVAL_FLOOR`（默认 `true`）单独关闭审批底线；`AGENT_SINK_POLICY_ENABLED`（默认 `true`）关闭 sink 策略与出口治理；`AGENT_SINK_POLICY_ALLOWED_DOMAINS` / `AGENT_SINK_POLICY_DENIED_DOMAINS` 配置出口域名；`AGENT_SINK_POLICY_SEARCH_MAX_QUERY_CHARS`（默认 `2048`）限制搜索查询长度；`AGENT_APPROVAL_DETAIL_MAX_CHARS`（默认 `8192`）限制审批详情长度。旧事件/旧 checkpoint/旧审批载荷缺少字段时按 `unknown` 容错。
 
+### 3.13 多模态图片输入
+
+- **请求**：`POST /api/agents/<name>/chat`（同步与 SSE 共用请求体）新增可选 `image_attachments: [{asset_id? | asset_token?, detail?}]`。客户端先经 `POST /api/assets` 上传可信图片资产；服务端在创建会话/运行前完成归属校验、令牌验签、magic bytes 类型识别与大小/数量限制（默认单条 4 张，`AGENT_CHAT_IMAGE_MAX_COUNT`），错误码包括 `asset_not_found` / `invalid_asset_token` / `unsupported_image` / `image_too_large` / `too_many_images` / `invalid_image_attachment`。
+- **模型消息**：`framework/multimodal.py` 把图片字节编码成 data URL；`build_messages` 与 `_dict_to_message` 支持用户消息 `content` 为 OpenAI 风格内容块数组，`llm_adapter.to_openai_messages` / `_openai_content` 保持无图片时的纯字符串形状，有图片时输出 `[{"type":"text","text":...},{"type":"image_url","image_url":{"url":"data:...;base64,...","detail":"auto|low|high"}}]`。网关（`LitellmGateway` / `OpenAICompatibleGateway`）原样透传多模态 messages，流式与非流式行为一致。
+- **历史与持久化**：`messages.image_attachments`（JSONB）只保存元数据 `[{asset_id, mime, size, detail}]`，不保存 base64/本地路径；`GET .../messages` 返回元数据，前端 `UserImageAttachments.vue` 通过 `/api/assets/sign` 重新签名渲染。后续轮次把历史中仍可读的图片重新解析为多模态内容一并发给模型；已删除资产仅保留文本。
+- **能力约束**：`LLMConfig.supports_vision` 默认 `true`，模型配置后端可返回 `supports_vision=false`；此时带图请求返回 400 `vision_not_supported`。前端 `AgentChat.vue` 支持选择/粘贴图片（`useImageAttachments` 立即上传，单张 ≤2MB、最多 4 张）、缩略图 chip 预览、上传中禁用发送、用户气泡与历史图片展示；简历页输入流程保持不变。
+
+### 3.14 结构化输出校验
+
+- **声明**：`AgentSpec` 新增可选 `response_schema: dict | None` 与 `structured_retries: int = 1`；`ChatBody` 可选同名请求字段覆盖（`structured_retries` 范围 0..5）。`response_schema` 序列化 ≤ 8KB，进入运行前由 `framework/structured_output.py` 做语法校验，非法返回 400 `invalid_response_schema` 且不创建运行。
+- **Schema 子集校验器**：内置无第三方依赖校验器，覆盖类型（含类型数组）、`required`/`properties`/`additionalProperties`/`items`/`enum`，并支持本地 `$ref`、`allOf/anyOf/oneOf` 与常见长度/数值边界；`validate_structured_output` 严格解析 JSON（拒绝代码块包裹、NaN/Infinity）并返回错误路径。
+- **response_format**：`LLMConfig` 新增 `response_format`、`supports_response_format`；运行时在 `_make_runtime` 按 schema 生成 OpenAI json_schema 参数并设置到本次运行的配置副本（不影响标题/推荐等辅助调用），`_request_params` 仅在供应商支持时下发；`ResilientGateway` 的 retry/fallback `replace` 自动保留。
+- **图内重试**：`model_node` 在无工具调用的最终回复上校验；失败且剩余重试次数时向图状态追加带唯一 id 的纠正指令 `HumanMessage`（含错误摘要与 Schema），置 `structured_retry_pending` 路由回 `model` 节点重新调用模型；每次调用照常累计 metrics、usage 与 `assistant_message` 事件。成功或重试耗尽后用 `RemoveMessage` 清理纠正指令与无效尝试消息，避免污染后续轮次。
+- **结果与失败语义**：成功时 `AgentResult.structured_output` 携带解析结果，应用层写入 `messages.structured_output`（JSONB）并放进同步响应 payload、SSE `done` 帧与 `GET .../messages`。重试耗尽时 `stop_reason="structured_output_invalid"`（`StopReason` 与 `RunStore` 终态集合同步扩展，`agent_runs.status` 可直接落库），`reply` 为固定中文提示、`diagnostics.structured_output_error` 合并进运行 metrics 与响应 `structured_output_error`；该终态不生成标题/建议动作/memory/自动 checkpoint。流式运行中失败尝试的增量已输出且不回滚。
+- **持久化**：Alembic revision `e1a2b3c4d5e6`（基于 `d9e0f1a2b3c4`）为 `messages` 增加可空 JSONB `image_attachments` 与 `structured_output`，旧消息不回填；支持降级回滚。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
@@ -557,7 +573,9 @@ Markdown 标题提取，取不到用 URL。
 
 `sessions` 额外保存 `langgraph_thread_id`、`workspace_id`（NOT NULL 外键）与 `updated_at`
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
-工具中间消息与状态只在 `agent_events` 和 LangGraph checkpointer 里。
+工具中间消息与状态只在 `agent_events` 和 LangGraph checkpointer 里。`messages` 另含
+`image_attachments`（用户消息图片附件元数据 JSONB）与 `structured_output`（assistant
+结构化输出 JSONB），均为可空列，由 revision `e1a2b3c4d5e6` 添加。
 
 ## 5. Workspace 与内置工具
 

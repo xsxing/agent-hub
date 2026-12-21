@@ -33,6 +33,12 @@ class LLMConfig:
     fallback_models: tuple[str, ...] = ()
     # 单次调用超时（秒）；None 表示由外层网关决定。
     timeout_s: float | None = None
+    # 模型能力开关：是否支持图片输入；False 时应用层拒绝带图请求。
+    supports_vision: bool = True
+    # 是否支持 OpenAI json_schema response_format；False 时不下发参数，仅本地校验重试。
+    supports_response_format: bool = True
+    # 结构化输出的 OpenAI response_format 参数；由运行时按 response_schema 生成。
+    response_format: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +244,8 @@ def _request_params(
 
     - temperature 始终透传；
     - reasoning_effort 仅在供应商支持且值为 low/high/max 时下发；
-    - tools 非空时按 OpenAI function calling 格式发送，并让模型自动选择。
+    - tools 非空时按 OpenAI function calling 格式发送，并让模型自动选择；
+    - response_format 仅在配置且供应商支持时下发（OpenAI json_schema 格式）。
     """
     params: dict[str, Any] = {
         "model": model,
@@ -251,6 +258,8 @@ def _request_params(
     if tools:
         params["tools"] = tools
         params["tool_choice"] = "auto"
+    if config.response_format and config.supports_response_format:
+        params["response_format"] = config.response_format
     return params
 
 

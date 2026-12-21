@@ -8,6 +8,12 @@ const MarkdownViewStub = {
   template: "<div class='markdown-stub' />",
 };
 
+const UserImageAttachmentsStub = {
+  name: "UserImageAttachments",
+  props: ["attachments"],
+  template: "<div class='user-images-stub' />",
+};
+
 const MessageFeedbackStub = {
   name: "MessageFeedback",
   props: ["agent", "sessionId", "messageId", "feedback"],
@@ -22,6 +28,7 @@ function mountBubble(props) {
       stubs: {
         MarkdownView: MarkdownViewStub,
         MessageFeedback: MessageFeedbackStub,
+        UserImageAttachments: UserImageAttachmentsStub,
       },
     },
   });
@@ -257,5 +264,17 @@ describe("MessageBubble", () => {
         sessionId: "s-1",
       }).findComponent(MessageFeedbackStub).exists()
     ).toBe(false);
+  });
+
+  it("renders user image attachments through UserImageAttachments", () => {
+    const attachments = [{ asset_id: "a1", mime: "image/png", size: 4, detail: "auto" }];
+    const wrapper = mountBubble({
+      role: "user",
+      content: "看图",
+      imageAttachments: attachments,
+    });
+    const images = wrapper.findComponent(UserImageAttachmentsStub);
+    expect(images.exists()).toBe(true);
+    expect(images.props("attachments")).toEqual(attachments);
   });
 });

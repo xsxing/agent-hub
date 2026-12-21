@@ -109,6 +109,8 @@ class Settings:
     image_max_bytes: int = 5 * 1024 * 1024
     asset_max_count: int = 50
     asset_max_bytes: int = 50 * 1024 * 1024
+    # 单条聊天消息最多携带的图片附件数；图片内容来自可信资产表，不暴露本地路径。
+    chat_image_max_count: int = 4
 
     terminal_timeout: int = 30
     terminal_output_limit: int = 64 * 1024
@@ -332,6 +334,9 @@ class Settings:
             image_max_bytes=_env_int("AGENT_IMAGE_MAX_BYTES", cls.image_max_bytes, minimum=1),
             asset_max_count=_env_int("AGENT_ASSET_MAX_COUNT", cls.asset_max_count, minimum=1),
             asset_max_bytes=_env_int("AGENT_ASSET_MAX_BYTES", cls.asset_max_bytes, minimum=1),
+            chat_image_max_count=_env_int(
+                "AGENT_CHAT_IMAGE_MAX_COUNT", cls.chat_image_max_count, minimum=1, maximum=10
+            ),
             terminal_timeout=_env_int("AGENT_TERMINAL_TIMEOUT", cls.terminal_timeout),
             terminal_output_limit=_env_int(
                 "AGENT_TERMINAL_OUTPUT_LIMIT", cls.terminal_output_limit

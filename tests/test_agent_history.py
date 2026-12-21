@@ -56,6 +56,8 @@ async def test_append_and_list_messages_ordered(agent_db):
         "skills",
         "suggested_actions",
         "session_refs",
+        "image_attachments",
+        "structured_output",
         "created_at",
     }
     assert all(r["session_id"] == sid for r in rows)
@@ -218,3 +220,33 @@ async def test_messages_of_other_sessions_not_listed(agent_db):
     await append_message(sid_a, "user", "a 的消息", session=agent_db)
     await append_message(sid_b, "user", "b 的消息", session=agent_db)
     assert [r["content"] for r in await list_messages(sid_a, session=agent_db)] == ["a 的消息"]
+
+
+async def test_append_and_list_message_image_attachments_and_structured_output(agent_db):
+    sid = await _create_session(agent_db, 8, "chat")
+    attachments = [
+        {
+            "asset_id": "asset-1",
+            "mime": "image/png",
+            "size": 128,
+            "detail": "auto",
+        }
+    ]
+    await append_message(sid, "user", "看图", session=agent_db, image_attachments=attachments)
+    await append_message(
+        sid,
+        "assistant",
+        '{"name":"Alice"}',
+        session=agent_db,
+        structured_output={"name": "Alice"},
+    )
+    rows = await list_messages(sid, session=agent_db)
+    assert rows[0]["image_attachments"] == attachments
+    assert rows[0]["structured_output"] is None
+    assert rows[1]["image_attachments"] is None
+    assert rows[1]["structured_output"] == {"name": "Alice"}
+    # 旧调用方不传时为 NULL
+    await append_message(sid, "assistant", "普通回复", session=agent_db)
+    rows = await list_messages(sid, session=agent_db)
+    assert rows[-1]["image_attachments"] is None
+    assert rows[-1]["structured_output"] is None

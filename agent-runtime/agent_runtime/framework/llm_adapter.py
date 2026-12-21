@@ -47,8 +47,80 @@ def message_text(message: BaseMessage | None) -> str:
                 text = block.get("text")
                 if isinstance(text, str):
                     parts.append(text)
+                elif block.get("type") == "text" and isinstance(block.get("content"), str):
+                    parts.append(block["content"])
         return "".join(parts)
     return "" if content is None else str(content)
+
+
+def _openai_content(content: Any) -> Any:
+    """把消息 content 转为 OpenAI 风格：无图片时仍为纯字符串。
+
+    - 字符串 / 普通文本块 → 拼接为字符串（保持既有请求形状）；
+    - 出现 ``image_url`` 块（或 LangChain 标准化 ``image`` 块）→ 返回内容块数组，
+      文本块保留顺序，图片块规范为 ``{"type":"image_url","image_url":{url,detail?}}``。
+    """
+    if isinstance(content, str) or content is None:
+        return content or ""
+    if not isinstance(content, list):
+        return str(content)
+
+    parts: list[dict[str, Any]] = []
+    has_image = False
+    for block in content:
+        if isinstance(block, str):
+            if block:
+                parts.append({"type": "text", "text": block})
+            continue
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type == "image_url":
+            raw = block.get("image_url")
+            image: dict[str, Any] | None = None
+            if isinstance(raw, str) and raw:
+                image = {"url": raw}
+            elif isinstance(raw, dict) and isinstance(raw.get("url"), str) and raw["url"]:
+                image = {"url": raw["url"]}
+                detail = raw.get("detail")
+                if detail in ("auto", "low", "high"):
+                    image["detail"] = detail
+            if image is not None:
+                parts.append({"type": "image_url", "image_url": image})
+                has_image = True
+            continue
+        if block_type == "image":
+            # LangChain 标准化图片块：source_type=base64（data/mime_type/data）
+            # 或 url（url 字段）；只在明确来源时透传，不接受其他形态。
+            source_type = block.get("source_type")
+            url = block.get("url")
+            if source_type == "url" and isinstance(url, str) and url:
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+                has_image = True
+            elif (
+                source_type in ("base64", None)
+                and isinstance(block.get("data"), str)
+                and isinstance(block.get("mime_type"), str)
+            ):
+                image = {"url": f"data:{block['mime_type']};base64,{block['data']}"}
+                detail = block.get("detail")
+                if detail in ("auto", "low", "high"):
+                    image["detail"] = detail
+                parts.append({"type": "image_url", "image_url": image})
+                has_image = True
+            continue
+        # 其他块（例如旧式 text block）按文本收集。
+        text = block.get("text")
+        if isinstance(text, str):
+            if text:
+                parts.append({"type": "text", "text": text})
+        elif block_type == "text" and isinstance(block.get("content"), str):
+            if block["content"]:
+                parts.append({"type": "text", "text": block["content"]})
+
+    if not has_image:
+        return "".join(part["text"] for part in parts if part.get("type") == "text")
+    return parts
 
 
 def to_openai_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
@@ -62,7 +134,7 @@ def to_openai_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
         if isinstance(message, SystemMessage):
             converted.append({"role": "system", "content": message_text(message)})
         elif isinstance(message, HumanMessage):
-            converted.append({"role": "user", "content": message_text(message)})
+            converted.append({"role": "user", "content": _openai_content(message.content)})
         elif isinstance(message, AIMessage):
             item: dict[str, Any] = {
                 "role": "assistant",

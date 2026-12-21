@@ -147,6 +147,10 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | POST | `/api/skills/<id>/publish` | 管理员：发布共享副本 |
 | POST | `/api/skills/<id>/fork` | 复制共享技能到当前用户私有库 |
 | GET/PATCH | `/api/agents/<name>/chat/<sid>/resources` | 会话级资源绑定 `{skill_ids?, kb_ids?}` |
+| POST | `/api/assets` | 上传可信图片资产（multipart `file`，PNG/JPEG/GIF/WebP，单文件 ≤2MB），返回 `{id, mime, size, created_at}` |
+| DELETE | `/api/assets/<id>` | 删除当前用户资产（按归属校验；越权/不存在 404） |
+| POST | `/api/assets/sign` | 批量签名可信引用 `{workspace_id?, refs:[\"asset://<id>\" \| \"workspace:<path>\"]}`，返回 `{items:[{ref, url, expires_at} \| {ref, error}]}`；单次最多 50 条 |
+| GET | `/api/assets/<token>` | 凭签名令牌读取图片（免 Bearer；签名无效/过期 403，`nosniff` + `inline`） |
 
 ### Agent Runtime 知识库接口
 
@@ -177,12 +181,12 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力 |
 | POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区属于当前用户（否则 404），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；返回 `{run_id, session_id, status, reply?, reasoning?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，已有会话的 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/409 语义与同步端点一致 |
 | GET | `/api/agents/<name>/chat/<sid>` | 会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 移动会话到自己的工作区 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，跨用户/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；用户/工具消息不含该字段 |
 | PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对自己会话中的 assistant 消息操作，否则 404 |
 | DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
@@ -270,6 +274,38 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 `file_refs` 是工作区相对路径数组（默认最多 5 个文件、单文件 64 KiB、总计 128 KiB，可通过 `AGENT_FILE_REF_MAX_FILES` / `AGENT_FILE_REF_MAX_BYTES` / `AGENT_FILE_REF_TOTAL_BYTES` 调整）。后端只读取当前会话工作区内的普通 UTF-8 文本文件；路径越界、目录、缺失、二进制或超限返回 `400 invalid_file_ref`，且不创建运行。文件内容作为本轮模型的数据上下文注入，原始用户消息仍以 `@path` 文本持久化，历史接口返回原始消息而不是文件正文。
 
+#### 图片附件（多模态输入）
+
+聊天请求可通过 `image_attachments` 携带当前用户已上传的可信图片资产，让支持视觉的模型直接理解图片：
+
+```json
+{
+  "message": "图里是什么？",
+  "image_attachments": [
+    {"asset_id": "9d2f...", "detail": "high"},
+    {"asset_token": "<后端签发的资产令牌>"}
+  ]
+}
+```
+
+- **上传与引用**：先通过 `POST /api/assets`（multipart 字段 `file`）上传 PNG / JPEG / GIF / WebP（单文件上限 2MB），或复用此前上传的资产；每条附件必须且只能提供 `asset_id` 或 `asset_token`（`/api/assets/sign` 返回的 token；也接受完整 `/api/assets/<token>` URL 作为 `asset_token` 或 `url` 字段，以及 `asset://<id>`），不接受任意外部 URL。
+- **服务端校验**：按用户归属读取资产（他人资产统一 `asset_not_found`），令牌校验签名/过期/归属（`invalid_asset_token`）；按 magic bytes 识别图片类型（`unsupported_image`）；单张不超过 `min(AGENT_IMAGE_MAX_BYTES, 2MB)`（`image_too_large`）；单条消息默认最多 4 张（`AGENT_CHAT_IMAGE_MAX_COUNT`，超出 `too_many_images`）。所有校验在创建会话/运行前完成，失败返回 400 且不留下运行记录。
+- **模型输入**：服务端把图片编码为内联 `data:<mime>;base64,...`，在模型请求中转为 OpenAI 多模态内容块 `[{"type":"text","text":...},{"type":"image_url","image_url":{"url":"data:image/...;base64,...","detail":"auto|low|high"}}]`；没有图片时保持纯字符串 `content`，兼容只接受文本的模型。工作区/资产存储路径与 base64 不会出现在响应或历史中。
+- **持久化与历史**：用户消息只持久化附件元数据 `[{asset_id, mime, size, detail}]`（不保存图片内容）；`GET .../messages` 原样返回该字段，前端按 `asset_id` 重新签名后展示。后续轮次会把历史中仍在的图片重新解析后随历史送回模型；资产已删除或失效时仅保留文本。
+- **模型要求**：所选模型必须支持视觉输入；若模型配置后端返回 `supports_vision=false`，带图请求返回 400 `vision_not_supported`。前端 `/agents/chat` 输入框支持选择图片与粘贴图片、上传中禁用发送、发送前展示缩略图 chip，用户气泡与历史消息展示图片缩略图（仅信任后端签名 URL 或本地 blob 预览）。
+
+#### 结构化输出校验
+
+请求可声明助手最终输出必须符合的 JSON Schema，服务端将输出解析为结构化 JSON 并持久化：
+
+- **声明方式**：`ChatBody.response_schema`（JSON Schema 对象，序列化后 ≤ 8KB）与可选 `structured_retries`（默认 1，范围 0..5）；也可在 `AgentSpec` 上声明 `response_schema` / `structured_retries`，请求字段按需覆盖。`response_schema` 语法非法、超限返回 400 `invalid_response_schema`；`structured_retries` 越界返回 400 `invalid_request`。
+- **支持的 Schema 子集**：类型 `object/array/string/number/integer/boolean/null`、`required`、`properties`、`items`、`enum`、`additionalProperties`（布尔或子 schema）、本地 `$ref`、`allOf/anyOf/oneOf`，以及常见的 `minItems/maxItems/minLength/maxLength/minimum/maximum`；不引入第三方依赖。
+- **网关参数**：运行时生成 OpenAI `response_format={"type":"json_schema","json_schema":{"name":"structured_output","schema":...,"strict":false}}`，在模型/供应商支持时随请求下发（模型配置后端返回 `supports_response_format=false` 时省略）；`ResilientGateway` 的重试与 fallback 透明保留该参数。
+- **本地校验与纠正重试**：无论供应商是否原生支持 schema，服务端都会对最终助手文本做严格 JSON 解析（不接受 Markdown 代码块包裹）并校验 Schema。首次失败且仍有重试次数时，在本次运行内追加一条用户纠正指令消息（含校验错误与 Schema），再次调用模型；每次调用的用量与事件均保留，纠正消息在最终完成/失败后从图状态移除。模型输出工具调用时先照常执行工具，待最终无工具调用时再校验。
+- **成功响应**：校验通过时返回并持久化 `structured_output`（解析后的 JSON 值）；同步响应体与 SSE `done` 帧均包含该字段，`GET .../messages` 在对应 assistant 消息上返回。
+- **重试耗尽**：`stop_reason="structured_output_invalid"`（运行记录 `agent_runs.status` 使用同名终态），`reply` 为可读提示"模型输出不符合要求的 JSON Schema，未能生成结构化结果。"，`structured_output_error` 返回校验错误摘要（同步响应、SSE `done` 与运行 `metrics` 中均有），assistant 消息仍写入历史但 `structured_output` 为 `null`；不再生成标题/建议动作/memory/自动 checkpoint。流式运行中失败尝试的文本增量已下发且不回滚。
+- **流式与模型要求**：流式请求与非流式共用同一校验/重试路径；流式 `done` 帧包含 `stop_reason` 与结构化字段。需要模型支持 JSON 输出约束时请选择对应能力模型；即使模型不支持原生 `response_format`，本地校验也会保证最终结果符合 Schema 或明确失败。
+
 #### 会话用量
 
 `GET /api/agents/<name>/chat/<sid>/usage` 聚合会话内所有运行：
@@ -332,7 +368,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | `reasoning` | `{agent, text}` | 推理模型的思考内容增量；与正文 `delta` 严格分开 |
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
-| `done` | `{run_id, session_id, status: "completed", reply, reasoning, suggested_actions?}` | 正常终止帧；`reasoning` 为完整思考内容 |
+| `done` | `{run_id, session_id, status: "completed", reply, reasoning, stop_reason, suggested_actions?, structured_output?, structured_output_error?}` | 终止帧（含 `stop_reason=structured_output_invalid` 的结构化输出失败）；`reasoning` 为完整思考内容；结构化字段见「结构化输出校验」 |
 | `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
 
 每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning` 与 `tool_status` 不写入事件表；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。

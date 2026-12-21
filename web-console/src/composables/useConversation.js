@@ -156,6 +156,33 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     return refs;
   }
 
+  function normalizeImageAttachments(raw) {
+    if (!Array.isArray(raw)) return [];
+    const result = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const assetId =
+        typeof item.asset_id === "string" && item.asset_id ? item.asset_id : "";
+      const assetToken =
+        typeof item.asset_token === "string" && item.asset_token
+          ? item.asset_token
+          : "";
+      if (!assetId && !assetToken) continue;
+      const entry = assetId ? { asset_id: assetId } : { asset_token: assetToken };
+      if (typeof item.mime === "string" && item.mime) entry.mime = item.mime;
+      if (typeof item.size === "number" && Number.isFinite(item.size)) {
+        entry.size = item.size;
+      }
+      if (typeof item.detail === "string" && item.detail) entry.detail = item.detail;
+      if (typeof item.name === "string" && item.name) entry.name = item.name;
+      if (typeof item.previewUrl === "string" && item.previewUrl) {
+        entry.previewUrl = item.previewUrl;
+      }
+      result.push(entry);
+    }
+    return result;
+  }
+
   function normalizeFeedback(raw) {
     if (!raw || typeof raw !== "object") return null;
     if (raw.rating !== "up" && raw.rating !== "down") return null;
@@ -197,6 +224,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           reasoning,
           skills,
           sessionRefs: normalizeSessionRefs(m && m.session_refs),
+          imageAttachments: normalizeImageAttachments(m && m.image_attachments),
           suggestedActions: [],
           created_at: m && m.created_at,
         };
@@ -209,6 +237,10 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
         turnSkills: resolveTurnSkills(pendingText, pendingSkills),
         suggestedActions: normalizeActions(m && m.suggested_actions),
         feedback: normalizeFeedback(m && m.feedback),
+        structuredOutput:
+          m && typeof m === "object" && m.structured_output !== undefined
+            ? m.structured_output
+            : null,
         created_at: m && m.created_at,
       };
     });
@@ -780,9 +812,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
    * `displayText` 只影响界面气泡与落库展示（例如保留 `/skill-name`），
    * 请求仍发送剥离命令后的 `text`。
    */
-  async function sendUserMessage(text, { displayText, skills, sessionRefs } = {}) {
+  async function sendUserMessage(
+    text,
+    { displayText, skills, sessionRefs, images } = {}
+  ) {
     const trimmed = text.trim();
-    if (!trimmed || busy.value) return;
+    const imageSnapshot = normalizeImageAttachments(images);
+    if ((!trimmed && !imageSnapshot.length) || busy.value) return;
     const display =
       typeof displayText === "string" && displayText.trim()
         ? displayText.trim()
@@ -790,10 +826,22 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     const snapshot = normalizeSkillSnapshot(skills);
     const sessionSnapshot = normalizeSessionRefs(sessionRefs);
     if (typeof stream === "function") {
-      await sendUserMessageStreaming(trimmed, display, snapshot, sessionSnapshot);
+      await sendUserMessageStreaming(
+        trimmed,
+        display,
+        snapshot,
+        sessionSnapshot,
+        imageSnapshot
+      );
       return;
     }
-    await sendUserMessageSync(trimmed, display, snapshot, sessionSnapshot);
+    await sendUserMessageSync(
+      trimmed,
+      display,
+      snapshot,
+      sessionSnapshot,
+      imageSnapshot
+    );
   }
 
   /**
@@ -807,11 +855,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     trimmed,
     display = trimmed,
     skills = [],
-    sessionRefs = []
+    sessionRefs = [],
+    images = []
   ) {
     let gen = generation;
     const snapshot = normalizeSkillSnapshot(skills);
     const sessionSnapshot = normalizeSessionRefs(sessionRefs);
+    const imageSnapshot = normalizeImageAttachments(images);
     const turnSkills = resolveTurnSkills(display, snapshot);
     errorMessage.value = "";
     suggestedActions.value = [];
@@ -822,6 +872,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       content: display,
       skills: snapshot,
       sessionRefs: sessionSnapshot,
+      imageAttachments: imageSnapshot,
     });
     let assistant = {
       role: "assistant",
@@ -871,6 +922,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             content: display,
             skills: snapshot,
             sessionRefs: sessionSnapshot,
+            imageAttachments: imageSnapshot,
           });
           messages.value.push(assistant);
           record = beginStream();
@@ -954,11 +1006,13 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     trimmed,
     display = trimmed,
     skills = [],
-    sessionRefs = []
+    sessionRefs = [],
+    images = []
   ) {
     let gen = generation;
     const snapshot = normalizeSkillSnapshot(skills);
     const sessionSnapshot = normalizeSessionRefs(sessionRefs);
+    const imageSnapshot = normalizeImageAttachments(images);
     errorMessage.value = "";
     sending.value = true;
     messages.value.push({
@@ -966,6 +1020,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       content: display,
       skills: snapshot,
       sessionRefs: sessionSnapshot,
+      imageAttachments: imageSnapshot,
     });
     try {
       let data;
@@ -982,6 +1037,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
           content: display,
           skills: snapshot,
           sessionRefs: sessionSnapshot,
+          imageAttachments: imageSnapshot,
         });
         data = await send("", trimmed);
       }

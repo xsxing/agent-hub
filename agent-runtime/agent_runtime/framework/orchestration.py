@@ -346,6 +346,7 @@ async def run_orchestrated(
             stop_reason=result.stop_reason,
             metrics=result.metrics,
             diagnostics=_merge_diagnostics(result.diagnostics),
+            structured_output=result.structured_output,
         )
 
     async def run_parent(state: _OrchestrationState) -> _OrchestrationState:
@@ -393,9 +394,18 @@ async def run_orchestrated(
         child_messages = list(messages)
         if parent_result.reply:
             child_messages.append({"role": "assistant", "content": parent_result.reply})
+        target_spec = target
+        if agent.response_schema is not None and target.response_schema is None:
+            # 父 agent 通过请求/声明要求结构化输出时，交接后的最终输出沿用同一 schema。
+            target_spec = target.model_copy(
+                update={
+                    "response_schema": agent.response_schema,
+                    "structured_retries": agent.structured_retries,
+                }
+            )
         try:
             child = await run_agent(
-                target,
+                target_spec,
                 child_messages,
                 gateway,
                 config,
@@ -422,6 +432,7 @@ async def run_orchestrated(
                     stop_reason="error",
                     metrics=parent_result.metrics,
                     diagnostics=_merge_diagnostics(parent_result.diagnostics),
+                    structured_output=None,
                 ),
                 "handoff_to": None,
             }
@@ -436,6 +447,7 @@ async def run_orchestrated(
                 metrics=_add_usage(parent_result.metrics, child.metrics),
                 diagnostics=_merge_diagnostics(child.diagnostics, parent_result.diagnostics),
                 handoff_to=target.name,
+                structured_output=child.structured_output,
             ),
             "handoff_to": None,
         }
@@ -717,4 +729,5 @@ async def resume_orchestrated(
         stop_reason=final.stop_reason,
         metrics=_add_usage(result.metrics, final.metrics),
         diagnostics=_merge_diagnostics(final.diagnostics, result.diagnostics),
+        structured_output=final.structured_output,
     )

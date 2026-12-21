@@ -96,4 +96,44 @@ describe("buildChatBody", () => {
       workspace_id: "w-1",
     });
   });
+
+  it("forwards trusted image_attachments and drops invalid entries", () => {
+    const body = buildChatBody("s-1", "看图", {
+      image_attachments: [
+        { asset_id: "asset-1", detail: "high", url: "http://evil" },
+        { asset_token: "tok", detail: "medium" },
+        { url: "http://evil/x.png" },
+        null,
+      ],
+    });
+    expect(body.image_attachments).toEqual([
+      { asset_id: "asset-1", detail: "high" },
+      { asset_token: "tok" },
+    ]);
+    expect(body).not.toHaveProperty("image_attachments.0.url");
+  });
+
+  it("omits empty or invalid image_attachments", () => {
+    expect(buildChatBody("", "hi", { image_attachments: [] })).toEqual({
+      message: "hi",
+    });
+    expect(buildChatBody("", "hi", { image_attachments: [{ url: "x" }] })).toEqual({
+      message: "hi",
+    });
+  });
+
+  it("forwards structured output options", () => {
+    const schema = { type: "object", properties: { name: { type: "string" } } };
+    expect(
+      buildChatBody("s-1", "输出 JSON", {
+        response_schema: schema,
+        structured_retries: 2,
+      })
+    ).toEqual({
+      session_id: "s-1",
+      message: "输出 JSON",
+      response_schema: schema,
+      structured_retries: 2,
+    });
+  });
 });

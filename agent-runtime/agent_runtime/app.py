@@ -24,7 +24,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -47,6 +47,11 @@ from .approvals.api import DEFAULT_APPROVAL_TIMEOUT
 from .approvals.store import ApprovalStore
 from .approvals.tokens import decrypt_token, encrypt_token
 from .assets.api import build_assets_router
+from .assets.attachments import (
+    ImageAttachmentError,
+    resolve_image_attachments,
+    resolve_stored_images,
+)
 from .automation_api import management_router as automation_router
 from .automation_api import webhook_trigger_router
 from .checkpoints import CheckpointStore
@@ -64,7 +69,7 @@ from .context import (
 from .context import router as context_router
 from .context.store import context_payload, get_active_summary, save_summary
 from .context.summary import is_summary_message, normalize_summary, redact_secrets
-from .context.tokens import message_content_text, message_role
+from .context.tokens import content_to_text, message_content_text, message_role
 from .deepseek import DeepseekError
 from .extensions import (
     build_engine,
@@ -98,10 +103,16 @@ from .framework.models import (
     ToolBinding,
     Usage,
 )
+from .framework.multimodal import build_user_content
 from .framework.orchestration import _add_usage, resume_orchestrated, run_orchestrated
 from .framework.persistence import EventStore, RunStore, SessionBusy
 from .framework.quota import QuotaGuard
 from .framework.resilience import ResilientGateway
+from .framework.structured_output import (
+    MAX_STRUCTURED_RETRIES,
+    ResponseSchemaError,
+    validate_response_schema,
+)
 from .framework.tools import ToolContext, resolve_tools
 from .framework.workspace import (
     Workspace,
@@ -638,6 +649,18 @@ def _cache_reset_reasons(
     return reasons
 
 
+class ImageAttachmentBody(BaseModel):
+    """请求中的图片附件引用：asset_id 与 asset_token 二选一。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_id: str | None = None
+    asset_token: str | None = None
+    # 兼容后端签发的 /api/assets/<token> 地址（或 asset://<id>）；不接受外部 URL。
+    url: str | None = None
+    detail: Literal["auto", "low", "high"] = "auto"
+
+
 class ChatBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -661,6 +684,11 @@ class ChatBody(BaseModel):
     web_search: bool | None = None
     # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
     web_search_provider: str | None = None
+    # 本轮图片附件：引用当前用户已上传的可信图片资产（不接收外部 URL）。
+    image_attachments: list[ImageAttachmentBody] | None = None
+    # 结构化输出：可选 JSON Schema（≤8KB）与校验失败后的纠正重试次数（默认 1）。
+    response_schema: dict[str, Any] | None = None
+    structured_retries: int | None = None
 
     @field_validator("message")
     @classmethod
@@ -1125,6 +1153,8 @@ def create_app(
                 "skills": row.get("skills"),
                 "suggested_actions": row.get("suggested_actions"),
                 "session_refs": row.get("session_refs"),
+                "image_attachments": row.get("image_attachments"),
+                "structured_output": row.get("structured_output"),
                 "created_at": row["created_at"].isoformat(),
             }
             if row["role"] == "assistant":
@@ -1166,6 +1196,8 @@ def create_app(
             reasoning_effort=effective.reasoning_effort,
             temperature=agent.temperature,
             supports_effort=backend.get("supports_effort") is not False,
+            supports_vision=backend.get("supports_vision") is not False,
+            supports_response_format=backend.get("supports_response_format") is not False,
             fallback_models=effective.fallback_models,
         )
         resilient = ResilientGateway(
@@ -1916,7 +1948,14 @@ def create_app(
                 metrics.pop(key, None)
         if deduped:
             metrics["cache_reset_reasons"] = deduped
-        for key in ("prefix_signature", "memory_signature", "model", "provider"):
+        for key in (
+            "prefix_signature",
+            "memory_signature",
+            "model",
+            "provider",
+            "structured_output_error",
+            "structured_retry_count",
+        ):
             value = diagnostics.get(key)
             if value is not None:
                 metrics[key] = value
@@ -1946,6 +1985,40 @@ def create_app(
         if agent is None:
             _http_error(404, "not_found", "agent 不存在")
         agent_spec = agent
+
+        if body.response_schema is not None:
+            try:
+                validate_response_schema(body.response_schema)
+            except ResponseSchemaError as exc:
+                _http_error(400, "invalid_response_schema", str(exc))
+        if body.structured_retries is not None and not (
+            0 <= body.structured_retries <= MAX_STRUCTURED_RETRIES
+        ):
+            _http_error(
+                400,
+                "invalid_request",
+                f"structured_retries 必须在 0..{MAX_STRUCTURED_RETRIES} 之间",
+            )
+        resolved_images = []
+        if body.image_attachments:
+            try:
+                resolved_images = await resolve_image_attachments(
+                    session,
+                    user_id=user["id"],
+                    attachments=body.image_attachments,
+                    settings=settings,
+                )
+            except ImageAttachmentError as exc:
+                _http_error(400, exc.code, str(exc))
+        image_metadata = [image.metadata() for image in resolved_images]
+        effective_schema = (
+            body.response_schema if body.response_schema is not None else agent.response_schema
+        )
+        effective_structured_retries = (
+            body.structured_retries
+            if body.structured_retries is not None
+            else agent.structured_retries
+        )
 
         providers, default_provider = await _web_search_context(token)
         requested_provider = (body.web_search_provider or "").strip().lower() or None
@@ -2106,6 +2179,15 @@ def create_app(
         agent, resolved_web_search = _apply_web_search(agent, session_row, config)
         # 统一安全策略必须在所有动态提示词（工作区/知识库/技能/联网）之后追加。
         agent = apply_prompt_security(agent, settings)
+        if effective_schema is not None or body.structured_retries is not None:
+            agent = agent.model_copy(
+                update={
+                    "response_schema": effective_schema,
+                    "structured_retries": effective_structured_retries,
+                }
+            )
+        if resolved_images and not config.supports_vision:
+            _http_error(400, "vision_not_supported", "当前模型不支持图片输入")
 
         # 文件引用：读取工作区文本文件并注入本轮模型上下文。必须在创建 run
         # 之前解析，非法引用返回 400 且不留下运行记录。
@@ -2179,22 +2261,44 @@ def create_app(
             if rendered_sessions:
                 model_message = f"{model_message}\n\n{rendered_sessions}"
 
+        # 本次用户消息：有图片时转为 OpenAI 多模态内容块，无图片保持纯字符串。
+        model_content = build_user_content(
+            model_message, [image.content_part() for image in resolved_images]
+        )
+
         # 历史要先取再追加：build_messages 会把本次消息拼在末尾。
         # 展示层保留 `/skill-name` 与 `@session:` 标记，模型历史仍用剥离后的
-        # 正文；旧消息的会话引用按持久化快照的 id 剥离。
+        # 正文；旧消息的会话引用按持久化快照的 id 剥离。历史图片按已持久化
+        # 的附件元数据重新读取资产（已删除/失效则仅保留文本），且只为会进入
+        # 模型上下文的最近 history_limit 条解析，避免无谓读取旧图。
         history_rows = await list_messages(session_id, session=session)
-        history_for_model = [
-            {
-                **row,
-                "content": _strip_session_references(
-                    _strip_skill_invocation(row.get("content") or "", bound_skill_names),
-                    _session_ref_ids(row.get("session_refs")),
-                ),
-            }
-            if row.get("role") == "user"
-            else row
-            for row in history_rows
-        ]
+        recent_start = (
+            max(0, len(history_rows) - agent.history_limit) if agent.history_limit > 0 else 0
+        )
+        history_for_model: list[dict[str, Any]] = []
+        for index, history_row in enumerate(history_rows):
+            if history_row.get("role") != "user":
+                history_for_model.append(dict(history_row))
+                continue
+            stripped_content = _strip_session_references(
+                _strip_skill_invocation(history_row.get("content") or "", bound_skill_names),
+                _session_ref_ids(history_row.get("session_refs")),
+            )
+            history_content: Any = stripped_content
+            stored_images = history_row.get("image_attachments") or []
+            if stored_images and index >= recent_start and config.supports_vision:
+                history_images = await resolve_stored_images(
+                    session,
+                    user_id=user["id"],
+                    metadata=stored_images,
+                    settings=settings,
+                )
+                if history_images:
+                    history_content = build_user_content(
+                        stripped_content,
+                        [image.content_part() for image in history_images],
+                    )
+            history_for_model.append({**history_row, "content": history_content})
 
         collected_usage: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -2227,9 +2331,10 @@ def create_app(
             session=session,
             skills=skill_snapshot,
             session_refs=session_ref_snapshot,
+            image_attachments=image_metadata or None,
         )
         messages = build_agent_messages(
-            history_for_model, model_message, agent.system_prompt, agent.history_limit
+            history_for_model, model_content, agent.system_prompt, agent.history_limit
         )
         # system prompt 使用稳定 id：同一 thread 的后续轮次（delta input）按 id
         # 替换，而不是追加第二条 system 消息。
@@ -2244,7 +2349,7 @@ def create_app(
                 "messages": [
                     SystemMessage(content=agent.system_prompt, id=system_id),
                     HumanMessage(
-                        content=model_message,
+                        content=model_content,
                         id=f"msg:{int(latest_message_id)}" if latest_message_id else None,
                     ),
                 ],
@@ -2267,6 +2372,10 @@ def create_app(
                 "stop_reason": None,
                 "finished": False,
                 "approval": None,
+                "structured_output": None,
+                "structured_output_error": None,
+                "structured_retry_count": 0,
+                "structured_retry_pending": False,
             }
         event_store = EventStore(session)
 
@@ -2486,6 +2595,10 @@ def create_app(
             config=config,
         )
         reasoning = _redacted_reasoning(result)
+        structured_output = getattr(result, "structured_output", None)
+        structured_output_error = (getattr(result, "diagnostics", None) or {}).get(
+            "structured_output_error"
+        )
         # 先算建议动作，再与 assistant 消息一起落库；payload 复用同一份列表，
         # 保证实时响应与历史完全一致且不重复调用推荐模型。
         suggested_actions = await _suggested_actions_for(
@@ -2502,10 +2615,14 @@ def create_app(
             session=session,
             reasoning=reasoning or None,
             suggested_actions=(suggested_actions if result.stop_reason == "completed" else None),
+            structured_output=structured_output,
         )
-        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
-            quota_guard is not None and quota_guard.exceeded()
-        ):
+        if result.stop_reason not in (
+            "error",
+            "cancelled",
+            "quota_exceeded",
+            "structured_output_invalid",
+        ) and not (quota_guard is not None and quota_guard.exceeded()):
             await _maybe_generate_session_title(
                 session=session,
                 session_id=session_id,
@@ -2522,11 +2639,16 @@ def create_app(
             "status": "completed",
             "reply": result.reply,
             "reasoning": reasoning,
+            "stop_reason": result.stop_reason,
         }
         if suggested_actions is not None:
             payload["suggested_actions"] = suggested_actions
+        if structured_output is not None:
+            payload["structured_output"] = structured_output
+        if structured_output_error:
+            payload["structured_output_error"] = structured_output_error
 
-        if result.stop_reason not in ("error", "cancelled"):
+        if result.stop_reason not in ("error", "cancelled", "structured_output_invalid"):
             try:
                 if not await _run_rejected(session, session_id, run_id):
                     await _create_checkpoint(
@@ -2546,7 +2668,8 @@ def create_app(
                 logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
 
         memory_messages = [
-            {"role": row["role"], "content": row["content"]} for row in history_for_model
+            {"role": row["role"], "content": content_to_text(row.get("content"))}
+            for row in history_for_model
         ]
         memory_messages.extend(
             [
@@ -2554,9 +2677,12 @@ def create_app(
                 {"role": "assistant", "content": result.reply},
             ]
         )
-        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
-            quota_guard is not None and quota_guard.exceeded()
-        ):
+        if result.stop_reason not in (
+            "error",
+            "cancelled",
+            "quota_exceeded",
+            "structured_output_invalid",
+        ) and not (quota_guard is not None and quota_guard.exceeded()):
             _schedule_memory_ingest(
                 user=user,
                 session_id=session_id,
@@ -2859,6 +2985,10 @@ def create_app(
             config=config,
         )
         reasoning = _redacted_reasoning(result)
+        structured_output = getattr(result, "structured_output", None)
+        structured_output_error = (getattr(result, "diagnostics", None) or {}).get(
+            "structured_output_error"
+        )
         # 与普通轮次一致：先算建议动作，再写 assistant 消息；payload 复用结果。
         suggested_actions = await _suggested_actions_for(
             agent=agent,
@@ -2877,10 +3007,14 @@ def create_app(
                 suggested_actions=(
                     suggested_actions if result.stop_reason == "completed" else None
                 ),
+                structured_output=structured_output,
             )
-            if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
-                quota_guard is not None and quota_guard.exceeded()
-            ):
+            if result.stop_reason not in (
+                "error",
+                "cancelled",
+                "quota_exceeded",
+                "structured_output_invalid",
+            ) and not (quota_guard is not None and quota_guard.exceeded()):
                 await _maybe_generate_session_title(
                     session=session,
                     session_id=session_id,
@@ -2896,11 +3030,16 @@ def create_app(
             "status": "completed",
             "reply": result.reply,
             "reasoning": reasoning,
+            "stop_reason": result.stop_reason,
         }
         if suggested_actions is not None:
             payload["suggested_actions"] = suggested_actions
+        if structured_output is not None:
+            payload["structured_output"] = structured_output
+        if structured_output_error:
+            payload["structured_output_error"] = structured_output_error
 
-        if result.stop_reason not in ("error", "cancelled"):
+        if result.stop_reason not in ("error", "cancelled", "structured_output_invalid"):
             try:
                 if not await _run_rejected(session, session_id, run_id):
                     await _create_checkpoint(
@@ -2920,14 +3059,20 @@ def create_app(
                 logger.warning("创建自动 checkpoint 失败 (%s)", type(exc).__name__)
 
         history_rows = await list_messages(session_id, session=session)
-        if result.stop_reason not in ("error", "cancelled", "quota_exceeded") and not (
-            quota_guard is not None and quota_guard.exceeded()
-        ):
+        if result.stop_reason not in (
+            "error",
+            "cancelled",
+            "quota_exceeded",
+            "structured_output_invalid",
+        ) and not (quota_guard is not None and quota_guard.exceeded()):
             _schedule_memory_ingest(
                 user=user,
                 session_id=session_id,
                 run_id=run_id,
-                messages=[{"role": row["role"], "content": row["content"]} for row in history_rows],
+                messages=[
+                    {"role": row["role"], "content": content_to_text(row["content"])}
+                    for row in history_rows
+                ],
                 gateway=gateway,
                 config=config,
                 extension_sink=extension_sink,
@@ -2960,13 +3105,16 @@ def create_app(
                 (row for row in reversed(rows) if row["role"] == "assistant"),
                 None,
             )
-            return {
+            payload: dict[str, Any] = {
                 "run_id": run_id,
                 "session_id": session_id,
                 "status": "completed",
                 "reply": assistant_row["content"] if assistant_row is not None else "",
                 "reasoning": (assistant_row.get("reasoning") or "") if assistant_row else "",
             }
+            if assistant_row is not None and assistant_row.get("structured_output") is not None:
+                payload["structured_output"] = assistant_row["structured_output"]
+            return payload
         return None
 
     async def _decide_approval(

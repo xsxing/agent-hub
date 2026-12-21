@@ -39,6 +39,7 @@ RUN_STATUSES = (
     "error",
     "handoff",
     "quota_exceeded",
+    "structured_output_invalid",
 )
 TERMINAL_STATUSES = (
     "completed",
@@ -47,6 +48,7 @@ TERMINAL_STATUSES = (
     "error",
     "handoff",
     "quota_exceeded",
+    "structured_output_invalid",
 )
 
 #: Event 是判别联合，读取时用它反序列化 JSONB payload

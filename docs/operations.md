@@ -195,6 +195,7 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_FILE_REF_MAX_FILES` | Agent Runtime | `5` | 单条消息最多引用的工作区文件数 |
 | `AGENT_FILE_REF_MAX_BYTES` | Agent Runtime | `65536` | 单个引用文件最大字节数 |
 | `AGENT_FILE_REF_TOTAL_BYTES` | Agent Runtime | `131072` | 单条消息引用文件总字节上限 |
+| `AGENT_CHAT_IMAGE_MAX_COUNT` | Agent Runtime | `4` | 单条聊天消息最多携带的图片附件数（1-10）；图片资产仍受 `AGENT_IMAGE_MAX_BYTES` 与资产上传 2MB 上限约束 |
 | `AGENT_SESSION_REF_MAX_SESSIONS` | Agent Runtime | `3` | 单条消息最多引用的其他会话数（≥1）；超出返回 400 `invalid_session_ref` |
 | `AGENT_SESSION_REF_MAX_MESSAGES` | Agent Runtime | `12` | 每个被引用会话最多读取的最近消息条数（≥1） |
 | `AGENT_SESSION_REF_MAX_CHARS` | Agent Runtime | `4000` | 每个被引用会话注入的字符预算（≥1）；超出时从最近消息向前截断 |
