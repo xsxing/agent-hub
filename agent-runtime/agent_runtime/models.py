@@ -846,3 +846,38 @@ class SessionShareLink(Base):
         Index("ix_session_share_links_session_id", "session_id"),
         Index("ix_session_share_links_created_by", "created_by"),
     )
+
+
+class AgentSteering(Base):
+    """运行进行中的用户补充要求（插一句）。
+
+    ``status``：pending / applied / withdrawn / unapplied。
+    ``applied_step`` 记录生效的模型步骤编号（1 起）。
+    """
+
+    __tablename__ = "agent_stearings"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("sessions.session_id", ondelete="CASCADE"), nullable=False
+    )
+    agent: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    applied_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    applied_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    withdrawn_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("ix_agent_stearings_run_status", "run_id", "status"),
+        Index("ix_agent_stearings_session", "session_id"),
+    )

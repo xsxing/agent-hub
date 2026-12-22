@@ -755,3 +755,44 @@ describe("useConversation 思考过程", () => {
     expect(conversation.messages.value[1].reasoning).not.toContain("旧会话");
   });
 });
+
+describe("useConversation 运行中补充要求事件", () => {
+  it("meta 写入 runId，steering 事件转交回调且 done 后保留 runId", async () => {
+    const stream = streamEvents([
+      { event: "meta", data: { run_id: "run-steer", session_id: "s-steer" } },
+      {
+        event: "steering_applied",
+        data: {
+          run_id: "run-steer",
+          session_id: "s-steer",
+          steering_id: 7,
+          content: "改用 final.md",
+          step: 3,
+        },
+      },
+      {
+        event: "done",
+        data: {
+          run_id: "run-steer",
+          session_id: "s-steer",
+          status: "completed",
+          reply: "完成",
+        },
+      },
+    ]);
+    const onSteeringEvent = vi.fn();
+    const { conversation } = makeConversation({ stream, onSteeringEvent });
+
+    await conversation.sendUserMessage("读文件");
+
+    expect(conversation.runId.value).toBe("run-steer");
+    expect(onSteeringEvent).toHaveBeenCalledWith("steering_applied", {
+      run_id: "run-steer",
+      session_id: "s-steer",
+      steering_id: 7,
+      content: "改用 final.md",
+      step: 3,
+    });
+    expect(conversation.sending.value).toBe(false);
+  });
+});

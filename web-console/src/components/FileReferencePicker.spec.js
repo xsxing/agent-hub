@@ -5,7 +5,12 @@ vi.mock("../api/workspaces", () => ({
   listWorkspaceFiles: vi.fn(),
 }));
 
+vi.mock("../api/agent", () => ({
+  getAgentMessages: vi.fn(),
+}));
+
 import { listWorkspaceFiles } from "../api/workspaces";
+import { getAgentMessages } from "../api/agent";
 import FileReferencePicker from "./FileReferencePicker.vue";
 
 function mountPicker(props = {}) {
@@ -165,7 +170,7 @@ describe("FileReferencePicker", () => {
     expect(wrapper.text()).not.toContain("当前会话");
   });
 
-  it("emits select-session when a session is chosen", async () => {
+  it("offers recent and custom message modes after a session is chosen", async () => {
     listWorkspaceFiles.mockResolvedValue({ entries: [] });
     const sessions = [
       { sessionId: "s2", agent: "chat", title: "目标公司调研", updatedAt: "2026-12-09T11:00:00Z" },
@@ -176,7 +181,58 @@ describe("FileReferencePicker", () => {
     await wrapper.findAll(".picker-tabs button")[1].trigger("click");
     await wrapper.find(".picker-row.session").trigger("click");
 
-    expect(wrapper.emitted("select-session")).toEqual([[sessions[0]]]);
+    expect(wrapper.text()).toContain("引用最近对话");
+    expect(wrapper.text()).toContain("自定义选择历史消息");
+
+    await wrapper.find(".use-recent").trigger("click");
+    expect(wrapper.emitted("select-session")).toEqual([
+      [{ session: sessions[0], messageIds: null }],
+    ]);
+  });
+
+  it("loads history messages and emits selected message ids in custom mode", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    getAgentMessages.mockResolvedValue([
+      { id: 1, role: "user", content: "第一条" },
+      { id: 2, role: "assistant", content: "第二条" },
+      { id: 3, role: "tool", content: "工具消息" },
+      { id: 4, role: "user", content: "第三条" },
+    ]);
+    const sessions = [
+      { sessionId: "s2", agent: "chat", title: "目标公司调研", updatedAt: "" },
+    ];
+    const wrapper = mountPicker({ sessions, currentSessionId: "s1" });
+    await flushPromises();
+
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+    await wrapper.find(".picker-row.session").trigger("click");
+    await wrapper.find(".session-mode-custom").trigger("click");
+    await flushPromises();
+
+    expect(getAgentMessages).toHaveBeenCalledWith("chat", "s2");
+    const rows = wrapper.findAll(".session-message");
+    expect(rows).toHaveLength(3);
+    expect(wrapper.find(".use-selected").attributes("disabled")).toBeDefined();
+
+    await rows[0].find("input").setValue(true);
+    await rows[2].find("input").setValue(true);
+    await wrapper.find(".use-selected").trigger("click");
+    expect(wrapper.emitted("select-session")).toEqual([
+      [{ session: sessions[0], messageIds: [1, 4] }],
+    ]);
+  });
+
+  it("shows a readable error when session messages fail to load", async () => {
+    listWorkspaceFiles.mockResolvedValue({ entries: [] });
+    getAgentMessages.mockRejectedValue(new Error("加载失败"));
+    const sessions = [{ sessionId: "s2", agent: "chat", title: "会话", updatedAt: "" }];
+    const wrapper = mountPicker({ sessions, currentSessionId: "s1" });
+    await flushPromises();
+    await wrapper.findAll(".picker-tabs button")[1].trigger("click");
+    await wrapper.find(".picker-row.session").trigger("click");
+    await wrapper.find(".session-mode-custom").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".picker-error").text()).toContain("加载失败");
   });
 
   it("filters sessions by title and agent", async () => {

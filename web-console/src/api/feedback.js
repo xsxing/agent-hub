@@ -27,3 +27,16 @@ export function setMessageFeedback(agent, sessionId, messageId, rating, comment 
 export function deleteMessageFeedback(agent, sessionId, messageId) {
   return request(feedbackPath(agent, sessionId, messageId), { method: "DELETE" });
 }
+
+/**
+ * 管理员导出反馈为 JSONL 评测用例文本（NDJSON）。
+ * GET /api/admin/feedback/export?format=jsonl&rating=...
+ */
+export function exportFeedbackJsonl({ rating = "", from = "", to = "" } = {}) {
+  const params = new URLSearchParams();
+  params.set("format", "jsonl");
+  if (rating) params.set("rating", rating);
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  return request(`/api/admin/feedback/export?${params.toString()}`);
+}

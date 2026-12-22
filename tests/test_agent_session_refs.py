@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import pytest
-from agent_runtime.history import append_message, create_session
+from agent_runtime.history import append_message, create_session, list_messages
 from agent_runtime.models import ChatSession
 from agent_runtime.session_refs import (
     SessionReference,
@@ -276,3 +276,164 @@ def test_render_strips_control_and_bidi_and_escapes_tag_variants():
     assert "&lt;/SESSION &gt;" in rendered
     assert "&lt; / session &gt;" in rendered
     assert rendered.count("</session>") == 1
+
+
+async def test_selected_messages_only_and_ordered(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    for index in range(4):
+        await append_message(target, "user", f"msg-{index}", session=agent_db)
+    ids = [row["id"] for row in await list_messages(target, session=agent_db)]
+
+    refs = await resolve_session_references(
+        agent_db,
+        workspace_id,
+        current,
+        [target],
+        1,
+        DEFAULTS["max_sessions"],
+        DEFAULTS["max_messages"],
+        DEFAULTS["max_chars"],
+        DEFAULTS["total_chars"],
+        selected_messages={target: [ids[3], ids[1]]},
+    )
+
+    assert [message["content"] for message in refs[0].messages] == ["msg-1", "msg-3"]
+    assert refs[0].truncated is False
+    assert refs[0].tokens > 0
+
+
+async def test_selected_messages_can_exceed_max_messages(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    for index in range(5):
+        await append_message(target, "user", f"m-{index}", session=agent_db)
+    ids = [row["id"] for row in await list_messages(target, session=agent_db)]
+
+    refs = await resolve_session_references(
+        agent_db,
+        workspace_id,
+        current,
+        [target],
+        1,
+        DEFAULTS["max_sessions"],
+        2,
+        DEFAULTS["max_chars"],
+        DEFAULTS["total_chars"],
+        selected_messages={target: ids},
+    )
+    assert len(refs[0].messages) == 5
+
+
+async def test_selected_message_from_another_session_is_rejected(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    other = await _create_session(agent_db, 1)
+    await append_message(other, "user", "foreign", session=agent_db)
+    foreign_id = (await list_messages(other, session=agent_db))[0]["id"]
+
+    with pytest.raises(SessionReferenceError, match="消息无效"):
+        await resolve_session_references(
+            agent_db,
+            workspace_id,
+            current,
+            [target],
+            1,
+            DEFAULTS["max_sessions"],
+            DEFAULTS["max_messages"],
+            DEFAULTS["max_chars"],
+            DEFAULTS["total_chars"],
+            selected_messages={target: [foreign_id]},
+        )
+
+
+async def test_selected_tool_message_is_rejected(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    await append_message(target, "tool", "tool output", session=agent_db)
+    tool_id = (await list_messages(target, session=agent_db))[0]["id"]
+
+    with pytest.raises(SessionReferenceError, match="消息无效"):
+        await resolve_session_references(
+            agent_db,
+            workspace_id,
+            current,
+            [target],
+            1,
+            DEFAULTS["max_sessions"],
+            DEFAULTS["max_messages"],
+            DEFAULTS["max_chars"],
+            DEFAULTS["total_chars"],
+            selected_messages={target: [tool_id]},
+        )
+
+
+async def test_selected_messages_apply_char_budget_and_set_truncated(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    await append_message(target, "user", "abcdef", session=agent_db)
+    await append_message(target, "assistant", "ghijkl", session=agent_db)
+    ids = [row["id"] for row in await list_messages(target, session=agent_db)]
+
+    refs = await resolve_session_references(
+        agent_db,
+        workspace_id,
+        current,
+        [target],
+        1,
+        DEFAULTS["max_sessions"],
+        DEFAULTS["max_messages"],
+        8,
+        DEFAULTS["total_chars"],
+        selected_messages={target: ids},
+    )
+    assert [m["content"] for m in refs[0].messages] == ["ab", "ghijkl"]
+    assert refs[0].truncated is True
+    assert refs[0].chars == 8
+
+
+async def test_recent_mode_marks_truncation_when_message_limit_applies(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+    for index in range(4):
+        await append_message(target, "user", f"msg-{index}", session=agent_db)
+
+    refs = await resolve_session_references(
+        agent_db,
+        workspace_id,
+        current,
+        [target],
+        1,
+        DEFAULTS["max_sessions"],
+        2,
+        DEFAULTS["max_chars"],
+        DEFAULTS["total_chars"],
+    )
+    assert [m["content"] for m in refs[0].messages] == ["msg-2", "msg-3"]
+    assert refs[0].truncated is True
+
+
+async def test_selected_messages_under_unknown_session_is_rejected(agent_db):
+    workspace_id = await ensure_default_workspace_id(1, agent_db)
+    current = await _create_session(agent_db, 1)
+    target = await _create_session(agent_db, 1)
+
+    with pytest.raises(SessionReferenceError, match="未引用的会话"):
+        await resolve_session_references(
+            agent_db,
+            workspace_id,
+            current,
+            [target],
+            1,
+            DEFAULTS["max_sessions"],
+            DEFAULTS["max_messages"],
+            DEFAULTS["max_chars"],
+            DEFAULTS["total_chars"],
+            selected_messages={"other": [1]},
+        )

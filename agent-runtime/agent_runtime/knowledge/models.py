@@ -186,3 +186,45 @@ class SessionKnowledgeBase(Base):
         Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), primary_key=True
     )
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class KbAnswerWatch(Base):
+    """用户对某条回答的「有答案时提醒我」关注。
+
+    每个用户对同一条 assistant 消息最多一个关注；``status`` 为
+    pending / notified / cancelled。``checked_document_ids`` 记录已检查过的
+    文档，保证同一文档重复处理不重复提醒；``evidence`` 保存命中的依据。
+    """
+
+    __tablename__ = "kb_answer_watches"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    kb_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("sessions.session_id", ondelete="CASCADE"), nullable=False
+    )
+    message_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False
+    )
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    checked_document_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    evidence: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    notified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "message_id", name="uq_kb_answer_watch_user_message"),
+        Index("ix_kb_answer_watches_kb_status", "kb_id", "status"),
+        Index("ix_kb_answer_watches_session", "session_id"),
+    )

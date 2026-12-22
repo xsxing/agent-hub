@@ -321,3 +321,43 @@ describe("MessageBubble 引用来源", () => {
     ).toBe(false);
   });
 });
+
+describe("MessageBubble session reference snapshot and quote actions", () => {
+  it("renders persisted reference content snapshot on user messages", () => {
+    const wrapper = mountBubble({
+      role: "user",
+      content: "参考 @session:s-2 回答",
+      sessionRefs: [
+        {
+          session_id: "s-2",
+          title: "需求讨论",
+          messages: [
+            { id: 1, role: "user", content: "原始需求" },
+            { id: 2, role: "assistant", content: "原始回答" },
+          ],
+          truncated: true,
+        },
+      ],
+    });
+    expect(wrapper.find(".session-ref-snapshot").exists()).toBe(true);
+    expect(wrapper.text()).toContain("查看引用内容");
+    expect(wrapper.text()).toContain("原始需求");
+    expect(wrapper.text()).toContain("存在截断");
+  });
+
+  it("emits quote-message actions for persisted messages", async () => {
+    const wrapper = mountBubble({
+      role: "assistant",
+      content: "answer",
+      agent: "chat",
+      sessionId: "s-1",
+      messageId: 42,
+    });
+    await wrapper.find(".quote-new").trigger("click");
+    await wrapper.find(".quote-existing").trigger("click");
+    expect(wrapper.emitted("quote-message")).toEqual([
+      [{ action: "new", messageId: 42, sessionId: "s-1", agent: "chat" }],
+      [{ action: "existing", messageId: 42, sessionId: "s-1", agent: "chat" }],
+    ]);
+  });
+});

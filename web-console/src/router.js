@@ -11,6 +11,7 @@ import SettingsView from "./views/SettingsView.vue";
 import MemoryView from "./views/MemoryView.vue";
 import ObservabilityView from "./views/ObservabilityView.vue";
 import PromptsView from "./views/PromptsView.vue";
+import FeedbackRegressionView from "./views/FeedbackRegressionView.vue";
 import SharedSessionView from "./views/SharedSessionView.vue";
 
 const router = createRouter({
@@ -37,6 +38,12 @@ const router = createRouter({
     { path: "/prompts", name: "prompts", component: PromptsView, meta: { admin: true } },
     { path: "/users", name: "users", component: UsersView, meta: { admin: true } },
     { path: "/observability", name: "observability", component: ObservabilityView, meta: { admin: true } },
+    {
+      path: "/feedback-regression",
+      name: "feedback-regression",
+      component: FeedbackRegressionView,
+      meta: { admin: true },
+    },
     { path: "/:pathMatch(.*)*", redirect: "/agents/chat" },
   ],
 });

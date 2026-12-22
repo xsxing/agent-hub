@@ -27,6 +27,16 @@ export function buildChatBody(sessionId, message, extra = {}) {
   if (extra && Array.isArray(extra.session_refs) && extra.session_refs.length) {
     body.session_refs = extra.session_refs;
   }
+  if (extra && extra.session_ref_messages && typeof extra.session_ref_messages === "object") {
+    const selections = {};
+    for (const [sessionId, ids] of Object.entries(extra.session_ref_messages)) {
+      if (typeof sessionId !== "string" || !sessionId) continue;
+      if (!Array.isArray(ids)) continue;
+      const clean = ids.filter((id) => Number.isInteger(id));
+      if (clean.length) selections[sessionId] = clean;
+    }
+    if (Object.keys(selections).length) body.session_ref_messages = selections;
+  }
   // 图片附件：只透传可信资产引用（asset_id 或 asset_token），不透传外部 URL。
   if (extra && Array.isArray(extra.image_attachments) && extra.image_attachments.length) {
     const attachments = [];
@@ -354,6 +364,17 @@ export function getAgentMessages(agent, sessionId) {
   );
 }
 
+/**
+ * POST /api/agents/<name>/chat/session-refs/preview
+ * 与发送共用解析/裁剪逻辑，返回引用预览（消息、字符数、token、是否截断）。
+ */
+export function previewSessionRefs(agent, payload) {
+  return request(`/api/agents/${encodeURIComponent(agent)}/chat/session-refs/preview`, {
+    method: "POST",
+    body: payload,
+  });
+}
+
 /** POST /api/agents/<name>/chat/<sid>/cancel → {cancelled} */
 export function cancelAgentRun(agent, sessionId) {
   return request(
@@ -502,4 +523,30 @@ export function revokeShareLink(agent, sessionId, linkId) {
 /** GET /api/shared/sessions/<token> → 公开只读 transcript（无需鉴权） */
 export function getSharedSession(token) {
   return request(`/api/shared/sessions/${enc(token)}`, { auth: false });
+}
+
+
+// —— 运行中补充要求（mid-run steering）——
+
+/** GET /api/agents/<name>/chat/<sid>/steerings */
+export function listSteerings(agent, sessionId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/steerings`
+  );
+}
+
+/** POST .../runs/<run_id>/steering body {content} */
+export function submitSteering(agent, sessionId, runId, content) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/steering`,
+    { method: "POST", body: { content } }
+  );
+}
+
+/** DELETE .../runs/<run_id>/steering/<steering_id> */
+export function withdrawSteering(agent, sessionId, runId, steeringId) {
+  return request(
+    `/api/agents/${encodeURIComponent(agent)}/chat/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/steering/${encodeURIComponent(steeringId)}`,
+    { method: "DELETE" }
+  );
 }

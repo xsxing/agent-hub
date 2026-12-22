@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .context.tokens import estimate_tokens
 from .history import list_messages
 from .models import ChatSession, Message
 from .prompt_security.envelope import REFERENCE_NOTE
@@ -42,8 +43,10 @@ class SessionReference:
 
     session_id: str
     title: str
-    messages: list[dict[str, str]]
+    messages: list[dict[str, object]]
     chars: int
+    tokens: int = 0
+    truncated: bool = False
 
 
 def _fallback_title(content: str | None) -> str:
@@ -78,6 +81,40 @@ def _dedupe_refs(refs: Iterable[str] | None) -> list[str]:
     return unique
 
 
+def _normalize_selected_ids(raw: object, ref: str) -> list[int]:
+    if not isinstance(raw, list) or not raw:
+        raise SessionReferenceError(f"会话引用消息选择不能为空: {ref}")
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SessionReferenceError("会话引用消息标识必须是整数")
+        if value not in seen:
+            seen.add(value)
+            normalized.append(value)
+    return sorted(normalized)
+
+
+async def _selected_rows(
+    session: AsyncSession, ref: str, selected_ids: list[int]
+) -> list[dict[str, object]]:
+    rows = (
+        await session.scalars(
+            select(Message)
+            .where(Message.session_id == ref, Message.id.in_(selected_ids))
+            .order_by(Message.id.asc())
+        )
+    ).all()
+    by_id = {row.id: row for row in rows}
+    result: list[dict[str, object]] = []
+    for message_id in selected_ids:
+        row = by_id.get(message_id)
+        if row is None or row.role not in _ALLOWED_ROLES:
+            raise SessionReferenceError(f"会话引用消息无效: {message_id}")
+        result.append({"id": row.id, "role": row.role, "content": row.content})
+    return result
+
+
 async def resolve_session_references(
     session: AsyncSession,
     workspace_id: str,
@@ -90,14 +127,18 @@ async def resolve_session_references(
     total_chars: int,
     *,
     allow_workspace_sessions: bool = False,
+    selected_messages: dict[str, list[int]] | None = None,
 ) -> list[SessionReference]:
     """解析并读取会话引用，返回按引用顺序排列的快照列表。
 
     ``None``/空列表返回空列表；重复 id 去重后仍计入数量上限。越权、跨工作区、
-    当前会话、不存在的会话以及数量超限都抛 :class:`SessionReferenceError`。
+    当前会话、不存在的会话、消息选择非法以及数量超限都抛
+    :class:`SessionReferenceError`。
     ``allow_workspace_sessions=True`` 供共享工作区使用：同一工作区内其他成员
     创建的会话也可引用（调用方已校验工作区访问权限）。消息按“最近优先”累计
     字符预算，单条消息超出剩余预算时直接截断。
+    ``selected_messages`` 为自定义消息选择（session_id -> 消息 id 列表）；
+    未提供该会话键时使用「最近对话」模式。
     """
 
     unique = _dedupe_refs(refs)
@@ -107,6 +148,12 @@ async def resolve_session_references(
         raise SessionReferenceError(
             f"会话引用数量超过上限 {max_sessions} 个（本次 {len(unique)} 个）"
         )
+    if selected_messages is not None and not isinstance(selected_messages, dict):
+        raise SessionReferenceError("会话引用消息选择格式无效")
+    if selected_messages:
+        unknown = [key for key in selected_messages if key not in unique]
+        if unknown:
+            raise SessionReferenceError(f"会话引用消息选择包含未引用的会话: {unknown[0]}")
 
     resolved: list[SessionReference] = []
     remaining_total = total_chars
@@ -125,33 +172,86 @@ async def resolve_session_references(
         if not title:
             title = _fallback_title(await _first_user_content(session, ref))
 
-        rows = await list_messages(ref, limit=max_messages, session=session)
-        rows = [item for item in rows if item.get("role") in _ALLOWED_ROLES]
+        truncated = False
+        if selected_messages and ref in selected_messages:
+            selected_ids = _normalize_selected_ids(selected_messages[ref], ref)
+            items = await _selected_rows(session, ref, selected_ids)
+        else:
+            # 多取一条用于判断是否因 max_messages 截断
+            rows = await list_messages(ref, limit=max_messages + 1, session=session)
+            rows = [item for item in rows if item.get("role") in _ALLOWED_ROLES]
+            if len(rows) > max_messages:
+                rows = rows[-max_messages:]
+                truncated = True
+            items = [
+                {
+                    "id": item.get("id"),
+                    "role": item["role"],
+                    "content": item.get("content") or "",
+                }
+                for item in rows
+            ]
 
         remaining_session = max_chars
-        kept_reversed: list[dict[str, str]] = []
-        for item in reversed(rows):
+        kept_reversed: list[dict[str, object]] = []
+        for item in reversed(items):
             allowed = min(remaining_session, remaining_total)
             if allowed <= 0:
+                truncated = True
                 break
-            content = item.get("content") or ""
+            content = _as_text(item.get("content"))
             if len(content) > allowed:
                 content = content[:allowed]
-            kept_reversed.append({"role": item["role"], "content": content})
+                truncated = True
+            kept = {
+                "id": item.get("id"),
+                "role": item["role"],
+                "content": content,
+            }
+            kept_reversed.append(kept)
             used = len(content)
             remaining_session -= used
             remaining_total -= used
 
         messages = list(reversed(kept_reversed))
+        used_chars = sum(len(_as_text(message["content"])) for message in messages)
         resolved.append(
             SessionReference(
                 session_id=ref,
                 title=title,
                 messages=messages,
-                chars=sum(len(message["content"]) for message in messages),
+                chars=used_chars,
+                tokens=sum(estimate_tokens(_as_text(message["content"])) for message in messages),
+                truncated=truncated,
             )
         )
     return resolved
+
+
+def _as_text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def serialize_session_references(refs: Iterable[SessionReference]) -> list[dict[str, object]]:
+    """把解析结果转为预览/快照可用的 JSON 结构。"""
+    return [
+        {
+            "session_id": ref.session_id,
+            "title": ref.title,
+            "messages": [
+                {
+                    "id": message.get("id"),
+                    "role": message["role"],
+                    "content": _as_text(message.get("content")),
+                }
+                for message in ref.messages
+            ],
+            "chars": ref.chars,
+            "tokens": ref.tokens,
+            "truncated": ref.truncated,
+        }
+        for ref in refs
+    ]
 
 
 def _escape_attribute(value: str) -> str:
@@ -179,8 +279,9 @@ def render_session_references(refs: Iterable[SessionReference]) -> str:
             f'title="{_escape_attribute(ref.title)}">'
         )
         for message in ref.messages:
-            label = _ROLE_LABELS.get(message["role"], message["role"])
-            lines.append(f"{label}: {_sanitize_content(message['content'])}")
+            role = _as_text(message.get("role"))
+            label = _ROLE_LABELS.get(role, role)
+            lines.append(f"{label}: {_sanitize_content(_as_text(message.get('content')))}")
         lines.append("</session>")
     lines.append("</referenced_sessions>")
     return "\n".join(lines)
@@ -191,4 +292,5 @@ __all__ = [
     "SessionReferenceError",
     "render_session_references",
     "resolve_session_references",
+    "serialize_session_references",
 ]

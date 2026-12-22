@@ -133,6 +133,10 @@ EventKind = Literal[
     "output_blocked",
     "output_redacted",
     "citations_missing",
+    "steering_submitted",
+    "steering_applied",
+    "steering_withdrawn",
+    "steering_unapplied",
 ]
 
 
@@ -506,6 +510,39 @@ class CitationsMissingEvent(_EventBase):
     retried: bool = False
 
 
+class SteeringSubmittedEvent(_EventBase):
+    """用户向运行中的 run 提交了补充要求。"""
+
+    kind: Literal["steering_submitted"] = "steering_submitted"
+    steering_id: int | None = None
+    content: str = ""
+
+
+class SteeringAppliedEvent(_EventBase):
+    """补充要求在指定模型步骤前生效。"""
+
+    kind: Literal["steering_applied"] = "steering_applied"
+    steering_id: int | None = None
+    content: str = ""
+    step: int = 1
+
+
+class SteeringWithdrawnEvent(_EventBase):
+    """补充要求在生效前被用户撤回。"""
+
+    kind: Literal["steering_withdrawn"] = "steering_withdrawn"
+    steering_id: int | None = None
+    content: str = ""
+
+
+class SteeringUnappliedEvent(_EventBase):
+    """运行结束时补充要求尚未生效（未应用）。"""
+
+    kind: Literal["steering_unapplied"] = "steering_unapplied"
+    steering_id: int | None = None
+    content: str = ""
+
+
 Event = Annotated[
     UserMessageEvent
     | AssistantMessageEvent
@@ -521,7 +558,11 @@ Event = Annotated[
     | MemoryUpdatedEvent
     | OutputBlockedEvent
     | OutputRedactedEvent
-    | CitationsMissingEvent,
+    | CitationsMissingEvent
+    | SteeringSubmittedEvent
+    | SteeringAppliedEvent
+    | SteeringWithdrawnEvent
+    | SteeringUnappliedEvent,
     Field(discriminator="kind"),
 ]
 

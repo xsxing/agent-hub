@@ -13,6 +13,7 @@ from ..extensions import get_session
 from ..framework.config import Settings
 from . import retrieval
 from .embeddings import EmbeddingUnavailable, get_provider
+from .followups import check_watches_for_document
 from .ingestion import ingest_document
 from .jobs import (
     cancel_job,
@@ -249,8 +250,24 @@ async def upload_document_endpoint(
             503,
             "embedding_not_configured",
         )
+
+    async def on_ready(doc) -> None:
+        await check_watches_for_document(
+            session,
+            doc,
+            settings,
+            provider=provider,
+            app_config=request.app.config,
+        )
+
     doc = await ingest_document(
-        session, kb, file.filename or "document.md", data, settings, provider
+        session,
+        kb,
+        file.filename or "document.md",
+        data,
+        settings,
+        provider,
+        on_ready=on_ready,
     )
     return document_payload(doc)
 
