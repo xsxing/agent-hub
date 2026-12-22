@@ -328,8 +328,11 @@ CI 中可用 `--compare` 作为质量门禁：有新增失败或通过率下降�
 - `kind` 固定为 `agent`，`agent` 固定为 `chat`；`input.messages` 是截至触发该回答的
   user 消息为止的完整对话历史（不含被反馈的 assistant 回答本身），runner 会拼接
   `chat` 系统提示词后整段发给模型重放。
-- `expected` 为 `null`，因此不启用 judge 时该用例标记 `skipped`（不失败，也不拉低
-  通过率）。
+- 原始导出的 `expected` 为 `null`，因此不启用 judge 时该用例标记 `skipped`（不失败，也不拉低
+  通过率）。管理员页面 `/feedback-regression` 可在浏览器中裁剪上下文、填写参考答案并选择
+  `equals` / `contains` / `regex` 规则；只有旧回答失败且参考答案通过时才允许导出带 `expected`
+  的 JSONL（同时保留 `metadata.bad_answer`，并写入 `metadata.reference_answer` /
+  `metadata.regression_rule`），这类用例重跑时直接执行确定性断言，不会再 `skipped`。
 - `metadata.bad_answer` 是当时被反馈的旧回答文本（不是候选回答）；`metadata.comment`
   是用户备注，`metadata.rating` 是点赞/点踩。启用 `--judge` 后，judge 提示词会把这
   些信息作为上下文，对模型新生成的候选回答打分：
@@ -339,10 +342,10 @@ uv run python -m evals.run --dataset feedback-export.jsonl \
   --out feedback-report.json --judge --judge-threshold 0.6
 ```
 
-- 若希望做确定性回归（不依赖 judge），可在导入前把反馈中的明确结论转成 `expected`，
-  例如根据 `comment` 补充 `{"contains": ["定制商品不支持无理由退款"], "regex": "..."}`
-  或 `{"documents": ["doc-refund"]}`，也可以为 `metadata` 写自定义检查脚本后调用
-  `EvalRunner`；本工具不内置自动把自由文本备注转成断言的规则，避免误判。
+- 若希望做确定性回归（不依赖 judge），可通过管理员页面 `/feedback-regression` 人工填写参考
+  答案与规则生成 `expected`（如 `{"equals": "ORD-057"}`、`{"contains": ["..."]}`、
+  `{"regex": "..."}`），避免仅凭自由文本备注自动生成断言造成误判；也可以在导入前手工编辑
+  `expected`，或为 `metadata` 写自定义检查脚本后调用 `EvalRunner`。
 - 需要逐条比较旧回答时，可直接读取 `metadata.bad_answer`；报告中的 `output` 始终是
   本次重放的新回答。
 

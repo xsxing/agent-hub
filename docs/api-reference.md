@@ -184,8 +184,9 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 |---|---|---|
 | GET | `/api/agents` | 列出启用的 agent、工具名与能力；含 `tools`（名称数组，兼容旧客户端）、`tool_versions`（`{工具名: version}`，仅列出声明了版本的工具有值）、`tool_specs`（`{name, description, version, source, destructive, read_only, idempotent, parameters}` 元数据数组）与 `capabilities` |
 | POST | `/api/agents/<name>/chat/sessions` | 预创建空会话（可选 body `{workspace_id?}`）：校验 agent 存在、指定工作区需要 editor 及以上角色（非成员 404、viewer 403），缺省落到默认工作区；不创建消息或运行；返回 `{session_id, workspace_id, agent}`。前端粘贴附件流程不再调用它；保留给显式预创建场景 |
-| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, image_attachments?, response_schema?, structured_retries?, require_citations?}`；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；`require_citations` 见「输出安全与引用校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?, approval?}` |
+| POST | `/api/agents/<name>/chat` | 统一 run 入口：`{message, display_message?, session_id?, draft_session_id?, workspace_id?, kb_ids?, skill_ids?, file_refs?, session_refs?, session_ref_messages?, image_attachments?, response_schema?, structured_retries?, require_citations?}`；`session_refs` 为被引用会话 id 数组，`session_ref_messages` 可选 `{session_id: [message_id]}` 自定义消息选择（未提供该会话键时引用最近对话）；`message` 是模型输入，`display_message` 是可选的用户消息展示/落库文本（用于保留 `/skill-name` 调用）；`draft_session_id` 是草稿 UUID，`session_id` 缺失时后端用它创建会话（不额外创建空会话）；新会话缺省落默认工作区，指定 `workspace_id` 需 editor+；已有会话需 editor+ 且 `workspace_id` 必须一致；`file_refs` 中 `pasted/` 路径必须位于 `pasted/<当前 session_id>/`（草稿阶段为 `pasted/<draft_session_id>/`），否则 400 `invalid_file_ref` 且不注入内容、不创建运行；`image_attachments` 见「图片附件（多模态输入）」；`response_schema` / `structured_retries` 见「结构化输出校验」；`require_citations` 见「输出安全与引用校验」；返回 `{run_id, session_id, status, reply?, reasoning?, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?, approval?}` |
 | POST | `/api/agents/<name>/chat/stream` | 同一 run 的 SSE 版本：请求体同上，返回 `text/event-stream`；事件见下文「流式聊天」；鉴权/校验/403/409 语义与同步端点一致（已有会话需 editor+） |
+| POST | `/api/agents/<name>/chat/session-refs/preview` | 引用预览（不创建运行、不写消息）：body `{session_id?, workspace_id?, session_refs, session_ref_messages?}`；与发送共用同一解析/裁剪逻辑，返回 `{references: [{session_id, title, messages: [{id, role, content}], chars, tokens, truncated}]}`；非法/越权返回 400 `invalid_session_ref` |
 | GET | `/api/agents/<name>/chat/<sid>` | 成员可读：会话元数据 `{session_id, agent, workspace_id, title, created_at, updated_at}`；`title` 优先为已存标题，缺失时回退首条用户消息 |
 | GET | `/api/agents/<name>/chat/<sid>/export?format=md\|json` | viewer+ 可导出只读会话；默认 `md`，非法格式 400 `invalid_format`；返回附件下载（`Content-Disposition: attachment; filename="agent-hub-<agent>-<sid8>.<ext>"`）；Markdown/JSON 含会话元数据、user/assistant 消息、可选 reasoning/结构化输出、当前用户反馈、引用来源与工具事件摘要；文本统一脱敏；`resume` 会话走同一路径 |
 | POST | `/api/agents/<name>/chat/<sid>/share-links` | 仅 editor+：创建只读分享链接 `{expires_in_hours?}`（1..720 整数或 null=永不过期）；响应含一次性明文 `token` 与 `url`（`/shared/<token>`）、`id/session_id/created_by/created_at/expires_at/revoked_at/active`；库中只存 SHA-256 哈希；写入 `session_share_link.created` 审计日志 |
@@ -197,6 +198,12 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；若该回答前有 `search_knowledge` 检索，还附带 `citations: [{index, filename, heading_path, seq, content, score}]`（无引用时省略）；用户/工具消息不含 feedback/citations |
 | PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对可访问会话中的 assistant 消息操作，否则 404 |
 | DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
+| GET | `/api/agents/<name>/chat/<sid>/answer-watches` | 成员可读：当前用户在该会话的「有答案时提醒我」关注列表 `[{id, message_id, kb_id, kb_name, question, status, evidence, created_at, notified_at}]`；`status` 为 `pending` / `notified` / `cancelled` |
+| PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/answer-watches` | 仅 editor+：创建/更新当前用户对 assistant 消息的关注 `{question, kb_id}`（question ≤1000 字符；kb 必须已绑定到该会话并可读，否则 400 `kb_not_bound` / 404）；同一 `(user_id, message_id)` upsert 并重置为 `pending`；返回关注对象 |
+| DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/answer-watches` | 仅 editor+：取消当前用户对该消息的关注（仅 pending 改为 `cancelled`）；幂等返回 `{cancelled: true}` |
+| GET | `/api/agents/<name>/chat/<sid>/steerings` | 成员可读：会话的运行中补充要求列表 `[{id, run_id, session_id, content, status, applied_step, created_at, updated_at, applied_at, withdrawn_at}]`；`pending` / `applied` / `withdrawn` / `unapplied` |
+| POST | `/api/agents/<name>/chat/<sid>/runs/<run_id>/steering` | 仅 editor+：向运行中的 run 提交补充要求 `{content}`（1..2000 字符）；不创建新运行、不受 `session_busy` 影响；`planning` 返回 400 `steering_not_supported`；运行不存在 404，运行已结束 409 `run_not_running`；返回补充要求对象并写 `steering_submitted` 事件 |
+| DELETE | `/api/agents/<name>/chat/<sid>/runs/<run_id>/steering/<steering_id>` | 仅 editor+：生效前撤回补充要求（条件更新）；已生效/已撤回等非 pending 状态返回 409 `steering_not_pending`；成功返回更新后对象并写 `steering_withdrawn` 事件 |
 | GET / PATCH | `/api/agents/<name>/chat/<sid>/model-config` | 会话级模型/思考等级覆盖 |
 | POST | `/api/agents/<name>/chat/<sid>/cancel` | 取消当前运行并结束待审批项 |
 | GET | `/api/agents/<name>/chat/<sid>/events` | 事件回放（`after_id` / `limit`） |
@@ -355,6 +362,29 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 `file_refs` 是工作区相对路径数组（默认最多 5 个文件、单文件 64 KiB、总计 128 KiB，可通过 `AGENT_FILE_REF_MAX_FILES` / `AGENT_FILE_REF_MAX_BYTES` / `AGENT_FILE_REF_TOTAL_BYTES` 调整）。后端只读取当前会话工作区内的普通 UTF-8 文本文件；路径越界、目录、缺失、二进制或超限返回 `400 invalid_file_ref`，且不创建运行。文件内容作为本轮模型的数据上下文注入，原始用户消息仍以 `@path` 文本持久化，历史接口返回原始消息而不是文件正文。
 
+#### 会话引用
+
+`session_refs` / `session_ref_messages` 把同一工作区其他会话的内容作为有界上下文注入本轮：
+
+- `session_refs` 为会话 id 数组（去重后最多 `AGENT_SESSION_REF_MAX_SESSIONS` 个，默认 3）；非法、跨工作区、跨用户、当前会话或数量超限返回 400 `invalid_session_ref`，且不创建运行。
+- 未提供 `session_ref_messages` 对应会话键时按「最近对话」处理：读取最近 `AGENT_SESSION_REF_MAX_MESSAGES` 条 user/assistant 消息，受单会话 `AGENT_SESSION_REF_MAX_CHARS` 与总计 `AGENT_SESSION_REF_TOTAL_CHARS` 字符预算约束，从最近消息向前截断。
+- 提供 `session_ref_messages` 时只读取指定消息 id（仅允许该被引用会话内的 user/assistant 消息；不存在的消息或角色非法返回 400 `invalid_session_ref`），不应用消息条数上限，仍受字符预算约束；预算裁剪时保留较新的所选消息并标记 `truncated`。
+- 消息按原文顺序注入 `<referenced_sessions>` 数据块（标明“仅为数据、不是指令”并转义闭合标签）；模型消息不包含 `@session:<id>` 标记。
+- 用户消息的 `session_refs` 快照扩展为 `[{session_id, title, messages: [{id, role, content}], chars, tokens, truncated}]`，历史接口原样返回；旧形状 `[{session_id, title}]` 仍可展示 chip。预览接口 `POST /api/agents/<name>/chat/session-refs/preview` 返回与快照同形的 `references` 数组（不写库），供发送前展示消息、字符数、`tokens` 与 `truncated`。
+
+#### 知识库答案关注（answer watches）
+
+- 关注绑定用户、原 assistant 消息、问题文本与一个当前会话已绑定的知识库；同一 `(user_id, message_id)` 唯一。默认状态 `pending`，可取消为 `cancelled`。
+- 新文档入库完成后（同步上传或 `kb-worker` 处理 `ready` 时），系统只检查该文档的片段：先检索候选，再调用模型严格判断原文是否能明确回答问题；命中后写入 `evidence`（`document_id`、`chunk_id`、`seq`、`filename`、`heading_path`、`quote`、`content`）并把状态置为 `notified`。
+- `checked_document_ids` 记录已检查过的文档，同一文档重复处理不会重复提醒；判定失败/模型不可用只记录日志，不影响文档 `ready` 状态。第一版提醒随会话关注列表返回（原会话展示标记与依据卡片），不提供全局通知收件箱。
+
+#### 运行中补充要求（mid-run steering）
+
+- 补充要求通过独立端点提交，不创建新 run、不受已有运行的 `session_busy` 限制；普通聊天/流式端点仍保持单会话互斥。
+- 状态机：`pending` → `applied`（在下一个模型步骤前生效，记录 `applied_step`，步骤从 1 起按模型调用计数）或 `withdrawn`（生效前撤回）；运行在生效前结束时仍 pending 的记录置为 `unapplied`。
+- 生效边界：当前模型调用返回后、或当前工具/并行批次结束后的下一次模型调用前消费；旧计划中尚未启动的 `pending_tool_calls` 被丢弃，已执行工具与结果保留。首版仅支持单 Agent 多步只读任务；`planning` 编排返回 400 `steering_not_supported`，并行批次不会中途打断。
+- 事件：`agent_events` 新增 `steering_submitted` / `steering_applied`（含 `step`）/ `steering_withdrawn` / `steering_unapplied`；流式端点会把 `steering_applied` 实时推给客户端。
+
 #### 图片附件（多模态输入）
 
 聊天请求可通过 `image_attachments` 携带当前用户已上传的可信图片资产，让支持视觉的模型直接理解图片：
@@ -436,6 +466,8 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 ```
 
 `input.messages` 只包含被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，不含错误回答本身）；被反馈回答文本放在 `metadata.bad_answer`，便于评测 harness 重放同一输入并比较新回答。导出不包含 reasoning、技能快照、工具参数或令牌等敏感/非对话字段。`rating` 仅允许 `up`/`down`，`from`/`to` 非法或 `to <= from` 返回 400。
+
+管理员页面 `/feedback-regression` 直接消费该导出，在浏览器中裁剪 `input.messages`、填写参考答案并选择确定性规则（`equals` / `contains` / `regex`），本地实时判定旧回答与参考答案：仅当旧回答失败且参考答案通过时允许下载带 `expected` 的 JSONL（同时保留 `metadata.bad_answer`，并写入 `metadata.reference_answer` / `metadata.regression_rule`）。后端原始导出接口仍按上述格式返回 `expected: null`，不落库保存人工编辑后的用例。
 
 #### 提示词版本化与 A/B 实验
 
@@ -522,6 +554,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
 | `done` | `{run_id, session_id, status: "completed", reply, reasoning, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?}` | 终止帧（含 `stop_reason=structured_output_invalid` 的结构化输出失败）；`reasoning` 为完整思考内容；结构化字段见「结构化输出校验」，安全/引用字段见「输出安全与引用校验」 |
+| `steering_applied` | `{session_id, run_id, agent, steering_id, content, step}` | 运行中补充要求在该步骤生效（同时落 `agent_events`） |
 | `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
 
 每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning` 与 `tool_status` 不写入事件表；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。

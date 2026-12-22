@@ -37,11 +37,11 @@ uv run pre-commit run --all-files
 uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 ```
 
-650+ 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、工具注册、MCP 端点的 JSON-RPC 行为与标准 MCP 传输（Streamable HTTP / SSE）、resources、prompts、进度通知与 401、Tool Bridge MCP 会话池（复用/TTL/LRU/错误回收/并发/token 隔离）、agent 服务（含数据库弹性回归、生产配置路径回归、MCP 客户端的代理环境隔离）、集成测试（把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：Hub Server + Tool Bridge 真跑在随机端口，agent 用 FastAPI ASGI 测试客户端，DeepSeek 用假实现，覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。`tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖“全局配置 → 会话覆盖 → LLM 调用”的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
+1600+ 个用例：认证与用户系统、管理员用户管理、模型配置存储/拉取/供应商预设与会话覆盖、工具注册、MCP 端点的 JSON-RPC 行为与标准 MCP 传输（Streamable HTTP / SSE）、resources、prompts、进度通知与 401、Tool Bridge MCP 会话池（复用/TTL/LRU/错误回收/并发/token 隔离）、agent 服务（含数据库弹性回归、生产配置路径回归、MCP 客户端的代理环境隔离）、集成测试（把 Hub Server 真正跑起来，用 Tool Bridge 的客户端、REST 服务和命令行去调用），以及 agent 服务的应用、聊天端点、简历端点、DeepSeek 封装与 PostgreSQL 存储用例，外加一条贯穿三个后端的端到端集成测试（`tests/test_agent_integration.py`：Hub Server + Tool Bridge 真跑在随机端口，agent 用 FastAPI ASGI 测试客户端，DeepSeek 用假实现，覆盖注册登录 → 透传鉴权 → 两轮聊天 → 简历保存/查询/删除 → 用户隔离）。`tests/test_agent_config_runtime.py` 不注入 fake，专门覆盖“全局配置 → 会话覆盖 → LLM 调用”的生产接线（曾漏测导致真实聊天 500）。每个用例使用独立的 PostgreSQL 数据库（conftest 建库、迁移到 head、用完删除），互不共用状态。
 
 工作区沙箱用例覆盖容器参数、`--network none`、只读根/非 root、路径逃逸、资源限制、按工作区隔离（同工作区共享、跨工作区不可见）与 sandbox 故障降级。工作区用例还覆盖默认工作区、会话回填/移动、工作区 CRUD、文件配额/路径安全、删除级联，以及清理脚本不删除仍存在的工作区目录。
 
-新增的 agent 运行用例覆盖：pydantic 模型/事件、LangGraph 图运行时、litellm 与 OpenAI 兼容网关、REST 工具源、checkpoint/回退与状态复制、审批 interrupt/resume 与超时、memory 提炼/注入、上下文压缩、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实 Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/去重/分页权限/失败重试/取消/stale/多 worker 领取（`tests/test_knowledge_jobs.py`）。
+新增的 agent 运行用例覆盖：pydantic 模型/事件、LangGraph 图运行时、litellm 与 OpenAI 兼容网关、REST 工具源、checkpoint/回退与状态复制、审批 interrupt/resume 与超时、memory 提炼/注入、上下文压缩、运行/事件/FileStore 持久化与迁移、取消/回放/用量、工作区路径安全与配额、Terminal/FileEditor/Glob/Grep、编排 delegate/handoff、统一 API 与 general agent 真实 Tool Bridge 链路、过期数据清理；知识库异步入库的任务创建/去重/分页权限/失败重试/取消/stale/多 worker 领取（`tests/test_knowledge_jobs.py`）；消息级会话引用（`tests/test_agent_session_refs.py`）、运行中补充要求（`tests/test_agent_steering.py`）、知识库未答问题关注（`tests/test_kb_answer_followups.py`）与点踩反馈回归用例（`tests/test_feedback_regression.py`）。
 
 ## 前端流式调试（chat / resume）
 
@@ -58,7 +58,10 @@ uv run pytest    # 需要先起 db：cd deploy && docker compose up -d db
 | `meta` | `{run_id, session_id}` | 首个数据事件，前端据此提前获得会话 id |
 | `delta` | `{agent, text}` | 助手文本增量 |
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具开始/结束 |
+| `reasoning` | `{agent, text}` | 思考内容增量（与正文分离） |
+| `usage` | 会话累计用量快照 | 每次模型调用后推送 |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧，展示审批卡片 |
+| `steering_applied` | `{session_id, run_id, agent, steering_id, content, step}` | 运行中补充要求生效 |
 | `done` | `{run_id, session_id, status: "completed", reply, suggested_actions?}` | 终止帧 |
 | `error` | `{code, message}` | 终止帧，保留已产生文本 |
 

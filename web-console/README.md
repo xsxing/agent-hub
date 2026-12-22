@@ -3,7 +3,7 @@
 `agent-hub` 仓库里的前端应用（Vue 3 + Vite + Pinia + vue-router），调用同仓库的三个后端服务：
 `hub-server/`（Hub Server，MCP 服务端 + 用户认证）、`tool-bridge/`（Tool Bridge，MCP 调用方）、
 `agent-runtime/`（Agent Runtime，聊天/简历/知识库 agent）。页面包括统一对话（`/agents/chat`）、
-简历工作台、技能、知识库、入库任务中心，以及头像菜单里的设置与用户管理。
+简历工作台、技能、知识库、入库任务中心、反馈回归用例，以及头像菜单里的设置、提示词、观测与用户管理。
 
 ## 安装与启动
 
@@ -21,7 +21,8 @@ npm run build      # 产物输出到 dist/
 前端请求一律使用相对路径（同源），不写死主机和端口：
 
 - **开发时**：由 Vite dev server 代理（规则见 `vite.config.js`）——
-  - `/api/auth`、`/api/admin` → `http://127.0.0.1:8001`（Hub Server：认证 + 用户/模型配置管理）
+  - `/api/auth`、其余 `/api/admin` → `http://127.0.0.1:8001`（Hub Server：认证 + 用户/模型配置管理）
+  - `/api/admin/feedback` → `http://127.0.0.1:8003`（Agent Runtime：反馈回归用例导出数据源）
   - `/api/model-config/options` → `http://127.0.0.1:8001`（登录用户可读的模型选项，不含 Key）
   - 其余 `/api` → `http://127.0.0.1:8003`（Agent Runtime 服务，`agent-runtime/`，聊天/简历/知识库接口）
 - **部署时**：由仓库根 `gateway/` 的 nginx 按相同规则反向代理（见
@@ -104,6 +105,33 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
 - 开启后模型可调用 `web_search` / `read_url`，回答应带 Markdown 来源链接；搜索失败只显示工具错误，
   不阻塞普通对话。
 
+## 跨会话消息级引用与预览
+
+- 输入 `@` 打开引用选择器，切到「会话」后选中目标会话，再选择「引用最近对话」或「自定义选择历史消息」；自定义模式会懒加载目标会话历史，支持勾选单条、多条或连续区间。
+- 草稿中的 `@session:<id>` 变化时调用 `POST /api/agents/<name>/chat/session-refs/preview`，发送前在输入框上方展示引用消息、字符数、预计 Token 与截断标记；预览与发送使用同一套解析裁剪参数。
+- 自定义选择通过请求字段 `session_ref_messages: {sessionId: [messageId]}` 提交；用户消息持久化实际引用内容快照，`MessageBubble` 对用户消息渲染「查看引用内容」可展开快照，源会话后续变化不影响已发送内容。
+- 历史消息操作区提供「引用到新会话 / 引用到已有会话」：新会话会清空当前页并预置 `@session:<origin>` 与消息选择；已有会话通过 `QuoteTargetDialog` 选择目标会话，跳转 URL 携带一次性 `quote_session` / `quote_message` 查询参数并在目标会话加载后预置引用与预览。
+
+## 流式输出滚动与运行中补充要求
+
+- `useStickyScroll` 同时服务 `/agents/chat` 与 `/resume`：停在底部时跟随流式内容；主动上翻后暂停并显示右下角「↓ 回到最新」；点击或手动滚回底部恢复跟随；切换会话重置为贴底。
+- 执行期间输入框保持可用、发送按钮变为「补充要求」；提交调用 `POST /api/agents/<name>/chat/<sid>/runs/<run_id>/steering`，界面显示「已收到，等当前步骤结束」与「撤回」，不触发普通消息发送。
+- `useConversation` 从 `meta` 事件记录 `runId`，并把 `steering_applied` 等事件通过 `onSteeringEvent` 回调给页面；时间线展示「从第 N 步起已加入补充要求」，运行结束前未生效的补充要求显示「未应用」并提供「作为下一条消息发送」。
+- 会话加载时调用 `GET /api/agents/<name>/chat/<sid>/steerings` 恢复历史补充要求记录，刷新后仍可看到生效步骤与未应用状态。
+
+## 知识库「有答案时提醒我」
+
+- 助手消息旁提供 `AnswerWatchControl`：未关注时可点击「有答案时提醒我」，编辑完整问题并选择当前会话已绑定的知识库（未绑定知识库时提示先绑定），可随时取消。
+- 关注通过 `PUT /api/agents/<name>/chat/<sid>/messages/<mid>/answer-watches` 创建/更新，`DELETE` 取消；会话加载时从 `GET .../answer-watches` 恢复各消息状态。
+- 状态为 `notified` 时在原回答旁展示依据卡片（文档、章节路径、原文摘录），支持「查看原文」展开来源内容与「根据新资料重新回答」；点击后者会把问题与新依据摘要作为下一条消息发送。
+
+## 反馈回归用例（管理员）
+
+- 路由 `/feedback-regression`（头像菜单「反馈回归用例」，`meta.admin` 守卫）：调用 `GET /api/admin/feedback/export?rating=down` 列出点踩反馈。
+- 左侧反馈列表，右侧可勾选保留的对话上下文、查看旧回答；填写参考答案，选择「完全相等 / 包含 / 正则匹配」，并在规则内容非空时作为规则值（`contains` 为子串匹配、`regex` 使用正则搜索），否则完全相等/包含默认使用参考答案。
+- 页面实时在本地计算旧回答与参考答案两列结果，不请求模型；旧回答也通过时提示「规则太宽」，参考答案未通过时提示检查规则，只有「旧回答失败且参考答案通过」才启用「导出 JSONL」。
+- 导出内容替换 `expected` 为所选规则对象，只保留选中上下文到 `input.messages`，并把 `reference_answer` / `regression_rule` 写入 `metadata`；旧回答与参考答案不进入模型输入。
+
 ## 工作区侧栏与会话 / 文件
 
 `/agents/chat`（统一对话页）与 `/resume` 共用左侧工作区壳层（`components/WorkspaceSidebar.vue`），
@@ -182,7 +210,8 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
   的已配置模型。全局供应商不支持思考等级（如 GLM）时只显示模型选择。
 - 供应商预设来自 `GET /api/model-config/providers`；选预设自动带出 base_url，切换供应商后
   必须重新填写 Key（前端会拦截，后端也会 400）。
-- 顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；「记忆」、管理员「模型配置 / 用户管理」与「退出登录」收进头像下拉菜单。菜单按 `user.role === "admin"` 显示管理项，路由守卫 `meta.admin` 继续拦截非管理员。
+- `/feedback-regression`（管理员）：反馈回归用例整理页，详见上文「反馈回归用例（管理员）」。
+- 顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；「记忆」、管理员「模型配置 / 提示词版本 / 观测与用量 / 用户管理 / 反馈回归用例」与「退出登录」收进头像下拉菜单。菜单按 `user.role === "admin"` 显示管理项，路由守卫 `meta.admin` 继续拦截非管理员。
 
 ## 手动验收清单
 
@@ -209,7 +238,7 @@ gateway 的请求体上限 25m、代理超时 300s；后端不向宿主机开放
 
 ### 管理员：/settings、/users 与会话切换
 
-- [ ] 点击头像出现下拉菜单：管理员看到「记忆 / 模型配置 / 用户管理 / 退出登录」，普通用户看不到后两个管理项；直接访问 `/settings` 被送回 `/agents/chat`
+- [ ] 点击头像出现下拉菜单：管理员看到「记忆 / 模型配置 / 提示词版本 / 观测与用量 / 用户管理 / 反馈回归用例 / 退出登录」，普通用户看不到管理项；直接访问 `/settings` 被送回 `/agents/chat`
 - [ ] `/settings`：Key 为空时"测试连接"禁用；填正确 Key 后拉取到模型，下拉可选
 - [ ] `/settings`：错误 Key 显示中文错误，模型列表不更新
 - [ ] `/settings`：保存后提示成功；刷新页面 Key 只显示脱敏值（前 4 位 + `****`）

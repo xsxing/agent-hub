@@ -20,7 +20,7 @@
               │ hub-server      │  │ agent-runtime                       │
               │ 用户 / JWT      │  │ app.py：鉴权、校验、会话、响应      │
               │ 订单 / 简历     │  │ agents.py：Agent 注册表             │
-              │ MCP /mcp /sse   │  │ framework：循环 / 工具 / 网关 /     │
+              │ MCP /mcp /sse   │  │ framework：LangGraph 图 / 工具 /    │
               └───────┬─────────┘  │            事件 / 工作区 / 编排      │
                       ▲            └───────┬──────────────┬──────────────┘
                       │ MCP                │              │
@@ -108,6 +108,7 @@ POST /api/agents/<name>/chat
         -> execute_tools（执行模型请求的工具并回填；写/破坏性工具先 interrupt）
              ├── 需要审批 -> 返回 status=requires_approval
              └── 不需要 -> 工具执行 -> 回到 model
+[4.5] 运行中可通过独立接口提交/撤回补充要求，在模型调用或工具批次边界消费并写入 steering_* 事件
 [5] 事件写 agent_events；RunStore.finish；messages 追加 assistant
 [6] 自动创建 checkpoint（消息/事件游标 + 简历/资源/摘要快照）
         │
@@ -160,9 +161,11 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
     │              │
-    │              └── 1 ─── N agent_events   （完整事件流，id 递增）
+    │              ├── 1 ─── N agent_events   （完整事件流，id 递增）
+    │              └── 1 ─── N agent_stearings（运行中补充要求）
     │
-    └── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+    ├── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+    └── 1 ─── N kb_answer_watches   （用户对未答问题的关注与依据）
 
 api_keys / audit_logs              （Agent Runtime 库：服务密钥哈希与治理审计）
 audit_logs / model_configs          （Hub Server 库：模型配置管理与治理审计）

@@ -12,9 +12,9 @@ Agent Runtime 基于 LangGraph：agent 由“系统提示词 + 工具集 + 模�
 |---|---|---|
 | `hub-server/` | Hub Server：MCP 服务端（Streamable HTTP `/mcp`、SSE `/sse`+`/messages/`；tools/resources/prompts/进度通知）+ 用户系统 | 8001 |
 | `tool-bridge/` | Tool Bridge：调用方，进程内复用 MCP 会话调用 Hub Server 的工具，对外提供 REST 接口和命令行 | 8002 |
-| `agent-runtime/` | Agent Runtime：AI agent 服务（自研运行时：chat / resume / general / planner / executor / planning） | 8003 |
+| `agent-runtime/` | Agent Runtime：AI agent 服务（LangGraph 运行时：chat / resume / general / planner / executor / planning） | 8003 |
 | `sandbox/` | 工作区沙箱：按 `(user_id, workspace_id)` 创建/复用隔离容器执行 Terminal/FileEditor/Glob/Grep；唯一挂 Docker socket 的服务 | 不开放（compose 内部 8000） |
-| `web-console/` | Web Console：Vue 3 前端源码（统一对话 `/agents/chat`、简历工作台、技能、知识库、设置与用户） | 5173（Vite dev） |
+| `web-console/` | Web Console：Vue 3 前端源码（统一对话 `/agents/chat`、简历工作台、技能、知识库、管理页面与反馈回归用例） | 5173（Vite dev） |
 | `gateway/` | Gateway：nginx 静态资源 + SPA fallback + `/api` 与 MCP（`/mcp`、`/sse`、`/messages/`）反向代理（整套应用唯一入口） | 8080 |
 
 > 目录、Python 包和 compose 服务统一使用同一套名称：Hub Server=`hub-server/` / `hub_server`，
@@ -217,10 +217,11 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.browser.yml
 
 ### 主要页面
 
-- `/agents/chat`：统一对话（工作区、会话、模型/思考等级、技能/知识库绑定与联网搜索开关）。
-- `/resume`：简历工作台。
+- `/agents/chat`：统一对话（工作区、会话、模型/思考等级、技能/知识库绑定与联网搜索开关、跨会话引用、流式滚动与运行中补充要求）。
+- `/resume`：简历工作台（复用同一套对话、滚动、引用与知识库能力）。
 - `/skills`、`/knowledge`、`/knowledge/tasks`：技能、知识库与入库任务中心。
-- `/settings`、`/prompts`、`/users`：管理员模型配置、提示词版本/AB 实验与用户管理。
+- `/settings`、`/prompts`、`/users`、`/observability`、`/memories`：管理员模型配置、提示词版本/AB 实验、用户管理、观测与用量，以及用户记忆管理。
+- `/feedback-regression`（管理员）：从点踩反馈整理回归用例、本地校验规则并导出带 `expected` 的 JSONL。
 
 ### 聊天 / 简历的联网搜索
 

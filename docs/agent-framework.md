@@ -25,7 +25,8 @@ agent-runtime/agent_runtime/
 ├── graph_persistence.py  checkpointer/store 生命周期
 ├── setup_langgraph.py    部署迁移：初始化 LangGraph checkpointer/store 表
 ├── skills/               用户上传技能：包解析 / 存储 / 提示词 / load_skill 工具
-├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge
+├── knowledge/            知识库/RAG：jobs 任务 / 入库 / pgvector 检索 / search_knowledge / followups
+├── steering.py           运行中补充要求存储（pending/applied/withdrawn/unapplied）
 ├── kb_worker.py          异步入库 worker（python -m agent_runtime.kb_worker）
 ├── agents.py             AGENTS 注册表
 └── app.py                FastAPI 端点（统一 run 响应 + 新能力路由）
@@ -384,6 +385,7 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
   `PATCH /api/agents/<name>/chat/<sid>/resources` 更新，会话恢复时从 `GET` 同一路径读回；
   未绑定知识库时不注入知识库目录或 `search_knowledge`，行为与改动前一致。
   `search_knowledge` 只能检索当前会话绑定的知识库，模型参数不能扩大范围。
+- **未答问题关注（answer watches）**：`kb_answer_watches` 表记录用户对某条 assistant 回答的完整问题与已绑定知识库（`pending` / `notified` / `cancelled`）。`process_document` 在文档置 `ready` 并提交切块后触发 `check_watches_for_document`：只检索该文档片段（`retrieval.search(..., document_id=doc.id)`），由模型严格判断原文是否明确回答问题，命中后写入 `evidence`（文档、章节、原文摘录）并置 `notified`；`checked_document_ids` 保证重复处理不重复提醒。判定失败只记日志，不影响入库 `ready`；第一版提醒随会话关注列表返回并在原回答旁展示依据卡片。
 - 直接检索：`POST /api/knowledge/search` 接收 `{kb_ids, query, top_k?, candidate_limit?}`（`kb_ids`
   为非空字符串数组并去重，`query` 非空，`top_k` 1-10 默认 `AGENT_KB_SEARCH_TOP_K`，
   `candidate_limit` 1-100 默认 `AGENT_KB_HYBRID_CANDIDATES`，小于 `top_k` 时按 `top_k`），
@@ -615,13 +617,19 @@ Markdown 标题提取，取不到用 URL。
   - 公开分享页：路由 `/shared/:token` 标记 `meta.public`，跳过登录守卫且不渲染登录态顶栏；`SharedSessionView` 以只读布局展示标题、元信息、消息与引用来源，404/失效统一提示“分享链接不存在或已失效”。
 - **权限与校验**：搜索按工作区角色隔离且 admin 无隐式访问；导出 viewer+；创建/撤销分享 editor+；无访问/跨用户/agent kind 不匹配统一 404（不泄漏存在性）；非法参数 400/422。分享创建与撤销写入 `audit_logs`（`session_share_link.created` / `session_share_link.revoked`，不含令牌）。
 
+### 3.19 会话引用、运行中补充要求与回归用例
+
+- **消息级会话引用**：`session_refs.py` 扩展 `selected_messages: {session_id: [message_id]}`；未提供时沿用最近消息模式，提供时校验消息属于被引用会话且角色为 user/assistant，按原文顺序注入并继续应用字符预算（超预算从较新所选消息向前保留并标记 `truncated`），同时输出 `tokens`（复用 `context.tokens.estimate_tokens`）。`ChatBody.session_ref_messages` 接收自定义选择；`POST /api/agents/<name>/chat/session-refs/preview` 与发送共用解析函数；`messages.session_refs` 快照保存 `{session_id, title, messages, chars, tokens, truncated}`（旧 `{session_id, title}` 快照仍可读取）。
+- **运行中补充要求（mid-run steering）**：`agent_stearings` 表与 `steering.py` 维护状态机，使用条件 UPDATE 解决撤回与生效竞态。`ctx.extra["steering_hook"]` 在 `model_node` 调用模型前与 `execute_tools` 启动下一工具/并行批次前被调用，消费 pending 记录、追加带唯一 id 的 `HumanMessage` 并清空 `pending_tool_calls`；图状态新增 `step_count`（模型调用步数，1 起）记录 `applied_step`。事件新增 `steering_submitted` / `steering_applied` / `steering_withdrawn` / `steering_unapplied`；运行终态会把残留 pending 标记为 `unapplied`。首版仅单 Agent 多步只读任务，`planning` 拒绝提交；并行批次不中途打断。
+- **点踩反馈回归用例**：管理员页面 `/feedback-regression` 消费 `GET /api/admin/feedback/export`，在浏览器端裁剪上下文并填写参考答案与确定性规则（`equals` / `contains` / `regex`），本地判定旧回答失败且参考答案通过后下载带 `expected` 的 JSONL；`input.messages` 只保留原题与上下文，旧回答/参考答案留在评分侧 `metadata`（`bad_answer` / `reference_answer` / `regression_rule`）。后端导出仍保持 `expected: null`，不持久化人工编辑的回归用例。
+
 ## 4. 数据表（Alembic）
 
 | 表 | 用途 |
 |---|---|
 | `workspaces` | 用户可见的一级工作区：`(user_id, name)` 唯一、部分唯一索引保证每用户一个 `is_default` |
 | `agent_runs` | 运行生命周期、取消标记、用量；部分唯一索引保证单会话互斥 |
-| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory/输出安全 `output_blocked`/`output_redacted`/`citations_missing` 事件） |
+| `agent_events` | 完整事件流（user/assistant/tool_call/tool_result/error/finish/handoff，以及审批/checkpoint/压缩/memory/输出安全 `output_blocked`/`output_redacted`/`citations_missing` 与 `steering_submitted`/`steering_applied`/`steering_withdrawn`/`steering_unapplied` 事件） |
 | `agent_checkpoints` | 产品级 checkpoint：LangGraph thread/checkpoint id、消息/事件游标与领域快照 |
 | `agent_approvals` | 工具审批：pending/approved/rejected/expired/cancelled、暂停 thread、加密令牌 |
 | `session_summaries` | 上下文摘要：每会话一条 active、版本与覆盖游标 |
@@ -637,6 +645,8 @@ Markdown 标题提取，取不到用 URL。
 | `kb_jobs` | 异步入库任务：status/attempts/progress/error/cancel_requested/时间戳，document_id 唯一 |
 | `kb_chunks` | 切块正文、标题路径、`vector(1024)` 向量与 HNSW 索引 |
 | `session_knowledge_bases` | 会话-知识库绑定与选择顺序 |
+| `kb_answer_watches` | 未答问题关注：`(user_id, message_id)` 唯一、`kb_id`/`session_id`/`question`、状态 `pending`/`notified`/`cancelled`、`checked_document_ids` 与 `evidence` JSONB（revision `c7d8e9f0a1b2`） |
+| `agent_stearings` | 运行中补充要求：`run_id`/`session_id`/`agent`/`content`、状态 `pending`/`applied`/`withdrawn`/`unapplied`、`applied_step` 与时间戳（revision `d8e9f0a1b2c3`） |
 | `message_feedback` | 用户对 assistant 消息的反馈：`(message_id, user_id)` 唯一、rating/comment、级联随消息/会话删除 |
 | `scheduled_tasks` | 定时任务：5 字段 UTC cron、enabled、加密 access/refresh 令牌、next_run_at/last_*；索引 `(enabled, next_run_at)` |
 | `scheduled_task_runs` | 定时任务触发记录：status、run_id、result/error、起止时间 |
@@ -656,7 +666,9 @@ Markdown 标题提取，取不到用 URL。
 （消息写入时刷新，供会话列表排序）；`messages` 只存最终 user/assistant 问答，
 工具中间消息与状态只在 `agent_events` 和 LangGraph checkpointer 里。`messages` 另含
 `image_attachments`（用户消息图片附件元数据 JSONB）与 `structured_output`（assistant
-结构化输出 JSONB），均为可空列，由 revision `e1a2b3c4d5e6` 添加。
+结构化输出 JSONB），均为可空列，由 revision `e1a2b3c4d5e6` 添加；`session_refs` JSONB 保存
+用户消息的会话引用快照（revision `d7e8f9a0b1c2`），现已扩展为包含实际引用消息、字符数、
+Token 与截断标记的完整快照。
 
 ## 5. Workspace 与内置工具
 
@@ -763,6 +775,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - Checkpoint：自动创建——每次工具调用后、上下文压缩前、审批暂停前与每轮成功结束时记录；支持回退，回退截断后续消息/事件，
   并从目标 LangGraph checkpoint 复制完整图状态到新 thread 继续。
 - Memory：用户级 LangGraph Store，成功 run 后后台提炼，`/api/memories` 管理，注入受 token 预算限制。
+- 补充要求：`agent_stearings` 由独立接口提交/撤回，`ctx.extra["steering_hook"]` 在模型调用前与工具/并行批次前消费；图状态维护 `step_count` 并通过 `steering_applied` 事件记录生效步骤，运行结束把残留 pending 置为 `unapplied`。
 - 会话标题：首轮成功运行后（初始完成或审批完成路径）使用当前生效模型，根据首条用户消息与助手回复
   生成短标题，默认 ≤30 字符；仅当标题为空且 user 消息恰好一条时尝试一次，失败/超时只记日志并保留首条
   消息回退，不阻塞或改变聊天响应。标题持久化在 `sessions.title`，可经
@@ -791,6 +804,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - **读取**：聊天与简历共用的 `GET .../messages` 对每条 assistant 消息附带当前用户视角的 `feedback: {rating, comment} | null`；只按当前 `user_id` 查询，不泄露其他用户反馈，其他消息角色不增加该字段。
 - **存储**：`message_feedback` 表（Alembic revision `a3b4c5d6e7f8`，基于 `a2b3c4d5e6f7`）：`id` 自增主键、`(message_id, user_id)` 唯一、`session_id` 与 `message_id` 外键均 `ON DELETE CASCADE`，索引 `(user_id, created_at)` 与 `(session_id)`；删除消息/会话时反馈同步清理。
 - **评测导出**：`GET /api/admin/feedback/export?format=jsonl&rating=&from=&to=` 仅管理员可用。按 `(created_at, id)` 稳定升序输出 NDJSON，`input.messages` 只取被反馈 assistant 消息之前的 user/assistant 历史（截止到触发该回答的 user 消息，排除错误回答本身），错误回答文本放在 `metadata.bad_answer`；其余 metadata 含 `source=feedback`、`rating`、`comment`、`session_id`、`message_id`、`feedback_id`、`created_at`，schema 与评测回归 harness 对齐。`from`/`to` 为 ISO 8601 的 `[from, to)` 过滤，格式或参数非法返回 400。
+- **回归用例页面**：`/feedback-regression` 消费上述导出结果，前端裁剪 `input.messages`、填写参考答案与确定性规则（`equals` / `contains` / `regex`），在本地验证「旧回答失败且参考答案通过」后下载带 `expected` 的 JSONL；旧回答/参考答案仅留在 metadata（`bad_answer` / `reference_answer` / `regression_rule`）。后端导出仍返回 `expected: null`，不持久化人工编辑后的用例。
 - **前端**：`AgentChat.vue` 与简历页共用 `MessageBubble.vue` / `MessageFeedback.vue`：仅对持久化（有消息 id）且非流式的 assistant 消息显示 👍/👎；从历史 `feedback` 初始化，点击即 PUT（点踩展开备注输入），再次点击当前方向 DELETE，切换方向直接覆盖；成功后按消息 id 就地更新状态，失败只显示轻量错误。旧消息无 `feedback` 字段时按 `null` 处理。
 
 ## 9. 运维与部署

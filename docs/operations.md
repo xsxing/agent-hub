@@ -39,12 +39,12 @@ cd deploy && docker compose up -d --no-build gateway
 | `migrate-hub-server` / `migrate-agent-runtime` | 一次性服务：启动前把两个库分别 Alembic 迁移到 head | — |
 | `hub-server` | Hub Server（ASGI/uvicorn）：MCP 服务端（Streamable HTTP/SSE）+ 用户系统 | 不开放 |
 | `tool-bridge` | Tool Bridge：调用 MCP 的一方，进程内复用 MCP 会话 | 不开放 |
-| `agent-runtime` | Agent Runtime：自研 agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
+| `agent-runtime` | Agent Runtime：LangGraph agent 运行时（chat / resume / general / planner / executor / planning） | 不开放 |
 | `sandbox` | 工作区沙箱：按 `(user_id, workspace_id)` 创建/复用隔离容器执行工作区工具；唯一挂载 Docker socket 的服务 | 不开放 |
 | `kb-worker` | 知识库异步入库 worker（同 Agent Runtime 镜像，`python -m agent_runtime.kb_worker`） | 不开放 |
 | `gateway` | 网关：nginx 托管前端静态产物并反向代理 `/api`（含 `/agents` 页面）与 MCP（`/mcp`、`/sse`、`/messages/`） | 8080 |
 
-后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、其余 `/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，`/api/admin/observability/*`、`/api/admin/usage/*`、`/api/admin/quotas/*`、`/api/admin/prompts/*` 与其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露；`/metrics` 只在 agent-runtime 内部端口暴露，gateway 显式返回 404，需要抓取时在 compose 网络内直连 `agent-runtime:8000/metrics`。
+后端只在 compose 网络内通过服务名互访（容器内都是 8000）；`/api/auth/*`、其余 `/api/admin/*` 与 `/api/model-config/options`、`/api/model-config/providers` 由 gateway/nginx 转给 `hub-server`，`/api/admin/observability/*`、`/api/admin/usage/*`、`/api/admin/quotas/*`、`/api/admin/prompts/*`、`/api/admin/feedback/*` 与其余 `/api` 转给 `agent-runtime`。`/api/model-config/current`（含明文 Key）只在内部链路使用，不从浏览器入口暴露；`/metrics` 只在 agent-runtime 内部端口暴露，gateway 显式返回 404，需要抓取时在 compose 网络内直连 `agent-runtime:8000/metrics`。
 
 Hub Server 以 ASGI/uvicorn（`uvicorn hub_server.asgi:app`）运行，同一 8000 端口提供 MCP（`/mcp`、`/sse`、`/messages/`）与 FastAPI `/api`、`/health`。gateway/nginx 对 MCP 路径关闭 `proxy_buffering`/缓存并把读写超时放大到 3600s（SSE 长连接）；MCP 客户端可经 gateway `http://<主机>:8080/mcp` 访问，或本地直连 Hub Server `:8001/mcp`。数据放在命名卷 `db-data` 里，首次初始化时 `deploy/postgres/init/` 下的脚本会建出 `agent_runtime` 库；agent 工作区放在命名卷 `agent-runtime-workspaces`（挂到 agent-runtime 容器 `/data/workspaces`，默认不启用工作区工具）。启用后 sandbox 按 `volume-subpath=<user_id>/workspaces/<workspace_id>` 只把当前工作区目录挂进工作区容器，同工作区的会话共享挂载，其他工作区不可见。
 
@@ -132,7 +132,11 @@ uv run python scripts/cleanup_agent_data.py
 
 ## 管理员配置（/settings、/prompts、/users）
 
-顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「提示词版本」「观测与用量」「用户管理」「记忆」「退出登录」，普通用户看不到管理项，非管理员访问由路由守卫送回 `/agents/chat`。
+顶栏主航只保留对话 / 简历工作台 / 技能 / 知识库；点击右上角头像打开菜单，管理员可见「模型配置」「提示词版本」「观测与用量」「用户管理」「反馈回归用例」「记忆」「退出登录」，普通用户看不到管理项，非管理员访问由路由守卫送回 `/agents/chat`。
+
+### /feedback-regression（管理员）
+
+从点踩反馈整理回归用例：裁剪对话上下文、填写参考答案与确定性规则（完全相等 / 包含 / 正则匹配），本地验证旧回答失败且参考答案通过后导出带 `expected` 的 JSONL。后端导出接口仍返回 `expected: null`，页面只在浏览器端生成并下载经人工确认的用例。
 
 ### /settings（管理员）
 
@@ -209,8 +213,8 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_FILE_REF_TOTAL_BYTES` | Agent Runtime | `131072` | 单条消息引用文件总字节上限 |
 | `AGENT_CHAT_IMAGE_MAX_COUNT` | Agent Runtime | `4` | 单条聊天消息最多携带的图片附件数（1-10）；图片资产仍受 `AGENT_IMAGE_MAX_BYTES` 与资产上传 2MB 上限约束 |
 | `AGENT_SESSION_REF_MAX_SESSIONS` | Agent Runtime | `3` | 单条消息最多引用的其他会话数（≥1）；超出返回 400 `invalid_session_ref` |
-| `AGENT_SESSION_REF_MAX_MESSAGES` | Agent Runtime | `12` | 每个被引用会话最多读取的最近消息条数（≥1） |
-| `AGENT_SESSION_REF_MAX_CHARS` | Agent Runtime | `4000` | 每个被引用会话注入的字符预算（≥1）；超出时从最近消息向前截断 |
+| `AGENT_SESSION_REF_MAX_MESSAGES` | Agent Runtime | `12` | 「引用最近对话」模式下每个被引用会话最多读取的最近消息条数（≥1）；自定义消息选择不受此条数限制，仍受字符预算约束 |
+| `AGENT_SESSION_REF_MAX_CHARS` | Agent Runtime | `4000` | 每个被引用会话注入的字符预算（≥1）；超出时从最近消息向前截断并标记 `truncated` |
 | `AGENT_SESSION_REF_TOTAL_CHARS` | Agent Runtime | `8000` | 单条消息所有会话引用合计字符预算（≥1）；超出时从最近消息向前截断 |
 | `AGENT_TERMINAL_TIMEOUT` | Agent Runtime | `30` | 终端命令超时秒数 |
 | `AGENT_TERMINAL_OUTPUT_LIMIT` | Agent Runtime | `65536` | 终端输出截断字节数 |
