@@ -325,9 +325,7 @@ CI 中可用 `--compare` 作为质量门禁：有新增失败或通过率下降�
 
 映射与使用要点：
 
-- `kind` 固定为 `agent`，`agent` 固定为 `chat`；`input.messages` 是截至触发该回答的
-  user 消息为止的完整对话历史（不含被反馈的 assistant 回答本身），runner 会拼接
-  `chat` 系统提示词后整段发给模型重放。
+- `kind` 固定为 `agent`，`agent` 取自被反馈会话的 `kind` / agent 名（日常会话为 `chat`，简历会话为 `resume`，示例使用 `chat`）；`input.messages` 是截至触发该回答的 user 消息为止的完整对话历史（不含被反馈的 assistant 回答本身），runner 会拼接对应 agent 的系统提示词后整段发给模型重放。
 - 原始导出的 `expected` 为 `null`，因此不启用 judge 时该用例标记 `skipped`（不失败，也不拉低
   通过率）。管理员页面 `/feedback-regression` 可在浏览器中裁剪上下文、填写参考答案并选择
   `equals` / `contains` / `regex` 规则；只有旧回答失败且参考答案通过时才允许导出带 `expected`

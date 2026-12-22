@@ -552,12 +552,13 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | `delta` | `{agent, text}` | 助手文本增量；下发前已做密钥/PII 增量脱敏；正常完成时拼接后等于脱敏后的 `reply`（最终审核 `block` 时 `done.reply` 为拒绝文案，已发增量不回滚） |
 | `reasoning` | `{agent, text}` | 推理模型的思考内容增量；与正文 `delta` 严格分开 |
 | `tool_status` | `{agent, tool, phase: "start"\|"end", ok?}` | 工具执行状态，`end` 帧带 `ok` |
+| `usage` | `{prompt_tokens, completion_tokens, total_tokens, latency_ms, llm_calls, runs, cache_hit_tokens, cache_miss_tokens, cache_write_tokens, cache_hit_rate?, cache_reset_reasons, session_id}` | 每次模型调用结束后推送的会话累计用量快照；仅传输层事件，不写入事件表 |
 | `approval` | `{run_id, session_id, status: "requires_approval", approval}` | 终止帧；用现有审批接口继续 |
 | `done` | `{run_id, session_id, status: "completed", reply, reasoning, stop_reason, suggested_actions?, structured_output?, structured_output_error?, output_safety?, citations?}` | 终止帧（含 `stop_reason=structured_output_invalid` 的结构化输出失败）；`reasoning` 为完整思考内容；结构化字段见「结构化输出校验」，安全/引用字段见「输出安全与引用校验」 |
 | `steering_applied` | `{session_id, run_id, agent, steering_id, content, step}` | 运行中补充要求在该步骤生效（同时落 `agent_events`） |
 | `error` | `{code, message}` | 失败终止帧；已输出的文本不回滚 |
 
-每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning` 与 `tool_status` 不写入事件表；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。
+每 15 秒可能收到 `: ping` 注释心跳。`delta`、`reasoning`、`tool_status` 与 `usage` 不写入事件表；`steering_applied` 同时持久化到 `agent_events`；完整助手消息（含 `reasoning`）仍在结束时持久化一次，与同步端点一致。客户端断开视为取消。非推理模型不返回思考内容，`reasoning` 为空。
 
 ```bash
 curl -N -X POST http://localhost:8080/api/agents/chat/chat/stream \

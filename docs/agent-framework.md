@@ -296,9 +296,12 @@ sessions 1 ─── N messages          （旧历史接口只读这张表）
     │
     ├── 1 ─── N agent_runs          （运行生命周期 / 取消 / 用量）
     │              │
-    │              └── 1 ─── N agent_events   （完整事件流，id 递增）
+    │              ├── 1 ─── N agent_events   （完整事件流，id 递增）
+    │              └── 1 ─── N agent_stearings（运行中补充要求）
     │
     ├── 1 ─── N agent_files         （DB 版 FileStore，按会话隔离）
+    │
+    ├── 1 ─── N kb_answer_watches   （用户对未答问题的关注与依据）
     │
     ├── N ─── N skills              （session_skills：会话级技能绑定）
     │
@@ -785,7 +788,7 @@ Agent Runtime 及所有服务的环境变量统一维护在 [`operations.md`](op
 - 上下文窗口优先取供应商 `/models` 的 `context_window`（兼容 `context_length` 等扩展字段），其次已知模型/供应商预设，最后保守默认值；设置页不再要求手填，只读展示自动值。
 - 会话体验（变更 K）：会话搜索 `GET /api/sessions/search`、导出 `GET /api/agents/<name>/chat/<sid>/export?format=md|json`、只读分享链接 CRUD 与公开 `GET /api/shared/sessions/<token>`；引用来源在消息/`checkpoint`/导出/公开分享中统一暴露为 `citations`，前端支持 `[n]` 标记跳转到来源锚点。详见 [`api-reference.md`](api-reference.md#会话搜索导出与只读分享变更-k) 与 §3.15。
 
-### 3.13 异步与主动执行（定时任务、Webhook、批量运行）
+### 异步与主动执行（定时任务、Webhook、批量运行）
 
 - **数据模型**：`scheduled_tasks`（用户、agent、可选工作区、名称、message、5 字段 UTC cron、enabled、加密 access/refresh 令牌、`next_run_at`/`last_run_at`/`last_status`/`last_error`）、`scheduled_task_runs`（queued/running/completed/error/cancelled、run_id、result、error）、`webhooks`（密钥哈希+前缀、加密 access/refresh 令牌、enabled、`revoked_at`）、`webhook_deliveries`（queued/running/completed/error/cancelled、run_id、error、触发 payload）、`batch_jobs` / `batch_items`（批次状态/计数与逐条 run 结果；`batch_jobs` 同样保存加密 access/refresh 令牌）。迁移 revision：`f8a9b0c1d2e3`（基于 `d9e0f1a2b3c4`），refresh token 列由 `b5c6d7e8f9a0` 添加。
 - **cron**：`agent_runtime/cron.py` 自带无依赖的 5 字段解析器（`*`、`*/n`、`a-b`、列表、英文月份/星期缩写；星期 0/7=周日；日与周同时受限取并集），`next_after` 按 UTC 逐分钟推进到下一个匹配点，覆盖月末/年末/闰年（含 2100 非闰年跳转）；语法错误或不可达表达式返回 400 `invalid_cron`。
