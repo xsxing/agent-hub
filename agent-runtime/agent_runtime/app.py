@@ -112,6 +112,10 @@ from .framework.models import (
     CheckpointCreatedEvent,
     ContextCompressedEvent,
     MemoryUpdatedEvent,
+    SteeringAppliedEvent,
+    SteeringSubmittedEvent,
+    SteeringUnappliedEvent,
+    SteeringWithdrawnEvent,
     ToolBinding,
     Usage,
     is_read_only_tool,
@@ -143,12 +147,15 @@ from .knowledge.embeddings import (
 from .knowledge.embeddings import (
     close_provider_cache as close_embedding_cache,
 )
+from .knowledge.followups import watch_payload
+from .knowledge.models import KbAnswerWatch, KnowledgeBase, SessionKnowledgeBase
 from .knowledge.prompt import apply_knowledge
 from .knowledge.rerank import close_provider_cache as close_rerank_cache
 from .knowledge.service import (
     KnowledgeError,
     get_bound_kbs,
     kb_payload,
+    require_read,
     resolve_kb_ids,
     set_session_kbs,
 )
@@ -198,6 +205,7 @@ from .session_refs import (
     SessionReferenceError,
     render_session_references,
     resolve_session_references,
+    serialize_session_references,
 )
 from .session_search import SessionSearchError, search_sessions
 from .session_share_links import (
@@ -220,6 +228,7 @@ from .skills.service import (
     set_session_skills,
     skill_payload,
 )
+from .steering import SteeringStateError, SteeringStore, steering_payload
 from .suggest_actions import suggest_actions
 from .topic_suggestions import generate_topic_suggestions
 from .web_search.prompt import apply_web_search
@@ -436,6 +445,13 @@ def _extension_event(payload: dict[str, Any]) -> Any | None:
             **base,
             count=int(payload.get("count") or 0),
             memory_ids=list(payload.get("memory_ids") or []),
+        )
+    if kind == "steering_applied":
+        return SteeringAppliedEvent(
+            **base,
+            steering_id=payload.get("steering_id"),
+            content=str(payload.get("content") or ""),
+            step=int(payload.get("step") or 1),
         )
     return None
 
@@ -826,6 +842,8 @@ class ChatBody(BaseModel):
     file_refs: list[str] | None = None
     # 同一工作区其他会话的引用：内容仅注入本轮模型上下文，快照随用户消息落库
     session_refs: list[str] | None = None
+    # 自定义消息选择：{session_id: [message_id]}；未提供该会话键时引用最近对话
+    session_ref_messages: dict[str, list[int]] | None = None
     # 会话级联网搜索开关；新会话用它初始化，已有会话显式提供则更新
     web_search: bool | None = None
     # 会话级搜索源覆盖：None = 跟随全局 auto；deepseek / tavily = 强制该 provider
@@ -844,6 +862,44 @@ class ChatBody(BaseModel):
         if not value.strip():
             raise ValueError("message 必须是非空字符串")
         return value
+
+
+class SessionRefPreviewBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_id: str | None = None
+    workspace_id: str | None = None
+    session_refs: list[str] = []
+    session_ref_messages: dict[str, list[int]] | None = None
+
+
+class AnswerWatchBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    question: str
+    kb_id: str
+
+    @field_validator("question", "kb_id")
+    @classmethod
+    def _required_text(cls, value: str) -> str:
+        trimmed = (value or "").strip()
+        if not trimmed:
+            raise ValueError("不能为空字符串")
+        return trimmed
+
+
+class SteeringBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    content: str
+
+    @field_validator("content")
+    @classmethod
+    def _required_content(cls, value: str) -> str:
+        trimmed = (value or "").strip()
+        if not trimmed:
+            raise ValueError("补充要求不能为空")
+        return trimmed
 
 
 class WorkspaceNameBody(BaseModel):
@@ -2236,6 +2292,26 @@ def create_app(
                 metrics[key] = value
         await run_store.finish(run_id, result.stop_reason, metrics)
 
+    async def _mark_unapplied_steerings(*, run_id: str, session_id: str, agent_name: str) -> None:
+        try:
+            async with app.state.sessionmaker() as steering_session:
+                rows = await SteeringStore(steering_session).mark_unapplied(run_id=run_id)
+                if not rows:
+                    return
+                event_store = EventStore(steering_session)
+                for row in rows:
+                    await event_store.append(
+                        SteeringUnappliedEvent(
+                            session_id=session_id,
+                            run_id=run_id,
+                            agent=agent_name,
+                            steering_id=row.id,
+                            content=row.content,
+                        )
+                    )
+        except Exception:  # noqa: BLE001 - 收尾失败不影响运行结果
+            logger.exception("标记未应用补充要求失败 run_id=%s", run_id)
+
     def _result_metadata_fields(result: Any) -> dict[str, Any]:
         """把输出安全/引用校验元数据放进同步响应与 SSE done 载荷。"""
         diagnostics = getattr(result, "diagnostics", None) or {}
@@ -2571,6 +2647,7 @@ def create_app(
                     settings.session_ref_max_chars,
                     settings.session_ref_total_chars,
                     allow_workspace_sessions=True,
+                    selected_messages=body.session_ref_messages,
                 )
             except SessionReferenceError as exc:
                 _http_error(400, "invalid_session_ref", str(exc))
@@ -2578,9 +2655,7 @@ def create_app(
                 model_message, {ref.session_id for ref in session_references}
             )
         session_ref_snapshot = (
-            [{"session_id": ref.session_id, "title": ref.title} for ref in session_references]
-            if session_references
-            else None
+            serialize_session_references(session_references) if session_references else None
         )
 
         if body.file_refs:
@@ -2718,6 +2793,7 @@ def create_app(
                 "context_influenced": bool(body.file_refs or body.session_refs),
                 "phase": "loop",
                 "loop_iterations": 0,
+                "step_count": 0,
                 "pending_tool_calls": [],
                 "metrics": {},
                 "diagnostics": {},
@@ -2766,6 +2842,15 @@ def create_app(
                 return
             async with app.state.sessionmaker() as ext_session:
                 await EventStore(ext_session).append(converted)
+            if event_forward is not None and getattr(converted, "kind", "").startswith("steering_"):
+                await event_forward(converted)
+
+        async def steering_hook(step: int) -> list[dict[str, Any]]:
+            async with app.state.sessionmaker() as steering_session:
+                rows = await SteeringStore(steering_session).consume_pending(
+                    run_id=run_id, step=step
+                )
+                return [{"id": row.id, "content": row.content} for row in rows]
 
         async def cancel_check() -> bool:
             return await RunStore(session).is_cancelled(run_id)
@@ -2804,6 +2889,7 @@ def create_app(
                     "langgraph_thread_id": thread_id,
                     "prepare_context_hook": prepare_hook,
                     "event_extension_sink": extension_sink,
+                    "steering_hook": steering_hook,
                     "context_influenced": bool(body.file_refs or body.session_refs),
                 },
             )
@@ -2919,6 +3005,9 @@ def create_app(
             )
             with suppress(Exception):
                 await run_store.finish(run_id, "cancelled")
+            await _mark_unapplied_steerings(
+                run_id=run_id, session_id=session_id, agent_name=agent.name
+            )
             raise
         except Exception:
             # 事件已尽量落库；运行记录必须离开 running，避免会话永久 409
@@ -2936,6 +3025,9 @@ def create_app(
                 await run_store.finish(run_id, "error")
             except Exception:  # noqa: BLE001 - 保留原始异常
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
+            await _mark_unapplied_steerings(
+                run_id=run_id, session_id=session_id, agent_name=agent.name
+            )
             raise
 
         if prompt_diagnostics:
@@ -2949,6 +3041,7 @@ def create_app(
             result=result,
             config=config,
         )
+        await _mark_unapplied_steerings(run_id=run_id, session_id=session_id, agent_name=agent.name)
         _record_output_safety_metrics(agent.name, result)
         await _record_output_safety_audit(
             user_id=user["id"],
@@ -3163,6 +3256,13 @@ def create_app(
             async with app.state.sessionmaker() as ext_session:
                 await EventStore(ext_session).append(converted)
 
+        async def steering_hook(step: int) -> list[dict[str, Any]]:
+            async with app.state.sessionmaker() as steering_session:
+                rows = await SteeringStore(steering_session).consume_pending(
+                    run_id=run_id, step=step
+                )
+                return [{"id": row.id, "content": row.content} for row in rows]
+
         async def cancel_check() -> bool:
             return await RunStore(session).is_cancelled(run_id)
 
@@ -3221,6 +3321,7 @@ def create_app(
                     "langgraph_thread_id": thread_id,
                     "prepare_context_hook": prepare_hook,
                     "event_extension_sink": extension_sink,
+                    "steering_hook": steering_hook,
                 },
             )
             if quota_guard is not None:
@@ -3328,6 +3429,9 @@ def create_app(
                 )
             with suppress(Exception):
                 await run_store.finish(run_id, "cancelled")
+            await _mark_unapplied_steerings(
+                run_id=run_id, session_id=session_id, agent_name=agent.name
+            )
             raise
         except Exception:
             if config is not None:
@@ -3346,6 +3450,9 @@ def create_app(
                 await run_store.finish(run_id, "error")
             except Exception:  # noqa: BLE001 - 保留原始异常
                 logger.exception("标记运行失败时出错 run_id=%s", run_id)
+            await _mark_unapplied_steerings(
+                run_id=run_id, session_id=session_id, agent_name=agent.name
+            )
             raise
 
         if prompt_diagnostics:
@@ -3359,6 +3466,7 @@ def create_app(
             result=result,
             config=config,
         )
+        await _mark_unapplied_steerings(run_id=run_id, session_id=session_id, agent_name=agent.name)
         assert config is not None
         _record_output_safety_metrics(agent.name, result)
         await _record_output_safety_audit(
@@ -4787,6 +4895,8 @@ def create_app(
                         },
                     )
                 )
+            elif isinstance(kind, str) and kind.startswith("steering_"):
+                await queue.put((kind, event.model_dump(mode="json")))
 
         async def runner() -> None:
             try:
@@ -4913,6 +5023,55 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ):
         return await _run_agent_turn(agent_name, body, request.state.token, user, session)
+
+    @app.post("/api/agents/{agent_name}/chat/session-refs/preview")
+    async def agent_session_refs_preview(
+        agent_name: str,
+        body: SessionRefPreviewBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        """引用预览：复用发送前解析/裁剪逻辑，不创建运行、不写消息。"""
+        agent = get_agent(agent_name)
+        if agent is None:
+            _http_error(404, "not_found", "agent 不存在")
+        if not body.session_refs:
+            return {"references": []}
+        if body.session_id:
+            owned = await _owned_session(
+                session, body.session_id, agent.name, user, min_role=ROLE_EDITOR
+            )
+            if owned is None:
+                _http_error(404, "not_found", "会话不存在")
+            workspace_id = owned["workspace_id"]
+            current_session_id = body.session_id
+        else:
+            if body.workspace_id:
+                access = await require_workspace_access(
+                    session, body.workspace_id, user["id"], min_role=ROLE_EDITOR
+                )
+                workspace_id = access.workspace.id
+            else:
+                default = await ensure_default_workspace(user["id"], session)
+                workspace_id = default.id
+            current_session_id = ""
+        try:
+            references = await resolve_session_references(
+                session,
+                workspace_id,
+                current_session_id,
+                body.session_refs,
+                user["id"],
+                settings.session_ref_max_sessions,
+                settings.session_ref_max_messages,
+                settings.session_ref_max_chars,
+                settings.session_ref_total_chars,
+                allow_workspace_sessions=True,
+                selected_messages=body.session_ref_messages,
+            )
+        except SessionReferenceError as exc:
+            _http_error(400, "invalid_session_ref", str(exc))
+        return {"references": serialize_session_references(references)}
 
     @app.post("/api/agents/{agent_name}/chat/stream")
     async def agent_chat_stream(
@@ -5206,6 +5365,214 @@ def create_app(
         await _feedback_message(session, agent_name, session_id, message_id, user)
         await delete_feedback(session, user_id=user["id"], message_id=message_id)
         return {"deleted": True}
+
+    @app.get("/api/agents/{agent_name}/chat/{session_id}/answer-watches")
+    async def agent_answer_watches_list(
+        agent_name: str,
+        session_id: str,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
+            _http_error(404, "not_found", "会话不存在")
+        rows = (
+            await session.execute(
+                select(KbAnswerWatch, KnowledgeBase.name)
+                .outerjoin(KnowledgeBase, KnowledgeBase.id == KbAnswerWatch.kb_id)
+                .where(
+                    KbAnswerWatch.user_id == user["id"],
+                    KbAnswerWatch.session_id == session_id,
+                )
+                .order_by(KbAnswerWatch.id.asc())
+            )
+        ).all()
+        return [watch_payload(watch, kb_name=kb_name) for watch, kb_name in rows]
+
+    async def _answer_watch_context(
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        user: dict,
+        session: AsyncSession,
+        *,
+        min_role: str = ROLE_EDITOR,
+    ) -> Message:
+        agent = get_agent(agent_name)
+        if (
+            agent is None
+            or await _owned_session(session, session_id, agent.name, user, min_role=min_role)
+            is None
+        ):
+            _http_error(404, "not_found", "会话不存在")
+        row = await session.get(Message, message_id)
+        if row is None or row.session_id != session_id or row.role != "assistant":
+            _http_error(404, "not_found", "消息不存在")
+        return row
+
+    @app.put("/api/agents/{agent_name}/chat/{session_id}/messages/{message_id}/answer-watches")
+    async def agent_answer_watch_put(
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        body: AnswerWatchBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        await _answer_watch_context(agent_name, session_id, message_id, user, session)
+        if len(body.question) > 1000:
+            _http_error(400, "invalid_request", "问题不能超过 1000 字符")
+        kb = await require_read(session, body.kb_id, user)
+        binding = await session.scalar(
+            select(SessionKnowledgeBase.kb_id).where(
+                SessionKnowledgeBase.session_id == session_id,
+                SessionKnowledgeBase.kb_id == kb.id,
+            )
+        )
+        if binding is None:
+            _http_error(400, "kb_not_bound", "请选择当前会话已绑定的知识库")
+        watch = await session.scalar(
+            select(KbAnswerWatch).where(
+                KbAnswerWatch.user_id == user["id"],
+                KbAnswerWatch.message_id == message_id,
+            )
+        )
+        now = dt.datetime.now(dt.UTC)
+        if watch is None:
+            watch = KbAnswerWatch(
+                user_id=user["id"],
+                kb_id=kb.id,
+                session_id=session_id,
+                message_id=message_id,
+                question=body.question,
+                status="pending",
+                checked_document_ids=[],
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(watch)
+        else:
+            watch.kb_id = kb.id
+            watch.session_id = session_id
+            watch.question = body.question
+            watch.status = "pending"
+            watch.evidence = None
+            watch.notified_at = None
+            watch.updated_at = now
+        await session.commit()
+        await session.refresh(watch)
+        return watch_payload(watch, kb_name=kb.name)
+
+    @app.delete("/api/agents/{agent_name}/chat/{session_id}/messages/{message_id}/answer-watches")
+    async def agent_answer_watch_delete(
+        agent_name: str,
+        session_id: str,
+        message_id: int,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        await _answer_watch_context(agent_name, session_id, message_id, user, session)
+        watch = await session.scalar(
+            select(KbAnswerWatch).where(
+                KbAnswerWatch.user_id == user["id"],
+                KbAnswerWatch.message_id == message_id,
+            )
+        )
+        if watch is not None and watch.status == "pending":
+            watch.status = "cancelled"
+            watch.updated_at = dt.datetime.now(dt.UTC)
+            await session.commit()
+        return {"cancelled": True}
+
+    @app.get("/api/agents/{agent_name}/chat/{session_id}/steerings")
+    async def agent_steerings_list(
+        agent_name: str,
+        session_id: str,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if agent is None or await _owned_session(session, session_id, agent.name, user) is None:
+            _http_error(404, "not_found", "会话不存在")
+        rows = await SteeringStore(session).list_for_session(session_id)
+        return [steering_payload(row) for row in rows]
+
+    @app.post("/api/agents/{agent_name}/chat/{session_id}/runs/{run_id}/steering")
+    async def agent_steering_submit(
+        agent_name: str,
+        session_id: str,
+        run_id: str,
+        body: SteeringBody,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if (
+            agent is None
+            or await _owned_session(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
+            _http_error(404, "not_found", "会话不存在")
+        if agent.name == "planning":
+            _http_error(400, "steering_not_supported", "首版仅支持单 Agent 运行中的补充要求")
+        if len(body.content) > 2000:
+            _http_error(400, "invalid_request", "补充要求不能超过 2000 字符")
+        try:
+            row = await SteeringStore(session).submit(
+                run_id=run_id,
+                session_id=session_id,
+                agent=agent.name,
+                content=body.content,
+            )
+        except LookupError:
+            _http_error(404, "not_found", "运行不存在")
+        except SteeringStateError as exc:
+            _http_error(409, "run_not_running", str(exc))
+        await EventStore(session).append(
+            SteeringSubmittedEvent(
+                session_id=session_id,
+                run_id=run_id,
+                agent=agent.name,
+                steering_id=row.id,
+                content=row.content,
+            )
+        )
+        return steering_payload(row)
+
+    @app.delete("/api/agents/{agent_name}/chat/{session_id}/runs/{run_id}/steering/{steering_id}")
+    async def agent_steering_withdraw(
+        agent_name: str,
+        session_id: str,
+        run_id: str,
+        steering_id: int,
+        user: dict = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ):
+        agent = get_agent(agent_name)
+        if (
+            agent is None
+            or await _owned_session(session, session_id, agent.name, user, min_role=ROLE_EDITOR)
+            is None
+        ):
+            _http_error(404, "not_found", "会话不存在")
+        try:
+            row = await SteeringStore(session).withdraw(
+                session_id=session_id, run_id=run_id, steering_id=steering_id
+            )
+        except LookupError:
+            _http_error(404, "not_found", "补充要求不存在")
+        except SteeringStateError as exc:
+            _http_error(409, "steering_not_pending", str(exc))
+        await EventStore(session).append(
+            SteeringWithdrawnEvent(
+                session_id=session_id,
+                run_id=run_id,
+                agent=agent.name,
+                steering_id=row.id,
+                content=row.content,
+            )
+        )
+        return steering_payload(row)
 
     @app.post("/api/agents/{agent_name}/chat/{session_id}/cancel")
     async def agent_cancel(

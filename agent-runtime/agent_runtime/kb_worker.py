@@ -18,6 +18,7 @@ from .app import create_app
 from .extensions import ensure_database_ready
 from .framework.config import Settings
 from .knowledge.embeddings import get_provider
+from .knowledge.followups import check_watches_for_document
 from .knowledge.ingestion import process_document
 from .knowledge.jobs import claim_job, recover_stale_jobs
 from .knowledge.models import KbChunk, KbDocument, KbJob
@@ -65,6 +66,15 @@ async def process_claimed_job(app, session: AsyncSession, job: KbJob, settings: 
         await session.refresh(job)
         return bool(job.cancel_requested)
 
+    async def on_ready(ready_doc) -> None:
+        await check_watches_for_document(
+            session,
+            ready_doc,
+            settings,
+            provider=provider,
+            app_config=app.config,
+        )
+
     try:
         result = await process_document(
             session,
@@ -73,6 +83,7 @@ async def process_claimed_job(app, session: AsyncSession, job: KbJob, settings: 
             provider,
             on_progress=on_progress,
             cancel_check=cancel_check,
+            on_ready=on_ready,
         )
         job = await session.get(KbJob, job_id) or job
         job.finished_at = _now()

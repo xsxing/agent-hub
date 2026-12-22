@@ -41,7 +41,7 @@ import { normalizeCitations } from "../citations";
  *   一次 run 以 completed 结束后调用（发送与审批两条路径都调用）；回调错误被吞掉，
  *   不影响本次运行结果。
  */
-export function useConversation({ agent, send, stream, fetchMessages, onRunCompleted }) {
+export function useConversation({ agent, send, stream, fetchMessages, onRunCompleted, onSteeringEvent }) {
   const messages = ref([]); // [{role, content, created_at?}]
   const sessionId = ref("");
   const loading = ref(false); // 恢复历史中
@@ -53,6 +53,9 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
 
   // 待审批项：null 或 {id, tool, arguments_summary, expires_at}
   const pendingApproval = ref(null);
+
+  // 当前（或最近一次）运行 id：用于运行中补充要求
+  const runId = ref("");
 
   // 流式运行中正在执行的工具：null 或 {tool, agent}（tool_status start 设置、end 清除）
   const activeTool = ref(null);
@@ -119,6 +122,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     errorMessage.value = "";
     suggestedActions.value = [];
     activeTool.value = null;
+    runId.value = "";
     clearSideState();
   }
 
@@ -152,7 +156,24 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       const title = typeof item.title === "string" ? item.title : "";
       if (!id || !title || seen.has(id)) continue;
       seen.add(id);
-      refs.push({ session_id: id, title });
+      const entry = { session_id: id, title };
+      if (Array.isArray(item.messages)) {
+        entry.messages = item.messages
+          .filter((message) => message && typeof message === "object")
+          .map((message) => ({
+            id: message.id ?? null,
+            role: message.role === "assistant" ? "assistant" : "user",
+            content: typeof message.content === "string" ? message.content : "",
+          }));
+      }
+      if (typeof item.chars === "number" && Number.isFinite(item.chars)) {
+        entry.chars = item.chars;
+      }
+      if (typeof item.tokens === "number" && Number.isFinite(item.tokens)) {
+        entry.tokens = item.tokens;
+      }
+      if (item.truncated === true) entry.truncated = true;
+      refs.push(entry);
     }
     return refs;
   }
@@ -347,6 +368,9 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     }
     if (typeof data.session_id === "string" && data.session_id) {
       sessionId.value = data.session_id;
+    }
+    if (typeof data.run_id === "string" && data.run_id) {
+      runId.value = data.run_id;
     }
     const status = data.status;
     if (status === "requires_approval") {
@@ -544,6 +568,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
       if (gen !== generation || sid !== sessionId.value) return;
       const pending = normalizeApprovals(data);
       pendingApproval.value = pending.length ? pending[0] : null;
+      if (pending.length && pending[0].run_id) runId.value = String(pending[0].run_id);
     } catch (error) {
       if (gen !== generation || sid !== sessionId.value) return;
       if (!silent) {
@@ -669,6 +694,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     activeTool.value = null;
     messages.value = [];
     sessionId.value = sid;
+    runId.value = "";
     clearSideState();
     try {
       const history = await fetchMessages(sid);
@@ -786,6 +812,17 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
             // 首个 token 前拿到会话 id：新会话也能立即调用取消接口。
             if (typeof data.session_id === "string" && data.session_id) {
               sessionId.value = data.session_id;
+            }
+            if (typeof data.run_id === "string" && data.run_id) {
+              runId.value = data.run_id;
+            }
+            break;
+          case "steering_submitted":
+          case "steering_applied":
+          case "steering_withdrawn":
+          case "steering_unapplied":
+            if (typeof onSteeringEvent === "function") {
+              onSteeringEvent(event.event, data);
             }
             break;
           case "usage": {
@@ -1190,6 +1227,7 @@ export function useConversation({ agent, send, stream, fetchMessages, onRunCompl
     suggestedActions,
     errorMessage,
     pendingApproval,
+    runId,
     activeTool,
     checkpoints,
     checkpointsLoading,

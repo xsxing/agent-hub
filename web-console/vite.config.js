@@ -35,6 +35,10 @@ export default defineConfig({
         target: "http://127.0.0.1:8003",
         changeOrigin: true,
       },
+      "/api/admin/feedback": {
+        target: "http://127.0.0.1:8003",
+        changeOrigin: true,
+      },
       "/api/admin": {
         target: "http://127.0.0.1:8001",
         changeOrigin: true,

@@ -2,6 +2,7 @@
 // 通用 agent 对话面板：会话通过 ?workspace=&session= 恢复。
 // 由 AgentView 以 :key="agent" 渲染，切换 agent 时整体重建，避免串会话。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import MessageBubble from "./MessageBubble.vue";
 import ChatControlsBar from "./ChatControlsBar.vue";
 import ApprovalCard from "./ApprovalCard.vue";
@@ -13,15 +14,19 @@ import SkillCommandMenu from "./SkillCommandMenu.vue";
 import FileReferencePicker from "./FileReferencePicker.vue";
 import SuggestedActions from "./SuggestedActions.vue";
 import FilePreviewDrawer from "./FilePreviewDrawer.vue";
+import SessionRefPreview from "./SessionRefPreview.vue";
+import QuoteTargetDialog from "./QuoteTargetDialog.vue";
 import ComposerAttachments from "./ComposerAttachments.vue";
 import ComposerImages from "./ComposerImages.vue";
 import { useConversation } from "../composables/useConversation";
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
 import { usePasteAttachment } from "../composables/usePasteAttachment";
+import { useStickyScroll } from "../composables/useStickyScroll";
 import { useImageAttachments } from "../composables/useImageAttachments";
 import { extractSessionRefs, pastedSessionId } from "../fileMention";
-import { useWorkspaceShell } from "../composables/useWorkspaceShell";
+import { useWorkspaceShell, sessionRoute } from "../composables/useWorkspaceShell";
+import { useSessionRefPreview } from "../composables/useSessionRefPreview";
 import {
   matchApprovalCheckpoint,
   parseApprovalMessage,
@@ -36,9 +41,13 @@ import {
   getAgentMessages,
   getAgentResources,
   updateAgentResources,
+  listSteerings,
+  submitSteering as submitSteeringApi,
+  withdrawSteering as withdrawSteeringApi,
 } from "../api/agent";
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
+import { listAnswerWatches } from "../api/answerWatches";
 import { useWorkspaceStore } from "../stores/workspace";
 
 const props = defineProps({
@@ -57,6 +66,10 @@ const pendingFileRefs = ref([]);
 const pasteDraftSessionId = ref("");
 // 仅用于界面/落库展示的原始输入（含 `/skill-name`）；请求正文仍是剥离后的消息。
 const pendingDisplayMessage = ref("");
+const sessionRefSelections = ref({});
+const quoteDialog = ref({ open: false, sessionId: "", messageId: null });
+const route = useRoute();
+const router = useRouter();
 const listEl = ref(null);
 
 // `@` 文件引用：输入识别、选择回填与发送前提取
@@ -108,7 +121,21 @@ const { menuOpen, filteredSkills, selectSkill, consume, needsTextHint } =
     },
   });
 
+function selectedSessionRefMessages(ids) {
+  const selected = {};
+  const map = sessionRefSelections.value || {};
+  for (const id of ids) {
+    const messageIds = map[id];
+    if (Array.isArray(messageIds) && messageIds.length) {
+      selected[id] = [...messageIds];
+    }
+  }
+  return selected;
+}
+
 function buildMessageExtra(sid) {
+  const sessionRefIds = extractSessionRefs(pendingDisplayMessage.value);
+  const sessionRefMessages = selectedSessionRefMessages(sessionRefIds);
   return {
     skill_ids: selectedSkillIds.value,
     image_attachments: buildImageRequest(),
@@ -127,7 +154,10 @@ function buildMessageExtra(sid) {
     // 新会话的附件草稿 id：后端用它创建会话，避免预创建空会话。
     draft_session_id: sid ? undefined : pasteDraftSessionId.value,
     // 本轮消息中 `@session:<id>` 提取出的会话引用。
-    session_refs: extractSessionRefs(pendingDisplayMessage.value),
+    session_refs: sessionRefIds,
+    session_ref_messages: Object.keys(sessionRefMessages).length
+      ? sessionRefMessages
+      : undefined,
     // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
     display_message: pendingDisplayMessage.value,
   };
@@ -138,6 +168,80 @@ function sessionRefsFromDisplay(text) {
   return extractSessionRefs(text).map((id) => {
     const found = workspaceStore.sessions.find((item) => item.sessionId === id);
     return { session_id: id, title: (found && found.title) || "会话" };
+  });
+}
+
+/** 引用选择器选中会话：记录「最近对话 / 自定义消息」选择并插入 @session 标记。 */
+function onSelectSession(payload) {
+  const session = payload && payload.session ? payload.session : payload;
+  const messageIds =
+    payload && Array.isArray(payload.messageIds) ? payload.messageIds : null;
+  const id =
+    session && (session.sessionId || session.session_id || session.id);
+  if (id) {
+    const next = { ...(sessionRefSelections.value || {}) };
+    if (messageIds && messageIds.length) next[id] = [...messageIds];
+    else delete next[id];
+    sessionRefSelections.value = next;
+  }
+  selectSession(session);
+}
+
+function sessionTitleFor(id) {
+  const found = workspaceStore.sessions.find((item) => item.sessionId === id);
+  if (found && found.title) return found.title;
+  if (props.sessionTitle && id === sessionId.value) return props.sessionTitle;
+  return "会话";
+}
+
+function applyQuoteToComposer(originSessionId, messageId) {
+  const numericId = Number(messageId);
+  if (!originSessionId || !Number.isInteger(numericId)) return;
+  sessionRefSelections.value = {
+    ...(sessionRefSelections.value || {}),
+    [originSessionId]: [numericId],
+  };
+  draft.value = `@session:${originSessionId} `;
+  nextTick(() => {
+    if (draftInput.value && typeof draftInput.value.focus === "function") {
+      draftInput.value.focus();
+    }
+  });
+}
+
+function onQuoteMessage(payload) {
+  const action = payload && payload.action;
+  const originSid = (payload && payload.sessionId) || sessionId.value;
+  const messageId = payload && payload.messageId;
+  if (!originSid || messageId == null) return;
+  if (action === "new") {
+    newSession();
+    applyQuoteToComposer(originSid, messageId);
+    return;
+  }
+  quoteDialog.value = { open: true, sessionId: originSid, messageId };
+}
+
+function closeQuoteDialog() {
+  quoteDialog.value = { open: false, sessionId: "", messageId: null };
+}
+
+function selectQuoteTarget(target) {
+  if (!target || !target.sessionId) return;
+  const origin = quoteDialog.value.sessionId;
+  const messageId = quoteDialog.value.messageId;
+  const targetAgent = target.agent || props.agent;
+  const targetWorkspace =
+    target.workspaceId || workspaceStore.selectedWorkspaceId;
+  const routeTarget = sessionRoute(targetAgent, targetWorkspace, target.sessionId);
+  closeQuoteDialog();
+  router.push({
+    path: routeTarget.path,
+    query: {
+      ...routeTarget.query,
+      quote_session: origin,
+      quote_message: String(messageId),
+    },
   });
 }
 
@@ -155,6 +259,7 @@ const conversation = useConversation({
       options
     ),
   fetchMessages: (sid) => getAgentMessages(props.agent, sid),
+  onSteeringEvent: (kind, data) => handleSteeringEvent(kind, data),
 });
 
 const {
@@ -167,6 +272,7 @@ const {
   errorMessage,
   suggestedActions,
   pendingApproval,
+  runId,
   activeTool,
   checkpoints,
   restoringCheckpointId,
@@ -181,6 +287,235 @@ const {
   loadCheckpoints,
   restoreCheckpoint,
 } = conversation;
+
+const {
+  references: refPreviewReferences,
+  loading: refPreviewLoading,
+  error: refPreviewError,
+} = useSessionRefPreview({
+  agent: computed(() => props.agent),
+  draft,
+  sessionId,
+  workspaceId: computed(() => workspaceStore.selectedWorkspaceId),
+  selections: sessionRefSelections,
+});
+
+const answerWatches = ref([]);
+const boundKnowledgeBases = computed(() =>
+  knowledgeBases.value.filter((kb) => selectedKbIds.value.includes(kb.id))
+);
+const watchesByMessage = computed(() => {
+  const map = {};
+  for (const watch of answerWatches.value) {
+    if (watch && watch.message_id != null) map[watch.message_id] = watch;
+  }
+  return map;
+});
+
+async function loadAnswerWatches(sid = sessionId.value) {
+  if (!sid) {
+    answerWatches.value = [];
+    return;
+  }
+  try {
+    const data = await listAnswerWatches(props.agent, sid);
+    if (sid !== sessionId.value) return;
+    answerWatches.value = Array.isArray(data) ? data : [];
+  } catch {
+    // 关注状态加载失败不阻塞对话
+  }
+}
+
+function onAnswerWatchUpdated(messageId, watch) {
+  const next = answerWatches.value.filter(
+    (item) => item && item.message_id !== messageId
+  );
+  if (watch) next.push({ ...watch, message_id: messageId });
+  answerWatches.value = next;
+}
+
+async function onAnswerWatchReanswer(payload) {
+  const question = payload && payload.question;
+  if (!question || busy.value) return;
+  const evidence = payload && payload.evidence;
+  const modelMessage =
+    evidence && evidence.quote
+      ? `${question}\n\n（根据新资料《${evidence.filename || "文档"}》${
+          evidence.heading_path ? " › " + evidence.heading_path : ""
+        }：${evidence.quote}，请重新回答）`
+      : question;
+  await sendUserMessage(modelMessage, {
+    displayText: modelMessage,
+    skills: selectedSkills.value,
+    sessionRefs: [],
+  });
+  loadAnswerWatches();
+  refreshSessions();
+}
+
+function previousUserQuestion(index) {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const item = messages.value[cursor];
+    if (item && item.role === "user") return item.content || "";
+  }
+  return "";
+}
+
+// —— 运行中补充要求（mid-run steering）——
+const steerings = ref([]);
+const steeringSubmitting = ref(false);
+const steeringWithdrawingId = ref(null);
+const steeringError = ref("");
+
+const canSteer = computed(
+  () =>
+    Boolean(runId.value) &&
+    (sending.value || Boolean(pendingApproval.value)) &&
+    !deciding.value
+);
+
+const pendingSteerings = computed(() =>
+  steerings.value.filter(
+    (item) => item && item.status === "pending" && item.run_id === runId.value
+  )
+);
+
+const timelineSteerings = computed(() =>
+  steerings.value.filter(
+    (item) => item && (item.status === "applied" || item.status === "unapplied")
+  )
+);
+
+function upsertSteering(row) {
+  if (!row || row.id == null) return;
+  const next = steerings.value.filter((item) => item && item.id !== row.id);
+  next.push(row);
+  next.sort((a, b) => Number(a.id) - Number(b.id));
+  steerings.value = next;
+}
+
+async function loadSteerings(sid = sessionId.value) {
+  if (!sid) {
+    steerings.value = [];
+    return;
+  }
+  try {
+    const data = await listSteerings(props.agent, sid);
+    if (sid !== sessionId.value) return;
+    steerings.value = Array.isArray(data) ? data : [];
+  } catch {
+    // 补充要求记录加载失败不阻塞对话
+  }
+}
+
+function handleSteeringEvent(kind, data) {
+  if (!data || typeof data !== "object") return;
+  const id = data.steering_id;
+  if (id == null) return;
+  const existing = steerings.value.find((item) => item && item.id === id);
+  if (kind === "steering_applied") {
+    upsertSteering({
+      ...(existing || {}),
+      id,
+      content: data.content || (existing && existing.content) || "",
+      run_id: data.run_id || (existing && existing.run_id) || runId.value,
+      status: "applied",
+      applied_step: data.step ?? (existing && existing.applied_step) ?? null,
+    });
+  } else if (kind === "steering_withdrawn") {
+    upsertSteering({
+      ...(existing || {}),
+      id,
+      content: data.content || (existing && existing.content) || "",
+      run_id: data.run_id || (existing && existing.run_id) || runId.value,
+      status: "withdrawn",
+    });
+  } else if (kind === "steering_unapplied") {
+    upsertSteering({
+      ...(existing || {}),
+      id,
+      content: data.content || (existing && existing.content) || "",
+      run_id: data.run_id || (existing && existing.run_id) || runId.value,
+      status: "unapplied",
+    });
+  } else if (kind === "steering_submitted") {
+    if (!existing) {
+      upsertSteering({
+        id,
+        content: data.content || "",
+        run_id: data.run_id || runId.value,
+        status: "pending",
+      });
+    }
+  }
+}
+
+async function submitSteeringMessage() {
+  const content = draft.value.trim();
+  if (!content || !runId.value || !canSteer.value || steeringSubmitting.value) {
+    return;
+  }
+  steeringSubmitting.value = true;
+  steeringError.value = "";
+  try {
+    const created = await submitSteeringApi(
+      props.agent,
+      sessionId.value,
+      runId.value,
+      content
+    );
+    upsertSteering(created);
+    draft.value = "";
+    nextTick(() => {
+      if (draftInput.value && typeof draftInput.value.focus === "function") {
+        draftInput.value.focus();
+      }
+    });
+  } catch (error) {
+    steeringError.value =
+      error && error.message ? error.message : "补充要求提交失败，请稍后重试";
+  } finally {
+    steeringSubmitting.value = false;
+  }
+}
+
+async function withdrawSteeringItem(item) {
+  if (
+    !item ||
+    !item.id ||
+    steeringWithdrawingId.value != null ||
+    !item.run_id
+  ) {
+    return;
+  }
+  steeringWithdrawingId.value = item.id;
+  steeringError.value = "";
+  try {
+    const updated = await withdrawSteeringApi(
+      props.agent,
+      sessionId.value,
+      item.run_id,
+      item.id
+    );
+    upsertSteering(updated);
+  } catch (error) {
+    steeringError.value =
+      error && error.message ? error.message : "撤回失败，请稍后重试";
+    loadSteerings();
+  } finally {
+    steeringWithdrawingId.value = null;
+  }
+}
+
+async function resendUnappliedSteering(item) {
+  if (!item || !item.content || busy.value) return;
+  await sendUserMessage(item.content, {
+    skills: selectedSkills.value,
+    sessionRefs: [],
+  });
+  loadAnswerWatches();
+  refreshSessions();
+}
 
 // 大段文本粘贴 → pasted/<session_id>/ 附件；无会话时先预创建会话。
 const {
@@ -260,6 +595,7 @@ function resetComposer() {
   pendingFileRefs.value = [];
   pendingDisplayMessage.value = "";
   pasteDraftSessionId.value = "";
+  sessionRefSelections.value = {};
   resetPasteAttachments();
   nextTick(() => {
     if (draftInput.value && typeof draftInput.value.focus === "function") {
@@ -273,6 +609,33 @@ function newSession() {
   startWorkspaceSession();
   resetComposer();
 }
+
+const quoteApplied = ref("");
+watch(
+  () => [
+    route.query.quote_session,
+    route.query.quote_message,
+    route.query.session,
+    loading.value,
+    sessionId.value,
+  ],
+  ([originRaw, midRaw, targetRaw]) => {
+    if (typeof originRaw !== "string" || !originRaw) return;
+    const numericId = Number(midRaw);
+    if (!Number.isInteger(numericId)) return;
+    if (loading.value) return;
+    if (typeof targetRaw === "string" && targetRaw && sessionId.value !== targetRaw) return;
+    const key = `${originRaw}:${numericId}:${targetRaw || ""}`;
+    if (quoteApplied.value === key) return;
+    quoteApplied.value = key;
+    applyQuoteToComposer(originRaw, numericId);
+    const query = { ...route.query };
+    delete query.quote_session;
+    delete query.quote_message;
+    router.replace({ path: route.path, query });
+  },
+  { immediate: true }
+);
 
 defineExpose({ newSession });
 
@@ -388,6 +751,30 @@ watch(sessionId, (sid) => {
   if (sid) syncSessionResources(sid);
 });
 
+watch(
+  [sessionId, () => messages.value.length],
+  ([sid]) => {
+    if (sid) loadAnswerWatches(sid);
+    else answerWatches.value = [];
+  },
+  { immediate: true }
+);
+
+watch(
+  sessionId,
+  (sid) => {
+    if (sid) loadSteerings(sid);
+    else steerings.value = [];
+  },
+  { immediate: true }
+);
+
+watch(sending, (now, previous) => {
+  if (previous && !now && sessionId.value) {
+    loadSteerings(sessionId.value);
+  }
+});
+
 watch([skillsEnabled, knowledgeEnabled, webSearchEnabled], () => {
   if (sessionId.value) syncSessionResources(sessionId.value);
 });
@@ -450,18 +837,16 @@ async function onWebSearchProviderChange(value) {
   }
 }
 
-watch(
-  // 消息数变化或最后一条正文/思考增长（流式增量）都滚到底部
-  () => [
+// 自动跟随滚动：用户上翻后暂停，可一键回到最新
+const { showJump: showScrollToBottom, jumpToLatest } = useStickyScroll({
+  listEl,
+  source: () => [
     messages.value.length,
     messages.value[messages.value.length - 1]?.content?.length || 0,
     messages.value[messages.value.length - 1]?.reasoning?.length || 0,
   ],
-  async () => {
-    await nextTick();
-    if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
-  }
-);
+  resetKey: sessionId,
+});
 
 watch(draft, () => {
   if (skillHint.value) skillHint.value = "";
@@ -488,6 +873,10 @@ function onComposerPaste(event) {
 }
 
 async function submit() {
+  if (canSteer.value) {
+    await submitSteeringMessage();
+    return;
+  }
   const text = draft.value;
   const hasAttachments = pasteAttachments.value.length > 0;
   const hasImages = pendingImages.value.length > 0;
@@ -596,7 +985,8 @@ async function submit() {
       :loading="usageLoading"
       :error="usageError"
     />
-    <div ref="listEl" class="chat-list">
+    <div class="chat-list-wrap">
+      <div ref="listEl" class="chat-list">
       <div v-if="loading" class="hint">正在加载历史会话…</div>
       <div v-else-if="messages.length === 0" class="chat-empty">
         <div class="chat-empty-icon" aria-hidden="true">✦</div>
@@ -636,8 +1026,14 @@ async function submit() {
           :feedback="m.feedback"
           :citations="m.citations"
           :citation-key="m.id != null ? 'msg-' + m.id : 'msg-' + i"
+          :answer-watch="m.id != null ? watchesByMessage[m.id] || null : null"
+          :answer-watch-kbs="boundKnowledgeBases"
+          :question="previousUserQuestion(i)"
           @open-file="openFile"
           @feedback-updated="applyFeedback(m.id, $event)"
+          @quote-message="onQuoteMessage"
+          @answer-watch-updated="onAnswerWatchUpdated(m.id, $event)"
+          @answer-watch-reanswer="onAnswerWatchReanswer"
         />
         <ActionStep
           v-for="cp in toolStepsForMessage(checkpoints, m.id)"
@@ -678,6 +1074,38 @@ async function submit() {
       />
       <div v-else-if="sending" class="hint thinking">对方正在输入…</div>
       <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
+      <div
+        v-for="item in timelineSteerings"
+        :key="'steering-' + item.id"
+        class="steering-timeline"
+        :class="item.status"
+      >
+        <template v-if="item.status === 'applied'">
+          从第 {{ item.applied_step }} 步起已加入补充要求：{{ item.content }}
+        </template>
+        <template v-else>
+          <span class="steering-unapplied-tag">未应用</span>
+          {{ item.content }}
+          <button
+            type="button"
+            class="steering-resend"
+            @click="resendUnappliedSteering(item)"
+          >
+            作为下一条消息发送
+          </button>
+        </template>
+      </div>
+    </div>
+
+      <button
+        v-if="showScrollToBottom"
+        type="button"
+        class="scroll-to-bottom"
+        aria-label="回到最新"
+        @click="jumpToLatest"
+      >
+        ↓ 回到最新
+      </button>
     </div>
 
     <div v-if="imageError" class="error-bar" role="alert">{{ imageError }}</div>
@@ -710,6 +1138,27 @@ async function submit() {
       @remove="removePasteAttachment"
     />
 
+    <div v-if="pendingSteerings.length" class="steering-pending" role="status">
+      <div v-for="item in pendingSteerings" :key="item.id" class="steering-pending-row">
+        <span>已收到，等当前步骤结束：{{ item.content }}</span>
+        <button
+          type="button"
+          class="steering-withdraw"
+          :disabled="steeringWithdrawingId === item.id"
+          @click="withdrawSteeringItem(item)"
+        >
+          撤回
+        </button>
+      </div>
+    </div>
+    <div v-if="steeringError" class="error-bar" role="alert">{{ steeringError }}</div>
+
+    <SessionRefPreview
+      :references="refPreviewReferences"
+      :loading="refPreviewLoading"
+      :error="refPreviewError"
+    />
+
     <footer class="composer">
       <FileReferencePicker
         :open="pickerOpen"
@@ -718,15 +1167,15 @@ async function submit() {
         :sessions="workspaceStore.sessions"
         :current-session-id="sessionId"
         @select="selectFile"
-        @select-session="selectSession"
+        @select-session="onSelectSession"
         @close="closePicker"
       />
       <textarea
         ref="draftInput"
         v-model="draft"
         rows="2"
-        placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-        :disabled="busy"
+        :placeholder="canSteer ? '输入补充要求，调整接下来的任务' : '输入消息，Enter 发送，Shift+Enter 换行'"
+        :disabled="deciding || (busy && !canSteer)"
         @input="handleInput"
         @keydown="onKeydown"
         @paste="onComposerPaste"
@@ -760,10 +1209,26 @@ async function submit() {
       <button
         type="button"
         class="btn btn-primary btn-send"
-        :disabled="busy || pastePending || imagePending || (!draft.trim() && !pasteAttachments.length && !pendingImages.length)"
+        :disabled="
+          canSteer
+            ? steeringSubmitting || !draft.trim()
+            : busy || pastePending || imagePending || (!draft.trim() && !pasteAttachments.length && !pendingImages.length)
+        "
         @click="submit"
       >
-        {{ pastePending || imagePending ? "上传中…" : sending ? "发送中…" : deciding ? "处理中…" : "发送" }}
+        {{
+          canSteer
+            ? steeringSubmitting
+              ? "提交中…"
+              : "补充要求"
+            : pastePending || imagePending
+              ? "上传中…"
+              : sending
+                ? "发送中…"
+                : deciding
+                  ? "处理中…"
+                  : "发送"
+        }}
       </button>
     </footer>
 
@@ -794,6 +1259,13 @@ async function submit() {
       :title="filePreview.title"
       @close="closeFilePreview"
     />
+    <QuoteTargetDialog
+      :open="quoteDialog.open"
+      :sessions="workspaceStore.sessions"
+      :exclude-session-id="sessionId"
+      @select="selectQuoteTarget"
+      @close="closeQuoteDialog"
+    />
   </main>
 </template>
 
@@ -818,11 +1290,38 @@ async function submit() {
   min-width: 0;
 }
 
+.chat-list-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .chat-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0 16px;
+}
+
+.scroll-to-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 10;
+  padding: 6px 12px;
+  border: 1px solid #dbe4ff;
+  border-radius: 999px;
+  background: #fff;
+  color: var(--brand-600, #2f6bff);
+  font-size: 12px;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
+  cursor: pointer;
+}
+
+.scroll-to-bottom:hover {
+  background: #f4f7ff;
 }
 
 .tool-note {
@@ -1066,4 +1565,65 @@ async function submit() {
   color: var(--brand-600);
   font-size: 13px;
 }
+
+.steering-timeline {
+  margin: 6px auto;
+  padding: 4px 10px;
+  width: fit-content;
+  max-width: 92%;
+  border-radius: 999px;
+  background: #eef4ff;
+  color: #2f4a8a;
+  font-size: 12px;
+  text-align: center;
+}
+.steering-timeline.unapplied {
+  background: #fff7ed;
+  color: #9a3412;
+}
+.steering-unapplied-tag {
+  font-weight: 700;
+  margin-right: 4px;
+}
+.steering-resend {
+  margin-left: 6px;
+  padding: 1px 8px;
+  border: 1px solid #fdba74;
+  border-radius: 999px;
+  background: #fff;
+  color: #9a3412;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.steering-pending {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border: 1px solid #c7d2fe;
+  border-radius: 8px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.steering-pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.steering-withdraw {
+  padding: 1px 8px;
+  border: 1px solid #a5b4fc;
+  border-radius: 999px;
+  background: #fff;
+  color: #3730a3;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.steering-withdraw:disabled {
+  opacity: 0.5;
+}
+
 </style>

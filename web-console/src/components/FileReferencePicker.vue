@@ -8,6 +8,7 @@
 // - 绝对定位在输入框上方，自身滚动，不占用 composer 布局、不阻塞输入。
 import { computed, ref, watch } from "vue";
 import { listWorkspaceFiles } from "../api/workspaces";
+import { getAgentMessages } from "../api/agent";
 import { isPastedRef } from "../fileMention";
 
 const props = defineProps({
@@ -27,6 +28,15 @@ const currentPath = ref("");
 const loading = ref(false);
 const error = ref("");
 const truncated = ref(false);
+
+// 会话引用的二级面板：选择「最近对话」或自定义勾选历史消息。
+const selectedSession = ref(null);
+const sessionMode = ref("recent");
+const sessionMessages = ref([]);
+const selectedMessageIds = ref([]);
+const sessionMessagesLoading = ref(false);
+const sessionMessagesError = ref("");
+let detailToken = 0;
 
 // 请求代次：切换目录 / 关闭后丢弃迟到的响应。
 let requestToken = 0;
@@ -105,7 +115,14 @@ watch(
   ([open, , currentTab]) => {
     // 关闭或切到会话 tab 时让在途文件请求作废；文件 tab 重新打开时从根目录加载。
     requestToken += 1;
+    detailToken += 1;
     loading.value = false;
+    selectedSession.value = null;
+    sessionMode.value = "recent";
+    sessionMessages.value = [];
+    selectedMessageIds.value = [];
+    sessionMessagesLoading.value = false;
+    sessionMessagesError.value = "";
     if (!open || currentTab !== "files") return;
     entries.value = [];
     currentPath.value = "";
@@ -199,9 +216,92 @@ const filteredSessions = computed(() => {
   });
 });
 
-function pickSession(session) {
+function sessionIdOf(session) {
+  return session && (session.sessionId || session.session_id || session.id) || "";
+}
+
+function openSessionDetail(session) {
   if (!session) return;
-  emit("select-session", session);
+  selectedSession.value = session;
+  sessionMode.value = "recent";
+  sessionMessages.value = [];
+  selectedMessageIds.value = [];
+  sessionMessagesError.value = "";
+  sessionMessagesLoading.value = false;
+  detailToken += 1;
+}
+
+function closeSessionDetail() {
+  detailToken += 1;
+  selectedSession.value = null;
+  sessionMessages.value = [];
+  selectedMessageIds.value = [];
+  sessionMessagesLoading.value = false;
+  sessionMessagesError.value = "";
+}
+
+function confirmRecent() {
+  if (!selectedSession.value) return;
+  emit("select-session", { session: selectedSession.value, messageIds: null });
+}
+
+function confirmCustom() {
+  if (!selectedSession.value || !selectedMessageIds.value.length) return;
+  emit("select-session", {
+    session: selectedSession.value,
+    messageIds: [...selectedMessageIds.value],
+  });
+}
+
+async function loadSessionMessages() {
+  const session = selectedSession.value;
+  const sid = sessionIdOf(session);
+  if (!sid) return;
+  const token = ++detailToken;
+  sessionMessagesLoading.value = true;
+  sessionMessagesError.value = "";
+  try {
+    const agent = session.agent || "chat";
+    const data = await getAgentMessages(agent, sid);
+    if (token !== detailToken) return;
+    const rows = Array.isArray(data) ? data : [];
+    sessionMessages.value = rows
+      .filter(
+        (row) =>
+          row &&
+          row.id != null &&
+          (row.role === "user" || row.role === "assistant")
+      )
+      .map((row) => ({
+        id: row.id,
+        role: row.role,
+        content: typeof row.content === "string" ? row.content : "",
+      }));
+  } catch (err) {
+    if (token !== detailToken) return;
+    sessionMessages.value = [];
+    sessionMessagesError.value =
+      err && err.message ? err.message : "历史消息加载失败";
+  } finally {
+    if (token === detailToken) sessionMessagesLoading.value = false;
+  }
+}
+
+function switchSessionMode(mode) {
+  sessionMode.value = mode;
+  if (mode === "custom" && !sessionMessages.value.length && !sessionMessagesLoading.value) {
+    loadSessionMessages();
+  }
+}
+
+function toggleSessionMessage(id) {
+  const index = selectedMessageIds.value.indexOf(id);
+  if (index >= 0) selectedMessageIds.value.splice(index, 1);
+  else selectedMessageIds.value.push(id);
+}
+
+function isSessionMessageSelected(id) {
+  return selectedMessageIds.value.includes(id);
 }
 </script>
 
@@ -311,37 +411,123 @@ function pickSession(session) {
       </template>
 
       <template v-else>
-        <div v-if="!workspaceId" class="picker-hint">
-          当前没有工作区，无法引用会话。
-        </div>
-        <div v-else-if="availableSessions.length === 0" class="picker-hint">
-          暂无可引用的会话。
-        </div>
-        <div v-else-if="filteredSessions.length === 0" class="picker-hint">
-          没有匹配的会话。
-        </div>
-        <ul v-else class="picker-list">
-          <li
-            v-for="session in filteredSessions"
-            :key="session.sessionId"
-            class="picker-item"
-          >
+        <div v-if="selectedSession" class="session-detail">
+          <div class="session-detail-head">
             <button
               type="button"
-              class="picker-row session"
+              class="session-back"
               @mousedown.prevent
-              @click="pickSession(session)"
+              @click="closeSessionDetail"
             >
-              <span class="kind" :class="agentClass(session.agent)">
-                {{ agentLabel(session.agent) }}
-              </span>
-              <span class="name">{{ session.title }}</span>
-              <span class="go">
-                {{ formatTime(session.updatedAt || session.createdAt) }}
-              </span>
+              ← 返回
             </button>
-          </li>
-        </ul>
+            <span class="session-detail-title">{{ selectedSession.title }}</span>
+          </div>
+          <div class="session-modes" role="tablist" aria-label="引用方式">
+            <button
+              type="button"
+              role="tab"
+              class="session-mode-recent"
+              :aria-selected="sessionMode === 'recent'"
+              :class="{ active: sessionMode === 'recent' }"
+              @mousedown.prevent
+              @click="switchSessionMode('recent')"
+            >
+              引用最近对话
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="session-mode-custom"
+              :aria-selected="sessionMode === 'custom'"
+              :class="{ active: sessionMode === 'custom' }"
+              @mousedown.prevent
+              @click="switchSessionMode('custom')"
+            >
+              自定义选择历史消息
+            </button>
+          </div>
+          <template v-if="sessionMode === 'recent'">
+            <p class="picker-hint">将引用该会话最近的消息（受预算限制）。</p>
+            <button
+              type="button"
+              class="confirm-session use-recent"
+              @mousedown.prevent
+              @click="confirmRecent"
+            >
+              引用最近对话
+            </button>
+          </template>
+          <template v-else>
+            <div v-if="sessionMessagesLoading" class="picker-hint">消息加载中…</div>
+            <div v-else-if="sessionMessagesError" class="picker-error" role="alert">
+              <span>{{ sessionMessagesError }}</span>
+              <button type="button" class="retry" @click="loadSessionMessages">重试</button>
+            </div>
+            <div v-else-if="sessionMessages.length === 0" class="picker-hint">
+              该会话没有可引用的消息。
+            </div>
+            <ul v-else class="picker-list session-message-list">
+              <li
+                v-for="message in sessionMessages"
+                :key="message.id"
+                class="picker-item session-message"
+              >
+                <label class="session-message-row">
+                  <input
+                    type="checkbox"
+                    :checked="isSessionMessageSelected(message.id)"
+                    @change="toggleSessionMessage(message.id)"
+                  />
+                  <span class="kind">{{ message.role === "assistant" ? "助手" : "用户" }}</span>
+                  <span class="name">{{ message.content }}</span>
+                </label>
+              </li>
+            </ul>
+            <button
+              type="button"
+              class="confirm-session use-selected"
+              :disabled="!selectedMessageIds.length"
+              @mousedown.prevent
+              @click="confirmCustom"
+            >
+              引用所选消息（{{ selectedMessageIds.length }}）
+            </button>
+          </template>
+        </div>
+        <template v-else>
+          <div v-if="!workspaceId" class="picker-hint">
+            当前没有工作区，无法引用会话。
+          </div>
+          <div v-else-if="availableSessions.length === 0" class="picker-hint">
+            暂无可引用的会话。
+          </div>
+          <div v-else-if="filteredSessions.length === 0" class="picker-hint">
+            没有匹配的会话。
+          </div>
+          <ul v-else class="picker-list">
+            <li
+              v-for="session in filteredSessions"
+              :key="session.sessionId"
+              class="picker-item"
+            >
+              <button
+                type="button"
+                class="picker-row session"
+                @mousedown.prevent
+                @click="openSessionDetail(session)"
+              >
+                <span class="kind" :class="agentClass(session.agent)">
+                  {{ agentLabel(session.agent) }}
+                </span>
+                <span class="name">{{ session.title }}</span>
+                <span class="go">
+                  {{ formatTime(session.updatedAt || session.createdAt) }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </template>
       </template>
     </div>
 
@@ -616,5 +802,66 @@ function pickSession(session) {
   color: #92400e;
   background: #fffbeb;
   font-size: 11px;
+}
+
+.session-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.session-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.session-detail-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-modes {
+  display: flex;
+  gap: 6px;
+}
+.session-modes button {
+  padding: 4px 8px;
+  border: 1px solid #dbe4ff;
+  border-radius: 999px;
+  background: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.session-modes button.active {
+  background: #eef4ff;
+  color: var(--brand-600, #3370ff);
+  font-weight: 600;
+}
+.session-message-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+.session-message-row .name {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.confirm-session {
+  align-self: flex-end;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--brand-600, #3370ff);
+  color: #fff;
+  cursor: pointer;
+}
+.confirm-session:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

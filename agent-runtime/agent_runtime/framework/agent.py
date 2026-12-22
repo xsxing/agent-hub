@@ -138,6 +138,8 @@ class AgentGraphState(TypedDict, total=False):
     # 运行时内部游标（非对外契约）
     phase: str  # loop / final
     loop_iterations: int
+    # 模型步骤计数（1 起）；补充要求的生效步骤
+    step_count: int
     pending_tool_calls: list[dict[str, Any]]
     metrics: dict[str, Any]
     diagnostics: dict[str, Any]
@@ -609,6 +611,40 @@ async def _emit_extension(runtime: _GraphRuntime, kind: str, **payload: Any) -> 
     await _maybe_await(runtime.extension_sink(event))
 
 
+async def _consume_steering(
+    runtime: _GraphRuntime, step: int
+) -> list[tuple[Any, str, HumanMessage]]:
+    """在指定模型步骤边界消费运行中补充要求，并记录 steering_applied 事件。"""
+    hook = (runtime.ctx.extra or {}).get("steering_hook")
+    if hook is None:
+        return []
+    try:
+        rows = await _maybe_await(hook(step))
+    except Exception:  # noqa: BLE001 - 补充要求读取失败不阻断主流程
+        return []
+    applied: list[tuple[Any, str, HumanMessage]] = []
+    for item in rows or []:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        steering_id = item.get("id")
+        message = HumanMessage(
+            content=f"用户补充要求（请结合已获得的结果重新决定下一步）：\n{content}",
+            id=f"steering:{runtime.run_id}:{steering_id if steering_id is not None else uuid.uuid4().hex}",
+        )
+        applied.append((steering_id, content, message))
+        await _emit_extension(
+            runtime,
+            "steering_applied",
+            steering_id=steering_id,
+            content=content,
+            step=step,
+        )
+    return applied
+
+
 async def _is_cancelled(runtime: _GraphRuntime) -> bool:
     check = runtime.cancel_check or runtime.ctx.cancel_check
     if check is None:
@@ -655,6 +691,7 @@ def _initial_state(messages: list[dict[str, Any]], runtime: _GraphRuntime) -> Ag
         "approval": None,
         "phase": "loop",
         "loop_iterations": 0,
+        "step_count": 0,
         "pending_tool_calls": [],
         "metrics": {},
         "diagnostics": {},
@@ -924,7 +961,12 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                 "pending_tool_calls": [],
             }
         assert runtime.model is not None
+        next_step = int(state.get("step_count") or 0) + 1
+        applied_steering = await _consume_steering(runtime, next_step)
+        steering_messages = [message for _, _, message in applied_steering]
         messages = list(state.get("messages") or [])
+        if steering_messages:
+            messages.extend(steering_messages)
         metrics_enabled = bool(getattr(runtime.ctx.settings, "metrics_enabled", True))
         provider = runtime.config.provider
         requested_model = runtime.config.model
@@ -1064,10 +1106,11 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
         # 思考内容与正文严格分离：只累计模型元数据中的 reasoning，不混入 reply。
         reasoning = _append_reasoning(state.get("reasoning") or "", _message_reasoning(message))
         updates: dict[str, Any] = {
-            "messages": [message],
+            "messages": [*steering_messages, message],
             "metrics": metrics,
             "last_text": last_text,
             "reasoning": reasoning,
+            "step_count": next_step,
             "structured_retry_pending": False,
             "citation_retry_pending": False,
         }
@@ -1168,7 +1211,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     if citation_missing is not None:
                         await _emit(runtime, citation_missing)
                     update: dict[str, Any] = {
-                        "messages": [*removals, final_message],
+                        "messages": [*steering_messages, *removals, final_message],
                         "reply": final_reply,
                         "stop_reason": "completed",
                         "pending_tool_calls": [],
@@ -1196,7 +1239,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                         id=f"structured-retry:{runtime.run_id}:{retry_count}",
                     )
                     updates.update(
-                        messages=[invalid_attempt, correction],
+                        messages=[*steering_messages, invalid_attempt, correction],
                         pending_tool_calls=[],
                         structured_retry_count=retry_count,
                         structured_retry_pending=True,
@@ -1207,7 +1250,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     update={"content": STRUCTURED_OUTPUT_INVALID_TEXT}
                 )
                 updates.update(
-                    messages=[*removals, final_message],
+                    messages=[*steering_messages, *removals, final_message],
                     reply=STRUCTURED_OUTPUT_INVALID_TEXT,
                     stop_reason="structured_output_invalid",
                     pending_tool_calls=[],
@@ -1250,7 +1293,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                     id=f"citation-retry:{runtime.run_id}:{next_retry}",
                 )
                 updates.update(
-                    messages=[invalid_attempt, correction],
+                    messages=[*steering_messages, invalid_attempt, correction],
                     pending_tool_calls=[],
                     citation_retry_count=next_retry,
                     citation_retry_pending=True,
@@ -1281,7 +1324,7 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
                 else message
             )
             if removals or final_message is not message:
-                updates["messages"] = [*removals, final_message]
+                updates["messages"] = [*steering_messages, *removals, final_message]
             updates.update(
                 messages=updates["messages"],
                 reply=final_reply,
@@ -1304,6 +1347,14 @@ def _compile_graph(runtime: _GraphRuntime, checkpointer: Any | None):
             return {}
         if await _is_cancelled(runtime):
             return {"cancel_requested": True, "stop_reason": "cancelled"}
+        upcoming_step = int(state.get("step_count") or 0) + 1
+        applied_steering = await _consume_steering(runtime, upcoming_step)
+        if applied_steering:
+            # 旧计划里尚未启动的调用先停下，把补充要求交给模型重新规划。
+            return {
+                "messages": [message for _, _, message in applied_steering],
+                "pending_tool_calls": [],
+            }
         if len(pending) > 1 and _batch_can_parallelize(runtime, state, pending):
             return await _execute_parallel_batch(runtime, state, pending)
         batch_started = time.monotonic()

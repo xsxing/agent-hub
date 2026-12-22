@@ -174,6 +174,16 @@ async function onLogout() {
                 <span class="menu-icon" aria-hidden="true">◎</span>
                 <span>用户管理</span>
               </router-link>
+              <router-link
+                to="/feedback-regression"
+                class="user-menu-item"
+                :class="{ active: route.path === '/feedback-regression' }"
+                role="menuitem"
+                @click="closeMenu"
+              >
+                <span class="menu-icon" aria-hidden="true">↺</span>
+                <span>反馈回归用例</span>
+              </router-link>
             </template>
             <div class="user-menu-sep"></div>
             <button

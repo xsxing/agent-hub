@@ -9,6 +9,7 @@
 //   预览用已打开简历的 content 做种子。
 // 低于 960px 时纵向堆叠：列表（横向条）→ 对话 → 预览；侧栏在窄屏折叠为抽屉。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import MessageBubble from "../components/MessageBubble.vue";
 import ResumePreview from "../components/ResumePreview.vue";
 import ChatControlsBar from "../components/ChatControlsBar.vue";
@@ -24,12 +25,15 @@ import UsagePanel from "../components/UsagePanel.vue";
 import WorkspaceSidebar from "../components/WorkspaceSidebar.vue";
 import WorkspaceFilesDrawer from "../components/WorkspaceFilesDrawer.vue";
 import FilePreviewDrawer from "../components/FilePreviewDrawer.vue";
+import SessionRefPreview from "../components/SessionRefPreview.vue";
+import QuoteTargetDialog from "../components/QuoteTargetDialog.vue";
 import ComposerAttachments from "../components/ComposerAttachments.vue";
 import WorkspaceDeleteDialog from "../components/WorkspaceDeleteDialog.vue";
 import MoveSessionDialog from "../components/MoveSessionDialog.vue";
 import SessionRenameDialog from "../components/SessionRenameDialog.vue";
 import { useConversation } from "../composables/useConversation";
-import { useWorkspaceShell } from "../composables/useWorkspaceShell";
+import { useWorkspaceShell, sessionRoute } from "../composables/useWorkspaceShell";
+import { useSessionRefPreview } from "../composables/useSessionRefPreview";
 import { useWorkspacePanels } from "../composables/useWorkspacePanels";
 import {
   matchApprovalCheckpoint,
@@ -41,6 +45,7 @@ import {
 import { useSkillCommand } from "../composables/useSkillCommand";
 import { useFileMention } from "../useFileMention";
 import { usePasteAttachment } from "../composables/usePasteAttachment";
+import { useStickyScroll } from "../composables/useStickyScroll";
 import { extractSessionRefs, pastedSessionId } from "../fileMention";
 import { shouldSendOnEnter } from "../composables/enterToSend";
 import {
@@ -58,6 +63,7 @@ import {
 } from "../api/agent";
 import { listSkills } from "../api/skills";
 import { listKnowledgeBases } from "../api/knowledge";
+import { listAnswerWatches } from "../api/answerWatches";
 import { uploadAsset } from "../api/assets";
 import { extractResumeMarkdown } from "../resume_markdown";
 import { insertAtOffset } from "../resumeMarkdown";
@@ -76,6 +82,10 @@ const pendingFileRefs = ref([]);
 const pasteDraftSessionId = ref("");
 // 仅用于界面/落库展示的原始输入（含 `/skill-name`）；请求正文仍是剥离后的消息。
 const pendingDisplayMessage = ref("");
+const sessionRefSelections = ref({});
+const quoteDialog = ref({ open: false, sessionId: "", messageId: null });
+const route = useRoute();
+const router = useRouter();
 
 // `@` 文件引用：输入识别、选择回填与发送前提取
 const {
@@ -161,6 +171,78 @@ const {
   loadCheckpoints,
   restoreCheckpoint,
 } = conversation;
+
+const {
+  references: refPreviewReferences,
+  loading: refPreviewLoading,
+  error: refPreviewError,
+} = useSessionRefPreview({
+  agent: computed(() => "resume"),
+  draft,
+  sessionId,
+  workspaceId: computed(() => workspaceStore.selectedWorkspaceId),
+  selections: sessionRefSelections,
+});
+
+const answerWatches = ref([]);
+const boundKnowledgeBases = computed(() =>
+  knowledgeBases.value.filter((kb) => selectedKbIds.value.includes(kb.id))
+);
+const watchesByMessage = computed(() => {
+  const map = {};
+  for (const watch of answerWatches.value) {
+    if (watch && watch.message_id != null) map[watch.message_id] = watch;
+  }
+  return map;
+});
+
+async function loadAnswerWatches(sid = sessionId.value) {
+  if (!sid) {
+    answerWatches.value = [];
+    return;
+  }
+  try {
+    const data = await listAnswerWatches("resume", sid);
+    if (sid !== sessionId.value) return;
+    answerWatches.value = Array.isArray(data) ? data : [];
+  } catch {
+    // 关注状态加载失败不阻塞对话
+  }
+}
+
+function onAnswerWatchUpdated(messageId, watch) {
+  const next = answerWatches.value.filter(
+    (item) => item && item.message_id !== messageId
+  );
+  if (watch) next.push({ ...watch, message_id: messageId });
+  answerWatches.value = next;
+}
+
+async function onAnswerWatchReanswer(payload) {
+  const question = payload && payload.question;
+  if (!question || busy.value) return;
+  const evidence = payload && payload.evidence;
+  const message =
+    evidence && evidence.quote
+      ? `${question}\n\n（根据新资料《${evidence.filename || "文档"}》${
+          evidence.heading_path ? " › " + evidence.heading_path : ""
+        }：${evidence.quote}，请重新回答）`
+      : question;
+  await sendResumeMessage(message, {
+    displayText: message,
+    skills: selectedSkills.value,
+    sessionRefs: [],
+  });
+  loadAnswerWatches();
+}
+
+function previousUserQuestion(index) {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const item = messages.value[cursor];
+    if (item && item.role === "user") return item.content || "";
+  }
+  return "";
+}
 
 // 大段文本粘贴 → pasted/<session_id>/ 附件；无会话时用 agent=resume 预创建。
 const {
@@ -316,6 +398,7 @@ function resetComposer() {
   pendingFileRefs.value = [];
   pendingDisplayMessage.value = "";
   pasteDraftSessionId.value = "";
+  sessionRefSelections.value = {};
   resetPasteAttachments();
   nextTick(() => {
     if (draftInput.value && typeof draftInput.value.focus === "function") {
@@ -329,6 +412,33 @@ function startNewSession() {
   startWorkspaceSession();
   resetComposer();
 }
+
+const quoteApplied = ref("");
+watch(
+  () => [
+    route.query.quote_session,
+    route.query.quote_message,
+    route.query.session,
+    loading.value,
+    sessionId.value,
+  ],
+  ([originRaw, midRaw, targetRaw]) => {
+    if (typeof originRaw !== "string" || !originRaw) return;
+    const numericId = Number(midRaw);
+    if (!Number.isInteger(numericId)) return;
+    if (loading.value) return;
+    if (typeof targetRaw === "string" && targetRaw && sessionId.value !== targetRaw) return;
+    const key = `${originRaw}:${numericId}:${targetRaw || ""}`;
+    if (quoteApplied.value === key) return;
+    quoteApplied.value = key;
+    applyQuoteToComposer(originRaw, numericId);
+    const query = { ...route.query };
+    delete query.quote_session;
+    delete query.quote_message;
+    router.replace({ path: route.path, query });
+  },
+  { immediate: true }
+);
 
 // —— 工作区弹窗（删除确认 / 移动会话 / 文件抽屉） ——
 const panels = useWorkspacePanels({
@@ -410,7 +520,21 @@ function toggleCheckpoints() {
   if (showCheckpoints.value) loadCheckpoints();
 }
 
+function selectedSessionRefMessages(ids) {
+  const selected = {};
+  const map = sessionRefSelections.value || {};
+  for (const id of ids) {
+    const messageIds = map[id];
+    if (Array.isArray(messageIds) && messageIds.length) {
+      selected[id] = [...messageIds];
+    }
+  }
+  return selected;
+}
+
 function buildResourceExtra(sid) {
+  const sessionRefIds = extractSessionRefs(pendingDisplayMessage.value);
+  const sessionRefMessages = selectedSessionRefMessages(sessionRefIds);
   return {
     skill_ids: selectedSkillIds.value,
     kb_ids: selectedKbIds.value,
@@ -424,7 +548,10 @@ function buildResourceExtra(sid) {
     file_refs: pendingFileRefs.value,
     draft_session_id: sid ? undefined : pasteDraftSessionId.value,
     // 本轮消息中 `@session:<id>` 提取出的会话引用。
-    session_refs: extractSessionRefs(pendingDisplayMessage.value),
+    session_refs: sessionRefIds,
+    session_ref_messages: Object.keys(sessionRefMessages).length
+      ? sessionRefMessages
+      : undefined,
     // 保留 `/skill-name` 的用户消息展示；模型输入仍用剥离后的 message。
     display_message: pendingDisplayMessage.value,
   };
@@ -435,6 +562,73 @@ function sessionRefsFromDisplay(text) {
   return extractSessionRefs(text).map((id) => {
     const found = workspaceStore.sessions.find((item) => item.sessionId === id);
     return { session_id: id, title: (found && found.title) || "会话" };
+  });
+}
+
+/** 引用选择器选中会话：记录「最近对话 / 自定义消息」选择并插入 @session 标记。 */
+function onSelectSession(payload) {
+  const session = payload && payload.session ? payload.session : payload;
+  const messageIds =
+    payload && Array.isArray(payload.messageIds) ? payload.messageIds : null;
+  const id =
+    session && (session.sessionId || session.session_id || session.id);
+  if (id) {
+    const next = { ...(sessionRefSelections.value || {}) };
+    if (messageIds && messageIds.length) next[id] = [...messageIds];
+    else delete next[id];
+    sessionRefSelections.value = next;
+  }
+  selectSession(session);
+}
+
+function applyQuoteToComposer(originSessionId, messageId) {
+  const numericId = Number(messageId);
+  if (!originSessionId || !Number.isInteger(numericId)) return;
+  sessionRefSelections.value = {
+    ...(sessionRefSelections.value || {}),
+    [originSessionId]: [numericId],
+  };
+  draft.value = `@session:${originSessionId} `;
+  nextTick(() => {
+    if (draftInput.value && typeof draftInput.value.focus === "function") {
+      draftInput.value.focus();
+    }
+  });
+}
+
+function onQuoteMessage(payload) {
+  const action = payload && payload.action;
+  const originSid = (payload && payload.sessionId) || sessionId.value;
+  const messageId = payload && payload.messageId;
+  if (!originSid || messageId == null) return;
+  if (action === "new") {
+    startNewSession();
+    applyQuoteToComposer(originSid, messageId);
+    return;
+  }
+  quoteDialog.value = { open: true, sessionId: originSid, messageId };
+}
+
+function closeQuoteDialog() {
+  quoteDialog.value = { open: false, sessionId: "", messageId: null };
+}
+
+function selectQuoteTarget(target) {
+  if (!target || !target.sessionId) return;
+  const origin = quoteDialog.value.sessionId;
+  const messageId = quoteDialog.value.messageId;
+  const targetAgent = target.agent || "resume";
+  const targetWorkspace =
+    target.workspaceId || workspaceStore.selectedWorkspaceId;
+  const routeTarget = sessionRoute(targetAgent, targetWorkspace, target.sessionId);
+  closeQuoteDialog();
+  router.push({
+    path: routeTarget.path,
+    query: {
+      ...routeTarget.query,
+      quote_session: origin,
+      quote_message: String(messageId),
+    },
   });
 }
 
@@ -495,6 +689,15 @@ watch(sessionId, async (sid) => {
     // 资源读取失败不阻塞对话
   }
 });
+
+watch(
+  [sessionId, () => messages.value.length],
+  ([sid]) => {
+    if (sid) loadAnswerWatches(sid);
+    else answerWatches.value = [];
+  },
+  { immediate: true }
+);
 
 watch(webSearchEnabled, async (enabled) => {
   if (!enabled) {
@@ -755,18 +958,16 @@ async function handleRunCompleted({ sessionId: sid, runId } = {}) {
   manualResumeContent.value = "";
 }
 
-watch(
-  // 消息数变化或最后一条正文/思考增长（流式增量）都滚到底部
-  () => [
+// 自动跟随滚动：用户上翻后暂停，可一键回到最新
+const { showJump: showScrollToBottom, jumpToLatest } = useStickyScroll({
+  listEl,
+  source: () => [
     messages.value.length,
     messages.value[messages.value.length - 1]?.content?.length || 0,
     messages.value[messages.value.length - 1]?.reasoning?.length || 0,
   ],
-  async () => {
-    await nextTick();
-    if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
-  }
-);
+  resetKey: sessionId,
+});
 
 async function refreshResumes() {
   listLoading.value = true;
@@ -1036,7 +1237,8 @@ onMounted(() => {
         :loading="usageLoading"
         :error="usageError"
       />
-      <div ref="listEl" class="chat-list">
+      <div class="chat-list-wrap">
+        <div ref="listEl" class="chat-list">
         <div v-if="loading" class="hint">正在加载历史会话…</div>
         <div v-else-if="messages.length === 0" class="hint">
           从左侧选择一份简历继续优化，或直接粘贴简历素材让 AI 生成 Markdown。
@@ -1073,8 +1275,14 @@ onMounted(() => {
             :feedback="m.feedback"
             :citations="m.citations"
             :citation-key="m.id != null ? 'msg-' + m.id : 'msg-' + i"
+            :answer-watch="m.id != null ? watchesByMessage[m.id] || null : null"
+            :answer-watch-kbs="boundKnowledgeBases"
+            :question="previousUserQuestion(i)"
             @open-file="openFile"
             @feedback-updated="applyFeedback(m.id, $event)"
+            @quote-message="onQuoteMessage"
+            @answer-watch-updated="onAnswerWatchUpdated(m.id, $event)"
+            @answer-watch-reanswer="onAnswerWatchReanswer"
           />
           <ActionStep
             v-for="cp in toolStepsForMessage(checkpoints, m.id)"
@@ -1117,6 +1325,17 @@ onMounted(() => {
         <div v-else-if="deciding" class="hint thinking">正在恢复运行…</div>
       </div>
 
+        <button
+          v-if="showScrollToBottom"
+          type="button"
+          class="scroll-to-bottom"
+          aria-label="回到最新"
+          @click="jumpToLatest"
+        >
+          ↓ 回到最新
+        </button>
+      </div>
+
       <div v-if="pasteError" class="error-bar" role="alert">{{ pasteError }}</div>
       <div v-if="pastePending" class="paste-pending" role="status">
         正在上传粘贴附件…
@@ -1143,6 +1362,12 @@ onMounted(() => {
         @remove="removePasteAttachment"
       />
 
+      <SessionRefPreview
+        :references="refPreviewReferences"
+        :loading="refPreviewLoading"
+        :error="refPreviewError"
+      />
+
       <footer class="composer">
         <FileReferencePicker
           :open="pickerOpen"
@@ -1151,7 +1376,7 @@ onMounted(() => {
           :sessions="workspaceStore.sessions"
           :current-session-id="sessionId"
           @select="selectFile"
-          @select-session="selectSession"
+          @select-session="onSelectSession"
           @close="closePicker"
         />
         <button
@@ -1269,6 +1494,13 @@ onMounted(() => {
     :title="filePreview.title"
     @close="closeFilePreview"
   />
+    <QuoteTargetDialog
+      :open="quoteDialog.open"
+      :sessions="workspaceStore.sessions"
+      :exclude-session-id="sessionId"
+      @select="selectQuoteTarget"
+      @close="closeQuoteDialog"
+    />
   <WorkspaceDeleteDialog
     :open="Boolean(deleteTarget)"
     :workspace="deleteTarget"
@@ -1408,11 +1640,38 @@ onMounted(() => {
   min-width: 0;
 }
 
+.chat-list-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .chat-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 8px 0 16px;
+}
+
+.scroll-to-bottom {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 10;
+  padding: 6px 12px;
+  border: 1px solid #dbe4ff;
+  border-radius: 999px;
+  background: #fff;
+  color: var(--brand-600, #2f6bff);
+  font-size: 12px;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
+  cursor: pointer;
+}
+
+.scroll-to-bottom:hover {
+  background: #f4f7ff;
 }
 
 .tool-note {

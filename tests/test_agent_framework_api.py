@@ -1162,7 +1162,18 @@ async def test_chat_session_refs_injected_and_snapshot_persisted(
     assert history.status_code == 200, history.text
     rows = history.json()
     assert rows[0]["content"] == f"参考 @session:{target} 的结论"
-    assert rows[0]["session_refs"] == [{"session_id": target, "title": "目标会话里讨论过预算"}]
+    snapshot = rows[0]["session_refs"]
+    assert len(snapshot) == 1
+    assert snapshot[0]["session_id"] == target
+    assert snapshot[0]["title"] == "目标会话里讨论过预算"
+    assert snapshot[0]["truncated"] is False
+    assert snapshot[0]["chars"] == len("目标会话里讨论过预算建议控制在 10 万")
+    assert [m["role"] for m in snapshot[0]["messages"]] == ["user", "assistant"]
+    assert [m["content"] for m in snapshot[0]["messages"]] == [
+        "目标会话里讨论过预算",
+        "建议控制在 10 万",
+    ]
+    assert all(isinstance(m["id"], int) for m in snapshot[0]["messages"])
 
 
 async def test_chat_session_refs_cross_workspace_returns_400(
@@ -1309,6 +1320,75 @@ async def test_chat_without_session_refs_has_null_snapshot(
     rows = history.json()
     assert rows[0]["content"] == "普通消息"
     assert rows[0]["session_refs"] is None
+
+
+async def test_chat_session_refs_selected_messages_and_preview(
+    agent_client, agent_gateway, agent_db, client, token
+):
+    headers, user_id, workspace_id = await _setup_user_workspace(
+        agent_client, agent_db, client, token
+    )
+    target = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    for role, content in [
+        ("user", "第一条需求"),
+        ("assistant", "第一条回答"),
+        ("user", "第二条需求"),
+        ("assistant", "第二条回答"),
+    ]:
+        await append_message(target, role, content, session=agent_db)
+    seeded = [row["id"] for row in await list_messages(target, session=agent_db)]
+    current = await create_session(user_id, "chat", workspace_id, session=agent_db)
+    selected = [seeded[0], seeded[2]]
+
+    preview = await agent_client.post(
+        "/api/agents/chat/chat/session-refs/preview",
+        json={
+            "session_id": current,
+            "session_refs": [target],
+            "session_ref_messages": {target: selected},
+        },
+        headers=headers,
+    )
+    assert preview.status_code == 200, preview.text
+    refs = preview.json()["references"]
+    assert len(refs) == 1
+    assert [m["content"] for m in refs[0]["messages"]] == ["第一条需求", "第二条需求"]
+    assert refs[0]["chars"] == len("第一条需求第二条需求")
+    assert refs[0]["tokens"] > 0
+    assert refs[0]["truncated"] is False
+
+    _text_reply(agent_gateway, "收到")
+    response = await agent_client.post(
+        "/api/agents/chat/chat",
+        json={
+            "session_id": current,
+            "message": f"参考 @session:{target}",
+            "session_refs": [target],
+            "session_ref_messages": {target: selected},
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    content = [m["content"] for m in agent_gateway.seen[-1]["messages"] if m["role"] == "user"][-1]
+    assert "第一条需求" in content and "第二条需求" in content
+    assert "第一条回答" not in content and "第二条回答" not in content
+
+    history = await agent_client.get(f"/api/agents/chat/chat/{current}/messages", headers=headers)
+    snapshot = history.json()[0]["session_refs"][0]
+    assert [m["content"] for m in snapshot["messages"]] == ["第一条需求", "第二条需求"]
+
+    # 非法消息选择
+    bad = await agent_client.post(
+        "/api/agents/chat/chat/session-refs/preview",
+        json={
+            "session_id": current,
+            "session_refs": [target],
+            "session_ref_messages": {target: [999999]},
+        },
+        headers=headers,
+    )
+    assert bad.status_code == 400
+    assert bad.json()["detail"]["code"] == "invalid_session_ref"
 
 
 async def test_list_agents_includes_tool_versions_and_spec_metadata(

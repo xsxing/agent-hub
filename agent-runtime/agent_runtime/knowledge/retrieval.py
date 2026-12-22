@@ -177,30 +177,40 @@ def _finalize(candidates: list[ChunkDict], score_kind: str) -> list[ChunkDict]:
     return output
 
 
-def _ready_scope(kb_ids: list[str], kb_id: str | None) -> list[Any]:
+def _ready_scope(kb_ids: list[str], kb_id: str | None, document_id: str | None = None) -> list[Any]:
     conditions: list[Any] = [KbChunk.kb_id.in_(kb_ids), KbDocument.status == "ready"]
     if kb_id is not None:
         conditions.append(KbChunk.kb_id == kb_id)
+    if document_id is not None:
+        conditions.append(KbChunk.document_id == document_id)
     return conditions
 
 
-async def _ready_chunk_count(session: AsyncSession, kb_ids: list[str], kb_id: str | None) -> int:
+async def _ready_chunk_count(
+    session: AsyncSession,
+    kb_ids: list[str],
+    kb_id: str | None,
+    document_id: str | None = None,
+) -> int:
     stmt = (
         select(func.count())
         .select_from(KbChunk)
         .join(KbDocument, KbDocument.id == KbChunk.document_id)
-        .where(*_ready_scope(kb_ids, kb_id))
+        .where(*_ready_scope(kb_ids, kb_id, document_id))
     )
     return int((await session.execute(stmt)).scalar_one())
 
 
 async def _all_ready_candidates(
-    session: AsyncSession, kb_ids: list[str], kb_id: str | None
+    session: AsyncSession,
+    kb_ids: list[str],
+    kb_id: str | None,
+    document_id: str | None = None,
 ) -> list[ChunkDict]:
     stmt = (
         select(KbChunk, KbDocument.filename)
         .join(KbDocument, KbDocument.id == KbChunk.document_id)
-        .where(*_ready_scope(kb_ids, kb_id))
+        .where(*_ready_scope(kb_ids, kb_id, document_id))
         .order_by(KbChunk.document_id, KbChunk.seq)
     )
     rows = (await session.execute(stmt)).all()
@@ -214,13 +224,14 @@ async def _vector_candidates(
     kb_id: str | None,
     settings: Settings,
     limit: int,
+    document_id: str | None = None,
 ) -> list[ChunkDict]:
     distance = KbChunk.embedding.cosine_distance(vector)
     cosine = (1 - distance).label("vector_score")
     stmt = (
         select(KbChunk, KbDocument.filename, cosine)
         .join(KbDocument, KbDocument.id == KbChunk.document_id)
-        .where(*_ready_scope(kb_ids, kb_id))
+        .where(*_ready_scope(kb_ids, kb_id, document_id))
         .order_by(distance)
         .limit(limit)
     )
@@ -236,6 +247,7 @@ async def _lexical_candidates(
     kb_ids: list[str],
     kb_id: str | None,
     limit: int,
+    document_id: str | None = None,
 ) -> list[ChunkDict]:
     if not tsquery:
         return []
@@ -246,7 +258,7 @@ async def _lexical_candidates(
         select(KbChunk, KbDocument.filename, rank)
         .join(KbDocument, KbDocument.id == KbChunk.document_id)
         .where(
-            *_ready_scope(kb_ids, kb_id),
+            *_ready_scope(kb_ids, kb_id, document_id),
             KbChunk.tokenizer_version == TOKENIZER_VERSION,
             tsv.op("@@")(tsq),
         )
@@ -284,6 +296,7 @@ async def search(
     *,
     top_k: int | None = None,
     kb_id: str | None = None,
+    document_id: str | None = None,
     candidate_limit: int | None = None,
     reranker: RerankProvider | None = None,
 ) -> tuple[list[ChunkDict], RetrievalMeta]:
@@ -319,9 +332,9 @@ async def search(
     # 小库穷举：跳过 top-N 召回，全部 ready 切块配额/去重后直接重排。
     threshold = settings.kb_exhaustive_rerank_max_chunks
     if reranker_available and threshold > 0 and reranker is not None:
-        total = await _ready_chunk_count(session, kb_ids, kb_id)
+        total = await _ready_chunk_count(session, kb_ids, kb_id, document_id)
         if total <= threshold:
-            all_candidates = await _all_ready_candidates(session, kb_ids, kb_id)
+            all_candidates = await _all_ready_candidates(session, kb_ids, kb_id, document_id)
             diverse = apply_diversity(
                 all_candidates,
                 limit=None,
@@ -348,12 +361,14 @@ async def search(
 
     vector_limit = candidate if (hybrid or reranker_available) else limit
     vector_candidates = await _vector_candidates(
-        session, vector, kb_ids, kb_id, settings, vector_limit
+        session, vector, kb_ids, kb_id, settings, vector_limit, document_id
     )
 
     if hybrid:
         tsquery = build_tsquery(tokenize_for_query(query, settings.kb_query_top_tokens))
-        lexical_candidates = await _lexical_candidates(session, tsquery, kb_ids, kb_id, candidate)
+        lexical_candidates = await _lexical_candidates(
+            session, tsquery, kb_ids, kb_id, candidate, document_id
+        )
         fused = rrf_fuse(vector_candidates, lexical_candidates, k=settings.kb_rrf_k)
     else:
         for item in vector_candidates:

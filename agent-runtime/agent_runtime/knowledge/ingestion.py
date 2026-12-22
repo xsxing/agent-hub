@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import inspect
+import logging
 import uuid
 
 from sqlalchemy import delete, select
@@ -18,6 +19,8 @@ from .lexical import TOKENIZER_VERSION, tokenize_for_index
 from .models import KbChunk, KbDocument, KnowledgeBase
 from .parsers import content_type_for, extract_document, validate_file_type
 from .service import KnowledgeError
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> dt.datetime:
@@ -90,6 +93,8 @@ async def ingest_document(
     data: bytes,
     settings: Settings,
     provider: EmbeddingProvider,
+    *,
+    on_ready=None,
 ) -> KbDocument:
     """同步上传路径：校验、查重、入库并完成切块。"""
     filename, checksum, content_type = await run_in_threadpool(
@@ -107,7 +112,7 @@ async def ingest_document(
     doc = build_document(kb, filename, checksum, content_type, data, status="ingesting")
     session.add(doc)
     await session.commit()
-    await process_document(session, doc, settings, provider)
+    await process_document(session, doc, settings, provider, on_ready=on_ready)
     return doc
 
 
@@ -119,6 +124,7 @@ async def process_document(
     *,
     on_progress=None,
     cancel_check=None,
+    on_ready=None,
 ) -> str:
     """处理一个已存在的文档；返回 ``ready`` 或 ``cancelled``。
 
@@ -184,6 +190,11 @@ async def process_document(
         doc.error = None
         doc.updated_at = _now()
         await session.commit()
+        if on_ready is not None:
+            try:
+                await _maybe_await(on_ready(doc))
+            except Exception:  # noqa: BLE001 - 入库后检查不影响文档 ready 状态
+                logger.exception("document ready hook failed for %s", doc.id)
         return "ready"
     except ChunkingError as exc:
         message = str(exc)

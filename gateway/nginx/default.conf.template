@@ -93,6 +93,16 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    location /api/admin/feedback {
+        set $feedback_upstream ${UPSTREAM_AGENT_RUNTIME};
+        proxy_pass $feedback_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # 其余管理员接口（用户管理 / 模型配置）→ Hub Server
     location /api/admin {
         set $admin_upstream ${UPSTREAM_HUB_SERVER};
