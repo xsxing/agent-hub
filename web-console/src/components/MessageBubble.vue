@@ -20,7 +20,7 @@ const props = defineProps({
   workspaceId: { type: String, default: "" },
   // 用户消息中命中这些 `/name` 时渲染为技能调用 chip。
   skillNames: { type: Array, default: () => [] },
-  // 用户消息的会话引用快照 [{session_id,title}]。
+  // 用户消息的会话引用快照；支持旧形状 [{session_id,title}] 与含实际引用消息的扩展快照。
   sessionRefs: { type: Array, default: () => [] },
   // 用户消息的图片附件元数据 [{asset_id, mime, size, detail, previewUrl?}]。
   imageAttachments: { type: Array, default: () => [] },

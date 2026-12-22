@@ -135,8 +135,9 @@ class Message(Base):
     # 助手消息该轮的建议动作 [{action, label, message}]；旧消息、用户消息与
     # 非 completed 的助手消息为 NULL，只用于历史恢复，不参与模型上下文。
     suggested_actions: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
-    # 用户消息发送时的会话引用快照 [{session_id, title}]；旧消息为 NULL，
-    # 只用于历史展示，不参与会话归属或模型上下文。
+    # 用户消息发送时的会话引用快照：扩展为
+    # [{session_id, title, messages, chars, tokens, truncated}]；旧消息可能为 NULL
+    # 或仅含 session_id/title，只用于历史展示，不参与会话归属或模型上下文。
     session_refs: Mapped[list[dict] | None] = mapped_column(JSONB, nullable=True)
     # 用户消息携带的图片附件元数据 [{asset_id, mime, size, detail}]；旧消息为 NULL。
     # 只保存元数据，不落图片内容/base64；模型输入按需从用户资产表读取。

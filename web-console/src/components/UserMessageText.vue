@@ -16,7 +16,7 @@ const props = defineProps({
   text: { type: String, default: "" },
   // 只把已加载技能列表里的 `/name` 识别为技能调用，未知斜杠命令按普通文本展示。
   skillNames: { type: Array, default: () => [] },
-  // 用户消息的会话引用快照 [{session_id,title}]，用于渲染「会话：标题」chip。
+  // 用户消息的会话引用快照（兼容旧 [{session_id,title}] 与扩展快照），用于渲染「会话：标题」chip。
   sessionRefs: { type: Array, default: () => [] },
 });
 

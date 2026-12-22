@@ -6,7 +6,7 @@
 
 ```
 ┌────────────────────────────── 浏览器 ──────────────────────────────┐
-│  Vue 3 前端：对话（/agents/chat）/ 简历工作台 / 技能 / 知识库      │
+│  Vue 3 前端：对话（/agents/chat）/ 简历工作台 / 技能 / 知识库 / 反馈回归│
 └────────────────────────────────┬───────────────────────────────────┘
                                  │ 同源 HTTP
                     ┌────────────▼────────────┐
@@ -44,7 +44,7 @@
    │
    ▼
 gateway/nginx :8080
-   ├── /api/auth/*、/api/admin/*（除 observability/usage/quotas/prices/prompts）、/api/model-config/{options,providers} ──▶ hub-server :8001
+   ├── /api/auth/*、/api/admin/*（除 observability/usage/quotas/prompts/feedback）、/api/model-config/{options,providers} ──▶ hub-server :8001
    ├── /mcp、/sse、/messages/（MCP）──────────────────────────────────────▶ hub-server :8001
    └── 其余 /api ────────────────────────────────────────────────────────▶ agent-runtime :8003
                                                                              │
@@ -70,8 +70,9 @@ gateway/nginx :8080
 
 ```
 agent-runtime/agent_runtime/
-├── app.py               FastAPI：鉴权、统一 run 响应、审批/checkpoint/memory/context 路由
+├── app.py               FastAPI：鉴权、统一 run 响应、审批/checkpoint/memory/context/steering 路由
 ├── agents.py            Agent 注册表：name -> AgentSpec
+├── steering.py          运行中补充要求存储（pending/applied/withdrawn/unapplied）
 ├── graph_persistence.py LangGraph Postgres checkpointer/store 生命周期
 ├── setup_langgraph.py   部署迁移：初始化 LangGraph checkpointer/store 表
 ├── approvals/           ApprovalStore / 审批 API / 超时 sweeper

@@ -198,6 +198,8 @@ uv run python scripts/cleanup_agent_data.py
 | `TOOL_BRIDGE_CREDENTIALS` | Tool Bridge（命令行） | `~/.agent_hub_tool_bridge_credentials.json` | 命令行保存令牌的文件 |
 | `AGENT_RUNTIME_DATABASE_URL` | Agent Runtime | `postgresql+asyncpg://agent_hub:agent_hub_dev@127.0.0.1:5432/agent_runtime` | agent 库的 SQLAlchemy 连接串 |
 | `DEEPSEEK_API_KEY` | Agent Runtime | 无 | 未在 `/settings` 保存模型配置时的回退 Key（模型回退 `deepseek-chat`）；未配置也能启动，首次聊天返回 502 提示去配置 |
+| `DEEPSEEK_MODEL` | Agent Runtime | `deepseek-chat` | 回退配置及后台辅助调用（如 memory 提炼、知识库关注判定）使用的模型名 |
+| `DEEPSEEK_BASE_URL` | Agent Runtime | `https://api.deepseek.com` | 后台辅助判定（知识库关注检查）使用的 DeepSeek 基地址 |
 | `TOOL_BRIDGE_URL` | Agent Runtime | `http://127.0.0.1:8002` | Tool Bridge 的 REST 地址（agent 的工具调用都发到这里） |
 | `HUB_SERVER_URL` | Agent Runtime | `http://127.0.0.1:8001` | Hub Server 地址（agent 透传鉴权时调 `/api/auth/me`） |
 | `AGENT_WORKSPACE_ROOT` | Agent Runtime | `/tmp/agent-hub-workspaces` | 工作区根目录，布局 `<user_id>/workspaces/<workspace_id>`；compose 挂命名卷 |
@@ -212,6 +214,11 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_FILE_REF_MAX_BYTES` | Agent Runtime | `65536` | 单个引用文件最大字节数 |
 | `AGENT_FILE_REF_TOTAL_BYTES` | Agent Runtime | `131072` | 单条消息引用文件总字节上限 |
 | `AGENT_CHAT_IMAGE_MAX_COUNT` | Agent Runtime | `4` | 单条聊天消息最多携带的图片附件数（1-10）；图片资产仍受 `AGENT_IMAGE_MAX_BYTES` 与资产上传 2MB 上限约束 |
+| `AGENT_IMAGE_MAX_BYTES` | Agent Runtime | `5242880` | 单张图片资产大小上限（字节，默认 5 MiB）；聊天图片附件仍另受单文件 2MB 上限约束 |
+| `AGENT_ASSET_SIGNING_KEY` | Agent Runtime | 空（回退 `JWT_SECRET` 派生） | 可信图片资产 URL 签名独立密钥；为空时从 `JWT_SECRET` 派生 |
+| `AGENT_ASSET_URL_TTL` | Agent Runtime | `600` | 签名图片 URL 有效期（秒，1-3600） |
+| `AGENT_ASSET_MAX_COUNT` | Agent Runtime | `50` | 每用户可信资产数量上限 |
+| `AGENT_ASSET_MAX_BYTES` | Agent Runtime | `52428800` | 每用户可信资产总字节上限（默认 50 MiB） |
 | `AGENT_SESSION_REF_MAX_SESSIONS` | Agent Runtime | `3` | 单条消息最多引用的其他会话数（≥1）；超出返回 400 `invalid_session_ref` |
 | `AGENT_SESSION_REF_MAX_MESSAGES` | Agent Runtime | `12` | 「引用最近对话」模式下每个被引用会话最多读取的最近消息条数（≥1）；自定义消息选择不受此条数限制，仍受字符预算约束 |
 | `AGENT_SESSION_REF_MAX_CHARS` | Agent Runtime | `4000` | 每个被引用会话注入的字符预算（≥1）；超出时从最近消息向前截断并标记 `truncated` |
@@ -224,7 +231,13 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_TOOL_MAX_ATTEMPTS` | Agent Runtime | `3` | 只读/显式幂等工具遇到瞬态传输错误或超时的最大尝试次数（1-10）；非幂等写固定 1 次 |
 | `AGENT_TOOL_BACKOFF_BASE_SECONDS` | Agent Runtime | `0.2` | 工具重试指数退避基数（秒） |
 | `AGENT_TOOL_BACKOFF_MAX_SECONDS` | Agent Runtime | `2.0` | 工具重试退避上限（秒） |
-| `AGENT_MCP_EXTRA_HEADERS_JSON` | Agent Runtime | 空 | JSON 对象字符串值映射，附加到发往 Tool Bridge 的请求头；用户 JWT 始终覆盖 `Authorization`；当前 Tool Bridge 不向上游 MCP 转发任意头 |
+| `AGENT_MCP_EXTRA_HEADERS_JSON` | Agent Runtime | 空 | JSON 对象字符串值映射，附加到发往 Tool Bridge 的请求头；用户 JWT 始终覆盖 `Authorization`；当前 Tool Bridge 不向上游 MCP 转发任意头（兼容别名 `AGENT_MCP_EXTRA_HEADERS`） |
+| `AGENT_LLM_TIMEOUT_SECONDS` | Agent Runtime | `60` | 单次模型调用总超时（秒）；流式调用用于握手/空闲超时 |
+| `AGENT_LLM_MAX_ATTEMPTS` | Agent Runtime | `3` | 单个模型最大尝试次数（含首次） |
+| `AGENT_LLM_BACKOFF_BASE_SECONDS` | Agent Runtime | `0.5` | 模型调用重试指数退避基数（秒） |
+| `AGENT_LLM_BACKOFF_MAX_SECONDS` | Agent Runtime | `8` | 模型调用重试退避上限（秒） |
+| `AGENT_LLM_FALLBACK_ENABLED` | Agent Runtime | `true` | 主模型重试耗尽后是否允许切换到 `fallback_models` 中的备用模型 |
+| `AGENT_QUOTA_ENFORCEMENT_ENABLED` | Agent Runtime | `true` | 是否启用租户 token 配额拦截；关闭后仍记录 `llm_usage`，但不拦截运行 |
 | `AGENT_OPENAPI_TOOLS_JSON` | Agent Runtime | 空 | 内联 OpenAPI 3 JSON 文档，注册为 OpenAPI 工具源（与 `_URL` 二选一） |
 | `AGENT_OPENAPI_TOOLS_URL` | Agent Runtime | 空 | OpenAPI 3 文档 URL，按需拉取；当前不实现 OAuth2/外链 `$ref` |
 | `AGENT_OPENAPI_BASE_URL` | Agent Runtime | 空 | 覆盖 OpenAPI `servers[0].url` 的请求基地址 |
@@ -326,6 +339,7 @@ uv run python scripts/cleanup_agent_data.py
 | `AGENT_WEB_SEARCH_DEEPSEEK_API_KEY` | Agent Runtime | 空 | DeepSeek 专用搜索 Key；空则回退 DeepSeek 模型 Key（仅 DeepSeek 对话）或 `DEEPSEEK_API_KEY` |
 | `AGENT_WEB_SEARCH_DEEPSEEK_BASE_URL` | Agent Runtime | `https://api.deepseek.com` | DeepSeek Search/Fetch 基地址 |
 | `AGENT_WEB_SEARCH_TAVILY_API_KEY` | Agent Runtime | 空（回退 `TAVILY_API_KEY`） | Tavily Key；GLM/custom 等非 DeepSeek 模型联网需要 |
+| `TAVILY_API_KEY` | Agent Runtime | 空 | 通用 Tavily Key 回退（`AGENT_WEB_SEARCH_TAVILY_API_KEY` 为空时使用）；部署示例中也会透传 |
 | `AGENT_WEB_SEARCH_TAVILY_BASE_URL` | Agent Runtime | `https://api.tavily.com` | Tavily 基地址 |
 | `AGENT_WEB_SEARCH_TIMEOUT` | Agent Runtime | `15` | 单次搜索/抓取超时（秒） |
 | `AGENT_WEB_SEARCH_COUNT` | Agent Runtime | `5` | 模型未指定 `count` 时的默认结果数 |
@@ -341,6 +355,7 @@ uv run python scripts/cleanup_agent_data.py
 | `SANDBOX_PIDS_LIMIT` | Sandbox | `128` | 每个工作区容器进程数上限 |
 | `SANDBOX_EXEC_TIMEOUT` | Sandbox | `30` | 单次命令/工具执行超时（秒） |
 | `SANDBOX_OUTPUT_LIMIT` | Sandbox | `65536` | 命令输出截断字节数 |
+| `LOG_LEVEL` | Sandbox | `INFO` | sandbox 服务日志级别（DEBUG/INFO/WARNING/ERROR） |
 | `TEST_DATABASE_URL` | 测试 | `postgresql://agent_hub:agent_hub_dev@127.0.0.1:5432/postgres` | conftest 建库/删库用的管理连接串 |
 
 > 本地开发推荐把 `JWT_SECRET`、`AGENT_RUNTIME_DATABASE_URL`（可选 `DEEPSEEK_API_KEY`）放进仓库根目录的 `.env.local`（已 gitignore），每个终端启动前 `set -a; source .env.local; set +a`。一次性生成、不要每次重新生成，原因见 [`README.md` 的快速开始](../README.md#方式-b本地三进程--前端)。
@@ -525,7 +540,7 @@ docker compose -f docker-compose.yml -f docker-compose.infinity.yml up -d
 - 用户系统是演示规模：没有登录限流、邮箱验证、找回密码；生产环境令牌必须走 HTTPS。
 - 工作区工具（Terminal / FileEditor / Glob / Grep）**默认关闭**，由 `AGENT_WORKSPACE_TOOLS_ENABLED` 与 agent 的 `workspace_tools` 双重控制；chat/resume 也可按配置启用。开启后不再在 agent-runtime 进程内执行，而是由 `sandbox` 服务在按 `(user_id, workspace_id)` 创建/复用的隔离容器内执行：`--network none`（无网络）、只读根文件系统 + tmpfs、非 root、cap-drop、no-new-privileges，并限制 pids/内存/CPU/超时/输出；容器只挂当前工作区目录，不能访问其他工作区或宿主文件系统。仍需注意：`sandbox` 服务挂载 `/var/run/docker.sock`（高权限），且这是单机 Docker 容器隔离，不是 VM/Firecracker 级多租户隔离；生产启用前应完成网络/文件系统/资源隔离的安全验证。关闭时 sandbox 不创建任何工作区容器。
 - 工作区文件浏览（列表/上传/下载/删除）不依赖工作区工具开关；开关关闭时 agent 只是没有 Terminal/FileEditor/Glob/Grep，用户仍可在侧栏管理工作区文件。
-- `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS` 定期运行 `scripts/cleanup_agent_data.py`；清理不会删除仍存在的用户工作区目录。
+- `agent_events` / `agent_runs` / `agent_files` 会持续增长，需按 `AGENT_RETENTION_DAYS` 定期运行 `scripts/cleanup_agent_data.py`；清理不会删除仍存在的用户工作区目录。`agent_stearings` 随 `agent_runs` 级联删除，`kb_answer_watches` 随会话/消息级联删除。
 - 会话分享链接是持有者能力且明文仅在创建时返回一次；工作区成员权限变化不会自动吊销已创建链接，需由 editor+ 手动撤销或等待过期。搜索使用数据库 `ILIKE`（无全文索引扩展），超大历史量下按标题/内容模糊匹配性能有限；引用编号在单轮多次 `search_knowledge` 合并时按出现顺序重新编号，跳转以最终来源列表为准。
 - 会话导出包含当前用户视角的反馈与当前会话事件摘要；导出文本复用 `redact_secrets`，但无法保证识别所有自定义敏感格式，分享/导出前请自行确认内容。
 - 技能包里的 `scripts/` 只作为文本资源保存，**不会执行**；技能正文属于用户上传内容，共享技能仅由管理员发布，普通用户只能绑定自己的或已发布的共享技能。

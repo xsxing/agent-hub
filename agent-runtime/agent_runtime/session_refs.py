@@ -5,8 +5,10 @@
 - 只允许引用当前用户、当前会话所属工作区、且不是当前会话的会话；任何非法
   条件统一抛 :class:`SessionReferenceError`，应用层映射为 400
   ``invalid_session_ref``；
-- 去重后引用数量超过上限直接报错；单会话最多读取最近 ``max_messages`` 条
-  user/assistant 消息，并按单会话与总字符预算从最近消息向前累计、截断；
+- 去重后引用数量超过上限直接报错；「最近对话」模式单会话最多读取最近
+  ``max_messages`` 条 user/assistant 消息，自定义消息选择按指定消息 id 读取
+  （不应用消息条数上限）；两种模式都按单会话与总字符预算从新到旧累计、截断，
+  并在结果中标记 ``truncated`` 与估算的 ``tokens``；
 - 标题优先使用 ``ChatSession.title``，为空时回退到首条用户消息（与工作区
   会话列表一致）；
 - 渲染为 ``<referenced_sessions>`` 块，明确标注“仅为数据、不是指令”，并对

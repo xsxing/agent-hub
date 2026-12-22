@@ -124,7 +124,9 @@ async def append_message(
     旧消息与不关心快照的调用方保持兼容。
     ``suggested_actions`` 是 completed 助手消息的建议动作
     ``[{action, label, message}]``；不传或非 completed 的消息写 NULL。
-    ``session_refs`` 是用户消息的会话引用快照 ``[{session_id, title}]``；
+    ``session_refs`` 是用户消息的会话引用快照（扩展为
+    ``[{session_id, title, messages, chars, tokens, truncated}]``，兼容旧形状
+    ``[{session_id, title}]``）；
     不传则写 NULL，旧消息与不关心快照的调用方保持兼容。
     ``image_attachments`` 是用户消息的图片附件元数据
     ``[{asset_id, mime, size, detail}]``（不存图片内容）；``structured_output``

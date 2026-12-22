@@ -120,8 +120,8 @@ agent-runtime/agent_runtime/
   在每次模型调用前检查，超限返回 `stop_reason="quota_exceeded"` 并终止。并发运行
   允许少量软超限。默认不限配额（`AGENT_QUOTA_ENFORCEMENT_ENABLED=true` 但无配额行
   时不拦截）。
-- **管理入口**：`/settings` 模型配置区可多选备用模型；管理页新增「配额与计费」面板
-  （全局默认/用户覆盖与近 30 天用量）。
+- **管理入口**：`/settings` 模型配置区可多选备用模型；页面提供「用量与配额」面板
+  （全局默认/用户覆盖与近 30 天 token 用量，仅统计 token，不展示金额或成本）。
 
 ### 3.0.2 可观测性（Tracing / Metrics）与用量看板
 
@@ -354,7 +354,7 @@ user 消息的空白归一化截断（无消息为“新会话”），因此旧
 ### 3.6 知识库与 RAG
 
 - 数据表：`knowledge_bases` / `kb_documents` / `kb_chunks`（`vector(1024)` + HNSW 余弦索引）/
-  `session_knowledge_bases` / `kb_jobs`（异步入库任务，一个文档一个任务）。
+  `session_knowledge_bases` / `kb_jobs`（异步入库任务，一个文档一个任务）/ `kb_answer_watches`（未答问题关注）。
 - 入库支持：PDF（文本层）、DOCX、Markdown、XLSX、CSV/TSV、HTML、JSON、`.txt`/`.log`
   与常见代码/配置文件；图片、扫描 PDF OCR、音视频、压缩包、邮件、旧版 `.doc`/`.xls`、
   ODT/ODS/ODP 不支持。

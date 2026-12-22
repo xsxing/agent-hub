@@ -130,7 +130,7 @@ agent-hub/
 │   ├── requirements.txt     同上，导出产物
 │   └── agent_runtime/
 │       ├── app.py           agent 应用入口（JWT 透传鉴权 + 统一 run 响应 + 新能力路由）
-│       ├── agents.py        agent 注册表（chat/resume/general/planning）
+│       ├── agents.py        agent 注册表（chat/resume/general/planner/executor/planning）
 │       ├── framework/       LangGraph 图运行时（图/模型适配/工具/编排/持久化）
 │       ├── approvals/       工具审批状态机、API、超时 sweeper
 │       ├── checkpoints/     checkpoint、回退与简历快照
@@ -139,19 +139,20 @@ agent-hub/
 │       ├── graph_persistence.py  checkpointer/store 生命周期
 │       ├── setup_langgraph.py    部署迁移：LangGraph 表初始化
 │       ├── skills/          用户技能：包解析/存储/提示词/load_skill 工具
-│       ├── knowledge/       知识库/RAG：jobs 任务、文档入库、pgvector 检索、search_knowledge
+│       ├── knowledge/       知识库/RAG：jobs 任务、文档入库、pgvector 检索、search_knowledge、followups
+│       ├── steering.py      运行中补充要求存储（pending/applied/withdrawn/unapplied）
 │       ├── kb_worker.py     异步入库 worker（python -m agent_runtime.kb_worker）
 │       ├── deepseek.py      DeepSeek 客户端封装（OpenAI 兼容协议）
 │       ├── mcp_tools.py     Tool Bridge REST 工具代理（call_mcp_tool）
 │       ├── history.py       会话与消息存储（PostgreSQL）
-│       ├── models.py        ORM：会话/消息/运行/事件/文件/checkpoint/审批/摘要
+│       ├── models.py        ORM：会话/消息/运行/事件/文件/checkpoint/审批/摘要/反馈/配额/提示词/分享/补充要求
 │       ├── alembic.ini      Agent Runtime 自己的 Alembic 配置
 │       └── alembic/         Agent Runtime 迁移环境与版本文件
 ├── gateway/                 nginx 网关：静态/SPA + /api 与 MCP（/mcp、/sse、/messages/）反向代理（唯一入口）
 │   ├── Dockerfile           多阶段：构建 web-console/ 静态产物 → nginx runtime
 │   └── nginx/               配置模板与启动检查脚本
 ├── web-console/             Vue 3 前端源码（Vite + Pinia + vue-router，详见 web-console/README.md）
-│   └── src/                 页面（登录/聊天/简历工作台/知识库/入库任务）、Pinia store、API 封装
+│   └── src/                 页面（登录/聊天/简历工作台/知识库/入库任务/反馈回归用例等）、Pinia store、API 封装
 ├── deploy/                  docker-compose.yml（全套服务）、docker-compose.embedding.yml（可选 GPU 向量化）、.env.example、postgres 初始化脚本
 ├── docs/                    设计、接口、运维与开发文档（architecture.md / api-reference.md / operations.md / development.md / agent-framework.md）
 ├── openspec/                规格与变更提案（specs、changes）

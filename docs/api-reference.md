@@ -195,7 +195,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 | GET | `/api/shared/sessions/<token>` | **无鉴权**：公开只读 transcript（会话标题、agent、创建/更新时间、user/assistant 的 `role/content/created_at` 与 assistant 引用来源）；不包含 reasoning、工具消息/参数、审批细节、事件、指标或工作区/用户/消息 id；无效/撤销/过期/父会话删除统一 404 `share_not_found` |
 | PATCH | `/api/agents/<name>/chat/<sid>/workspace` | 仅源会话与目标工作区均为 editor+：移动会话到 `{workspace_id}`；同时把旧工作区的 `pasted/<sid>/` 复制到目标工作区，路径不变。复制失败返回 500 `workspace_move_failed`，会话仍归属原工作区且目标工作区不留半迁移目录；没有粘贴附件的会话行为不变 |
 | PATCH | `/api/agents/<name>/chat/<sid>/title` | 仅 editor+：手动重命名会话标题 `{title}`；trim 后 1..80 字符，非法 400，无访问/不存在 404 |
-| GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；若该回答前有 `search_knowledge` 检索，还附带 `citations: [{index, filename, heading_path, seq, content, score}]`（无引用时省略）；用户/工具消息不含 feedback/citations |
+| GET | `/api/agents/<name>/chat/<sid>/messages` | 成员可读：会话消息历史；每条消息含 `image_attachments`（用户消息的图片附件元数据 `[{asset_id, mime, size, detail}]`，旧消息/其他角色为 `null`）、`session_refs`（用户消息的会话引用快照，结构见「会话引用」；其他角色为 `null`）与 `structured_output`（assistant 的结构化 JSON 结果，旧消息/其他角色/校验失败为 `null`）；助手消息可含 `reasoning`（推理模型返回的思考内容），并始终带 `feedback: {rating, comment} \| null`（当前用户对这条 assistant 消息的反馈，未反馈为 `null`）；若该回答前有 `search_knowledge` 检索，还附带 `citations: [{index, filename, heading_path, seq, content, score}]`（无引用时省略）；用户/工具消息不含 feedback/citations |
 | PUT | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：提交或修改当前用户对 assistant 消息的反馈：`{rating:"up"\|"down", comment?}`；`comment` trim 后为空存 `null`，超过 1000 字符返回 400；返回 `{message_id, rating, comment, updated_at}`。仅可对可访问会话中的 assistant 消息操作，否则 404 |
 | DELETE | `/api/agents/<name>/chat/<sid>/messages/<mid>/feedback` | 仅 editor+：撤回当前用户反馈；幂等，始终返回 `{deleted: true}`；会话/消息校验同上 |
 | GET | `/api/agents/<name>/chat/<sid>/answer-watches` | 成员可读：当前用户在该会话的「有答案时提醒我」关注列表 `[{id, message_id, kb_id, kb_name, question, status, evidence, created_at, notified_at}]`；`status` 为 `pending` / `notified` / `cancelled` |
@@ -284,13 +284,14 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 
 #### 治理审计日志
 
-- Agent Runtime（`audit_logs`，本服务库）记录：`quota.updated`、`price.updated`、
+- Agent Runtime（`audit_logs`，本服务库）记录：`quota.updated`、
   `api_key.created`、`api_key.revoked`、`workspace.member_added`、
   `workspace.member_removed`、`prompt.version_created`、`prompt.version_updated`、
   `prompt.version_deleted`、`prompt.version_published`、`prompt.version_rollback`、
   `prompt.experiment_created`、`prompt.experiment_updated`、
   `prompt.experiment_deleted`、`prompt.experiment_started`、
-  `prompt.experiment_stopped`。`GET /api/admin/audit-logs` 仅管理员可读。
+  `prompt.experiment_stopped`、`session_share_link.created`、
+  `session_share_link.revoked`、`output.blocked`。`GET /api/admin/audit-logs` 仅管理员可读。
 - Hub Server（`audit_logs`，Hub 库）记录：`model_config.saved`、
   `model_config.key_rotated`、`user.role_changed`、`user.deleted`。
   `GET /api/admin/audit-logs` 仅管理员可读。
