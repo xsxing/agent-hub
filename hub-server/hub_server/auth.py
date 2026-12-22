@@ -289,6 +289,22 @@ async def refresh(request: Request, session: AsyncSession = Depends(get_session)
     return await _token_response(session, user)
 
 
+@router.post("/background-token", status_code=201)
+async def background_token(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """为后台自动化资源（定时任务/Webhook/批次）签发独立 refresh token。
+
+    不消费调用方现有的 refresh token；每个资源持有一份独立凭证，刷新时互不影响。
+    """
+    raw = await issue_refresh_token(session, user.id)
+    return {
+        "refresh_token": raw,
+        "expires_in": int(REFRESH_TTL.total_seconds()),
+    }
+
+
 @router.post("/logout", status_code=204)
 async def logout(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
     data = await _json_body(request)

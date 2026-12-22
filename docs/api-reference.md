@@ -98,6 +98,7 @@ asyncio.run(main())
 | POST | `/api/auth/register` | 注册，`{username, password}` |
 | POST | `/api/auth/login` | 登录，返回 access token 和 refresh token |
 | POST | `/api/auth/refresh` | 用 refresh token 换一对新令牌，旧的作废 |
+| POST | `/api/auth/background-token` | 登录用户：签发独立的 refresh token 供定时任务/Webhook/批次后台自动刷新（不消费现有 refresh token）；返回 `{refresh_token, expires_in}` |
 | POST | `/api/auth/logout` | 撤销 refresh token |
 | GET | `/api/auth/me` | 当前用户信息 |
 | POST | `/mcp` | MCP Streamable HTTP（JSON-RPC；Bearer 鉴权） |
@@ -507,7 +508,7 @@ MCP resources：`agent-hub://health`、`agent-hub://users/me`、`agent-hub://ord
 - **定时任务**：`cron_expression` 为 5 字段标准 cron（`分 时 日 月 周`，UTC），支持 `*`、`*/n`、`a-b`、`a-b/n`、逗号列表与 `JAN-DEC`/`SUN-SAT` 缩写；星期 0/7 均为周日，日与周同时受限时取并集；不支持 `L/W/#` 与宏。语法非法或不可达（如 `0 0 31 2 *`）返回 400 `invalid_cron`。启用任务会计算下一次 `next_run_at`；更新 cron 或重新启用从当前时间重新起算，禁用后 `next_run_at` 为 `null`。每次触发都会新建一个会话（落到任务指定的工作区，缺省默认工作区）并复用与 `/chat` 相同的运行管线（事件、用量、checkpoint、memory）。
 - **Webhook**：创建时生成 `whsec_` 前缀随机密钥，数据库只保存 SHA-256 哈希与前缀；明文只在创建响应出现一次，遗失需重建。触发端点 `POST /api/webhooks/<id>` 不要求 JWT，但必须带 `X-Webhook-Secret`；缺少/错误返回 401，未知、禁用或已撤销返回 404。触发只写入 `webhook_deliveries` 队列并立即返回 202，worker 领取后执行 agent；投递按 Webhook 每分钟计数限流（`AGENT_WEBHOOK_RATE_LIMIT_PER_MINUTE`，默认 60，超限 429 且带 `Retry-After: 60`）。
 - **批量运行**：条目按批次顺序由 worker 串行执行，`session_id` 可让条目续写已有会话，`workspace_id` 校验归属；其余消息参数放在 `options`（响应中可见）。批次状态随条目汇总：全部完成 `completed`、全部失败/取消 `error`、混合终态 `partial`；条目错误不中断后续条目。
-- **令牌有效期与鉴权**：三类异步执行都在创建时保存调用者当前 JWT 的 Fernet 密文（`AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me` 校验用户，因此角色变更即时生效。**JWT 过期后**（Hub Server 默认 30 分钟），后续触发会失败并记录错误码 `token_expired`（`scheduled_task_runs.error` / `webhook_deliveries.error` / `batch_items.error`），任务 `last_status=error`、`last_error=token_expired`；目前没有 refresh token，需重新创建 Webhook/批次，或 PATCH 定时任务（会刷新保存的令牌）。鉴权提供者抽象为 `app.state.auth_provider`，未来接入 API Key 时可直接替换。
+- **令牌有效期与鉴权**：三类异步执行在创建/更新时用调用者当前 JWT 向 Hub Server 申请**各自独立的** background refresh token（`/api/auth/background-token`），并与 access JWT 一起以 Fernet 密文保存（`AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me` 校验用户（角色变更即时生效）。**access JWT 过期后**（Hub Server 默认 30 分钟），worker 会用该资源专属 refresh token 调 `/api/auth/refresh` 换新的一对，加密写回资源行后继续执行（行锁串行化多 worker 并发刷新）。若 refresh token 本身也失效/无法解密，记录错误码 `token_expired`（`scheduled_task_runs.error` / `webhook_deliveries.error` / `batch_items.error`）；鉴权服务不可达记录 `auth_unavailable`。旧版本创建且没有 refresh token 的资源仍按 `token_expired` 处理，PATCH 定时任务会补发新凭证。鉴权提供者抽象为 `app.state.auth_provider`，未来接入 API Key 时可直接替换。
 
 #### 流式聊天
 

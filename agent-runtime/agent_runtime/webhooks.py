@@ -87,6 +87,7 @@ async def create_webhook(
     workspace_id: str | None,
     name: str,
     encrypted_token: str | None,
+    encrypted_refresh_token: str | None = None,
     enabled: bool = True,
     now: dt.datetime | None = None,
 ) -> tuple[Webhook, str]:
@@ -101,6 +102,7 @@ async def create_webhook(
         secret_hash=hash_secret(secret),
         secret_prefix=secret[:SECRET_DISPLAY_CHARS],
         encrypted_token=encrypted_token,
+        encrypted_refresh_token=encrypted_refresh_token,
         enabled=enabled,
         created_at=now,
     )

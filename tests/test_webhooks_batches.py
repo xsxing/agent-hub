@@ -215,7 +215,10 @@ async def test_webhook_expired_token_records_error(agent_client, agent_app, toke
         await session.execute(
             update(Webhook)
             .where(Webhook.id == created["id"])
-            .values(encrypted_token=encrypt_token("expired-webhook-token"))
+            .values(
+                encrypted_token=encrypt_token("expired-webhook-token"),
+                encrypted_refresh_token=None,
+            )
         )
         await session.commit()
     triggered = await agent_client.post(
@@ -360,7 +363,10 @@ async def test_batch_item_error_updates_batch_status(agent_client, agent_app, to
         await session.execute(
             update(BatchJob)
             .where(BatchJob.id == batch_id)
-            .values(encrypted_token=encrypt_token("expired-batch-token"))
+            .values(
+                encrypted_token=encrypt_token("expired-batch-token"),
+                encrypted_refresh_token=None,
+            )
         )
         await session.commit()
 

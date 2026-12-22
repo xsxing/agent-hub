@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .agents import get_agent
 from .approvals.tokens import encrypt_token
+from .background_tokens import BackgroundTokenError, fetch_background_refresh_token
 from .batches import (
     batch_payload,
     create_batch,
@@ -78,18 +79,43 @@ def _current_user(request: Request) -> dict:
     return user
 
 
-def _require_encrypted_token(request: Request) -> str:
+async def _require_encrypted_tokens(request: Request) -> tuple[str, str]:
+    """返回 (加密后的 access token, 加密后的专属 refresh token)。
+
+    每次创建/更新资源都向 Hub Server 申请一个独立后台 refresh token，避免与
+    浏览器登录态或其他资源共享一次性轮换凭证。
+    """
     token = getattr(request.state, "token", None)
     if not isinstance(token, str) or not token:
         _error(401, "unauthorized", "未认证或令牌无效")
-    encrypted = encrypt_token(token)
-    if not encrypted:
+    encrypted_access = encrypt_token(token)
+    if not encrypted_access:
         _error(
             503,
             "token_encryption_unavailable",
             "未配置令牌加密密钥，无法保存后续运行所需的用户令牌",
         )
-    return encrypted
+    hub_url = request.app.config.get("HUB_SERVER_URL")
+    if not isinstance(hub_url, str) or not hub_url:
+        _error(502, "auth_unavailable", "登录服务地址未配置")
+    try:
+        refresh_raw = await fetch_background_refresh_token(
+            hub_url,
+            token,
+            client=getattr(request.app.state, "http_client", None),
+        )
+    except BackgroundTokenError as exc:
+        if exc.kind == "auth":
+            _error(401, "unauthorized", "登录令牌已失效，请重新登录")
+        _error(502, "auth_unavailable", "登录服务暂时不可用，请稍后再试")
+    encrypted_refresh = encrypt_token(refresh_raw)
+    if not encrypted_refresh:
+        _error(
+            503,
+            "token_encryption_unavailable",
+            "未配置令牌加密密钥，无法保存后续运行所需的用户令牌",
+        )
+    return encrypted_access, encrypted_refresh
 
 
 def _settings(request: Request) -> Settings:
@@ -242,7 +268,7 @@ async def create_scheduled_task(
         cron_expression, _ = validate_cron(body.cron_expression)
     except CronError as exc:
         _error(400, "invalid_cron", str(exc))
-    encrypted = _require_encrypted_token(request)
+    encrypted, encrypted_refresh = await _require_encrypted_tokens(request)
     task = await create_task(
         session,
         user_id=user["id"],
@@ -253,6 +279,7 @@ async def create_scheduled_task(
         cron_expression=cron_expression,
         enabled=enabled,
         encrypted_token=encrypted,
+        encrypted_refresh_token=encrypted_refresh,
     )
     return task_payload(task)
 
@@ -310,9 +337,15 @@ async def patch_scheduled_task(
         changes["workspace_id"] = await _validate_optional_workspace(
             session, body.workspace_id, user["id"]
         )
-    encrypted = _require_encrypted_token(request)
+    encrypted, encrypted_refresh = await _require_encrypted_tokens(request)
     try:
-        task = await update_task(session, task, changes, encrypted_token=encrypted)
+        task = await update_task(
+            session,
+            task,
+            changes,
+            encrypted_token=encrypted,
+            encrypted_refresh_token=encrypted_refresh,
+        )
     except CronError as exc:
         _error(400, "invalid_cron", str(exc))
     return task_payload(task)
@@ -364,7 +397,7 @@ async def create_webhook_endpoint(
     name = _validate_name(body.name)
     workspace_id = await _validate_optional_workspace(session, body.workspace_id, user["id"])
     enabled = True if body.enabled is None else _validate_bool(body.enabled, field="enabled")
-    encrypted = _require_encrypted_token(request)
+    encrypted, encrypted_refresh = await _require_encrypted_tokens(request)
     row, secret = await create_webhook(
         session,
         user_id=user["id"],
@@ -372,6 +405,7 @@ async def create_webhook_endpoint(
         workspace_id=workspace_id,
         name=name,
         encrypted_token=encrypted,
+        encrypted_refresh_token=encrypted_refresh,
         enabled=enabled,
     )
     return webhook_payload(row, secret=secret)
@@ -525,13 +559,14 @@ async def create_batch_endpoint(
                 "options": options,
             }
         )
-    encrypted = _require_encrypted_token(request)
+    encrypted, encrypted_refresh = await _require_encrypted_tokens(request)
     batch = await create_batch(
         session,
         user_id=user["id"],
         name=name,
         items=normalized,
         encrypted_token=encrypted,
+        encrypted_refresh_token=encrypted_refresh,
     )
     items = await load_items(session, batch.id)
     return batch_payload(batch, items)

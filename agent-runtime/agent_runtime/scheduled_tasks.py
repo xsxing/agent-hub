@@ -80,6 +80,7 @@ async def create_task(
     cron_expression: str,
     enabled: bool,
     encrypted_token: str | None,
+    encrypted_refresh_token: str | None = None,
     now: dt.datetime | None = None,
 ) -> ScheduledTask:
     now = now or _now()
@@ -94,6 +95,7 @@ async def create_task(
         cron_expression=normalized,
         enabled=enabled,
         encrypted_token=encrypted_token,
+        encrypted_refresh_token=encrypted_refresh_token,
         next_run_at=next_at if enabled else None,
         created_at=now,
         updated_at=now,
@@ -127,6 +129,7 @@ async def update_task(
     changes: dict[str, Any],
     *,
     encrypted_token: str | None = None,
+    encrypted_refresh_token: str | None = None,
     now: dt.datetime | None = None,
 ) -> ScheduledTask:
     """按字段更新任务；cron/启用状态变化时重算 ``next_run_at``。"""
@@ -158,6 +161,8 @@ async def update_task(
         task.next_run_at = CronExpression.parse(task.cron_expression).next_after(now)
     if encrypted_token is not None:
         task.encrypted_token = encrypted_token
+    if encrypted_refresh_token is not None:
+        task.encrypted_refresh_token = encrypted_refresh_token
     task.updated_at = now
     await session.commit()
     return task
@@ -246,6 +251,7 @@ async def claim_due_tasks(
                 "workspace_id": task.workspace_id,
                 "message": task.message,
                 "encrypted_token": task.encrypted_token,
+                "encrypted_refresh_token": task.encrypted_refresh_token,
             }
         )
     await session.commit()

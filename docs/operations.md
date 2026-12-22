@@ -344,7 +344,7 @@ uv run python scripts/cleanup_agent_data.py
 ## 异步与主动执行（定时任务 / Webhook / 批量运行）
 
 - 定时任务、Webhook 投递与批量运行共用 agent-runtime 内置的 `SchedulerWorker`，随 app lifespan 启停，无独立进程与端口；`AGENT_SCHEDULER_ENABLED=false` 可关闭某个实例的轮询（多实例部署时靠数据库 `FOR UPDATE SKIP LOCKED` 保证同一任务/条目只被一个实例领取）。
-- 三类异步执行都在创建时保存调用者 JWT 的 Fernet 密文（密钥 `AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me`。**JWT 过期后**（默认 30 分钟）后续运行会失败并记录 `token_expired`；定时任务可通过 PATCH 刷新令牌，Webhook / 批次需要重建（见 [`api-reference.md`](api-reference.md)）。轮换加密密钥后旧密文同样无法解密，按 `token_expired` 处理。
+- 三类异步执行在创建时保存调用者 access JWT 与一份独立的后台 refresh token 的 Fernet 密文（密钥 `AGENT_APPROVAL_TOKEN_KEY`，未设置回退 `JWT_SECRET`），执行前解密并重新调用 Hub Server `/api/auth/me`。**access JWT 过期后**（默认 30 分钟）worker 会用该资源专属 refresh token 自动调 `/api/auth/refresh` 刷新并写回资源行，无需人工重建；只有 refresh token 也失效/被撤销时才记录 `token_expired`（定时任务 PATCH 会补发新凭证）。轮换加密密钥后旧密文同样无法解密，按 `token_expired` 处理。
 - 定时任务 cron 按 **UTC** 解释；支持 5 字段标准语法（分 时 日 月 周，含 `*/n`、范围、列表、英文缩写），不支持 `L/W/#/@daily`。每次触发新建会话，指定工作区被删除后回退默认工作区。
 - Webhook 明文密钥只在创建响应返回一次；撤销为软删除（`revoked_at`），投递记录保留。触发端点无 JWT，通过 `X-Webhook-Secret` 校验并按 Webhook 每分钟限流。
 - 多实例/进程崩溃时，已领取且处于 running 的后台运行不会自动回收（与代理运行类似，可在后续版本补充 stale 清理）；重启后会继续处理仍为 queued 的投递/批次条目。

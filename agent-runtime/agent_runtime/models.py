@@ -485,8 +485,9 @@ class ScheduledTask(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     cron_expression: Mapped[str] = mapped_column(Text, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
-    # 创建/更新任务时的用户 JWT（Fernet 加密）；到期后运行记为 token_expired
+    # 创建/更新任务时的用户 JWT（Fernet 加密）；access 过期时用 refresh 自动刷新
     encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_run_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_status: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -542,8 +543,9 @@ class Webhook(Base):
     name: Mapped[str] = mapped_column(Text, nullable=False)
     secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
     secret_prefix: Mapped[str] = mapped_column(Text, nullable=False)
-    # 创建者 JWT（Fernet 加密）；触发时以此运行 agent，过期记为 token_expired
+    # 创建者 JWT 与专属 refresh token（Fernet 加密）；access 过期自动刷新
     encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -589,8 +591,9 @@ class BatchJob(Base):
     user_id: Mapped[int] = mapped_column(Integer, nullable=False)
     name: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="queued")
-    # 创建者 JWT（Fernet 加密），同一批次的 items 共用
+    # 创建者 JWT 与专属 refresh token（Fernet 加密），同一批次的 items 共用
     encrypted_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

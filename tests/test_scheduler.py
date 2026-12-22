@@ -409,7 +409,10 @@ async def test_expired_token_records_token_expired(agent_client, agent_app, toke
         await session.execute(
             update(ScheduledTask)
             .where(ScheduledTask.id == task["id"])
-            .values(encrypted_token=encrypt_token("expired-token"))
+            .values(
+                encrypted_token=encrypt_token("expired-token"),
+                encrypted_refresh_token=None,
+            )
         )
         await session.commit()
 
@@ -438,7 +441,10 @@ async def test_corrupt_encrypted_token_records_token_expired(agent_client, agent
         await session.execute(
             update(ScheduledTask)
             .where(ScheduledTask.id == task["id"])
-            .values(encrypted_token="not-a-valid-fernet-token")
+            .values(
+                encrypted_token="not-a-valid-fernet-token",
+                encrypted_refresh_token=None,
+            )
         )
         await session.commit()
     await agent_app.state.scheduler.run_once(now=now)

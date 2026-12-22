@@ -72,6 +72,7 @@ async def create_batch(
     name: str | None,
     items: list[dict[str, Any]],
     encrypted_token: str | None,
+    encrypted_refresh_token: str | None = None,
     now: dt.datetime | None = None,
 ) -> BatchJob:
     now = now or _now()
@@ -81,6 +82,7 @@ async def create_batch(
         name=name,
         status="queued",
         encrypted_token=encrypted_token,
+        encrypted_refresh_token=encrypted_refresh_token,
         created_at=now,
         updated_at=now,
     )

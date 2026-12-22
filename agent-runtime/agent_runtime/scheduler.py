@@ -24,14 +24,19 @@ from typing import Any, Protocol
 
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from . import mcp_tools
-from .approvals.tokens import decrypt_token
+from .approvals.tokens import decrypt_token, encrypt_token
+from .background_tokens import (
+    BackgroundTokenError,
+    refresh_token_pair,
+)
 from .batches import claim_queued_items, finish_batch_item
 from .deepseek import DeepseekError
 from .extensions import reset_session_factory, set_session_factory
 from .framework.llm import LLMGatewayError
-from .models import BatchJob, Webhook
+from .models import BatchJob, ScheduledTask, Webhook
 from .scheduled_tasks import claim_due_tasks, finish_task_run
 from .webhooks import claim_queued_deliveries, finish_delivery
 
@@ -214,31 +219,113 @@ class SchedulerWorker:
             counts["batch_items"] += 1
         return counts
 
+    async def _refresh_credentials(
+        self,
+        *,
+        owner_type: str | None,
+        owner_id: str | None,
+        refresh_token_raw: str,
+    ) -> tuple[str, str]:
+        """用 refresh token 换新凭证；有归属资源时锁行并把新密文写回。
+
+        返回 (new_access_token, new_refresh_token_raw)；写回失败/被拒分别抛出
+        TokenExpiredError / AuthServiceError。
+        """
+        hub_url = self._app.config.get("HUB_SERVER_URL")
+        if not isinstance(hub_url, str) or not hub_url:
+            raise AuthServiceError("auth_unavailable")
+        client = getattr(self._app.state, "http_client", None)
+        model: Any = {
+            "scheduled_task": ScheduledTask,
+            "webhook": Webhook,
+            "batch": BatchJob,
+        }.get(owner_type or "")
+        if model is None or not owner_id:
+            try:
+                return await refresh_token_pair(hub_url, refresh_token_raw, client=client)
+            except BackgroundTokenError as exc:
+                if exc.kind == "auth":
+                    raise TokenExpiredError("token_expired") from None
+                raise AuthServiceError("auth_unavailable") from None
+
+        async with self._app.state.sessionmaker() as session:
+            # 行锁串行化多 worker 对同一资源的一次性 refresh token 轮换。
+            row = await session.scalar(select(model).where(model.id == owner_id).with_for_update())
+            if row is None:
+                raise TokenExpiredError("token_expired")
+            latest_cipher = row.encrypted_refresh_token
+            latest_raw = decrypt_token(latest_cipher) if latest_cipher else refresh_token_raw
+            if not latest_raw:
+                raise TokenExpiredError("token_expired")
+            try:
+                new_access, new_refresh = await refresh_token_pair(
+                    hub_url, latest_raw, client=client
+                )
+            except BackgroundTokenError as exc:
+                if exc.kind == "auth":
+                    raise TokenExpiredError("token_expired") from None
+                raise AuthServiceError("auth_unavailable") from None
+            new_access_cipher = encrypt_token(new_access)
+            new_refresh_cipher = encrypt_token(new_refresh)
+            if not new_access_cipher or not new_refresh_cipher:
+                raise AuthServiceError("auth_unavailable")
+            row.encrypted_token = new_access_cipher
+            row.encrypted_refresh_token = new_refresh_cipher
+            await session.commit()
+            return new_access, new_refresh
+
     async def _execute(
         self,
         *,
         agent: str,
         encrypted_token: str | None,
+        encrypted_refresh_token: str | None = None,
+        owner_type: str | None = None,
+        owner_id: str | None = None,
         message: Any,
         session_id: Any = None,
         workspace_id: Any = None,
         options: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         token = decrypt_token(encrypted_token)
-        if not token:
-            return ExecutionResult(status="error", error="token_expired")
+        refresh_raw = decrypt_token(encrypted_refresh_token)
         provider = getattr(self._app.state, "auth_provider", None)
         if provider is None:
             return ExecutionResult(status="error", error="auth_unavailable")
-        try:
-            user = await provider.resolve_user(token)
-        except TokenExpiredError:
-            return ExecutionResult(status="error", error="token_expired")
-        except AuthServiceError:
-            return ExecutionResult(status="error", error="auth_unavailable")
-        except Exception as exc:  # noqa: BLE001 - 鉴权异常不终止 worker
-            logger.warning("后台任务鉴权失败 (%s)", type(exc).__name__)
-            return ExecutionResult(status="error", error="auth_unavailable")
+        user: dict[str, Any] | None = None
+        if token:
+            try:
+                user = await provider.resolve_user(token)
+            except TokenExpiredError:
+                user = None
+            except AuthServiceError:
+                return ExecutionResult(status="error", error="auth_unavailable")
+            except Exception as exc:  # noqa: BLE001 - 鉴权异常不终止 worker
+                logger.warning("后台任务鉴权失败 (%s)", type(exc).__name__)
+                return ExecutionResult(status="error", error="auth_unavailable")
+        if user is None:
+            if not refresh_raw:
+                return ExecutionResult(status="error", error="token_expired")
+            try:
+                token, refresh_raw = await self._refresh_credentials(
+                    owner_type=owner_type,
+                    owner_id=owner_id,
+                    refresh_token_raw=refresh_raw,
+                )
+            except TokenExpiredError:
+                return ExecutionResult(status="error", error="token_expired")
+            except AuthServiceError:
+                return ExecutionResult(status="error", error="auth_unavailable")
+            try:
+                user = await provider.resolve_user(token)
+            except TokenExpiredError:
+                return ExecutionResult(status="error", error="token_expired")
+            except AuthServiceError:
+                return ExecutionResult(status="error", error="auth_unavailable")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("后台任务刷新后鉴权失败 (%s)", type(exc).__name__)
+                return ExecutionResult(status="error", error="auth_unavailable")
+        assert token is not None
 
         if not isinstance(message, str) or not message.strip():
             return ExecutionResult(status="error", error="invalid_request")
@@ -300,6 +387,9 @@ class SchedulerWorker:
             outcome = await self._execute(
                 agent=claimed["agent"],
                 encrypted_token=claimed["encrypted_token"],
+                encrypted_refresh_token=claimed.get("encrypted_refresh_token"),
+                owner_type="scheduled_task",
+                owner_id=claimed["task_id"],
                 message=claimed["message"],
                 workspace_id=claimed["workspace_id"],
             )
@@ -339,6 +429,7 @@ class SchedulerWorker:
             agent = webhook.agent
             configured_workspace = webhook.workspace_id
             encrypted_token = webhook.encrypted_token
+            encrypted_refresh_token = webhook.encrypted_refresh_token
 
         payload = delivery.get("payload") or {}
         workspace_id = (
@@ -355,6 +446,9 @@ class SchedulerWorker:
             outcome = await self._execute(
                 agent=agent,
                 encrypted_token=encrypted_token,
+                encrypted_refresh_token=encrypted_refresh_token,
+                owner_type="webhook",
+                owner_id=delivery["webhook_id"],
                 message=payload.get("message"),
                 session_id=payload.get("session_id"),
                 workspace_id=workspace_id,
@@ -385,10 +479,14 @@ class SchedulerWorker:
             if batch is None:
                 return
             encrypted_token = batch.encrypted_token
+            encrypted_refresh_token = batch.encrypted_refresh_token
         try:
             outcome = await self._execute(
                 agent=item["agent"],
                 encrypted_token=encrypted_token,
+                encrypted_refresh_token=encrypted_refresh_token,
+                owner_type="batch",
+                owner_id=item["batch_id"],
                 message=item["message"],
                 session_id=item["session_id"],
                 workspace_id=item["workspace_id"],
